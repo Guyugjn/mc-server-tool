@@ -1,0 +1,29 @@
+[package]
+name = "triage-core"
+description = "模组分类的领域模型与纯逻辑：不含任何 IO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# 内部 crate，永不发布到 crates.io。
+# 除了语义正确之外，这一行还是 cargo-deny 的准入条件：`bans.wildcards` 检查
+# 会把「path 依赖却没有 version」当作通配依赖拒绝，而
+# `allow-wildcard-paths` 只在 `publish = false` 的 crate 上生效。
+# 缺了它，CI 的 bans 门禁会对 5 个内部 crate 全部报错。
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# 属性测试：用不变量代替逐例枚举，专门覆盖「输入空间太大、手写用例挑不全」
+# 的那几个纯函数（归一化、匹配打分、名称关系）。
+proptest = { workspace = true }
+
+# 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+# 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
+[lints]
+workspace = true

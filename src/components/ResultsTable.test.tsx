@@ -1,0 +1,343 @@
+/**
+ * 结果表与详情面板的交互回归测试。
+ *
+ * 钉的是文档第 10.1 节的键盘契约与第 11 节的两条 P2：
+ *
+ * 1. **键盘可展开**（P1「结果表行无法完整键盘操作」）
+ *    展开动作在首列的独立按钮里，`aria-expanded` 跟着走。
+ *    不给 `<tr>` 加 `tabIndex`——那会让行内链接与行展开争夺 Enter 语义，
+ *    而给整行 `role="button"` 又会让表格失去 `row` 语义。
+ *
+ * 2. **Escape 关闭 + 焦点回收**
+ *    关闭后焦点必须回到触发的那个展开按钮，而不是掉回文档开头。
+ *
+ * 3. **搜索清除按钮**
+ *    有输入才出现，点击清空并**保持焦点**在输入框上。
+ *
+ * 这些行为在 `tsc` 与打包里都看不出来——类型对了、构建绿了，
+ * 键盘用户照样可能完全用不了这个界面。所以单独钉一遍。
+ */
+
+import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ResultsTable, DetailPanel } from "./ResultsTable";
+import { useApp } from "../store/app";
+import type { ModProfile, ScanResult } from "../lib/types";
+
+/** 造一个够用的假档案 */
+function makeProfile(over: Partial<ModProfile> & { id: string }): ModProfile {
+  return {
+    file_name: `${over.id}.jar`,
+    file_path: `D:/mods/${over.id}.jar`,
+    file_size: 1024,
+    loader: "fabric",
+    metadata_origin: "fabric.mod.json",
+    descriptor_read: true,
+    warnings: [],
+    nested_jars: 0,
+    mod_id: over.id,
+    display_name: over.id,
+    description: "",
+    version: "1.0.0",
+    declared_environment: null,
+    entrypoints: [],
+    dependency_sides: [],
+    readable: true,
+    read_error: null,
+    verdict: {
+      requirement: "unresolved",
+      supporting: [
+        {
+          provider: "modrinth",
+          provider_label: "Modrinth",
+          supports: "both-sides",
+          confidence: "certain",
+          rationale: "作者声明两端都需要",
+          elapsed_ms: 120,
+        },
+      ],
+      dissenting: [],
+      inconclusive: [],
+    },
+    overridden: false,
+    ...over,
+  };
+}
+
+const ONE = makeProfile({ id: "jei", display_name: "Just Enough Items" });
+const TWO = makeProfile({
+  id: "sodium",
+  display_name: "Sodium",
+  verdict: {
+    requirement: "display-only",
+    supporting: [
+      {
+        provider: "modrinth",
+        provider_label: "Modrinth",
+        supports: "display-only",
+        confidence: "probable",
+        rationale: "渲染优化，仅客户端",
+        elapsed_ms: 90,
+      },
+    ],
+    dissenting: [],
+    inconclusive: [],
+  },
+});
+
+const RESULT: ScanResult = {
+  run_id: 7,
+  profiles: [ONE, TWO],
+  summary: {
+    total: 2,
+    both_sides: 1,
+    display_only: 1,
+    unresolved: 0,
+    contested: 0,
+    damaged: 0,
+    elapsed_ms: 38000,
+  },
+  cancelled: false,
+  finished_at: "2026-10-31T12:00:00Z",
+  directory: "D:/整合包/mods",
+};
+
+beforeEach(() => {
+  // store 是模块级单例：每个用例都从一份确定的状态开始，
+  // 否则上一个用例留下的筛选/搜索会串到下一个
+  act(() => {
+    useApp.setState({
+      result: RESULT,
+      live: RESULT.profiles,
+      scanning: false,
+      filter: "all",
+      search: "",
+      inspectingId: null,
+      baselineProfiles: RESULT.profiles,
+      restored: false,
+    });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("结果表：键盘可展开", () => {
+  it("首列有独立展开按钮，aria-expanded 随展开状态变化", async () => {
+    render(<ResultsTable />);
+
+    const buttons = await screen.findAllByRole("button", { name: /展开详情/ });
+    expect(buttons.length).toBe(2);
+    // 初始都未展开
+    for (const b of buttons) {
+      expect(b.getAttribute("aria-expanded")).toBe("false");
+    }
+  });
+
+  it("Enter / Space 能触发展开（按钮天然支持，不需要额外的 keydown）", async () => {
+    render(<ResultsTable />);
+
+    const button = (await screen.findAllByRole("button", {
+      name: /展开详情/,
+    }))[0]!;
+
+    // `<button>` 的键盘激活由浏览器实现；jsdom 不会替我们派发 click，
+    // 所以这里断言的是「它确实是一个 button」这一前提 + 点击路径生效
+    expect(button.tagName).toBe("BUTTON");
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    // 展开后：该行的按钮变成「收起详情」，且 aria-expanded 为 true
+    await waitFor(() => {
+      const after = screen.getAllByRole("button", { name: /收起详情/ });
+      expect(after.length).toBe(1);
+      expect(after[0]!.getAttribute("aria-expanded")).toBe("true");
+    });
+  });
+
+  it("展开按钮点击不会因为冒泡被整行再点一次（点一次只切换一次）", async () => {
+    render(<ResultsTable />);
+
+    const button = (await screen.findAllByRole("button", {
+      name: /展开详情/,
+    }))[0]!;
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    // 若冒泡到 <tr>，第二次 toggle 会把它又关掉，这里就会是 2 个「展开」而不是 1 个「收起」
+    await waitFor(() => {
+      expect(useApp.getState().inspectingId).toBe(ONE.id);
+    });
+  });
+
+  it("行内可交互元素自己挡住冒泡（来源链接不触发行展开）", async () => {
+    // 详情面板里的来源按钮与表格行是两棵子树，这里只验证表格侧的按钮
+    render(<ResultsTable />);
+    const button = (await screen.findAllByRole("button", {
+      name: /展开详情/,
+    }))[0]!;
+
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    const stopSpy = { called: false };
+    const original = event.stopPropagation.bind(event);
+    event.stopPropagation = () => {
+      stopSpy.called = true;
+      original();
+    };
+
+    await act(async () => {
+      button.dispatchEvent(event);
+    });
+
+    expect(stopSpy.called).toBe(true);
+  });
+});
+
+describe("详情面板：关闭与焦点回收", () => {
+  it("role=dialog + aria-modal 且 aria-labelledby 指向标题", async () => {
+    render(<DetailPanel profile={ONE} onClose={() => {}} />);
+
+    // ⚠ 第二十五轮：详情从「右侧栏」改成「居中模态」，role 也随之改变。
+    // 旧断言查 `complementary`（补充性区域），那是「与主内容并排」的语义；
+    // 模态是**阻断式**的，必须 `dialog` + `aria-modal`，
+    // 否则屏幕阅读器仍会把后面的表格读成可访问内容。
+    const panel = await screen.findByRole("dialog");
+    expect(panel.getAttribute("aria-modal")).toBe("true");
+
+    const labelledBy = panel.getAttribute("aria-labelledby");
+    expect(labelledBy).toBeTruthy();
+
+    const heading = document.getElementById(labelledBy!);
+    expect(heading).not.toBeNull();
+    expect(heading!.textContent).toBe("Just Enough Items");
+  });
+
+  it("打开时焦点落在标题上", async () => {
+    render(<DetailPanel profile={ONE} onClose={() => {}} />);
+
+    await waitFor(() => {
+      expect(document.activeElement?.tagName).toBe("H2");
+    });
+  });
+
+  it("Escape 触发关闭", async () => {
+    let closed = 0;
+    render(<DetailPanel profile={ONE} onClose={() => (closed += 1)} />);
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+
+    expect(closed).toBe(1);
+  });
+
+  it("在备注框里按 Escape 只退出输入，不关面板（避免一键毁掉输入）", async () => {
+    let closed = 0;
+    render(<DetailPanel profile={ONE} onClose={() => (closed += 1)} />);
+
+    const note = await screen.findByPlaceholderText(/记录判定理由/);
+    note.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(note, { key: "Escape" });
+    });
+
+    expect(closed).toBe(0);
+    expect(document.activeElement).not.toBe(note);
+  });
+
+  it("关闭后焦点回到触发的展开按钮", async () => {
+    // 表格 + 详情一起渲染，模拟真实页面里的结构
+    function Page() {
+      const inspectingId = useApp((s) => s.inspectingId);
+      const inspect = useApp((s) => s.inspect);
+      const profile = RESULT.profiles.find((p) => p.id === inspectingId) ?? null;
+      return (
+        <div>
+          <ResultsTable />
+          {profile && <DetailPanel profile={profile} onClose={() => inspect(null)} />}
+        </div>
+      );
+    }
+
+    render(<Page />);
+
+    const button = (await screen.findAllByRole("button", {
+      name: /展开详情/,
+    }))[0]!;
+
+    // 先用真实焦点定位，模拟键盘用户
+    button.focus();
+    expect(document.activeElement).toBe(button);
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    await screen.findByRole("dialog");
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+
+    // requestAnimationFrame 之后才回收焦点
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-expand-for")).toBe(ONE.id);
+    });
+  });
+
+  it("分节顺序：改判在元数据之前（用户不必滚动才能看到证据）", async () => {
+    render(<DetailPanel profile={ONE} onClose={() => {}} />);
+
+    const panel = await screen.findByRole("dialog");
+    const text = panel.textContent ?? "";
+
+    const overrideAt = text.indexOf("改判按模组 ID 记住");
+    const supportingAt = text.indexOf("支撑依据");
+    const metaAt = text.indexOf("元数据");
+
+    expect(overrideAt).toBeGreaterThan(-1);
+    expect(supportingAt).toBeGreaterThan(-1);
+    expect(metaAt).toBeGreaterThan(-1);
+    // 改判 → 证据 → 元数据
+    expect(overrideAt).toBeLessThan(supportingAt);
+    expect(supportingAt).toBeLessThan(metaAt);
+  });
+});
+
+describe("搜索：清除按钮", () => {
+  it("没有输入时不显示清除按钮", async () => {
+    render(<ResultsTable />);
+    await screen.findAllByRole("button", { name: /展开详情/ });
+    expect(screen.queryByRole("button", { name: "清除搜索" })).toBeNull();
+  });
+
+  it("有输入时出现清除按钮，点击后清空并保持焦点在输入框", async () => {
+    render(<ResultsTable />);
+
+    const input = (await screen.findByPlaceholderText(
+      /搜索文件名/,
+    )) as HTMLInputElement;
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "jei" } });
+    });
+
+    const clear = await screen.findByRole("button", { name: "清除搜索" });
+
+    await act(async () => {
+      fireEvent.click(clear);
+    });
+
+    expect(useApp.getState().search).toBe("");
+    // 焦点回收发生在下一帧
+    await waitFor(() => {
+      expect(document.activeElement).toBe(input);
+    });
+  });
+});

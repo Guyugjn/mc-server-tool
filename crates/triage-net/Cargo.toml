@@ -1,0 +1,25 @@
+[package]
+name = "triage-net"
+description = "HTTP 访问层：限流、缓存、重试与响应缓存"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# 内部 crate，永不发布。同时是 cargo-deny 的 bans.wildcards 准入条件，
+# 详见 crates/triage-core/Cargo.toml 的说明。
+publish = false
+
+[dependencies]
+triage-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+
+# 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+# 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
+[lints]
+workspace = true

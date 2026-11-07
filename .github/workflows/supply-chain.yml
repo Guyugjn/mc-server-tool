@@ -1,0 +1,120 @@
+# =============================================================================
+# 定时供应链检查
+#
+# 这份工作流和 ci.yml 的分工：
+#
+#   - `ci.yml` 回答「这次提交有没有引入问题」——它是**阻塞**的，跑在每次
+#     push / PR 上，失败就必须修。
+#   - 本文件回答「**已经躺在仓库里的依赖，今天有没有被披露新漏洞**」——
+#     这个问题跟提交无关，是时间带来的。它跑在定时器上，失败**不阻塞**主 CI。
+#
+# ⚠ 为什么失败不该让主 CI 变红：
+#   主 CI 的红必须永远指向「某次改动有问题」，否则红灯会失去指示意义。
+#   而供应链公告的红往往与本次改动无关（依赖一个字节都没动，是上游刚披露），
+#   如果让这种红混进主 CI，唯一的下场是所有人开始忽略主 CI 的红灯。
+#   所以它单独成 job、单独成工作流：在 Actions 页面和它的运行记录里**可见**，
+#   但不会把别人的 PR 卡住。
+#
+# ⚠ 为什么它仍然必须存在：
+#   没有定时任务时，一个项目可能几个月不跑一次漏洞扫描，期间披露的公告
+#   完全看不见。`ci.yml` 只在有人提交时才跑——而「没人提交」恰恰是
+#   最危险的状态：代码没变，威胁在变。
+# =============================================================================
+
+name: 供应链定时检查
+
+on:
+  # 每周一次。UTC 周一 03:00 = 北京时间周一 11:00（UTC+8）。
+  # 选这个点是因为它在工作时间内：真出问题时，当天就有人能看到并处理，
+  # 而不是压到下周。
+  schedule:
+    - cron: "0 3 * * 1"
+
+  # 允许在 Actions 页面手动跑一次（排查、验证配置、应急复查都用它）。
+  workflow_dispatch:
+
+# 最小权限：只需要读仓库内容。
+# 不写 issues / packages / id-token —— 供应链检查自己更该守这条。
+permissions:
+  contents: read
+
+# 同一时刻只跑一份。定时任务不像 push 那样密集，但手动触发可能与定时撞上，
+# 两个同时跑只会重复消耗额度。
+concurrency:
+  group: supply-chain-${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ===========================================================================
+  # Rust 侧：已知漏洞公告
+  # ===========================================================================
+  rust-advisories:
+    name: Rust 依赖公告（cargo deny advisories）
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      # 只装 cargo-deny，不装 cargo-audit：本工作流只查公告，
+      # 而 cargo-deny 的 advisories 检查已经覆盖 RustSec 公告库。
+      # 两个工具都装会让定时任务多花一份下载时间，没有额外收益。
+      # （主 CI 里两者都跑，是因为那边还要验许可证、来源、重复版本。）
+      - name: 安装 cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      # 只跑 advisories 这一类，不跑 bans / licenses / sources。
+      # 理由：那三类是**代码与配置的性质**，只有改依赖时才会变，
+      # 主 CI 的 `cargo deny check` 已经在每次提交时查过。
+      # 而 advisories 是**时间敏感**的：同一份 Cargo.lock 今天和下周
+      # 的结论可能不同，所以只有它需要定时重跑。
+      #
+      # 策略（哪些公告被 ignore、为什么）全部写在仓库根的 deny.toml 里，
+      # 不在这里重复。要加 ignore 就去改那个文件，并写清重新评估的触发条件。
+      - name: 依赖公告扫描
+        run: cargo deny check advisories
+
+  # ===========================================================================
+  # 前端侧：依赖漏洞
+  # ===========================================================================
+  npm-audit:
+    name: 前端依赖审计（npm audit）
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          # 与 ci.yml 保持一致
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # 严格按 lock 安装，不会因为 package.json 与 lock 不一致而悄悄改依赖树。
+      - name: 安装依赖（npm ci）
+        run: npm ci
+
+      # ⚠ 必须显式指定官方源，否则这一步会**恒失败**，而且失败原因极具误导性。
+      # 原因：本机与 CI 的 npm 默认源是 npmmirror 镜像，它同步包体和 index，
+      # 但 `/-/npm/v1/security/advisories/bulk` 这个 audit 接口**没有实现**，
+      # 请求直接返回 404。npm 把非 2xx 当失败，于是退出码非 0 ——
+      # 看起来像「发现了漏洞」，其实和漏洞无关。
+      #
+      # 只把这一步指向官方源，安装仍走镜像，速度不受影响。
+      # 这条坑在主 CI 里也踩过一次，见 docs/供应链与CI说明.md 第二节。
+      - name: 前端依赖审计
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org

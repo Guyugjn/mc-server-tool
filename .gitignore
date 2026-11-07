@@ -1,0 +1,95 @@
+# =============================================================================
+# 入库原则
+#
+# 只有「重新检出后能由工具复现」的东西才排除：构建产物、依赖、缓存、日志。
+# 能复现的东西入库只会让仓库变胖，并且每次构建都产生假 diff。
+#
+# ⚠ 反过来，凡是**不能复现**的都必须入库：Cargo.lock、package-lock.json
+#   这类锁定文件一旦缺失，换台机器装出来的依赖树就变了。
+# =============================================================================
+
+# ── Rust 构建产物 ──
+# 根目录与 src-tauri 各有一份 target（workspace 成员各自构建）
+/target
+/src-tauri/target
+
+# ── 前端构建产物 ──
+/dist
+/dist-ssr
+*.tsbuildinfo
+
+# ── 依赖 ──
+node_modules
+.pnp
+.pnp.*
+
+# ── Tauri 自动生成（每次构建重建，含 ACL 生成的 schema） ──
+/src-tauri/gen
+
+# ── 可执行文件与安装包（发布走 release/，不进版本库） ──
+*.exe
+*.msi
+*.dll
+*.pdb
+*.dSYM
+*.app
+*.deb
+*.rpm
+*.AppImage
+*.snap
+
+# ── 本地测试数据（scripts/make_test_jars.py 的默认输出） ──
+/.tmp-test
+
+# =============================================================================
+# 本地配置与凭据
+#
+# ⚠ 这一段是安全边界，不是洁癖：任何形式的密钥都不该被提交。
+#   如果将来确实需要示例配置，用 .env.example 并在其中只写占位符。
+# =============================================================================
+
+*.local
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.*
+credentials.*
+
+# ── 日志与调试 ──
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ── 编辑器 ──
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+*.swp
+*.swo
+*~
+
+# ── 操作系统 ──
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# ── 运行时产生的临时文件 ──
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ── 本地维护文档（记录开发过程中的现状与踩坑，不对外发布） ──
+# 这类文档会写内部决策细节与已知缺陷，不适合随源码公开。
+memory.md
+MEMORY.md
+NOTES.md

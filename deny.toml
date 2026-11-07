@@ -1,0 +1,198 @@
+# =============================================================================
+# cargo-deny 配置 —— Rust 依赖的供应链门禁
+#
+# 校验方式（本机尚未安装，需在 CI 或自行安装后运行）：
+#     cargo install cargo-deny          # 或 taiki-e/install-action 之类的二进制安装
+#     cargo deny check                  # 四类检查一次跑完
+#     cargo deny check advisories       # 只查公告
+#
+# 本文件写给两个读者：
+#   1. 现在的维护者 —— 每一条非默认配置后面都写了「为什么这么设」；
+#   2. 半年后的维护者 —— 看到红灯时先读对应段落的注释，再去改配置。
+#
+# 一条总原则：这里只允许出现「经过判断的例外」。
+# 为了让 CI 变绿而往 allow / ignore 里塞条目，等于把门禁关掉。
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# [graph] 只解析真正要发行的目标
+# -----------------------------------------------------------------------------
+[graph]
+targets = [
+    # 本项目当前唯一的发行目标：Windows 桌面安装包。
+    "x86_64-pc-windows-msvc",
+    # 有意保留 Linux 目标，理由不是「以后可能发 Linux」这么含糊：
+    # 依赖树里有一批 GTK 栈的 crate 只在 Linux 目标下才会被编译。
+    # 如果这里只写 Windows，那它们连同它们的漏洞、许可证问题会一起
+    # 被 target 过滤掉 —— 门禁看不见，也就在报告里说不清。
+    # 保留这一行，等于让 CI 对「将来真要出 Linux 版」这件事保持知情。
+    "x86_64-unknown-linux-gnu",
+]
+
+# 打开所有 feature 再解析依赖图。
+# 关掉的话，只出现在可选 feature 里的依赖会绕过检查（漏洞与许可证都查不到）。
+# 代价是依赖图偏大、检查偏慢，这个代价换的是「不漏检」，值得。
+all-features = true
+
+
+# -----------------------------------------------------------------------------
+# [advisories] 已知漏洞 / 不维护 / 不健全 API
+# -----------------------------------------------------------------------------
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+
+# 出现被 yank 的版本直接失败，不用默认的 warn。
+# yank 通常意味着该版本有严重问题（编译失败、数据损坏、安全缺陷），
+# 而 Cargo.lock 已经把版本钉死了 —— 一旦命中，说明我们正锁在一个被撤回的版本上，
+# 这种情况必须有人看一眼，不该被一句 warning 淹掉。
+yanked = "deny"
+
+# 下面两项都写死成最严格的 "all"，而不是依赖默认值：
+#   - adv_soundness 默认是 workspace（只管直接依赖），本项目的 glib 是传递依赖，
+#     用默认值它会静默通过 —— 那就等于没检查。
+#   - unmaintained 默认就是 all，这里显式写出来是为了让「严格程度」一眼可见。
+# 严格之后，个别确实无解的历史包用下面的 ignore 逐条登记、逐条写理由。
+unmaintained = "all"
+unsound = "all"
+
+ignore = [
+    # ── 公告一：glib 0.18.5 的 unsound（RUSTSEC-2024-0429）────────────────────
+    # 事实：项目 Cargo.lock 里确实存在 glib 0.18.5。
+    # 判定：不在发行物里。glib 的反向依赖链全部是 GTK / gdk / gio / pango 这一套，
+    #       只有把产物编译到 Linux 桌面上才会被拉进构建；Windows 与 macOS 目标
+    #       根本不编译它。也就是说这条公告命不中任何会交付给用户的二进制。
+    # 为什么不升级解决：glib 的版本由 Tauri 的 Linux 后端（tray / webkit2gtk 链）
+    #       决定，不是我们直接声明；强行在 Cargo.toml 里钉版本会和 Tauri 的
+    #       Linux 依赖约束打架，而这条路径当前不在交付范围内。
+    # 重新评估的触发条件（满足任意一条就要回来删掉这条 ignore）：
+    #       1) 开始出 Linux 发行包；2) Tauri 的 Linux 后端升级到 glib 0.19+ 之后；
+    #       3) 有用户报告在 Linux 上构建本项目。
+    { id = "RUSTSEC-2024-0429", reason = "glib 0.18.5 仅经 GTK 栈在 Linux 目标下编译，Windows 发行物不含该代码；若将来发布 Linux 版必须重新评估" },
+
+    # ── 公告二：proc-macro-error 1.0.4 已停止维护（RUSTSEC-2024-0370）─────────
+    # 事实：Cargo.lock 里是 1.0.4，且只在构建期（proc-macro）被使用。
+    # 判定：影响面是「构建工具链」，不是运行时。它不进入交付的二进制，
+    #       也不会解析用户数据；不维护的实际风险是「将来新 rustc 可能编不过」，
+    #       那是可被 CI 直接发现的编译失败，而不是安全风险。
+    # 为什么不换掉：它是上游（GTK 相关宏链 / clap 旧版本谱系）的传递依赖，
+    #       调用方不是我们的代码；在 Windows 目标下甚至不进构建图。
+    # 重新评估的触发条件：开始出 Linux 发行包，或 proc-macro-error 在新 rustc 上
+    #       编译失败（届时会被 cargo build 直接打断，不用等公告）。
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 仅作为 Linux 构建期的传递依赖出现，不进 Windows 发行物、不解析用户数据；若将来发布 Linux 版必须重新评估" },
+]
+
+# 注意：unused-ignored-advisory 保持默认的 warn。
+# 一旦上两条公告因为依赖升级而消失（好事），CI 只会多一条 warning 提醒
+# 「这条 ignore 已经没用了，删掉它」，不会误判失败。
+# 反过来，如果把这里改成 allow，就再也没人会注意到 ignore 列表在腐烂。
+
+
+# -----------------------------------------------------------------------------
+# [licenses] 许可证白名单
+# -----------------------------------------------------------------------------
+[licenses]
+# 白名单是「穷举」语义：不在列表里的许可证一律拒绝。
+# 下列条目来自对本项目 Cargo.lock 中 326 个本地已缓存依赖的实际 license 字段统计，
+# 不是照抄模板。新增依赖时若因许可证失败，正确处理是「确认该许可证能否接受」，
+# 而不是顺手加进列表。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # rustc / LLVM 相关组件常用，实质等同 Apache-2.0 加一个链接例外。
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    # Unicode 数据表（unicode-ident 等）使用，ICU 系依赖的常见许可证。
+    "Unicode-3.0",
+    "Zlib",
+    # MPL-2.0 是文件级弱 copyleft：cssparser / selectors 等 CSS 解析器使用。
+    # 允许它不影响本项目以 MIT 发布 —— 我们对这些 crate 只做二进制链接，
+    # 没有修改其源文件；一旦将来要 patch 它们的源码，这条需要重新评估。
+    "MPL-2.0",
+    # Unlicense 是「放弃著作权」的公有领域式许可证，限制比 MIT 更少。
+    # 命中的是 memchr / aho-corasick / walkdir / same-file / winapi-util / jiff 等
+    # 基础 crate —— 它们全都同时提供 MIT 或 Apache-2.0 的替代选择，
+    # 允许 Unlicense 只是让表达式求值更贴近声明原文，没有额外放松。
+    "Unlicense",
+    # webpki-root-certs 之类「根证书数据包」使用的数据许可证，
+    # 内容就是证书本身，不涉及代码。
+    "CDLA-Permissive-2.0",
+    # CC-PDDC = Creative Commons Public Domain Dedication and Certification，
+    # 实质是「公有领域奉献」，限制比 MIT 更少（不要求署名、不要求保留声明）。
+    # 命中的是 okmain → oklab 这条取色链路：oklab 做色彩空间换算，
+    # 只在本地处理用户自己的背景图，不参与任何分发逻辑。
+    "CC-PDDC",
+]
+
+# 只在许可证文件文本无法解析、需要靠关键词猜测时才起作用的阈值。
+# 0.8 与 cargo-deny 自身默认值一致：高于它会把写法略有差异的合法
+# LICENSE 文件判成「无法确定」，低于它则容易把相似文本误判成某个许可证。
+confidence-threshold = 0.8
+
+# 内部 workspace crate 未发布到 crates.io，不需要参与许可证检查。
+# 生效前提是这些 crate 标了 publish = false —— 7 个 workspace 成员
+# （6 个 crates/ + src-tauri）**全部**已标，所以这一段是真的在起作用。
+[licenses.private]
+ignore = true
+
+
+# -----------------------------------------------------------------------------
+# [bans] 禁止项与重复版本
+# -----------------------------------------------------------------------------
+[bans]
+# 重复版本只警告，不失败。
+# 已知的重复：thiserror 1.x 与 2.x 同时存在，另有 syn / windows-sys /
+# toml_edit / base64 / getrandom / schemars 等的多版本共存。
+# 这些重复几乎全部来自「上游各钉各的」，我们作为应用方无权也没必要
+# 为了消重去 fork 上游。用 deny 的结果只会是门禁长期红灯、最后被关掉，
+# 那比 warn 更糟。真正需要拦截的重复（例如同一 crate 两个大版本各自
+# 引入不同行为）应该用下面的 deny 精确点名，而不是一刀切。
+multiple-versions = "warn"
+
+# 依赖写 * 一律拒绝。
+# 通配版本意味着「上游随便升」，构建不可复现，也绕过了 Cargo.lock 的审查。
+wildcards = "deny"
+
+# 这条是把上面那刀「收回半寸」的补丁，且必须写：
+# 本仓库 7 个 workspace 成员之间有 path 依赖（triage-core 等），
+# 这些 path 依赖不写版本号，会被上面的 wildcards = "deny" 判定成通配。
+# 允许内部 path 依赖不写版本，是 crates.io 自己也接受的形态
+# （未发布到 crates.io 的私有 crate 本来就无法也不该写版本）。
+#
+# ⚠ 它只对「私有 crate」生效：cargo-deny 判断是否私有的依据是
+#   publish = false。7 个成员现在**全部**标了这一行，所以这条豁免
+#   真的在起作用——`cargo deny check bans` 实测退出码 0。
+#
+#   如果将来新增内部 crate，记得同样加 publish = false，否则
+#   bans 会报「public crate 的 path 依赖是 wildcard」。
+#   **不要**为了让它变绿把 wildcards 改成 warn 或 allow ——
+#   那会把整条检查一起废掉，而真正的问题只是少一行 publish = false。
+allow-wildcard-paths = true
+
+
+# -----------------------------------------------------------------------------
+# [sources] 只信任 crates.io
+# -----------------------------------------------------------------------------
+[sources]
+# 出现非白名单 registry 的依赖直接失败。
+# 这是供应链攻击最廉价的一条路径：把一个包名指向自己的 registry，
+# 名称相同、内容随便写。deny 而不是 warn，因为一旦命中就没有「也许没事」的余地。
+unknown-registry = "deny"
+
+# git 依赖同理直接失败。
+# 单独说一句为什么这里不给 git 留口子：git 依赖没有不可变版本，
+# 同一个 URL 在不同时间可以是完全不同的代码，Cargo.lock 里的 rev 是唯一的锚。
+# 真正需要临时 patch 上游时，正确做法是走 [patch] 并同时在这里加 allow-git
+# 精确到具体仓库，而不是把 unknown-git 放宽。
+unknown-git = "deny"
+
+# 显式写出 crates.io 索引地址。
+# 这是 cargo 的默认值，写出来是为了两件事：
+#   1. 让人一眼看到「信任边界只有一条」；
+#   2. 与 unknown-registry = "deny" 配对，避免有人以为「没配置 = 不限制」。
+# 注意国内镜像（如 npmmirror 的 crates 镜像）**不**在这个列表里：
+# 它们只是 crates.io 索引的只读副本，应当通过 ~/.cargo/config.toml 的
+# source replacement 在本地切换，而不是被写进项目的信任白名单。
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

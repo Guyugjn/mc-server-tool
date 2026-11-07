@@ -1,0 +1,1404 @@
+//! 启动服务端，并判断它「到底起没起来」。
+//!
+//! 目录结构对了、`eula.txt` 写了、`server.properties` 生成了，都不等于能开服。
+//! 模组之间打架、前置没装、Java 版本不对，这些问题只有真的跑一次、读它自己的
+//! 输出才会暴露。这个模块就干这件事，供上层 async 命令调用。
+//!
+//! 四条硬约束，每条都对应一个真会翻车的地方：
+//!
+//! 1. **不经过 cmd。** 参数全部通过数组交给 `Command`，不拼 shell 字符串。
+//!    用户目录里常见空格、中文、`&`、全角括号，走 shell 会被拆成别的意思。
+//!    Windows 上另加 `CREATE_NO_WINDOW`，否则每次验证都弹一个黑窗口滚屏。
+//! 2. **不阻塞运行时。** 读输出用 tokio 的异步行读取，进程状态用 `try_wait`
+//!    轮询，写日志走 tokio 的文件句柄。不起 std 线程，也不做阻塞读。
+//! 3. **日志有上限。** 服务端进入报错循环能在几秒里刷出几十 MB。到上限就停止
+//!    追加，但**仍然继续读**——不写盘不等于不再观察，判定还要靠后面的行。
+//! 4. **只读文件、只写日志。** `eula.txt`、`server.properties` 由上层负责。
+//!    验证阶段偷偷改配置，会让「它凭什么能起来」变得无法解释，
+//!    也会覆盖掉用户自己调过的值。
+//!
+//! 判定原则是**宁可报失败，不可假报成功**：没看到完成标志就不算起来；进程
+//! 提前退出时把退出码和日志路径一起交出去，而不是猜。
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{Mutex, mpsc};
+
+use triage_core::Loader;
+
+/// 启动验证日志的文件名，写在输出目录下，随 zip 一起交给用户。
+const LOG_NAME: &str = "启动验证日志.txt";
+
+/// 日志文件最大字节数。
+///
+/// 到上限就停止追加，但读流不中断：判定要靠日志行，磁盘不能被日志吃掉。
+const LOG_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 单行上限。有的模组会把整段 NBT、整个异常栈甚至 base64 打成一行。
+const LINE_LIMIT_BYTES: usize = 8 * 1024;
+
+/// 状态检查间隔。取消与超时的响应精度由它决定。
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 等完成标志的上限。大整合包首次启动要初始化上万条注册项，五分钟是常见量级。
+const READY_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// 等 `eula.txt` / `server.properties` 的上限。这两个文件在启动早期就会写出来。
+const FIRST_RUN_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// 发出 `stop` 后等它自己关服的上限。存档落盘慢的整合包会吃满这三十秒。
+const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// 回收已结束进程的上限。正常只要几毫秒，但不留一个会无限等待的出口。
+const REAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 收尾时等日志尾巴落盘的上限。
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// 发过 `stop` 之后仍不退出时，再补发几次 `stop` 的总耐心。
+///
+/// `STOP_GRACE` 之后不立刻强杀：大整合包首次生成世界时关服很慢，
+/// 而强杀会丢掉还没落盘的区块。多给两轮，每轮之间再发一次 `stop`。
+const STOP_RETRY_ROUNDS: usize = 2;
+
+/// 日志行在任务之间传递的缓冲深度。
+///
+/// 队列满时读取会慢下来，背压一路传到子进程的管道：宁可让服务端等一等，
+/// 也不能把日志堆进内存——那恰好发生在它刷屏报错的时候。
+const CHANNEL_CAPACITY: usize = 256;
+
+/* ───────────────────────── 公开接口 ───────────────────────── */
+
+/// 一次启动验证的观察结果。
+///
+/// 三个布尔量如实反映「看到了什么」，不做「应该起来了」的推断。上层据此决定
+/// 能不能打包交给用户；这里误报成功，用户拿到手的就是一个开不起来的服务端。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LaunchOutcome {
+    /// 日志里出现过完成标志
+    pub reached_done: bool,
+    /// 本次运行结束时，输出目录下存在 eula.txt
+    pub eula_generated: bool,
+    /// 本次运行结束时，输出目录下存在 server.properties
+    pub properties_generated: bool,
+    /// 是否因为多次 `stop` 无效而强制结束了进程。
+    ///
+    /// 为 true 时，输出目录里可能有尚未落盘的世界数据。上层应当把它
+    /// 写进构建警告里，而不是当成一次干净的验证。
+    pub forced_stop: bool,
+    /// 完整启停日志的路径，失败时直接展示给用户
+    pub log_path: String,
+}
+
+/// 启动一次服务端，直到出现完成标志或进程结束。
+///
+/// `wait_for_done = true`：等到日志出现完成标志才算成功，随后发 `stop` 让它
+/// 体面地关掉——存档要落盘，直接 kill 会留下没保存的世界。
+/// `wait_for_done = false`：只要进程跑到写出 `eula.txt` 与 `server.properties`
+/// 就算这次运行成功，用于「先跑一次拿到默认配置 → 改配置 → 再正式验证」。
+///
+/// `cancel` 与 `progress` 都是同步回调：前者每 250 毫秒问一次，后者每条日志调
+/// 一次。两个都不进后台线程，调用方可以放心传闭包。
+pub async fn run_once(
+    java: &std::path::Path,
+    out_dir: &std::path::Path,
+    loader: triage_core::Loader,
+    wait_for_done: bool,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<LaunchOutcome, String> {
+    if !out_dir.is_dir() {
+        return Err(format!(
+            "服务端目录不存在：{}。下一步：先完成前面的构建步骤，再重试验证。",
+            out_dir.display()
+        ));
+    }
+
+    // 参数先算清楚。找不到 win_args.txt 这类问题应该在拉起进程之前就发现，
+    // 否则用户看到的是「跑两秒就退出」，而真正原因是安装器没跑完。
+    let args = launch_args(out_dir, loader)?;
+    let paths = RunPaths::new(out_dir);
+    let log_display = paths.log.display().to_string();
+
+    let sink = Arc::new(Mutex::new(LogSink::open(&paths.log).await?));
+    let flags = Arc::new(ReadFlags::default());
+
+    // 启动前先记下这两个文件是否已经存在。
+    //
+    // `wait_for_done = false`（首次启动）的完成判据是「跑完这次之后文件齐了」，
+    // 但重复构建时 eula.txt / server.properties 在启动之前就已经由上层写好了，
+    // 「两个文件都存在」这个判断在第一次轮询就成立，于是进程刚 spawn 就被 kill，
+    // 首次启动这一步完全白跑——名义上要「让服务端自己生成一份完整配置」，
+    // 实际一行日志都没读到，用户拿到的还是程序自己 render 的那六项。
+    let eula_preexisting = paths.eula.is_file();
+    let properties_preexisting = paths.properties.is_file();
+
+    let mut cmd = crate::proc::hidden_tokio(java);
+    cmd.args(&args)
+        // 工作目录必须是输出目录：服务端按相对路径找 mods、config、eula.txt
+        .current_dir(out_dir)
+        // stdin 留着发 stop；stdout / stderr 都接管，否则输出喷到看不见的地方
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // 上层把 future 丢掉时（切页面、关窗口），别把 java 留成孤儿进程
+        .kill_on_drop(true);
+
+    tracing::info!(
+        java = %java.display(),
+        dir = %out_dir.display(),
+        loader = loader.label(),
+        wait_for_done,
+        "开始启动验证"
+    );
+    progress(&format!("正在启动 {} 服务端…", loader.label()));
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "无法启动 Java（{}）：{e}。下一步：确认这个路径指向可用的 java.exe，且是 64 位版本。",
+            java.display()
+        )
+    })?;
+
+    let mut stdin = child.stdin.take();
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child).await;
+        return Err("没能接管服务端的标准输出，无法判断是否启动成功。".into());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        kill_and_reap(&mut child).await;
+        return Err("没能接管服务端的错误输出，无法判断是否启动成功。".into());
+    };
+
+    // 读流与判定拆成两件事：写盘要等磁盘，不能让它拖慢对完成标志的观察
+    let (line_tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let out_task = tokio::spawn(pump(stdout, sink.clone(), flags.clone(), line_tx.clone()));
+    let err_task = tokio::spawn(pump(stderr, sink, flags.clone(), line_tx));
+
+    let watch = Watch {
+        wait_for_done,
+        cancel,
+        progress,
+        eula: paths.eula,
+        properties: paths.properties,
+        // 这两个标志决定「首次启动」什么时候算跑完，见上面 spawn 前的说明
+        eula_preexisting,
+        properties_preexisting,
+        log_display,
+    };
+
+    let result = supervise(&mut child, &mut stdin, &mut rx, flags.as_ref(), &watch).await;
+
+    // 收尾：丢掉接收端让读取任务退出，再给它们两秒把日志尾巴写进文件。
+    // 失败原因常常就在最后几行，这里偷懒等于让用户拿着半截日志去猜。
+    drop(rx);
+    drop(stdin.take());
+    let _ = tokio::time::timeout(DRAIN_GRACE, async {
+        let _ = out_task.await;
+        let _ = err_task.await;
+    })
+    .await;
+
+    result
+}
+
+/* ───────────────────────── 判定规则 ───────────────────────── */
+
+/// 一行日志是否代表服务端已经就绪。
+///
+/// 判据取服务端自己的输出，而不是「进程还活着」「端口能连上」这类间接信号：
+/// 那两件事在初始化没做完时同样成立。两种形态都认——
+///
+/// ```text
+/// [12:34:56] [Server thread/INFO]: Done (12.345s)! For help, type "help"
+/// ```
+///
+/// 前一种是完整标志；后一种是同一条消息被插件或日志格式截断后剩下的尾巴，
+/// 只留 `For help, type "help"` 也足以说明它已经进到主循环。
+///
+/// **必须同时要求「来自服务端主线程」**。只看 `done (` + `)!` 两个子串太宽：
+/// 任何模组在初始化时打印 `Task Done (0.3s)!`、`Recipe loading Done (12 entries)!`
+/// 都会命中，于是启动验证立刻判定成功、发 `stop`、报 `launch_verified = true`——
+/// 而实际上模组冲突、前置缺失、版本不匹配一个都还没暴露。
+/// 「宁可报失败，不可假报成功」这条底线就靠这个线程前缀守住。
+pub fn is_server_ready_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+
+    // 服务端主线程的日志前缀。各版本、各加载器写法略有差异，两种都认。
+    let from_server_thread = lower.contains("server thread") || lower.contains("[server/");
+    if !from_server_thread {
+        return false;
+    }
+
+    (lower.contains("done (") && lower.contains(")!")) || lower.contains("for help, type \"help\"")
+}
+
+/// 一行日志是否在说「EULA 没同意」。
+///
+/// 措辞在各版本、各加载器之间略有差异，所以抓两个特征：完整提示语，或者干脆
+/// 提到 `eula.txt`。已经写了 `eula=true` 的行必须排除——否则
+/// 「eula.txt 里写着 eula=true」这种正常日志会被当成失败原因误导用户。
+pub fn is_eula_hint_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    if lower.contains("eula=true") {
+        return false;
+    }
+    lower.contains("you need to agree to the eula") || lower.contains("eula.txt")
+}
+
+/* ───────────────────────── 启动参数 ───────────────────────── */
+
+/// 一次验证里反复用到的路径。
+struct RunPaths {
+    eula: PathBuf,
+    properties: PathBuf,
+    log: PathBuf,
+}
+
+impl RunPaths {
+    fn new(out_dir: &Path) -> Self {
+        Self {
+            eula: out_dir.join("eula.txt"),
+            properties: out_dir.join("server.properties"),
+            log: out_dir.join(LOG_NAME),
+        }
+    }
+}
+
+/// 按加载器拼启动参数。
+///
+/// 全部用 `OsString`：路径要原样交给 Windows，不能中途转成 UTF-8 再转回来，
+/// 那会在非 UTF-8 目录上变成问号。
+fn launch_args(out_dir: &Path, loader: Loader) -> Result<Vec<OsString>, String> {
+    match loader {
+        // Fabric 的安装器生成 fabric-server-launch.jar，它自己不读 win_args
+        Loader::Fabric => Ok(vec![
+            OsString::from("@user_jvm_args.txt"),
+            OsString::from("-jar"),
+            OsString::from("fabric-server-launch.jar"),
+            OsString::from("nogui"),
+        ]),
+        // Forge / NeoForge 的官方 run.bat 就是这两行：先读用户的 JVM 参数，
+        // 再读安装器生成的 win_args.txt
+        Loader::Forge | Loader::NeoForge => {
+            let win_args = find_win_args(out_dir, loader)?;
+            let mut at = OsString::from("@");
+            at.push(win_args.as_os_str());
+            Ok(vec![
+                OsString::from("@user_jvm_args.txt"),
+                at,
+                OsString::from("nogui"),
+            ])
+        }
+        other => Err(format!(
+            "不支持的加载器：{}。目前只能启动并验证 Fabric / Forge / NeoForge 服务端。",
+            other.label()
+        )),
+    }
+}
+
+/// 在加载器自己的库目录里找 `win_args.txt`。
+///
+/// 搜索范围限定在 `libraries/net/minecraftforge/forge/` 或
+/// `libraries/net/neoforged/neoforge/` 之下：整个 `libraries` 里别的组件也可能
+/// 有同名文件，搜太宽会挑错参数文件，那种错误表现为「启动失败」，却极难定位。
+///
+/// 同一个目录下可能装着多个加载器版本（重装过、升级过），所以取**层级最深**的：
+/// 层级越深越靠近具体版本，`forge/1.20.1-47.4.0/win_args.txt` 比
+/// `forge/win_args.txt` 更可信。同层级时取路径字典序最大的，保证同样的目录结构
+/// 每次选到同一个文件——验证结果不该随机。
+///
+/// 这个函数同时被「启动验证」和「写启动脚本」使用。两处必须走同一份逻辑：
+/// 否则会出现「验证时用的是选中的 java，交付的脚本却让 PATH 去猜」，
+/// 结果是程序说验证通过、用户双击开不了服。
+pub(crate) fn find_win_args(out_dir: &Path, loader: Loader) -> Result<PathBuf, String> {
+    let base = match loader {
+        Loader::Forge => out_dir
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge"),
+        Loader::NeoForge => out_dir
+            .join("libraries")
+            .join("net")
+            .join("neoforged")
+            .join("neoforge"),
+        other => {
+            return Err(format!(
+                "{} 服务端没有 win_args.txt 这种启动方式。",
+                other.label()
+            ));
+        }
+    };
+
+    // 用栈而不是递归：库目录可能很深，不要把调用栈打爆
+    let mut best: Option<(usize, PathBuf)> = None;
+    let mut stack = vec![(base.clone(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push((path, depth + 1));
+            } else if file_type.is_file() && is_win_args_file(&path) {
+                let candidate = (depth, path);
+                if best.as_ref().is_none_or(|current| candidate > *current) {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+
+    match best {
+        Some((_, path)) => Ok(path),
+        None => Err(format!(
+            "在 {} 下找不到 win_args.txt。下一步：先在这个目录里运行一次 {} 安装器，装完才会生成启动参数文件，再重新验证。",
+            base.display(),
+            loader.label()
+        )),
+    }
+}
+
+fn is_win_args_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("win_args.txt"))
+}
+
+/* ───────────────────────── 日志落盘 ───────────────────────── */
+
+/// 追加写日志的句柄，带总大小上限。
+struct LogSink {
+    file: tokio::fs::File,
+    written: u64,
+    /// 已经到上限（或写失败）：后续只读不写
+    capped: bool,
+}
+
+impl LogSink {
+    async fn open(path: &Path) -> Result<Self, String> {
+        // 追加而不是覆盖：同一个目录做过多次验证时，前几次的结果还能翻。
+        // 已经有 8 MB 的话，本次就只读不写。
+        let existing = tokio::fs::metadata(path).await.map_or(0, |meta| meta.len());
+
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await
+            .map_err(|e| format!("打开启动验证日志失败（{}）：{e}", path.display()))?;
+
+        let capped = existing >= LOG_LIMIT_BYTES;
+        if capped {
+            tracing::warn!(
+                path = %path.display(),
+                bytes = existing,
+                "启动验证日志已达上限，本次不再写入新内容"
+            );
+        }
+
+        Ok(Self {
+            file,
+            written: existing,
+            capped,
+        })
+    }
+
+    /// 追加一行。写不进去（磁盘满、文件被占用）就停止写，但绝不影响读取。
+    async fn append(&mut self, line: &str) {
+        if self.capped {
+            return;
+        }
+
+        let mut row = String::with_capacity(line.len() + 1);
+        row.push_str(line);
+        row.push('\n');
+
+        let add = row.len() as u64;
+        if self.written.saturating_add(add) > LOG_LIMIT_BYTES {
+            self.capped = true;
+            return;
+        }
+
+        if self.file.write_all(row.as_bytes()).await.is_err() {
+            self.capped = true;
+            return;
+        }
+
+        self.written += add;
+    }
+}
+
+/* ───────────────────────── 输出读取 ───────────────────────── */
+
+/// 从日志里观察到的、判定要用的两个事实。
+///
+/// 用原子量而不是让读取任务直接下结论：判定只发生在一个地方（监督循环），
+/// 读流只负责记录「看到过什么」，这样「什么时候判」不会散在两处。
+#[derive(Default)]
+struct ReadFlags {
+    reached_done: AtomicBool,
+    eula_hint: AtomicBool,
+}
+
+/// 读完一路输出：写日志、记录标志、再转给判定循环做进度展示。
+///
+/// 这里刻意不用 `lines()`：它要求每行都是合法 UTF-8，而 Windows 中文代码页下
+/// Java 输出可能是 GBK，一旦某行不合法，`lines()` 直接返回错误，本次读取就此
+/// 中断——后面的 `Done (...)` 永远看不到，服务端明明起来了却被判失败。所以自己
+/// 按字节切行，再用 `from_utf8_lossy` 解码：非 UTF-8 的中文变成替代字符，
+/// 但 ASCII 的完成标志一个都不会丢。
+async fn pump<R>(
+    reader: R,
+    sink: Arc<Mutex<LogSink>>,
+    flags: Arc<ReadFlags>,
+    line_tx: mpsc::Sender<String>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = BufReader::with_capacity(LINE_LIMIT_BYTES, reader);
+    let mut line: Vec<u8> = Vec::with_capacity(256);
+    let mut truncated = false;
+
+    loop {
+        // 先取到缓冲区里的内容自己切行：单行长度有上限，
+        // 病态的长行不会把内存吃光
+        let mut eof = false;
+        let mut consumed = 0usize;
+        let mut saw_newline = false;
+
+        {
+            // let-else：读失败（管道被关、句柄失效）时直接结束这个循环。
+            // 成败仍由进程状态决定，不在这里下结论。
+            let Ok(available) = buf.fill_buf().await else {
+                break;
+            };
+
+            if available.is_empty() {
+                eof = true;
+            } else if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                // 上面两个分支互斥，`else { if .. }` 直接展平成一个 else-if，
+                // 少一层缩进（clippy::collapsible_else_if）。
+                push_capped(&mut line, &mut truncated, &available[..pos]);
+                consumed = pos + 1;
+                saw_newline = true;
+            } else {
+                consumed = available.len();
+                push_capped(&mut line, &mut truncated, available);
+            }
+        }
+
+        if eof {
+            // 最后一行可能没有换行符（进程被 kill 时很常见），别丢
+            if !line.is_empty() {
+                deliver_line(&line, &sink, &flags, &line_tx).await;
+            }
+            break;
+        }
+
+        buf.consume(consumed);
+
+        if saw_newline {
+            deliver_line(&line, &sink, &flags, &line_tx).await;
+            line.clear();
+            truncated = false;
+        }
+    }
+}
+
+/// 往行缓冲里追加字节，超过单行上限就丢掉后面的部分。
+fn push_capped(line: &mut Vec<u8>, truncated: &mut bool, bytes: &[u8]) {
+    if *truncated {
+        return;
+    }
+    let room = LINE_LIMIT_BYTES.saturating_sub(line.len());
+    if bytes.len() <= room {
+        line.extend_from_slice(bytes);
+    } else {
+        line.extend_from_slice(&bytes[..room]);
+        *truncated = true;
+    }
+}
+
+/// 一行读齐了：记录标志、写日志、转给判定循环。
+async fn deliver_line(
+    bytes: &[u8],
+    sink: &Mutex<LogSink>,
+    flags: &ReadFlags,
+    line_tx: &mpsc::Sender<String>,
+) {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    // Windows 的换行是 \r\n；\n 已经切掉了，剩下的 \r 自己去掉
+    if text.ends_with('\r') {
+        text.pop();
+    }
+
+    if is_server_ready_line(&text) {
+        flags.reached_done.store(true, Ordering::Relaxed);
+    }
+    if is_eula_hint_line(&text) {
+        flags.eula_hint.store(true, Ordering::Relaxed);
+    }
+
+    sink.lock().await.append(&text).await;
+
+    // 判定循环那边慢了就等它——背压一路传到子进程，比堆内存好
+    let _ = line_tx.send(text).await;
+}
+
+/* ───────────────────────── 判定决策（纯函数） ───────────────────────── */
+
+/// 关停阶段到点后该做什么。
+///
+/// 抽成纯函数是因为这段判断有三个出口，而它们都关系到「会不会丢掉
+/// 还没落盘的世界数据」——必须有测试盯着，不能只靠读代码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAction {
+    /// 还在宽限期内，继续等它自己退出。
+    ///
+    /// **当前没有任何代码构造这个变体，这是刻意的，不要删。**
+    ///
+    /// 它记录的是状态机的一个真实语义位置：`decide_stop_action` 的调用点是
+    /// 「已经到 `stop_at` 时点」那个分支，此时宽限期已经走完，所以这个纯函数
+    /// 只会返回 `RetryStop` 或 `ForceKill`；`KeepWaiting` 只在同一个 match 里
+    /// 作为「按继续等待处理」的兜底分支被**读取**（见 supervise 循环）。
+    ///
+    /// 也就是说「继续等」这个状态是真实存在的，只是它的判定在计时器那一层
+    /// （`Instant::now() >= stop_at` 为假时循环自然继续），不在这个枚举的
+    /// 返回值里。删掉这个变体，后来的人就看不出「宽限期」是一个独立状态，
+    /// 会误以为设计上从来不需要它——本项目已经因为语义漂移出过事
+    /// （见 memory.md 第五节 5.3 与十三节）。
+    ///
+    /// 保留成本为零：`Copy` 枚举，不构造就不占内存。
+    #[allow(dead_code)]
+    KeepWaiting,
+    /// 补发一次 `stop` 并再宽限一轮
+    RetryStop,
+    /// 确实关不掉：强制结束，并如实标记
+    ForceKill,
+}
+
+/// 关停阶段到点时的决策。
+///
+/// `retries_done` 是**已经补发过**的次数。之前这里是「30 秒一到就 kill」，
+/// 而 `kill` 会丢掉未落盘的区块——本文件头注释自己写着「直接 kill 会留下
+/// 没保存的世界」。现在先补发 `stop` 再宽限，只有补发满
+/// `STOP_RETRY_ROUNDS` 次仍不退出才动刀。
+fn decide_stop_action(retries_done: usize) -> StopAction {
+    if retries_done < STOP_RETRY_ROUNDS {
+        StopAction::RetryStop
+    } else {
+        StopAction::ForceKill
+    }
+}
+
+/// 「首次启动」这一步是否已经达成目的。
+///
+/// 判据是「启动前没有、启动后有了」，而不是「现在存在」。
+/// 后者在重复构建时会在第一次轮询就成立（那两个文件由上层在启动前写好），
+/// 于是进程刚 spawn 就被 kill，首次启动一步完全白跑——
+/// 名义上要「让服务端自己生成一份完整配置」，实际一行日志都没读到。
+fn first_run_goal_reached(
+    eula_preexisting: bool,
+    eula_now: bool,
+    properties_preexisting: bool,
+    properties_now: bool,
+) -> bool {
+    (!eula_preexisting && eula_now) && (!properties_preexisting && properties_now)
+}
+
+/// 超时时该报哪一句。
+///
+/// 两个阶段的超时原因完全不同：等就绪是「模组可能打架」，
+/// 等配置文件是「它卡在某一步」。报错话术必须跟着阶段走，
+/// 否则用户会拿着错误的线索去排查。
+fn timeout_message(wait_for_done: bool, log_path: &str) -> String {
+    if wait_for_done {
+        format!(
+            "服务端在 {} 分钟内没有报告就绪，已结束进程。日志：{log_path}。下一步：打开日志搜最后一条 ERROR，多半是模组与服务端版本不匹配。",
+            READY_TIMEOUT.as_secs() / 60,
+        )
+    } else {
+        format!(
+            "服务端在 {} 分钟内没有生成 eula.txt 与 server.properties，已结束进程。日志：{log_path}。下一步：打开日志看它卡在哪一步。",
+            FIRST_RUN_TIMEOUT.as_secs() / 60,
+        )
+    }
+}
+
+/* ───────────────────────── 进程监督 ───────────────────────── */
+
+/// 判定循环需要的外部信息。
+struct Watch<'a> {
+    wait_for_done: bool,
+    cancel: &'a (dyn Fn() -> bool + Send + Sync),
+    progress: &'a (dyn Fn(&str) + Send + Sync),
+    eula: PathBuf,
+    properties: PathBuf,
+    /// 启动之前 eula.txt 是否已经存在（决定「首次启动」的完成判据）
+    eula_preexisting: bool,
+    /// 启动之前 server.properties 是否已经存在
+    properties_preexisting: bool,
+    log_display: String,
+}
+
+/// 盯着进程与日志，直到有结论。
+///
+/// 出口只有两类：交出一个如实填写的 [`LaunchOutcome`]，或交出一句中文错误并附上
+/// 日志路径。所有出口都保证子进程已被回收。
+async fn supervise(
+    child: &mut Child,
+    stdin: &mut Option<ChildStdin>,
+    rx: &mut mpsc::Receiver<String>,
+    flags: &ReadFlags,
+    watch: &Watch<'_>,
+) -> Result<LaunchOutcome, String> {
+    let budget = if watch.wait_for_done {
+        READY_TIMEOUT
+    } else {
+        FIRST_RUN_TIMEOUT
+    };
+    let deadline = Instant::now() + budget;
+
+    let mut readers_open = true;
+    let mut exit: Option<ExitStatus> = None;
+    // 关停阶段只在「已经出现完成标志」之后进入，那时不再受上面那个 deadline 约束
+    let mut stop_deadline: Option<Instant> = None;
+    let mut stop_sent = false;
+    let mut stop_retries = 0usize;
+
+    // 计时器必须在循环**外面**创建并复用。
+    //
+    // 曾经写法是 `_ = tokio::time::sleep(POLL_INTERVAL) => {}` 写在 select! 的分支里，
+    // 每轮迭代都是一个全新的 Sleep，从当前时刻重新计时。而 `biased` 让
+    // `rx.recv()` 永远优先：服务端刷屏报错时 recv 一路 ready，sleep 分支
+    // 永远轮不到，那个 future 被丢弃、下轮重新计时——计时器永远走不完。
+    //
+    // 后果是循环里剩下的判断一次都不执行：取消点不动、try_wait 不查、
+    // 超时不到点。`READY_TIMEOUT` 形同虚设，用户点「取消」毫无反应，
+    // 只能去任务管理器杀 java。而「服务端进入报错循环刷屏」恰恰是本文件
+    // 头注释预告过的场景。
+    let mut tick = tokio::time::interval(POLL_INTERVAL);
+    // 落后时不要「补发」积压的 tick：我们要的是节奏，不是次数
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let outcome: Result<LaunchOutcome, String> = 'supervise: loop {
+        tokio::select! {
+            biased;
+            // 日志要持续读：管道读满会把服务端自己卡住
+            line = rx.recv(), if readers_open => {
+                match line {
+                    Some(text) => (watch.progress)(&text),
+                    None => readers_open = false,
+                }
+            }
+            // `interval` 的 tick 跨迭代持久，不会被 recv 分支饿死
+            _ = tick.tick() => {}
+        }
+
+        // 检查本身由 tick 节流，不需要再比一次 last_check
+
+        // 1. 取消优先于一切。用户点了取消就该立刻停，不用等到超时
+        if (watch.cancel)() {
+            kill_and_reap(child).await;
+            break 'supervise Err(format!(
+                "已取消启动验证。日志：{}。下一步：需要验证时重新发起，或直接双击「启动服务器.bat」自己看。",
+                watch.log_display
+            ));
+        }
+
+        // 2. 进程自己退出了吗（try_wait 不阻塞，也不与子进程的借用冲突）
+        if exit.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    kill_and_reap(child).await;
+                    break 'supervise Err(format!("查询服务端进程状态失败：{e}"));
+                }
+            }
+        }
+
+        // 3. 关停阶段：只等它自己退出
+        if let Some(stop_at) = stop_deadline {
+            if exit.is_some() {
+                break 'supervise Ok(build_outcome(true, watch));
+            }
+            if Instant::now() >= stop_at {
+                // 关不掉不是「没启动成功」：完成标志已经出现过，启动这件事已经
+                // 验证过了。但**强杀会丢掉还没落盘的区块**——本文件头注释自己
+                // 写着「直接 kill 会留下没保存的世界」。所以先补发 `stop` 再宽限，
+                // 而不是 30 秒一到就动刀。决策见 `decide_stop_action`。
+                match decide_stop_action(stop_retries) {
+                    StopAction::RetryStop => {
+                        stop_retries += 1;
+                        let _ = write_stop(stdin).await;
+                        (watch.progress)(&format!(
+                            "服务端还没关闭，再等一轮并重发关闭指令（第 {stop_retries} 次）…"
+                        ));
+                        stop_deadline = Some(Instant::now() + STOP_GRACE);
+                        continue;
+                    }
+                    // KeepWaiting 在「到点了」这个分支里不可能出现，按继续等待处理
+                    StopAction::KeepWaiting => continue,
+                    StopAction::ForceKill => {
+                        // 确实关不掉：强制结束，并且**如实告知**。
+                        // 之前这里只推一句 progress，用户看不到，结果照旧报成功，
+                        // 他不知道自己拿到的目录可能带着半写好的存档。
+                        kill_and_reap(child).await;
+                        tracing::warn!(
+                            log = %watch.log_display,
+                            "服务端已报告就绪，但多次 stop 后仍未退出，已强制结束"
+                        );
+                        (watch.progress)(
+                            "服务端多次要求关闭后仍未退出，已强制结束。\
+                             注意：强制结束可能丢掉尚未保存的世界数据，建议首次开服后自己正常关闭一次。",
+                        );
+                        break 'supervise Ok(build_outcome_forced(true, watch));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 4. 超时
+        if Instant::now() >= deadline {
+            kill_and_reap(child).await;
+            break 'supervise Err(timeout_message(watch.wait_for_done, &watch.log_display));
+        }
+
+        let reached_done = flags.reached_done.load(Ordering::Relaxed);
+        let eula_hint = flags.eula_hint.load(Ordering::Relaxed);
+
+        if watch.wait_for_done {
+            if reached_done {
+                if exit.is_some() {
+                    // 完成标志出现过，进程随后自己退出：启动这件事已经验证过了
+                    break 'supervise Ok(build_outcome(true, watch));
+                }
+
+                // 优雅关停。控制台只认 stdin 上的 stop；直接 kill 会丢存档
+                if !stop_sent {
+                    stop_sent = true;
+                    if write_stop(stdin).await {
+                        (watch.progress)("服务端已就绪，正在让它正常关闭…");
+                    }
+                }
+                stop_deadline = Some(Instant::now() + STOP_GRACE);
+                continue;
+            }
+
+            if let Some(status) = exit {
+                // 没出现完成标志就退出——绝不报告成功
+                let mut message = format!(
+                    "服务端在出现就绪标志前退出了（{}）。日志：{}。下一步：打开日志看最后几十行。",
+                    describe_exit(&status),
+                    watch.log_display
+                );
+                if eula_hint {
+                    message.push_str("日志里提到 EULA，先写好 eula=true 再重试。");
+                }
+                break 'supervise Err(message);
+            }
+            continue;
+        }
+
+        // wait_for_done = false：两个配置文件都生成、或已经看到 EULA 提示，
+        // 这次运行就到站了。判据见 `first_run_goal_reached`：
+        // 必须是「启动前没有、启动后有了」，否则重复构建时会立刻误判。
+        let goal_reached = first_run_goal_reached(
+            watch.eula_preexisting,
+            watch.eula.is_file(),
+            watch.properties_preexisting,
+            watch.properties.is_file(),
+        );
+        if goal_reached || eula_hint {
+            if exit.is_none() {
+                // 目的达到就收工，不让一个只写文件的服务端继续占内存
+                kill_and_reap(child).await;
+            }
+            break 'supervise Ok(build_outcome(false, watch));
+        }
+
+        if let Some(status) = exit {
+            if status.success() {
+                // 正常退出但文件没齐：如实返回，别让上层以为文件齐了
+                break 'supervise Ok(build_outcome(false, watch));
+            }
+            break 'supervise Err(format!(
+                "服务端在生成 eula.txt / server.properties 之前退出了（{}）。日志：{}。下一步：打开日志看最后几十行。",
+                describe_exit(&status),
+                watch.log_display
+            ));
+        }
+    };
+
+    // 进程已经结束，但管道里往往还剩最后几行没读完——失败原因常常就在那里。
+    // 先收干净再交结果，否则用户点开日志恰好缺掉最要紧的部分。
+    drain_tail(rx, watch.progress, DRAIN_GRACE).await;
+
+    outcome
+}
+
+/// 进程结束后把管道里剩下的日志行收完，最多等 `grace`。
+async fn drain_tail(
+    rx: &mut mpsc::Receiver<String>,
+    progress: &(dyn Fn(&str) + Send + Sync),
+    grace: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(text)) => progress(&text),
+            // 两路都读完了，或者到点还没读完：都不再等
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+/// 往 stdin 写 `stop`，让服务端自己收尾关服。
+///
+/// 返回是否写成功。写失败通常意味着进程已经死了，交给关停阶段的 `try_wait`
+/// 去发现，不在这里当错误报——那会把「其实已经成功启动」变成一个假失败。
+async fn write_stop(stdin: &mut Option<ChildStdin>) -> bool {
+    let Some(pipe) = stdin.as_mut() else {
+        return false;
+    };
+    let wrote = pipe.write_all(b"stop\n").await.is_ok();
+    let flushed = pipe.flush().await.is_ok();
+    wrote && flushed
+}
+
+/// 结束子进程并回收。
+///
+/// `start_kill` 只是发信号，一定要再 `wait` 一次：否则进程变成僵尸，在 Windows
+/// 上表现为句柄泄漏、输出目录删不掉。
+async fn kill_and_reap(child: &mut Child) {
+    let _ = child.start_kill();
+    // 回收也必须有上限：极端情况下 wait 迟迟不返回，不能因此挂住整条验证
+    let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
+}
+
+fn describe_exit(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("退出码 {code}"),
+        // 被系统终止时没有退出码，Windows 上常见于访问越界或内存不足
+        None => "没有退出码，进程被系统终止".to_string(),
+    }
+}
+
+fn build_outcome(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
+    LaunchOutcome {
+        reached_done,
+        eula_generated: watch.eula.is_file(),
+        properties_generated: watch.properties.is_file(),
+        forced_stop: false,
+        log_path: watch.log_display.clone(),
+    }
+}
+
+/// 强制结束进程后的结果。
+///
+/// `reached_done` 仍然是 true——启动这件事确实验证过了。
+/// 但 `forced_stop` 为 true，让上层能把「可能丢了未保存数据」写进警告里，
+/// 而不是让用户以为一切正常。
+fn build_outcome_forced(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
+    LaunchOutcome {
+        reached_done,
+        eula_generated: watch.eula.is_file(),
+        properties_generated: watch.properties.is_file(),
+        forced_stop: true,
+        log_path: watch.log_display.clone(),
+    }
+}
+
+/* ───────────────────────── 单元测试 ───────────────────────── */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn 临时目录(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("modtriage_launch_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn 造文件(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 占位内容，只为让文件存在
+        std::fs::write(path, "由安装器生成\n".as_bytes()).unwrap();
+    }
+
+    /* ── 完成标志 ── */
+
+    #[test]
+    fn 完成标志_标准行算就绪() {
+        let line = r#"[12:34:56] [Server thread/INFO]: Done (12.345s)! For help, type "help""#;
+        assert!(is_server_ready_line(line));
+    }
+
+    #[test]
+    fn 完成标志_只有_for_help_也算就绪() {
+        assert!(is_server_ready_line(
+            r#"[Server thread/INFO]: For help, type "help""#
+        ));
+        assert!(is_server_ready_line(
+            r#"[12:34:56] [Server thread/INFO]: For help, type "help" or "?""#
+        ));
+    }
+
+    #[test]
+    fn 完成标志_忽略大小写() {
+        assert!(is_server_ready_line(
+            r#"[12:34:56] [SERVER THREAD/INFO]: DONE (1.2s)! FOR HELP, TYPE "HELP""#
+        ));
+    }
+
+    /// 没有服务端主线程前缀的行一律不算就绪。
+    ///
+    /// 这是防「假报成功」的关键：模组在初始化阶段打印的 `Done (...)!`
+    /// 与真正的就绪标志长得一模一样，只有线程前缀能区分。
+    #[test]
+    fn 完成标志_没有服务端线程前缀不算就绪() {
+        for line in [
+            // 模组/渲染线程打印的、形似完成标志的行
+            "[Render thread/INFO] Model baking Done (120 entries)!",
+            "Task Done (0.3s)!",
+            "[main/INFO]: Recipe loading Done (12 entries)!",
+            r#"For help, type "help""#,
+            // 客户端的 Server thread 前缀不该出现在服务端日志里，
+            // 但即便出现，缺完成标志本身也不该命中
+            "[12:34:56] [Server thread/INFO]: Preparing level \"world\"",
+        ] {
+            assert!(
+                !is_server_ready_line(line),
+                "没有服务端主线程前缀（或缺少完成标志）时不该判就绪：{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn 启动中的日志不算就绪() {
+        for line in [
+            "[12:34:50] [Server thread/INFO]: Starting minecraft server version 1.20.1",
+            r#"[12:34:51] [Server thread/INFO]: Preparing level "world""#,
+            "[12:34:52] [Server thread/INFO]: Stopping the server",
+            // 有 Done ( 但没有 )!，也不是 for help 那半句
+            "[12:34:53] [Server thread/INFO]: Done (12.3s)",
+            "",
+            "随便一行中文日志",
+        ] {
+            assert!(!is_server_ready_line(line), "不该判成就绪：{line}");
+        }
+    }
+
+    /* ── EULA 提示 ── */
+
+    #[test]
+    fn eula_提示_完整提示语算命中() {
+        let line = "[12:34:56] [Server thread/ERROR]: You need to agree to the EULA in order to run the server. Go to eula.txt for more info.";
+        assert!(is_eula_hint_line(line));
+        assert!(is_eula_hint_line("You need to agree to the EULA"));
+    }
+
+    #[test]
+    fn eula_提示_提到文件名也算命中() {
+        assert!(is_eula_hint_line(
+            "[12:34:56] [Server thread/WARN]: see eula.txt for details"
+        ));
+        assert!(is_eula_hint_line("EULA.TXT 不存在"));
+    }
+
+    #[test]
+    fn eula_提示_已同意的行不算() {
+        // 写了 eula=true 的正常日志不能被当成失败原因
+        assert!(!is_eula_hint_line("eula=true"));
+        assert!(!is_eula_hint_line(
+            "[12:34:56] [Server thread/INFO]: Written eula.txt with eula=true"
+        ));
+        assert!(!is_eula_hint_line(
+            "[12:34:50] [Server thread/INFO]: Starting minecraft server version 1.20.1"
+        ));
+        assert!(!is_eula_hint_line(""));
+    }
+
+    /* ── win_args.txt 查找 ── */
+
+    #[test]
+    fn 找得到_forge_的_win_args() {
+        let dir = 临时目录("winargs_forge");
+        let win = dir
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge")
+            .join("1.20.1-47.4.0")
+            .join("win_args.txt");
+        造文件(&win);
+
+        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), win);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 找得到_neoforge_的_win_args() {
+        let dir = 临时目录("winargs_neoforge");
+        let win = dir
+            .join("libraries")
+            .join("net")
+            .join("neoforged")
+            .join("neoforge")
+            .join("21.1.0")
+            .join("win_args.txt");
+        造文件(&win);
+
+        assert_eq!(find_win_args(&dir, Loader::NeoForge).unwrap(), win);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 多个_win_args_取层级最深的() {
+        let dir = 临时目录("winargs_depth");
+        let base = dir
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge");
+
+        let shallow = base.join("win_args.txt");
+        let deeper = base.join("1.20.1-47.4.0").join("win_args.txt");
+        let deepest = base
+            .join("1.20.1-47.4.0")
+            .join("nested")
+            .join("win_args.txt");
+        造文件(&shallow);
+        造文件(&deeper);
+        造文件(&deepest);
+
+        // 浅层那个字典序更大，但它离具体版本更远，必须让位给更深的
+        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), deepest);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 同层级_win_args_取路径字典序最大的() {
+        let dir = 临时目录("winargs_order");
+        let base = dir
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge");
+
+        let older = base.join("1.20.1-47.2.0").join("win_args.txt");
+        let newer = base.join("1.20.1-47.4.0").join("win_args.txt");
+        造文件(&older);
+        造文件(&newer);
+
+        // 同样的目录结构必须每次选到同一个文件，否则验证结果不可复现
+        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), newer);
+        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), newer);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 别的组件的同名文件不会被误取() {
+        let dir = 临时目录("winargs_scope");
+
+        // libraries 里别的组件也有 win_args.txt，层级还更深——但不在加载器目录下
+        let decoy = dir
+            .join("libraries")
+            .join("com")
+            .join("example")
+            .join("a")
+            .join("b")
+            .join("win_args.txt");
+        造文件(&decoy);
+
+        let err = find_win_args(&dir, Loader::Forge).unwrap_err();
+        assert!(
+            err.contains("win_args.txt"),
+            "错误信息要指出找的是什么：{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 没有_win_args_时报错要说明先跑安装器() {
+        let dir = 临时目录("winargs_missing");
+
+        let err = find_win_args(&dir, Loader::NeoForge).unwrap_err();
+        assert!(
+            err.contains("win_args.txt"),
+            "错误信息要指出找的是什么：{err}"
+        );
+        assert!(
+            err.contains("安装器"),
+            "错误信息要告诉用户下一步做什么：{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ── 启动参数 ── */
+
+    #[test]
+    fn fabric_参数顺序固定() {
+        let dir = 临时目录("args_fabric");
+        let args = launch_args(&dir, Loader::Fabric).unwrap();
+        let joined: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            joined,
+            vec![
+                "@user_jvm_args.txt",
+                "-jar",
+                "fabric-server-launch.jar",
+                "nogui"
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forge_参数用绝对路径引用_win_args() {
+        let dir = 临时目录("args_forge");
+        let win = dir
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge")
+            .join("1.20.1-47.4.0")
+            .join("win_args.txt");
+        造文件(&win);
+
+        let args = launch_args(&dir, Loader::Forge).unwrap();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], OsString::from("@user_jvm_args.txt"));
+        assert_eq!(args[2], OsString::from("nogui"));
+
+        let second = args[1].to_string_lossy().into_owned();
+        assert!(second.starts_with('@'), "win_args 要用 @ 引用：{second}");
+
+        // 工作目录虽然会设成 out_dir，@ 后面的路径仍必须是绝对的：
+        // 相对路径在 Forge 自己的参数展开里解析不出来
+        let path = Path::new(&second[1..]);
+        assert!(path.is_absolute(), "win_args 必须给绝对路径：{second}");
+        assert_eq!(path, win);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 不支持的加载器直接报错() {
+        let dir = 临时目录("args_unsupported");
+
+        for loader in [Loader::Quilt, Loader::Unknown] {
+            let err = launch_args(&dir, loader).unwrap_err();
+            assert!(
+                err.contains("不支持的加载器"),
+                "{loader:?} 应被明确拒绝：{err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ── 行缓冲与结果填充 ── */
+
+    #[test]
+    fn 单行超过上限被截断() {
+        // 短行原样保留
+        let mut line = Vec::new();
+        let mut truncated = false;
+        push_capped(&mut line, &mut truncated, b"hello");
+        assert_eq!(line, b"hello");
+        assert!(!truncated);
+
+        // 刚好到上限不算截断
+        let mut line = Vec::new();
+        let mut truncated = false;
+        push_capped(&mut line, &mut truncated, &vec![b'b'; LINE_LIMIT_BYTES]);
+        assert_eq!(line.len(), LINE_LIMIT_BYTES);
+        assert!(!truncated);
+
+        // 再追加就截断，且长度不再增长
+        push_capped(&mut line, &mut truncated, b"overflow");
+        push_capped(&mut line, &mut truncated, b"more");
+        assert!(truncated);
+        assert_eq!(line.len(), LINE_LIMIT_BYTES);
+
+        // 一次喂进来超长内容也照样截到上限
+        let mut line = Vec::new();
+        let mut truncated = false;
+        push_capped(
+            &mut line,
+            &mut truncated,
+            &vec![b'a'; LINE_LIMIT_BYTES + 500],
+        );
+        assert_eq!(line.len(), LINE_LIMIT_BYTES);
+        assert!(truncated);
+    }
+
+    /* ── 关停阶段的决策 ── */
+
+    /// 关停超时后必须先补发 `stop`，不能直接强杀。
+    ///
+    /// 强杀会丢掉还没落盘的区块（本文件头注释自己写着「直接 kill 会留下
+    /// 没保存的世界」）。这条测试盯着「补发次数用完之前不动刀」。
+    #[test]
+    fn 关停超时先补发再强杀() {
+        // 一次都还没补发过 → 应该补发
+        assert_eq!(decide_stop_action(0), StopAction::RetryStop);
+        // 补发次数还没用完 → 继续补发
+        assert_eq!(
+            decide_stop_action(STOP_RETRY_ROUNDS - 1),
+            StopAction::RetryStop
+        );
+        // 用完了 → 才允许强杀
+        assert_eq!(decide_stop_action(STOP_RETRY_ROUNDS), StopAction::ForceKill);
+        // 超出也仍然是强杀，不能回到补发（否则会无限循环）
+        assert_eq!(
+            decide_stop_action(STOP_RETRY_ROUNDS + 5),
+            StopAction::ForceKill
+        );
+    }
+
+    /* ── 首次启动的完成判据 ── */
+
+    /// 两个文件都是「启动前没有、启动后有了」才算跑完。
+    #[test]
+    fn 首次启动要求文件是新生成的() {
+        // 正常情况：之前都没有，跑完之后都有了
+        assert!(first_run_goal_reached(false, true, false, true));
+
+        // 关键回归：文件在启动前就存在（重复构建），跑完还是存在
+        // ——不能算「本次生成了」，否则进程刚 spawn 就被杀，一步白跑
+        assert!(
+            !first_run_goal_reached(true, true, true, true),
+            "文件本来就存在时不该判成已完成，否则首次启动一步会白跑"
+        );
+
+        // 只生成了一个也不算
+        assert!(!first_run_goal_reached(false, true, false, false));
+        assert!(!first_run_goal_reached(false, false, false, true));
+
+        // 一个本来就有、另一个新生成：整体不算完成
+        // （服务端只会「第一次跑时把两个都写出来」，只有一个新的是异常态）
+        assert!(!first_run_goal_reached(true, true, false, true));
+        assert!(!first_run_goal_reached(false, true, true, true));
+    }
+
+    /* ── 超时话术 ── */
+
+    /// 两个阶段的超时原因不同，报错话术必须跟着阶段走。
+    #[test]
+    fn 超时话术按阶段区分() {
+        let ready = timeout_message(true, "D:/srv/启动验证日志.txt");
+        assert!(ready.contains("没有报告就绪"), "实际：{ready}");
+        assert!(
+            ready.contains("模组与服务端版本不匹配"),
+            "要给排查线索：{ready}"
+        );
+
+        let first = timeout_message(false, "D:/srv/启动验证日志.txt");
+        assert!(first.contains("没有生成 eula.txt"), "实际：{first}");
+        assert!(
+            !first.contains("模组与服务端版本不匹配"),
+            "两个阶段的话术不能混"
+        );
+
+        // 两者都要带上日志路径——没有它用户无从下手
+        assert!(ready.contains("启动验证日志.txt"));
+        assert!(first.contains("启动验证日志.txt"));
+    }
+
+    /* ── 强制结束的结果标记 ── */
+
+    /// 强杀必须让上层看得见，不能悄悄当成一次干净的验证。
+    #[test]
+    fn 强制结束会打上标记() {
+        let dir = 临时目录("forced");
+        let cancel = || false;
+        let progress = |_: &str| {};
+        let paths = RunPaths::new(&dir);
+        let watch = Watch {
+            wait_for_done: true,
+            cancel: &cancel,
+            progress: &progress,
+            eula: paths.eula.clone(),
+            properties: paths.properties.clone(),
+            eula_preexisting: false,
+            properties_preexisting: false,
+            log_display: paths.log.display().to_string(),
+        };
+
+        // 正常结束：没有标记
+        assert!(!build_outcome(true, &watch).forced_stop);
+        // 强杀结束：有标记，但「启动已验证」这件事仍然为真
+        let forced = build_outcome_forced(true, &watch);
+        assert!(forced.forced_stop);
+        assert!(
+            forced.reached_done,
+            "强杀不代表启动失败——完成标志确实出现过"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 结果里的文件标志按实际存在填写() {
+        let dir = 临时目录("outcome");
+        std::fs::write(dir.join("eula.txt"), b"eula=true\n").unwrap();
+
+        let cancel = || false;
+        let progress = |_: &str| {};
+        let paths = RunPaths::new(&dir);
+        let watch = Watch {
+            wait_for_done: true,
+            cancel: &cancel,
+            progress: &progress,
+            eula: paths.eula.clone(),
+            properties: paths.properties.clone(),
+            eula_preexisting: false,
+            properties_preexisting: false,
+            log_display: paths.log.display().to_string(),
+        };
+
+        let outcome = build_outcome(false, &watch);
+        assert!(outcome.eula_generated);
+        assert!(
+            !outcome.properties_generated,
+            "server.properties 没建出来，不能报成已生成"
+        );
+        assert!(!outcome.reached_done);
+        assert!(!outcome.forced_stop, "没走强制结束路径时不该标记");
+        assert!(outcome.log_path.ends_with(LOG_NAME));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,598 @@
+/**
+ * 本轮修复的回归测试。
+ *
+ * 每条对应一个**真实发生过**的缺陷，不是补覆盖率的凑数用例。
+ * 纪律（见 memory.md 第八节）：新增防线必须做反向验证——
+ * 把修复改回去，这里必须变红。做不到这一点的测试没有价值。
+ *
+ * 覆盖：
+ * 1. 换目录要清掉旧结果（否则「新目录 + 旧结果」同时在场）
+ * 2. 换目录时同一路径不误清（点两次「浏览」选同一个文件夹）
+ * 3. 落地成功后目标目录仍然可用（否则「打开目录」永远置灰）
+ * 4. 落地失败的返回值必须如实（否则按钮显示「已复制 0」）
+ */
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../lib/bridge", () => {
+  return {
+    IN_TAURI: true,
+    NOT_IN_TAURI_HINT: "",
+    formatUserError: (e: unknown) =>
+      typeof e === "string" ? e : e instanceof Error ? e.message : String(e),
+    reportActionError: () => {},
+    getAppInfo: vi.fn(),
+    loadConfig: vi.fn(),
+    saveConfig: vi.fn(async () => {}),
+    loadLastResult: vi.fn(async () => null),
+    probeClientInstance: vi.fn(),
+    pickJavaFor: vi.fn(async () => null),
+    findJavaRuntimes: vi.fn(async () => []),
+    inspectJava: vi.fn(),
+    startScan: vi.fn(),
+    cancelScan: vi.fn(async () => true),
+    clearLastResult: vi.fn(async () => {}),
+    onScanProgress: vi.fn(async () => () => {}),
+    onScanRow: vi.fn(async () => () => {}),
+    onBuildProgress: vi.fn(async () => () => {}),
+    startBuild: vi.fn(),
+    cancelBuild: vi.fn(async () => true),
+    setOverride: vi.fn(),
+    clearOverride: vi.fn(async () => {}),
+    clearAllOverrides: vi.fn(async () => {}),
+    previewOutput: vi.fn(),
+    applyOutput: vi.fn(),
+    exportReport: vi.fn(),
+    setBackground: vi.fn(),
+    resetAppearanceConfig: vi.fn(async () => ({
+      theme: "light", density: "comfortable", skin: "paper", material: "frosted", glass: true,
+      first_run_done: true, allow_drag_drop: true,
+      background: { enabled: false, file: null, fit: "cover", dim: 0.1, blur: 0.12, opacity: 1, backdrop_blur: 0, card_opacity: 0.62 },
+    })),
+    updateBackgroundOptions: vi.fn(),
+    readBackground: vi.fn(async () => null),
+    backgroundUrl: vi.fn(async () => null),
+    openPath: vi.fn(async () => {}),
+    revealInExplorer: vi.fn(async () => {}),
+    copyToClipboard: vi.fn(async () => {}),
+    runSelfCheck: vi.fn(),
+    defaultRules: vi.fn(),
+    cacheInfo: vi.fn(),
+    clearQueryCache: vi.fn(),
+    setCacheTtl: vi.fn(),
+    buildSummaryMarkdown: vi.fn(),
+    describeStage: () => "",
+    stagePercent: () => null,
+    describeBuildStage: () => ({ text: "", percent: null }),
+  };
+});
+
+import * as api from "../lib/bridge";
+import { useApp } from "./app";
+
+/** 一份最小可用配置。字段与 `Config` 逐字对应 */
+function baseConfig() {
+  return {
+    version: 1,
+    sources: [],
+    recheck: { enabled: true, extra_sources: [] },
+    output: {
+      write_csv: true,
+      write_json: true,
+      write_summary: true,
+      write_html: true,
+      write_markdown: true,
+    },
+    rules: { rules: [], client_entrypoint_hints: [] },
+    worker_limit: 4,
+    cache_ttl_secs: 7 * 24 * 3600,
+    ui: {
+      theme: "light" as const,
+      density: "comfortable" as const,
+      surface: "glass" as const,
+      background: {
+        enabled: false,
+        file: null,
+        fit: "cover" as const,
+        dim: 0.15,
+        blur: 0.02,
+        opacity: 0.35,
+        backdrop_blur: 0,
+      },
+      first_run_done: true,
+      allow_drag_drop: true,
+    },
+    paths: {
+      last_mods_dir: null,
+      output_mode: "subdir" as const,
+      server_out_dir: null,
+      client_out_dir: null,
+      pending_out_dir: null,
+      last_export_dir: null,
+      last_build_dir: null,
+      last_client_root: null,
+    },
+    scan: { concurrency: 3, retries: 2 },
+    server: {
+      jvm: { xms: "2G", xmx: "4G", use_preset: true, extra_args: [] },
+      properties: {
+        port: 25565,
+        max_players: 20,
+        view_distance: 10,
+        simulation_distance: 10,
+        online_mode: true,
+        motd: "",
+      },
+      copy_dirs: [],
+      verify_launch: false,
+      zip_after: false,
+    },
+    overrides: [],
+  };
+}
+
+function makeProfile(id: string) {
+  return {
+    id,
+    file_name: `${id}.jar`,
+    file_path: `D:/mods/${id}.jar`,
+    file_size: 1024,
+    loader: "fabric",
+    metadata_origin: "fabric.mod.json",
+    descriptor_read: true,
+    warnings: [],
+    nested_jars: 0,
+    mod_id: id,
+    display_name: id,
+    description: "",
+    version: "1.0.0",
+    declared_environment: null,
+    entrypoints: [],
+    dependency_sides: [],
+    readable: true,
+    read_error: null,
+    verdict: {
+      requirement: "both-sides",
+      supporting: [],
+      dissenting: [],
+      inconclusive: [],
+    },
+    overridden: false,
+  };
+}
+
+const idleTask = {
+  status: "idle" as const,
+  stage: "",
+  percent: null,
+  current: null,
+  error: null,
+  retryable: false,
+  logPath: null,
+  done: 0,
+  total: 0,
+};
+
+describe("setSelectedDir：换目录必须清掉旧结果", () => {
+  beforeEach(() => {
+    useApp.setState({
+      config: baseConfig() as never,
+      selectedDir: "D:/整合包A/mods",
+      live: [makeProfile("a")] as never,
+      baselineProfiles: [makeProfile("a")] as never,
+      result: {
+        run_id: 1,
+        profiles: [makeProfile("a")],
+        summary: {
+          total: 1,
+          both_sides: 1,
+          display_only: 0,
+          unresolved: 0,
+          contested: 0,
+          damaged: 0,
+          elapsed_ms: 1000,
+        },
+        cancelled: false,
+        finished_at: "2026-11-05T00:00:00Z",
+        directory: "D:/整合包A/mods",
+      } as never,
+      restored: true,
+      inspectingId: "a",
+      outputPreview: null,
+      outputReport: null,
+      lastApplyTargets: null,
+      scanError: null,
+      scanTask: idleTask,
+    });
+  });
+
+  it("换到另一个目录：结果、live、恢复标记、选中项全部清空", () => {
+    useApp.getState().setSelectedDir("D:/整合包B/mods");
+
+    const s = useApp.getState();
+    expect(s.selectedDir).toBe("D:/整合包B/mods");
+    // 这四项是本条缺陷的核心：只要漏一个，界面就会出现
+    // 「新目录 + 旧数据」同时在场，而两者长得一模一样
+    expect(s.result).toBeNull();
+    expect(s.live).toEqual([]);
+    expect(s.restored).toBe(false);
+    expect(s.inspectingId).toBeNull();
+    expect(s.baselineProfiles).toEqual([]);
+  });
+
+  it("同一目录（仅尾部分隔符不同）不清空结果", () => {
+    useApp.getState().setSelectedDir("D:/整合包A/mods/");
+
+    const s = useApp.getState();
+    // 用户只是又点了一次「浏览」选到同一个文件夹，
+    // 不该因此丢掉刚才那一轮扫描
+    expect(s.result).not.toBeNull();
+    expect(s.live).toHaveLength(1);
+  });
+
+  it("反斜杠与正斜杠混用视为同一目录", () => {
+    useApp.getState().setSelectedDir("D:\\整合包A\\mods");
+
+    expect(useApp.getState().result).not.toBeNull();
+  });
+});
+
+describe("落地：目标目录与成败判定", () => {
+  const targets = {
+    server: "D:/整合包A/mods/服务端",
+    client: "D:/整合包A/mods/客户端",
+    pending: "D:/整合包A/mods/待确认",
+  };
+
+  beforeEach(() => {
+    useApp.setState({
+      config: baseConfig() as never,
+      selectedDir: "D:/整合包A/mods",
+      live: [makeProfile("a")] as never,
+      result: null,
+      outputPreview: null,
+      outputReport: null,
+      lastApplyTargets: null,
+      applyTask: idleTask,
+    });
+    vi.mocked(api.previewOutput).mockReset();
+    vi.mocked(api.applyOutput).mockReset();
+  });
+
+  it("预览算出来后目标目录被留住——复制成功后仍然可用", async () => {
+    vi.mocked(api.previewOutput).mockResolvedValue({
+      items: [],
+      total_bytes: 0,
+      conflicts: 0,
+      targets,
+    } as never);
+    vi.mocked(api.applyOutput).mockResolvedValue({
+      copied: [{ file_name: "a.jar", file_size: 1024, from: "x", to: "y", requirement: "both-sides" }],
+      skipped: [],
+      failed: [],
+      total_bytes: 1024,
+      cancelled: false,
+    } as never);
+
+    await useApp.getState().previewOutput(false);
+    expect(useApp.getState().lastApplyTargets).toEqual(targets);
+
+    const ok = await useApp.getState().applyOutput(false);
+
+    // 预览按设计被清空（它是「将要发生什么」的快照）
+    expect(useApp.getState().outputPreview).toBeNull();
+    // 但目标目录必须还在，否则「打开服务端目录」按钮永远置灰
+    expect(useApp.getState().lastApplyTargets).toEqual(targets);
+    expect(ok).toBe(true);
+  });
+
+  it("整批失败时返回 false——按钮不能显示「已复制」", async () => {
+    vi.mocked(api.applyOutput).mockResolvedValue({
+      copied: [],
+      skipped: [],
+      failed: [{ file_name: "a.jar", reason: "磁盘已满" }],
+      total_bytes: 0,
+      cancelled: false,
+    } as never);
+
+    const ok = await useApp.getState().applyOutput(false);
+
+    // 原来这里是 Promise<void>，调用方 await 之后无条件点亮「已复制」，
+    // 于是界面上同时出现「红色失败条」与「已复制 0」
+    expect(ok).toBe(false);
+  });
+
+  it("一个文件都没复制（空成功）也不算成功", async () => {
+    vi.mocked(api.applyOutput).mockResolvedValue({
+      copied: [],
+      skipped: [],
+      failed: [],
+      total_bytes: 0,
+      cancelled: false,
+    } as never);
+
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+  });
+
+  it("抛异常时返回 false，而不是让异常冒出去", async () => {
+    vi.mocked(api.applyOutput).mockRejectedValue(new Error("目标目录不可写"));
+
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+    // 失败原因要落到任务状态里，页面才有的可显示
+    expect(useApp.getState().applyTask.status).toBe("failed");
+  });
+
+  /**
+   * 落地成功后必须把三个目录同步回前端 config。
+   *
+   * 后端 `apply_output` 会 `mutate_config` 落盘这三个目录，而前端
+   * `patchConfig` 是「克隆内存 config → 改一处 → 整份覆盖写」。
+   * 不同步的话，用户落地成功之后随便改一项设置（切主题、关数据源），
+   * 内存里那份旧的 `null` 就把后端刚写的整份盖回去——重开软件后
+   * 路径页三行全空，下次落地静默改回默认目录。
+   */
+  it("落地成功后 config.paths 跟着更新（否则下次保存会抹掉后端刚写的）", async () => {
+    vi.mocked(api.applyOutput).mockResolvedValue({
+      copied: [{ file_name: "a.jar", file_size: 1, from: "x", to: "y", requirement: "both-sides" }],
+      skipped: [],
+      failed: [],
+      total_bytes: 1,
+      cancelled: false,
+    } as never);
+
+    await useApp.getState().applyOutput(false);
+
+    const paths = useApp.getState().config?.paths;
+    // 三个目录必须与 plan 算出来的一致，且不再是 null
+    expect(paths?.server_out_dir).toContain("服务端");
+    expect(paths?.client_out_dir).toContain("客户端");
+    expect(paths?.pending_out_dir).toContain("待确认");
+  });
+
+  /**
+   * 落地失败**不该**污染 `scanError`。
+   *
+   * `scanError` 是全局红条（渲染在 `<main>` 顶部），语义是「扫描失败」。
+   * 往里写落地错误，红条会跟着用户切到设置页、下载页、生成服务端页，
+   * 一直挂到下次扫描——位置错了，而且与页面内的任务条重复。
+   */
+  it("落地失败只写任务状态，不污染全局 scanError", async () => {
+    vi.mocked(api.applyOutput).mockRejectedValue(new Error("磁盘已满"));
+
+    await useApp.getState().applyOutput(false);
+
+    expect(useApp.getState().scanError).toBeNull();
+    expect(useApp.getState().applyTask.status).toBe("failed");
+  });
+});
+
+describe("probeClient：连点两次只认最后一次", () => {
+  beforeEach(() => {
+    useApp.setState({
+      config: baseConfig() as never,
+      clientInstance: null,
+      clientSwitched: false,
+      javaPath: "",
+      buildResult: null,
+      buildError: null,
+      buildTask: idleTask,
+    });
+    vi.mocked(api.probeClientInstance).mockReset();
+    vi.mocked(api.pickJavaFor).mockReset();
+    vi.mocked(api.pickJavaFor).mockResolvedValue(null);
+  });
+
+  function inst(root: string, version: string) {
+    return {
+      root,
+      loader: "fabric",
+      loader_version: "0.15.0",
+      game_version: version,
+      mods_count: 10,
+      required_java: 17,
+      dirs: [],
+    };
+  }
+
+  /**
+   * 先发的 A 晚于后发的 B 返回时，界面必须停在 B。
+   *
+   * 探测要读目录、可能还要读 jar 判断加载器，两次响应顺序不保证。
+   * 没有序号校验时，A 的结果晚到就会覆盖 B——用户以为选的是 B，
+   * 实际界面与 `last_client_root` 都是 A。
+   */
+  it("晚到的旧探测不会覆盖新选的实例", async () => {
+    let releaseA: (v: unknown) => void = () => {};
+    const slowA = new Promise((resolve) => {
+      releaseA = resolve;
+    });
+
+    vi.mocked(api.probeClientInstance).mockImplementation(((root: string) => {
+      if (root === "D:/A") return slowA as never;
+      return Promise.resolve(inst("D:/B", "1.21.1")) as never;
+    }) as never);
+
+    // 先发 A（挂住），再发 B（立刻完成）
+    const pa = useApp.getState().probeClient("D:/A");
+    await useApp.getState().probeClient("D:/B");
+
+    expect(useApp.getState().clientInstance?.root).toBe("D:/B");
+
+    // 现在让 A 返回——它已经过期了，不许覆盖 B
+    releaseA(inst("D:/A", "1.20.1"));
+    await pa;
+
+    expect(useApp.getState().clientInstance?.root).toBe("D:/B");
+  });
+
+  /**
+   * 过期探测**失败**时也不能把新实例清成 null。
+   *
+   * 这是同一处缺陷的另一条分支：catch 里无条件 `clientInstance: null`。
+   * 用户手快点了两下，第一下选的目录不存在，第二下选的正常——
+   * 如果旧失败晚到，界面会变成「什么都没选」。
+   */
+  it("晚到的旧探测失败不会清掉新实例", async () => {
+    let failA: (e: unknown) => void = () => {};
+    const failingA = new Promise((_, reject) => {
+      failA = reject;
+    });
+
+    vi.mocked(api.probeClientInstance).mockImplementation(((root: string) => {
+      if (root === "D:/A") return failingA as never;
+      return Promise.resolve(inst("D:/B", "1.21.1")) as never;
+    }) as never);
+
+    const pa = useApp.getState().probeClient("D:/A");
+    await useApp.getState().probeClient("D:/B");
+    expect(useApp.getState().clientInstance?.root).toBe("D:/B");
+
+    failA(new Error("目录不存在"));
+    await pa;
+
+    expect(useApp.getState().clientInstance?.root).toBe("D:/B");
+  });
+});
+
+describe("选择实例自动衔接分类目录", () => {
+  it.each([true, false])("已有同目录分类=%s时正确复用或清除", async (same) => {
+    const directory = same ? "D:/实例/mods" : "D:/旧实例/mods";
+    const result = { directory, profiles: [makeProfile("a")], cancelled: false } as never;
+    useApp.setState({ config: baseConfig() as never, selectedDir: directory, result, live: [makeProfile("a")] as never });
+    vi.mocked(api.probeClientInstance).mockResolvedValue({ root: "D:/实例", game_version: null, loader: "fabric", dirs: [] } as never);
+    await useApp.getState().probeClient("D:/实例");
+    expect(useApp.getState().selectedDir).toBe("D:/实例/mods");
+    expect(useApp.getState().result).toBe(same ? result : null);
+  });
+});
+
+describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
+  it("推荐请求晚到时保留手动选择", async () => {
+    useApp.setState({ config: baseConfig() as never, javaPath: "", clientInstance: null });
+    vi.mocked(api.probeClientInstance).mockResolvedValue({
+      root: "D:/实例", game_version: "1.20.1", loader: "fabric", dirs: [],
+    } as never);
+    let finish!: (value: never) => void;
+    let started!: () => void;
+    const picking = new Promise<void>((resolve) => { started = resolve; });
+    vi.mocked(api.pickJavaFor).mockImplementationOnce(() => {
+      started();
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    const probe = useApp.getState().probeClient("D:/实例");
+    await picking;
+    useApp.getState().setJavaPath("D:/用户选的Java/bin/java.exe");
+    finish({ path: "D:/自动推荐/bin/java.exe" } as never);
+    await probe;
+    expect(useApp.getState().javaPath).toBe("D:/用户选的Java/bin/java.exe");
+  });
+});
+
+ describe("生成入口：只接受当前实例的完整分类", () => {
+  const params = {
+    clientRoot: "D:/实例A", outDir: "D:/服务端", javaPath: "D:/java.exe", copyDirs: [],
+    verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null,
+    acceptEula: false, acceptJavaRisk: false,
+  };
+  beforeEach(() => {
+    const profiles = [makeProfile("a")];
+    useApp.setState({
+      config: baseConfig() as never, building: false, scanning: false,
+      selectedDir: "D:/实例A/mods", live: profiles as never,
+      clientInstance: { root: "D:/实例A", loader: "fabric", game_version: "1.20.1" } as never,
+      result: { profiles, directory: "D:/实例A/mods", cancelled: false } as never,
+    });
+    vi.mocked(api.startBuild).mockReset().mockResolvedValue({ copied_mods: 1, run_id: 1 } as never);
+  });
+
+  it.each(["无结果", "取消", "空结果", "旧实例", "扫描中", "生成中"])("%s时不调用后端生成", async (kind) => {
+    if (kind === "无结果") useApp.setState({ result: null });
+    if (kind === "取消") useApp.setState({ result: { ...useApp.getState().result!, cancelled: true } });
+    if (kind === "空结果") useApp.setState({ result: { ...useApp.getState().result!, profiles: [] } });
+    if (kind === "旧实例") useApp.setState({ selectedDir: "D:/实例B/mods" });
+    if (kind === "扫描中") useApp.setState({ scanning: true });
+    if (kind === "生成中") useApp.setState({ building: true });
+    await useApp.getState().startBuild(params);
+    expect(api.startBuild).not.toHaveBeenCalled();
+  });
+
+  it("待确认项必须显式接受后才能传给生成命令", async () => {
+    useApp.setState({ live: [{ ...makeProfile("a"), verdict: { requirement: "unresolved" } }] as never });
+    await useApp.getState().startBuild(params);
+    expect(api.startBuild).not.toHaveBeenCalled();
+    await useApp.getState().startBuild({ ...params, acceptUnresolved: true });
+    expect(api.startBuild).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.startBuild).mock.calls[0]![0]).toMatchObject({
+      server_mods: [], server_mods_resolved: true,
+    });
+  });
+});
+
+describe("恢复默认外观：沉静蓝 + 浅色 + 毛玻璃", () => {
+  /**
+   * 默认外观是「沉静蓝 + 浅色 + 毛玻璃 + 开玻璃」。
+   *
+   * 这几条与 Rust 侧 `UiConfig::default()` 和 `Skin` / `Material` / `Theme`
+   * 的 `#[default]` 是**同一份事实的两处表达**——后端那条测试守配置默认值，
+   * 这条守「恢复默认外观」按钮按下去之后界面与 store 都对得上。
+   *
+   * ⚠ 两个地方都要断言，不能只查 store：
+   * `applyTheme` / `applyAppearance` 改的是 `<html>` 上的类与属性，
+   * store 只是镜像。曾经出现过「store 改了、DOM 没改」的中间态
+   * （漏了一句 apply*），表现为按钮按了没反应，直到下次重开窗口。
+   */
+  it("store、DOM 类与属性、落盘三处都是默认外观", async () => {
+    useApp.setState({
+      config: {
+        ...(baseConfig() as never as Record<string, unknown>),
+        ui: {
+          ...(baseConfig() as never as { ui: Record<string, unknown> }).ui,
+          theme: "dark",
+          skin: "blush",
+          material: "liquid",
+          glass: false,
+        },
+      } as never,
+      adaptiveText: null,
+      palette: null,
+      backgroundUrl: null,
+    });
+    // 先把 DOM 推到「非默认」状态，否则断言看不出 apply* 到底有没有跑
+    document.documentElement.classList.remove("light", "panel-glass");
+    document.documentElement.dataset.skin = "blush";
+    document.documentElement.dataset.material = "liquid";
+
+    await useApp.getState().resetAppearance();
+
+    const s = useApp.getState();
+    expect(s.config?.ui.theme).toBe("light");
+    expect(s.config?.ui.skin).toBe("paper");
+    expect(s.config?.ui.material).toBe("frosted");
+    expect(s.config?.ui.glass).toBe(true);
+
+    const root = document.documentElement;
+    expect(root.classList.contains("light")).toBe(true);
+    expect(root.classList.contains("panel-glass")).toBe(true);
+    expect(root.dataset.skin).toBe("paper");
+    expect(root.dataset.material).toBe("frosted");
+  });
+
+  /**
+   * 玻璃开关的语义：关掉摘类、打开挂类，且**不动材质**。
+   *
+   * ⚠ 反过来写（关掉时挂类）在**当前**界面下看不出问题——
+   * 设置页的开关会同时改状态。但那是「恰好没触发」，不是「正确」：
+   * 手改配置文件写成 `"glass": false` 的人会得到一块半透明面板。
+   */
+  it("关闭玻璃摘类、打开挂类，材质保持不变", async () => {
+    const root = document.documentElement;
+
+    await useApp.getState().setGlass(false);
+    expect(root.classList.contains("panel-glass")).toBe(false);
+    expect(useApp.getState().config?.ui.material).toBe("frosted");
+
+    await useApp.getState().setGlass(true);
+    expect(root.classList.contains("panel-glass")).toBe(true);
+    expect(useApp.getState().config?.ui.material).toBe("frosted");
+  });
+});

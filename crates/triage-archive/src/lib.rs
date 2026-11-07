@@ -1,0 +1,452 @@
+//! 从 jar 里读出模组元数据。
+//!
+//! 结构上分成两层：
+//! - [`JarReader`]：只管从 zip 里取字节，不理解任何格式
+//! - [`Probe`]：每个实现认识一种元数据格式，各自判断「这个 jar 是不是我的」
+//!
+//! 这样加一种新加载器只要写一个 `Probe` 并注册，不用动已有代码。
+
+pub mod probes;
+pub mod sanitize;
+
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use triage_core::Loader;
+
+pub use probes::default_probes;
+
+/// 读取 jar 时可能出的问题。
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    #[error("文件无法打开：{0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("不是有效的 zip 包：{0}")]
+    Zip(#[from] zip::result::ZipError),
+
+    #[error("元数据文件 {name} 读取失败：{source}")]
+    EntryRead {
+        name: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// 元数据里声明的一条依赖。
+///
+/// 记下来是为了「依赖救援」：某个模组被判成仅客户端，但它其实是
+/// 另一个「两端都需要」模组的硬依赖时，要靠这张表把它捞回来。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Dependency {
+    /// 被依赖方的模组 ID
+    pub mod_id: String,
+    /// 是否是硬依赖。`optional = true` 的依赖**同样**参与救援——
+    /// 这是安全方向的过度包含：多救一个的代价远小于漏装。
+    pub mandatory: bool,
+    /// 依赖块里声明的 side 原文，没有则为 `None`
+    pub side: Option<String>,
+}
+
+/// 从 jar 中解析出来的、与判定相关的原始元数据。
+///
+/// 刻意保留原始字段值（如 `environment` 原文、`dependency_sides` 原文），
+/// 不做提前归一化——用户在界面上需要看到「元数据里到底写了什么」，
+/// 这是判断程序有没有判错的前提。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RawMetadata {
+    pub loader: Loader,
+    /// 命中的元数据文件名
+    pub origin: Option<String>,
+
+    pub mod_id: String,
+    pub display_name: String,
+    pub description: String,
+    pub version: String,
+
+    /// 环境声明原文
+    pub environment: Option<String>,
+    pub entrypoints: Vec<String>,
+    /// 依赖块里出现过的**全部** side 值，去重后的原文。
+    ///
+    /// 只用于展示与排查，**不参与判定**：它混着「本模组要平台在哪侧」
+    /// 与「本模组的某个依赖要在哪侧」两种语义，直接拿来判定会误判。
+    /// 判定请用 [`RawMetadata::platform_sides`]。
+    pub dependency_sides: Vec<String>,
+    /// 只来自「平台依赖」的 side 值。
+    ///
+    /// 平台依赖指 `modId` 属于 `forge` / `neoforge` / `minecraft` 的那几条。
+    /// 这是本项目最要紧的一条语义：`[[dependencies.X]] side=` 描述的是
+    /// **被依赖方**需要在哪一侧，不是**声明它的这个模组**属于哪一侧。
+    /// 一个服务端必需的模组完全可以顺带声明一个 `side = "CLIENT"` 的
+    /// 客户端可选依赖；把那个 CLIENT 当成它自己的属性，就会把一个
+    /// 服务端必需的模组判成「仅客户端」——正是本项目最怕的漏装。
+    pub platform_sides: Vec<String>,
+    /// 声明的依赖列表，供依赖救援使用
+    pub dependencies: Vec<Dependency>,
+    /// 本模组对外提供的别名。Fabric 生态里 `fabric-api` 会声明
+    /// `provides: ["fabric"]`，别的模组写 `depends: {"fabric": "*"}`，
+    /// 只比 ID 会把 Fabric API 剔出服务端，包能装、起不来。
+    pub provides: Vec<String>,
+    /// jar 内 `META-INF/jars/` 下的嵌套模组数量。不展开判定，只用于提示。
+    pub nested_jars: usize,
+    /// 布尔标记字段名，如 `clientSideOnly`
+    pub flags: Vec<String>,
+    /// Forge/NeoForge 的 `[[mods]] displayTest` 原文，如 `IGNORE_SERVER_VERSION`。
+    ///
+    /// 这个字段表达的是「客户端与服务端版本不同时，连接校验怎么处理」。
+    /// `IGNORE_SERVER_VERSION` 被社区广泛用于纯客户端模组——它等于作者
+    /// 明确声明「服务端装不装都行」。覆盖率不高（实测 20 个样本只有 1 个），
+    /// 所以只作辅助信号，不能单独定死结论。
+    pub display_test: Option<String>,
+}
+
+/// 平台自身的模组 ID。这几个的 `side` 才代表「本模组要求平台在哪侧」。
+const PLATFORM_MOD_IDS: [&str; 3] = ["forge", "neoforge", "minecraft"];
+
+/// 判断一个依赖 ID 是不是平台自身。
+pub fn is_platform_mod(mod_id: &str) -> bool {
+    let folded = triage_core::text::fold(mod_id);
+    PLATFORM_MOD_IDS.iter().any(|p| *p == folded)
+}
+
+impl RawMetadata {
+    /// 只用文件名做降级推断。
+    ///
+    /// 元数据完全读不出来时走这条路。精度很低，所以加载器标记为
+    /// `Unknown`，后续必然要联网核对。
+    pub fn from_filename_only(file_name: &str) -> Self {
+        let display = triage_core::text::name_from_filename(file_name);
+        let lower = file_name.to_lowercase();
+
+        // 文件名里偶尔带加载器标识，这个信号弱但免费
+        let loader = if lower.contains("neoforge") {
+            Loader::NeoForge
+        } else if lower.contains("fabric") {
+            Loader::Fabric
+        } else if lower.contains("quilt") {
+            Loader::Quilt
+        } else if lower.contains("forge") {
+            Loader::Forge
+        } else {
+            Loader::Unknown
+        };
+
+        Self {
+            loader,
+            origin: None,
+            mod_id: String::new(),
+            display_name: display,
+            description: String::new(),
+            version: String::new(),
+            environment: None,
+            entrypoints: Vec::new(),
+            dependency_sides: Vec::new(),
+            platform_sides: Vec::new(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            nested_jars: 0,
+            flags: Vec::new(),
+            display_test: None,
+        }
+    }
+
+    /// 用于查询的候选词，按可信度排序。
+    pub fn query_candidates(&self, file_name: &str) -> Vec<String> {
+        triage_core::text::query_candidates(&self.display_name, &self.mod_id, file_name, &[])
+    }
+
+    /// 转成本地判定需要的输入。
+    pub fn to_local_input(&self) -> triage_core::LocalInput {
+        triage_core::LocalInput {
+            loader: self.loader,
+            flags: self.flags.clone(),
+            // ⚠ 传 platform_sides 而不是 dependency_sides：
+            // 后者混着「依赖方要在哪侧」的语义，拿来判定会误判。
+            dependency_sides: self.platform_sides.clone(),
+            environment: self.environment.clone(),
+            entrypoints: self.entrypoints.clone(),
+            display_test: self.display_test.clone(),
+        }
+    }
+}
+
+/// 一种元数据格式的探测器。
+pub trait Probe: Send + Sync {
+    /// 探测器名，出现在日志与证据里
+    fn name(&self) -> &'static str;
+
+    /// 这个探测器负责的元数据文件名（在 zip 内的路径）
+    fn entry_path(&self) -> &'static str;
+
+    /// 解析文件内容。返回 `None` 表示格式不匹配或内容不可用，
+    /// 由下一个探测器接手。
+    fn parse(&self, raw: &str) -> Option<RawMetadata>;
+}
+
+/// 解析结果 + 过程中遇到的问题。
+pub struct ParsedJar {
+    pub metadata: RawMetadata,
+    /// 探测过程中遇到的问题；非空但仍有元数据时，说明是「部分可用」
+    pub warnings: Vec<String>,
+}
+
+/// 单个元数据文件解压后的字节上限。
+///
+/// 正常元数据都远小于这个数（`fabric.mod.json` 一般几 KB，最啰嗦的
+/// `mods.toml` 也就几十 KB）。设上限防的是 deflate 的解压炸弹：
+/// 压缩比可以做到 1000:1，50 KB 的条目能解出 50 MB。
+///
+/// 这一条在本项目里格外重要：release profile 是 `panic = "abort"`，
+/// 分配失败会直接 abort——用户看到的是程序凭空消失，没有任何提示。
+const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 从 zip 里读一个条目，带解压上限与非 UTF-8 降级。
+///
+/// 两件事必须一起做：
+///
+/// 1. **限长**。先看 central directory 里声明的 `size()`，再用 `take()`
+///    兜住——`size()` 来自文件头，是可以被伪造的。
+/// 2. **不因编码失败整份丢弃**。老 Forge 的 `mcmod.info`、国内整合包里
+///    的 `fabric.mod.json` 常是 GBK 编码，`read_to_string` 要求严格 UTF-8，
+///    一失败就整份丢掉，会导致本可以正确定位的模组退化成「只按文件名猜」，
+///    白白落进待确认。这里用 `from_utf8_lossy` 降级：中文可能变问号，
+///    但 ASCII 的 `id` / `modid` 字段一个都不丢。
+fn read_entry_text<R: Read>(entry: &mut zip::read::ZipFile<'_, R>) -> Result<String, EntryError> {
+    let declared = entry.size();
+    if declared > MAX_ENTRY_BYTES {
+        return Err(EntryError::TooLarge(declared));
+    }
+
+    let mut bytes = Vec::with_capacity(declared.min(MAX_ENTRY_BYTES) as usize);
+    entry
+        .by_ref()
+        .take(MAX_ENTRY_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(EntryError::Io)?;
+
+    if bytes.len() as u64 >= MAX_ENTRY_BYTES {
+        return Err(EntryError::TooLarge(bytes.len() as u64));
+    }
+
+    // 有 BOM 就先剥掉，避免 BOM 混进第一个字段名
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(text)
+}
+
+/// 读取元数据条目时可能出的问题。
+enum EntryError {
+    Io(std::io::Error),
+    TooLarge(u64),
+}
+
+/// 打开一个 jar 并读取元数据。
+///
+/// ## 为什么不是「第一个解析成功就返回」
+///
+/// 四个探测器对**空壳内容**都会返回 `Some`：一个只有 `license = "MIT"`
+/// 的 `META-INF/mods.toml`、一个空对象 `{}` 的 `fabric.mod.json`，都能
+/// 被解析成一个「什么都没有」的 `RawMetadata`。如果循环在第一个成功处
+/// 就 `return`，那个残桩会**完整遮蔽**同 jar 里内容齐全的另一份元数据：
+///
+/// - `mod_id` 为空 → 用户对该模组的改判彻底失效（`scanner` 见空 ID 就跳过）
+/// - `loader` 判错 → `builder` 的底座投票被污染
+/// - 查询词退化成文件名 → 远程查不中 → 落进「待确认」
+/// - `descriptor_read = true` → 把「读到一个空壳」伪装成「读到了但没声明」，
+///   连 `warnings` 都是空的，排查时没有任何线索
+///
+/// 所以现在：**收集全部成功的结果，按信息量择优**。信息量用
+/// [`metadata_score`] 打分（有 ID 比没 ID 强，有展示名再加分）。
+/// 这样既修掉遮蔽，也不依赖各探测器的自检是否严格。
+pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, ArchiveError> {
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+
+    let mut warnings = Vec::new();
+    // (信息量, 元数据, 命中的条目路径)
+    let mut best: Option<(u32, RawMetadata, String)> = None;
+
+    for probe in probes {
+        // zip 里的路径可能带前缀（有些打包工具会把内容套一层目录），
+        // 所以按后缀匹配而不是精确相等
+        let Some(actual_name) = find_entry(&mut archive, probe.entry_path()) else {
+            continue;
+        };
+
+        let text = match archive.by_name(&actual_name) {
+            Ok(mut entry) => match read_entry_text(&mut entry) {
+                Ok(t) => t,
+                Err(EntryError::TooLarge(n)) => {
+                    warnings.push(format!(
+                        "{} 解压后超过 {MAX_ENTRY_BYTES} 字节上限（{n} 字节），已跳过",
+                        probe.entry_path()
+                    ));
+                    continue;
+                }
+                Err(EntryError::Io(e)) => {
+                    warnings.push(format!("{} 读取失败：{e}", probe.entry_path()));
+                    continue;
+                }
+            },
+            Err(e) => {
+                warnings.push(format!("{} 打开失败：{e}", probe.entry_path()));
+                continue;
+            }
+        };
+
+        let buf = sanitize::strip_bom(&text);
+        let Some(meta) = probe.parse(buf) else {
+            warnings.push(format!("{} 存在但内容无法解析", probe.entry_path()));
+            continue;
+        };
+
+        let score = metadata_score(&meta);
+        if score == 0 {
+            // 空壳：解析出来了，但一个标识字段都没有。记一条警告后继续找，
+            // 不能让它在「择优」里胜出。
+            warnings.push(format!(
+                "{} 解析成功但没有任何标识字段（残桩元数据），已跳过",
+                probe.entry_path()
+            ));
+            continue;
+        }
+
+        // 严格大于才替换：同分时保留**先命中**的那个，与探测器的顺序一致
+        // （顺序本身表达优先级：neoforge.mods.toml 先于 mods.toml）。
+        if best.as_ref().is_none_or(|(cur, _, _)| score > *cur) {
+            best = Some((score, meta, actual_name));
+        }
+    }
+
+    if let Some((_, mut meta, actual_name)) = best {
+        // 探测器不负责填 origin，由这里统一补上实际命中的路径
+        meta.origin = Some(actual_name);
+        // 嵌套模组只数不展开：它们随宿主 jar 一起走，不需要单独判定，
+        // 但「这个 jar 里还包着 3 个模组」是用户该知道的事实。
+        meta.nested_jars = count_nested_jars(&archive);
+        return Ok(ParsedJar {
+            metadata: meta,
+            warnings,
+        });
+    }
+
+    // 全军覆没：降级到文件名
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    warnings.push("未找到可用的元数据文件，改用文件名推断".into());
+
+    let mut meta = RawMetadata::from_filename_only(&file_name);
+    meta.nested_jars = count_nested_jars(&archive);
+    Ok(ParsedJar {
+        metadata: meta,
+        warnings,
+    })
+}
+
+/// 给一份元数据打「信息量」分，用于在多个探测器的结果里择优。
+///
+/// 0 分表示**空壳**：解析成功但一个标识字段都没有。这类结果不能胜出，
+/// 否则会遮蔽同 jar 里内容齐全的另一份元数据（见 [`read_jar`] 的说明）。
+///
+/// 权重按「对判定的价值」排：
+/// - `mod_id` 最要紧（改判匹配、远程查询、依赖救援全靠它）
+/// - `display_name` 次之（查询词的第二个来源）
+/// - 入口点/依赖/环境声明是加分项，能帮助判定但不决定「这是哪个模组」
+fn metadata_score(meta: &RawMetadata) -> u32 {
+    let mut score = 0;
+    if !meta.mod_id.trim().is_empty() {
+        score += 100;
+    }
+    if !meta.display_name.trim().is_empty() {
+        score += 10;
+    }
+    if !meta.version.trim().is_empty() {
+        score += 5;
+    }
+    if !meta.description.trim().is_empty() {
+        score += 2;
+    }
+    if !meta.entrypoints.is_empty() {
+        score += 3;
+    }
+    if !meta.dependencies.is_empty() {
+        score += 2;
+    }
+    if meta.environment.is_some() {
+        score += 1;
+    }
+    score
+}
+
+/// 数一数 jar 里 `META-INF/jars/` 下有几个嵌套 jar。
+///
+/// 只数不读：嵌套模组随宿主 jar 一起复制，单独判定它们既无必要也容易出错
+/// （内层 jar 常常缺描述符）。这个数字只用于界面提示「此 jar 含 N 个内置模组」，
+/// 让人知道为什么某些依赖在 mods 目录里找不到对应文件。
+fn count_nested_jars<R: Read + std::io::Seek>(archive: &zip::ZipArchive<R>) -> usize {
+    archive
+        .file_names()
+        .filter_map(Result::ok)
+        .filter(|n| {
+            let lower = n.to_ascii_lowercase();
+            (lower.starts_with("meta-inf/jars/") || lower.contains("/meta-inf/jars/"))
+                && std::path::Path::new(&lower)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .count()
+}
+
+/// 在 zip 里找目标条目，允许路径前缀。
+fn find_entry<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    wanted: &str,
+) -> Option<String> {
+    // 先试精确匹配，这是最常见情形
+    if archive.by_name(wanted).is_ok() {
+        return Some(wanted.to_string());
+    }
+
+    // 再试后缀匹配，处理内容被套了一层目录的 jar
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|r| r.ok().map(|s| s.to_string()))
+        .collect();
+    names
+        .into_iter()
+        .find(|n| n == wanted || n.ends_with(&format!("/{wanted}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 文件名降级推断加载器() {
+        let m = RawMetadata::from_filename_only("jei-1.20.1-forge-15.2.0.27.jar");
+        assert_eq!(m.loader, Loader::Forge);
+        assert_eq!(m.display_name, "jei");
+        assert!(m.origin.is_none());
+
+        let m = RawMetadata::from_filename_only("sodium-fabric-0.5.8.jar");
+        assert_eq!(m.loader, Loader::Fabric);
+    }
+
+    #[test]
+    fn 拿不到加载器时为未知() {
+        let m = RawMetadata::from_filename_only("mystery-mod-1.0.jar");
+        assert_eq!(m.loader, Loader::Unknown);
+    }
+
+    #[test]
+    fn 降级路径仍能产出查询词() {
+        let m = RawMetadata::from_filename_only("Create-1.20.1.jar");
+        let q = m.query_candidates("Create-1.20.1.jar");
+        assert!(!q.is_empty());
+        assert!(q.iter().any(|s| s.to_lowercase() == "create"));
+    }
+}

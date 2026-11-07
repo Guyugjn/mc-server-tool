@@ -1,0 +1,565 @@
+//! 内置客户端模组名单：按名字快速认出「这个模组只在客户端用」。
+//!
+//! 价值是零网络开销、对已知模组极准；代价是要维护，而且按名字匹配会误伤。
+//! 所以这份名单**只产 Hint 置信度的证据**，让它落进 `inconclusive`
+//! 而不是直接下 `DisplayOnly` 结论——帮你缩小搜索范围，不替你做决定。
+//! 这与项目「宁可多留，不可漏装」的取向一致。
+//!
+//! 相比一个纯文件名前缀表，这里做了三件事：
+//!
+//! 1. **多字段匹配**：文件名前缀、模组 ID、`provides` 别名、显示名都看。
+//!    只看文件名会漏掉「文件名是 `sodium-fabric-0.5.8.jar`、模组 ID 是
+//!    `sodium`」这种正常情况，而 ID 匹配比文件名匹配准得多。
+//! 2. **本地学习**：用户手动改判过的条目反哺回来，下次直接命中。
+//!    这是唯一不靠人工维护就能变准的途径。
+//! 3. **反向例外**：某个模组被误伤过就标一条，永不命中。
+//!    没有这个出口，一次误判会让用户永久失去这份名单的信任。
+//!
+//! 名单是**可更新、可关闭的数据文件**，不硬编码进二进制。
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 名单文件名，放在数据目录下。
+pub const LIST_FILE_NAME: &str = "client-mods.json";
+
+/// 一条名单条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// 用于匹配的关键词。**小写**，匹配时按子串比较
+    pub key: String,
+    /// 这条从哪里来：`builtin` / `learned` / `manual`
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// 人读的说明，出现在证据里
+    #[serde(default)]
+    pub note: String,
+    /// 反向例外：为 true 时这条**永不命中**
+    ///
+    /// 用户标了它，说明这个模组被误伤过。保留条目而不是删掉，
+    /// 是为了让它下次更新名单时不会被重新加回来。
+    #[serde(default)]
+    pub excepted: bool,
+}
+
+fn default_source() -> String {
+    "builtin".to_string()
+}
+
+/// 名单本体。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientModList {
+    /// 名单格式版本
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// 是否启用。用户可关
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// 条目
+    #[serde(default)]
+    pub entries: Vec<Entry>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// 一次命中的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// 命中的关键词
+    pub key: String,
+    /// 命中方式：`file-name` / `mod-id` / `provides` / `display-name`
+    pub via: String,
+    /// 人读的理由
+    pub rationale: String,
+}
+
+impl ClientModList {
+    /// 从数据目录读名单。文件不存在或读不懂时返回空名单。
+    ///
+    /// **返回空名单而不是报错**：这份名单是「锦上添花」的提示来源，
+    /// 它读不出来不该阻断扫描。
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join(LIST_FILE_NAME);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self {
+                version: default_version(),
+                enabled: true,
+                entries: Vec::new(),
+            };
+        };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, path = %path.display(), "客户端模组名单读不出来，按空名单处理");
+            Self {
+                version: default_version(),
+                enabled: true,
+                entries: Vec::new(),
+            }
+        })
+    }
+
+    /// 落盘。
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(LIST_FILE_NAME);
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// 匹配一个模组。
+    ///
+    /// 四个字段依次尝试，**任一命中即返回**。顺序即优先级：
+    /// 模组 ID 与 provides 比文件名准（文件名可能带版本号、加载器后缀），
+    /// 所以先试它们。
+    ///
+    /// `excepted` 的条目永不命中——这是误伤的出口。
+    pub fn match_mod(
+        &self,
+        mod_id: &str,
+        provides: &[String],
+        display_name: &str,
+        file_name: &str,
+    ) -> Option<Hit> {
+        if !self.enabled || self.entries.is_empty() {
+            return None;
+        }
+
+        // 候选：(命中方式, 原文)。顺序就是优先级
+        let mut candidates: Vec<(&str, String)> = Vec::new();
+        if !mod_id.trim().is_empty() {
+            candidates.push(("mod-id", mod_id.trim().to_lowercase()));
+        }
+        for p in provides {
+            if !p.trim().is_empty() {
+                candidates.push(("provides", p.trim().to_lowercase()));
+            }
+        }
+        if !file_name.trim().is_empty() {
+            candidates.push(("file-name", file_name.trim().to_lowercase()));
+        }
+        if !display_name.trim().is_empty() {
+            candidates.push(("display-name", display_name.trim().to_lowercase()));
+        }
+
+        for (via, haystack) in candidates {
+            for entry in &self.entries {
+                if entry.excepted || entry.key.trim().is_empty() {
+                    continue;
+                }
+                if !haystack.contains(&entry.key.trim().to_lowercase()) {
+                    continue;
+                }
+                let rationale = if entry.note.trim().is_empty() {
+                    format!("命中内置名单（按 {via} 匹配「{}」）", entry.key)
+                } else {
+                    format!(
+                        "命中内置名单（按 {via} 匹配「{}」）：{}",
+                        entry.key, entry.note
+                    )
+                };
+                return Some(Hit {
+                    key: entry.key.clone(),
+                    via: via.to_string(),
+                    rationale,
+                });
+            }
+        }
+
+        None
+    }
+
+    /// 学习一条：用户把这个模组改判成「仅客户端」时调用。
+    ///
+    /// 用 `mod_id` 而不是文件名作为 key：文件名带版本号，换个版本就失效；
+    /// 模组 ID 是稳定的。
+    ///
+    /// 已存在同 key 的条目不重复添加，只把它从「例外」里移出来——
+    /// 用户改判说明这条名单是**对的**，之前标的例外应当失效。
+    pub fn learn(&mut self, mod_id: &str, display_name: &str) {
+        let key = mod_id.trim().to_lowercase();
+        if key.len() < 2 {
+            return;
+        }
+
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.key == key) {
+            existing.excepted = false;
+            if existing.source != "manual" {
+                existing.source = "learned".into();
+            }
+            return;
+        }
+
+        self.entries.push(Entry {
+            key,
+            source: "learned".into(),
+            note: if display_name.trim().is_empty() {
+                "你手动改判过这个模组".into()
+            } else {
+                format!("你手动把「{}」改判成仅客户端", display_name.trim())
+            },
+            excepted: false,
+        });
+    }
+
+    /// 标一条反向例外：这个模组被名单误伤过。
+    ///
+    /// 不存在就新建一条 `excepted = true` 的条目；存在就翻成例外。
+    pub fn except(&mut self, mod_id: &str) {
+        let key = mod_id.trim().to_lowercase();
+        if key.len() < 2 {
+            return;
+        }
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.key == key) {
+            existing.excepted = true;
+            return;
+        }
+        self.entries.push(Entry {
+            key,
+            source: "manual".into(),
+            note: "这个模组被名单误伤过，已标为例外".into(),
+            excepted: true,
+        });
+    }
+
+    /// 统计：有效条目 / 例外条目。
+    pub fn stats(&self) -> (usize, usize) {
+        let active = self.entries.iter().filter(|e| !e.excepted).count();
+        (active, self.entries.len() - active)
+    }
+
+    /// 内置名单：只收**公认只在客户端起作用**的模组。
+    ///
+    /// 刻意做得短。这份表的每一条都是「命中了也不敢直接下结论」的推测，
+    /// 所以宁可漏（漏了还有别的证据），不可多（多了会误伤服务端模组）。
+    pub fn builtin() -> Self {
+        let items: &[(&str, &str)] = &[
+            ("sodium", "渲染优化，服务端无渲染"),
+            ("iris", "光影，纯客户端"),
+            ("optifine", "渲染优化，纯客户端"),
+            ("embeddium", "渲染优化，纯客户端"),
+            ("rubidium", "渲染优化，纯客户端"),
+            ("oculus", "光影，纯客户端"),
+            ("jei", "物品查看界面，服务端无界面"),
+            ("rei", "配方查看界面，纯客户端"),
+            ("emi", "配方查看界面，纯客户端"),
+            ("wthit", "信息显示，纯客户端"),
+            ("jade", "信息显示，纯客户端"),
+            ("journeymap", "小地图，纯客户端"),
+            ("xaeros", "小地图，纯客户端"),
+            ("minimap", "小地图，纯客户端"),
+            ("modmenu", "模组菜单，纯客户端"),
+            ("cloth-config", "配置界面库，服务端通常不需要"),
+            ("controlling", "按键绑定界面，纯客户端"),
+            ("appleskin", "饥饿值显示，纯客户端"),
+            ("betterf3", "调试界面，纯客户端"),
+            ("zoomify", "缩放，纯客户端"),
+            ("sodium-extra", "渲染附加，纯客户端"),
+            ("entityculling", "渲染剔除，纯客户端"),
+            ("no-telemetry", "关闭遥测，纯客户端"),
+        ];
+
+        Self {
+            version: default_version(),
+            enabled: true,
+            entries: items
+                .iter()
+                .map(|(key, note)| Entry {
+                    key: (*key).to_string(),
+                    source: "builtin".into(),
+                    note: (*note).to_string(),
+                    excepted: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// 按关键词去重合并：把 `other` 里本名单没有的条目并进来。
+    ///
+    /// 用于「从远端更新名单」。**已存在的条目一律不动**——
+    /// 用户改过的 note、标的例外都在本地，远端不该覆盖它们。
+    pub fn merge_missing(&mut self, other: &ClientModList) -> usize {
+        let mut existing: std::collections::BTreeSet<String> =
+            self.entries.iter().map(|e| e.key.clone()).collect();
+        let mut added = 0usize;
+        for entry in &other.entries {
+            if existing.contains(&entry.key) {
+                continue;
+            }
+            existing.insert(entry.key.clone());
+            self.entries.push(entry.clone());
+            added += 1;
+        }
+        added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "modtriage_clientlist_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn 按文件名命中() {
+        let list = ClientModList::builtin();
+        let hit = list
+            .match_mod("", &[], "", "sodium-fabric-0.5.8.jar")
+            .expect("应当命中");
+        assert_eq!(hit.via, "file-name");
+        assert!(hit.rationale.contains("sodium"));
+    }
+
+    #[test]
+    fn 按模组_id_命中且优先于文件名() {
+        let list = ClientModList::builtin();
+        let hit = list
+            .match_mod("sodium", &[], "Sodium", "whatever.jar")
+            .expect("应当命中");
+        assert_eq!(hit.via, "mod-id", "模组 ID 比文件名准，应当优先");
+    }
+
+    #[test]
+    fn 按_provides_别名命中() {
+        let list = ClientModList::builtin();
+        let hit = list
+            .match_mod("some-lib", &["journeymap".into()], "", "")
+            .expect("应当命中");
+        assert_eq!(hit.via, "provides");
+    }
+
+    #[test]
+    fn 按显示名命中() {
+        let list = ClientModList::builtin();
+        let hit = list.match_mod("", &[], "JourneyMap", "").expect("应当命中");
+        assert_eq!(hit.via, "display-name");
+    }
+
+    #[test]
+    fn 不认识的不命中() {
+        let list = ClientModList::builtin();
+        assert!(
+            list.match_mod("create", &[], "Create", "create-1.20.1.jar")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn 关闭后完全不命中() {
+        let mut list = ClientModList::builtin();
+        list.enabled = false;
+        assert!(
+            list.match_mod("sodium", &[], "", "").is_none(),
+            "用户关掉名单后必须彻底不生效"
+        );
+    }
+
+    #[test]
+    fn 空名单不命中() {
+        let list = ClientModList {
+            version: 1,
+            enabled: true,
+            entries: vec![],
+        };
+        assert!(list.match_mod("sodium", &[], "", "").is_none());
+    }
+
+    #[test]
+    fn 例外条目不命中() {
+        let mut list = ClientModList::builtin();
+        list.except("sodium");
+        assert!(
+            list.match_mod("sodium", &[], "", "sodium.jar").is_none(),
+            "标了例外的模组必须永不命中，这是误伤的出口"
+        );
+    }
+
+    #[test]
+    fn 例外后学习能把它恢复() {
+        let mut list = ClientModList::builtin();
+        list.except("sodium");
+        assert!(list.match_mod("sodium", &[], "", "").is_none());
+
+        // 用户后来明确把它改判成仅客户端，说明名单是对的
+        list.learn("sodium", "Sodium");
+        assert!(
+            list.match_mod("sodium", &[], "", "").is_some(),
+            "改判应当让例外失效"
+        );
+    }
+
+    #[test]
+    fn 学习新条目能被后续命中() {
+        let mut list = ClientModList::builtin();
+        assert!(list.match_mod("my-hud", &[], "", "").is_none());
+
+        list.learn("my-hud", "我的界面");
+        let hit = list.match_mod("my-hud", &[], "", "").expect("学习后应命中");
+        assert_eq!(hit.via, "mod-id");
+        assert!(hit.rationale.contains("我的界面"));
+    }
+
+    #[test]
+    fn 学习不重复添加同一条() {
+        let mut list = ClientModList::builtin();
+        list.learn("my-hud", "A");
+        list.learn("my-hud", "B");
+        let count = list.entries.iter().filter(|e| e.key == "my-hud").count();
+        assert_eq!(count, 1, "同一模组只该有一条");
+    }
+
+    #[test]
+    fn 学习太短的名字无效() {
+        let mut list = ClientModList::builtin();
+        let before = list.entries.len();
+        list.learn("x", "");
+        list.learn("", "");
+        assert_eq!(list.entries.len(), before, "单字符 key 会误伤大量模组");
+    }
+
+    #[test]
+    fn 大小写不影响匹配() {
+        let list = ClientModList::builtin();
+        assert!(list.match_mod("SODIUM", &[], "", "").is_some());
+        assert!(list.match_mod("", &[], "", "SODIUM.JAR").is_some());
+    }
+
+    #[test]
+    fn 统计有效与例外() {
+        // stats 返回 (有效条目, 例外条目)，不是 (有效, 总数)
+        let mut list = ClientModList::builtin();
+        let total = list.entries.len();
+        let (active, excepted) = list.stats();
+        assert_eq!(active, total, "内置名单初始全是有效条目");
+        assert_eq!(excepted, 0, "内置名单初始没有例外");
+
+        // 给已有条目标例外：总数不变，有效减一、例外加一
+        list.except("sodium");
+        let (active2, excepted2) = list.stats();
+        assert_eq!(list.entries.len(), total, "标已有条目为例外不该增加条目");
+        assert_eq!(active2, active - 1);
+        assert_eq!(excepted2, 1);
+
+        // 给不存在的模组标例外：会新建一条例外条目
+        list.except("never-heard-of-it");
+        let (active3, excepted3) = list.stats();
+        assert_eq!(list.entries.len(), total + 1, "新 key 会新增一条例外条目");
+        assert_eq!(active3, active - 1, "新增的是例外，有效数不变");
+        assert_eq!(excepted3, 2);
+    }
+
+    #[test]
+    fn 落盘再读回() {
+        let dir = temp_dir("roundtrip");
+        let mut list = ClientModList::builtin();
+        list.learn("my-mod", "我的模组");
+        list.except("iris");
+        list.save(&dir).unwrap();
+
+        let back = ClientModList::load(&dir);
+        assert!(back.enabled);
+        assert_eq!(back.entries.len(), list.entries.len());
+        assert!(
+            back.match_mod("my-mod", &[], "", "").is_some(),
+            "学习结果必须能持久化"
+        );
+        assert!(
+            back.match_mod("iris", &[], "", "").is_none(),
+            "例外也必须能持久化"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 文件不存在时返回空名单而不报错() {
+        let dir = temp_dir("missing");
+        let list = ClientModList::load(&dir);
+        assert!(list.entries.is_empty());
+        assert!(list.enabled, "默认应当是启用的，否则用户永远看不到这份提示");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 文件损坏时返回空名单而不报错() {
+        let dir = temp_dir("broken");
+        std::fs::write(dir.join(LIST_FILE_NAME), "{ 这不是 json").unwrap();
+        let list = ClientModList::load(&dir);
+        assert!(list.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 合并只加新条目不动已有() {
+        let mut local = ClientModList::builtin();
+        local.except("iris"); // 本地标过例外
+        local.entries.push(Entry {
+            key: "local-only".into(),
+            source: "manual".into(),
+            note: "我自己加的".into(),
+            excepted: false,
+        });
+
+        let remote = ClientModList {
+            version: 1,
+            enabled: true,
+            entries: vec![
+                // 远端也有 iris，但没标例外——不该覆盖本地的例外
+                Entry {
+                    key: "iris".into(),
+                    source: "builtin".into(),
+                    note: "远端版本".into(),
+                    excepted: false,
+                },
+                Entry {
+                    key: "new-from-remote".into(),
+                    source: "builtin".into(),
+                    note: "新条目".into(),
+                    excepted: false,
+                },
+            ],
+        };
+
+        let added = local.merge_missing(&remote);
+        assert_eq!(added, 1, "只该加真正新的那一条");
+
+        let iris = local.entries.iter().find(|e| e.key == "iris").unwrap();
+        assert!(iris.excepted, "远端不能覆盖本地标的例外");
+        assert!(local.match_mod("new-from-remote", &[], "", "").is_some());
+        assert!(
+            local.entries.iter().any(|e| e.key == "local-only"),
+            "本地自己的条目不能丢"
+        );
+    }
+
+    #[test]
+    fn 内置名单不含服务端常见模组() {
+        // 这些一旦进了名单就会造成漏装，属于必须守住的底线
+        let list = ClientModList::builtin();
+        for server_mod in ["create", "mekanism", "thermal", "farmersdelight"] {
+            assert!(
+                list.match_mod(server_mod, &[], "", "").is_none(),
+                "{server_mod} 是服务端必需的，绝不能进客户端名单"
+            );
+        }
+    }
+}

@@ -1,0 +1,217 @@
+/**
+ * 皮肤与材质在样式层的契约。
+ *
+ * 这些断言读的是真实 `styles.css`，不是 mock——它们守的是
+ * 「令牌写错但界面看起来还行」这类问题：八套皮肤里漏一套、
+ * 浅色皮肤被 `html.light` 盖掉、材质只改模糊不改高光，
+ * 都不会报错，只会让某一套皮肤「看起来不太对」。
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+const 样式 = readFileSync("src/styles.css", "utf8");
+
+/**
+ * 取某个选择器块的内容（第一个匹配）。
+ *
+ * ⚠ 必须容忍**行首缩进**：项目里绝大多数规则写在 `@layer components { }`
+ * 内部，选择器前面有两个空格。用 `^\s*` 锚定而不是 `\n选择器`，
+ * 否则这些规则一条都取不到——而 `toContain(undefined)` 的报错
+ * 看起来像「断言写错了」，很容易误导人去改测试而不是改正则。
+ */
+function 取块(选择器: string): string | undefined {
+  const 转义 = 选择器.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^[ \\t]*${转义} \\{([\\s\\S]*?)^[ \\t]*\\}`, "m").exec(样式)?.[1];
+}
+
+const 皮肤 = ["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush", "cream", "lavender"];
+
+describe("十套皮肤", () => {
+  it.each(皮肤)("%s 有完整的令牌块", (名) => {
+    const 块 = 取块(`html[data-skin="${名}"]`);
+    expect(块, `缺少 html[data-skin="${名}"] 块`).toBeTruthy();
+
+    // 每套皮肤必须自己给出这几组，缺一个都会让界面「半边沿用上一套」
+    for (const 令牌 of [
+      "--color-canvas",
+      "--color-surface",
+      "--color-ink",
+      "--color-brand",
+      "--color-brand-solid",
+      "--color-brand-ink",
+      "--color-line",
+      "--bg-solid",
+      "--popup-ink",
+      "--app-glow",
+    ]) {
+      expect(块, `${名} 缺少 ${令牌}`).toContain(令牌);
+    }
+  });
+
+  it.each(皮肤)("%s 提供完整预览令牌", (名) => {
+    const 块 = 取块(`.skin-preview[data-skin-preview="${名}"]`);
+    expect(块).toBeTruthy();
+    for (const 令牌 of ["--skin-preview-glow", "--skin-preview-chrome", "--skin-preview-surface", "--skin-preview-ink", "--skin-preview-brand"]) {
+      expect(块, `${名} 缺少 ${令牌}`).toContain(令牌);
+    }
+  });
+
+  it.each(["cream", "lavender"])("%s 是浅色皮肤", (名) => {
+    expect(取块(`html[data-skin="${名}"]`)).toContain("color-scheme: light;");
+  });
+
+  it.each(皮肤)("%s 声明了自己的 color-scheme", (名) => {
+    const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
+    // 不声明的话原生滚动条/输入框会跟随上一个值，浅色皮肤配深色滚动条
+    expect(块).toMatch(/color-scheme: (dark|light);/);
+  });
+
+  it("深色皮肤用近黑按钮字，浅色皮肤用白字", () => {
+    for (const 名 of ["graphite", "harbor", "moss", "clay", "carbon"]) {
+      const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
+      expect(块, `${名} 的按钮字应为近黑（亮底深字）`).toContain("--color-brand-ink: #12131a");
+    }
+    for (const 名 of ["paper", "frost", "blush", "cream", "lavender"]) {
+      const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
+      expect(块, `${名} 的按钮字应为白（深底白字）`).toContain("--color-brand-ink: #ffffff");
+    }
+  });
+
+  /**
+   * ⚠ 这条守的是一个**真实踩过的坑**：`html.light` 与
+   * `html[data-skin="paper"]` 特异性相同，若前者写在后面且不带
+   * `:not([data-skin])`，浅色皮肤会被整套盖掉——表现是
+   * 「选了纸白，界面还是原来那个白」。
+   */
+  it("明色兜底不得覆盖皮肤配色", () => {
+    const 块 = 取块("html.light:not([data-skin])");
+    expect(块, "明色兜底必须写成 html.light:not([data-skin])").toBeTruthy();
+
+    // 不能存在裸的 html.light { ... } 令牌块
+    const 裸块 = /\nhtml\.light \{/.test(样式);
+    expect(裸块, "不得再有裸的 html.light 令牌块").toBe(false);
+  });
+});
+
+describe("两档材质", () => {
+  /**
+   * ⚠ 材质选择器是**逗号分隔的两行**：
+   *
+   *     html[data-material="frosted"],
+   *     .material-preview[data-material="frosted"] {
+   *
+   * 所以不能用「选择器 + 空格 + {」去精确匹配。这里改成：
+   * 找到以该选择器开头的那一行，再取它后面第一个 `{ ... }` 块。
+   */
+  function 取材质块(名: string): string | undefined {
+    const 行 = new RegExp(`html\\[data-material="${名}"\\][\\s\\S]*?\\{([\\s\\S]*?)\\n\\}`, "m");
+    return 行.exec(样式)?.[1];
+  }
+
+  it.each(["frosted", "liquid"])("%s 定义了完整的玻璃令牌", (名) => {
+    const 块 = 取材质块(名);
+    expect(块, `缺少 html[data-material="${名}"]`).toBeTruthy();
+    for (const 令牌 of [
+      "--glass-base-blur",
+      "--glass-edge",
+      "--glass-inner-edge",
+      "--glass-saturate",
+      "--glass-brightness",
+      "--glass-sheen",
+    ]) {
+      expect(块, `${名} 缺少 ${令牌}`).toContain(令牌);
+    }
+  });
+
+  it("液态玻璃比毛玻璃更透（模糊更小、折射更强）", () => {
+    const 毛 = 取材质块("frosted") ?? "";
+    const 液 = 取材质块("liquid") ?? "";
+
+    const 取数值 = (块: string, 名: string) => {
+      const m = new RegExp(`${名}: ([\\d.]+)`).exec(块);
+      return m ? Number(m[1]) : NaN;
+    };
+
+    expect(取数值(液, "--glass-base-blur")).toBeLessThan(取数值(毛, "--glass-base-blur"));
+    expect(取数值(液, "--glass-saturate")).toBeGreaterThan(取数值(毛, "--glass-saturate"));
+  });
+
+  it("材质不再有 solid 分支", () => {
+    // 纯色现在是独立开关，不是第三种材质。
+    // ⚠ 只在**选择器**里查，注释里出现这个词是允许的（本文件有说明文字）。
+    const 选择器 = 样式.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(选择器).not.toContain('data-material="solid"');
+    expect(选择器).not.toContain('data-surface="');
+  });
+});
+
+describe("玻璃开关与弥散光", () => {
+  it("没有壁纸时背景层仍然可见（弥散光靠它显示）", () => {
+    const 块 = 取块("html.panel-glass .bg-layer");
+    expect(块, "开玻璃时背景层必须可见，否则弥散光被 opacity:0 抹掉").toBeTruthy();
+    expect(块).toContain("opacity: 1");
+  });
+
+  it("有壁纸时不透明度跟用户滑块走", () => {
+    const 块 = 取块("html.has-bg .bg-layer");
+    expect(块).toContain("opacity: var(--app-bg-opacity");
+  });
+
+  it("弥散光画在独立伪元素上，不受壁纸参数连坐", () => {
+    const 块 = 取块(".bg-layer::after");
+    expect(块, "缺少弥散光层").toBeTruthy();
+    expect(块).toContain("var(--app-glow");
+  });
+
+  it("关玻璃时整层背景不绘制", () => {
+    expect(样式).toContain("html:not(.panel-glass) .bg-layer");
+  });
+});
+
+describe("全窗口文字颜色", () => {
+  it("覆盖普通文字、伪元素、输入占位符和文字填充色", () => {
+    expect(样式).toContain('html[data-global-ink="black"] { --global-text-ink: #000; }');
+    expect(样式).toContain('html[data-global-ink="white"] { --global-text-ink: #fff; }');
+    expect(样式).toContain("html body *::placeholder");
+    expect(样式).toContain("color: var(--global-text-ink) !important");
+    expect(样式).toContain("-webkit-text-fill-color: var(--global-text-ink) !important");
+  });
+});
+
+describe("内容卡片层次", () => {
+  it("模块卡与数据卡有可见边界", () => {
+    expect(取块(".card-module")).toContain("var(--color-hairline-strong)");
+    expect(取块(".surface-data")).toContain("var(--color-hairline-strong)");
+  });
+
+  it("纯色界面使用与背景不同的卡片底色，壁纸模式仍使用用户透明度", () => {
+    expect(样式).toContain("html:not(.has-bg) .card-module");
+    expect(样式).toContain("html:not(.panel-glass) .card-module");
+    expect(样式).toContain("color-mix(in srgb, var(--bg-card-solid) 95%, var(--color-ink) 5%)");
+    expect(样式).toContain("--card-tint: rgb(var(--surface-rgb) / var(--app-card-opacity, 0.62))");
+  });
+
+  it("生成工作台有与其他内容卡片一致的底色和边界", () => {
+    const 块 = 取块(".build-workspace-main");
+    expect(块).toContain("background: var(--card-tint)");
+    expect(块).toContain("var(--color-hairline-strong)");
+  });
+});
+
+describe("玻璃合成层契约", () => {
+  it("背景模糊和额外磨砂均归零时，任何材质都不强制模糊图片", () => {
+    const 背景 = 取块(".bg-layer");
+    expect(背景).toContain(
+      "filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)))",
+    );
+    expect(背景).not.toMatch(/filter:\s*blur\([^;]*--surface-blur/);
+    expect(背景).not.toMatch(/filter:\s*blur\([^;]*--glass-base-blur/);
+  });
+
+  it("裁切外壳不再重复模糊，拖动只关闭额外材质磨砂", () => {
+    const 外壳 = 取块("html.panel-glass.has-bg .app-shell");
+    expect(外壳).toContain("backdrop-filter: none");
+    const 拖动 = 取块("html.is-dragging .bg-layer");
+    expect(拖动).toContain("filter: blur(var(--app-bg-blur, 0px))");
+  });
+});

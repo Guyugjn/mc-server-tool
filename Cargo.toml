@@ -1,0 +1,213 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/triage-core",
+    "crates/triage-archive",
+    "crates/triage-net",
+    "crates/triage-sources",
+    "crates/triage-config",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# ⚠ 这个值必须 ≥ 依赖树里最高的那个 `rust-version`。
+#
+# 本轮加 okmain 0.2（从背景图取主色）时，从 1.90 抬到 1.93：
+# okmain 0.2 声明 `rust-version = "1.93"`。resolver 3 会尽量挑
+# 「与声明兼容」的版本，但这个 crate 目前只有 0.2 一条可用分支，
+# 挑不出来就只能用它——于是这里不抬就是一句假话。
+#
+# 纪律：**声明低于实际依赖的 MSRV 等于谎报**。它会让
+# `cargo +1.90 check` 之类的验证毫无意义：真正的瓶颈在依赖树里，
+# 不在本项目的代码里。以后引入 MSRV 更高的依赖时，
+# 要么同步抬这里，要么换掉那个依赖，不要留着不一致。
+rust-version = "1.93"
+license = "MIT"
+authors = ["模组分类 contributors"]
+# repository 暂时不填：项目还没上传到任何公开仓库，填一个空的
+# `https://github.com/` 等于给出一句假话——UA 与包元数据里都会带上它，
+# 而对方顺着这个地址什么也找不到。等有了真实地址再加回来。
+
+[workspace.dependencies]
+triage-core = { path = "crates/triage-core" }
+triage-archive = { path = "crates/triage-archive" }
+triage-net = { path = "crates/triage-net" }
+triage-sources = { path = "crates/triage-sources" }
+triage-config = { path = "crates/triage-config" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+# `json`：JSONL 日志层需要（见 src-tauri/src/logging.rs）。
+# 少了它 `.json()` 根本不存在，编译期就报错——所以这个 feature 是硬依赖。
+# `env-filter`：`MODTRIAGE_LOG=debug` 排障开关。
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# ⚠ 这里**没有**直接依赖 `dirs`，也不需要它。
+#
+# 历史原因：早期数据目录按 Tauri 惯例放在 `%APPDATA%/<identifier>`，而日志要在
+# `tauri::Builder` 之前初始化（那时拿不到 `AppHandle`，用不了
+# `app.path().app_data_dir()`），所以当时直接依赖 `dirs` 自己推导了一次。
+#
+# 现在数据目录改成「exe 同目录的 `data\`」，路径只由 `std::env::current_exe()`
+# 决定，`dirs` 在自有代码里**零调用**。留着它只会多一条版本约束
+# （将来 tauri 想用 dirs 8 时制造重复版本），并让读 Cargo.toml 的人
+# 以为「这里需要 dirs 做系统目录推导」。它仍然会通过 `tauri` 的传递依赖进来，
+# 所以删掉直接依赖不减少任何下载量。
+
+# 属性测试。只给纯逻辑 crate 用作 dev-dependency，不进最终二进制。
+# 选它而不选 quickcheck：内置缩减（shrinking）能把反例化简到最小可读形式，
+# 失败时直接给出可复现的输入，而不是一个 200 字符的随机串。
+# 它与 cargo-deny 的许可证白名单兼容（MIT OR Apache-2.0）。
+proptest = "1"
+
+# 读 jar 是 CPU 与磁盘混合的阻塞活（open + 解 zip + 解压元数据 + 解析 JSON）。
+# 几百个模组时逐个串行读是扫描里最长的一段本地等待，而这段时间界面只能一行行
+# 慢慢填。用 rayon 的分片并行把这段压下来——它按块切分而不是每项起一个任务，
+# 所以不会为几百个小文件付几百次调度成本。
+#
+# 为什么不直接用 `tokio::spawn`：读 jar 是纯阻塞调用，塞进异步任务会占住
+# 运行时线程（本项目 tokio 是多线程运行时，占满就等于把远程查询也一起卡住）。
+# rayon 有自己的线程池，与 tokio 互不干扰。
+rayon = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+toml = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
+# 特性说明（每一项都对应一个真实缺陷，别随手精简）：
+# - `charset`：关掉的话 `Response::text()` 只按 UTF-8 解码。本项目要抓
+#   MC百科 / CurseForge 的网页，国内站点大量返回 GBK，中文会静默变乱码，
+#   关键词匹配与验证码嗅探全部失效，而界面上只会看到「待确认」变多。
+# - `system-proxy`：关掉就不走 Windows 系统代理，只能靠环境变量。
+#   国内访问 CurseForge 通常必须挂代理，缺了它等于该来源不可用。
+# - 不用 `webpki-roots`：reqwest 0.13 的 TLS 走 rustls-platform-verifier，
+#   源码里从不引用 webpki_roots，写了纯增体积。
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "gzip",
+    "rustls",
+    "charset",
+    "system-proxy",
+] }
+
+# 从背景图提取主色（自适应配色用）。
+#
+# `image` feature 让 okmain 能直接吃 `image::ImageBuffer`，省掉手工管理
+# 字节缓冲区的宽高与行对齐——背景图是任意尺寸的 JPEG/PNG/WebP，
+# 自己拼 RGB 缓冲区要处理 stride，出错表现为「取色结果整体偏移」。
+#
+# ⚠ `default-features = false` 是**必须**的，不是习惯性写法：
+# image 默认打开全部编解码器（TIFF、OpenEXR、DDS…），
+# 编译时间与产物体积都会明显上去，而背景图的白名单只有
+# PNG/JPEG/WebP/GIF/BMP 五种（见 background.rs 的 SIGNATURES）。
+# 只留需要的，并把「支持哪些格式」与既有的白名单对齐。
+okmain = { version = "0.2", features = ["image"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+] }
+
+[workspace.lints.rust]
+# 全部自有代码实测量零处 unsafe。设为 forbid 而不是 deny：forbid 连局部
+# #[allow(unsafe_code)] 都不给，将来真要写 unsafe 就必须先改这一行——
+# 把「要不要引入 unsafe」变成一次需要在版本历史里留痕的显式决策。
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# 优先级 -1：让下面逐条列出的具体 lint 的 allow/deny 能覆盖到组级设置。
+# 不设这一项时组级与具体项的优先级关系不明确，容易写出「设了却不生效」的配置。
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# ── 逐条 allow：每一条都写清为什么在这个项目里它不是有用信号 ──
+
+# 77 处。这条要求所有返回非 () 的 pub fn 都标 #[must_use]。
+# 绝大多数命中在 Tauri 命令层与内部构造函数上：命令返回值由前端 invoke 消费，
+# 漏用会立刻被界面或测试发现；内部构造函数的结果也必然被用。
+# 逐个加 #[must_use] 只是每个函数多一行噪音，不产生真实保护。
+must_use_candidate = "allow"
+
+# 28 处。要求 push_str(&format!(..)) 改写成 write!(..)。
+# 后者必须额外引入 std::fmt::Write，并把一行直观的字符串拼接拆成两段认知负担。
+# 命中点都在拼导出文本（CSV / HTML / Markdown），可读性优先。
+format_push_string = "allow"
+
+# 25 处。要求能借用的参数不要按值收。
+# 命中集中在 #[tauri::command] 签名与 serde 反序列化结构体：前者由 Tauri 的
+# IPC 层按值传入，改成借用会破坏命令签名约定；后者是 Deserialize 的所有权模型
+# 决定的。这属于框架约束，不是风格问题。
+needless_pass_by_value = "allow"
+
+# 以下 5 条共 31 处，都是数值转换。本项目用在百分比、耗时毫秒、文件大小
+# 这些统计展示上：u64 -> f64 的精度损失、usize -> u32 的截断，在真实数据量级
+# （数百个模组、几 GB 文件）下不可能触达边界。逐处加 TryFrom 校验会把
+# 「算个百分比」写成十几行，反而掩盖意图。真正需要严格性的路径（版本号解析、
+# URL 拼接）不经过这些转换。
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+
+# 15 处。要求文档里出现的标识符用反引号包起来。
+# 本项目文档全部是中文叙述，夹在其中的英文专有名词（NeoForge、mods.toml 等）
+# 不加反引号读起来更顺；逐个加会让注释看起来全是碎片。
+doc_markdown = "allow"
+
+# 5 处。反对在函数体中间定义 item。
+# 命中点都是「先算几个局部量，再定义一个只在此处用的小工具函数」；
+# 提到外面会让它离使用点很远，还得额外想名字。
+items_after_statements = "allow"
+
+# 5 处。限制函数行数。
+# 命中点是 commands.rs 的编排函数（build_server 等）——它们本身就是把一条流水线
+# 按顺序摆出来。拆成小函数会把执行顺序打散到多处，反而看不出
+# 「先装加载器、再写配置、再验证启动」这个整体结构。
+too_many_lines = "allow"
+
+# 3 处。反对结构体里布尔字段过多。
+# 命中点是配置结构体，每个布尔项直接对应设置页上一个开关。
+# 改成位标志或枚举会让 serde 的扁平 JSON 结构变形，得不偿失。
+struct_excessive_bools = "allow"
+
+# 1 处。同上但针对函数参数：启动参数函数里每个 bool 对应一个独立行为开关，
+# 合并成结构体只会让调用点更难读。
+fn_params_excessive_bools = "allow"
+
+# 1 处。反对单字符变量名过多。
+# 命中点是 triage-config 里一段数学味很重的比例换算（r/g/b/a）：
+# 单字符在这里就是领域惯例，换成 red/green/blue/alpha 只会让公式变长。
+many_single_char_names = "allow"
+
+# 1 处。该处是 pub 方法签名，改成按值收会变更 triage-core 的公开 API，
+# 而它属于对外稳定接口，不动。
+trivially_copy_pass_by_ref = "allow"
+
+# 7 处。要求每个返回 Result 的 pub fn 都写 # Errors 段。
+# 命中点是 triage-net 的 HTTP 层，错误分类已由 SourceError 的变体表达清楚，
+# 逐个补 # Errors 等于把同一段话抄七遍。
+missing_errors_doc = "allow"
+
+# 1 处。要求 pub fn 里可能的 panic 写 # Panics 段。
+# 该处是 Tauri 的 setup 钩子，panic 属不可恢复错误；
+# 写 # Panics 只是复述「配置读不出来就退出」，没有增量信息。
+missing_panics_doc = "allow"
+
+# ── 逐条收紧：这些是必须守住的红线，不允许再出现 ──
+
+# 扩展名比较大小写敏感。Windows 上 .JAR / .Jar 都是合法 jar，
+# 用 == ".jar" 直接比会静默漏掉它们——这是真实缺陷。
+case_sensitive_file_extension_comparisons = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -1,0 +1,31 @@
+# rustfmt 固化配置。
+#
+# 为什么要这个文件：不加它时 rustfmt 用默认值（max_width 恰好也是 100，
+# 但换行符跟随平台）。一旦默认值变化或有人在别的平台跑 fmt，就会产生整文件级
+# 的 diff。把这些值写死，`cargo fmt --check` 才是一个稳定门禁，而不是看运气。
+#
+# 只写 stable 通道可用的选项。rustfmt 对 nightly-only 的选项不会报错，
+# 只会静默忽略并每次都打印一行 Warning——那会让 CI 日志里永远有噪音，
+# 也让人误以为配置生效了。
+
+edition = "2024"
+
+# 与现有代码风格一致：多数行实际长度在 90–100 之间。
+# 调窄会强制拆开已经可读的行，调宽会产生需要横向滚动的长行。
+max_width = 100
+
+# 强制 LF。仓库 .gitattributes 是 `* text=auto eol=lf`，但 rustfmt 默认按当前
+# 平台写 CRLF——两者不一致时，Windows 上本地 fmt 会把文件全标成改动。
+newline_style = "Unix"
+
+# 结构体字面量用 `Point { x, y }` 而不是 `Point { x: x, y: y }`。
+# 保守选项：只在字段名与变量名完全相同时生效，不改变任何语义。
+use_field_init_shorthand = true
+
+# import 由 rustfmt 统一重排（`reorder_imports` 的默认值就是 true）。
+# **不要手工维护 import 顺序**——手动排好的顺序在下次 fmt 时会被改回去，
+# 而那会产生一次与功能无关的 diff。
+#
+# 这里不写 `reorder_imports = false`：那会关掉重排，但现有代码本来就是
+# 按默认规则排的，改过去反而是一次全文件级 diff。保持默认，只写这行注释。
+reorder_imports = true

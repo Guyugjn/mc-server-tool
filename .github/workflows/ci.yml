@@ -1,0 +1,267 @@
+# =============================================================================
+# 持续集成门禁
+#
+# 本工作流里的每一步都是**阻塞**的：没有任何 continue-on-error，也没有任何
+# `if: false` 的占位步骤。想看「为什么某一步在这里」，读该步骤上方的注释。
+#
+# ⚠ 关于占位步骤的一条硬规则：
+#   空步骤（`if: false` + echo）会让状态页多出一个永远绿色的勾，产生
+#   「有这个门禁」的错觉——这比没有门禁更糟。所以这里要么是真门禁，
+#   要么整段注释掉并在文档里写明为什么不做。
+#   历史上有两步占位已按这条规则处置：前端单元测试转成真门禁，
+#   类型契约漂移整段删除（本项目未采用 specta，见下方说明）。
+#
+# 当前真实状态（2026-11-01 实测）：
+#   - `cargo fmt --all -- --check`：exit 0，零 diff；
+#   - `npm test`：46 passed（4 个文件）；
+#   - `npm run check:contrast`：24 项门槛 + 2 项结构断言全 PASS；
+#   - 工作区已启用 [workspace.lints]，clippy 的 all 与 pedantic 都是 warn 级别。
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  # 允许在 Actions 页面手动跑一次
+  workflow_dispatch:
+
+# 最小权限：工作流只需要读仓库内容。
+# 不写 packages / id-token / issues 等任何多余权限 —— 供应链门禁自己也该守这条。
+permissions:
+  contents: read
+
+# 同一分支连续推送时，取消上一次还在跑的任务，省额度也省等待。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 让 cargo 输出不带颜色，日志在 CI 里更好读、也更好 grep
+  CARGO_TERM_COLOR: always
+  # 本项目用 Tauri，Windows 是唯一发行目标
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ===========================================================================
+  # Rust 侧：格式 → lint → 测试 → 公告 → 依赖策略
+  # 顺序刻意照「从快到慢、从便宜到贵」排：格式几秒，测试几分钟，
+  # 让明显的问题在 30 秒内就红掉，不浪费后面的算力。
+  # ===========================================================================
+  rust:
+    name: Rust 质量与供应链门禁
+    runs-on: windows-latest
+    defaults:
+      run:
+        # 项目根在仓库根，cargo 命令直接在根目录跑
+        shell: pwsh
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      # 工具链来源：仓库当前没有 rust-toolchain.toml（也没有 rustfmt.toml），
+      # 所以这里必须写死版本，否则 CI 的 rustc 与开发者本机的 rustc 会是两个版本，
+      # 「我这儿能过」就会变成常态。
+      #
+      # 为什么写 @stable（分支式 tag）而不是 @v1 之类的版本 tag：
+      # 这个 action 的每个分支名本身就是一个版本标识（@stable / @1.96.0 / @nightly），
+      # 不存在 @v1 这种语义化主版本 tag。
+      # 为什么把 toolchain 也显式写成 "stable"：
+      # 该 action 的 action.yml 把 toolchain 声明为 required 但没有默认值，
+      # 只写 `@stable` 时这个输入是空的，解析步骤会直接报错。
+      # 双重指定（tag + input）是它文档里的标准用法，也是最稳的写法。
+      #
+      # 严格性说明：这里写的是滚动 stable。要做到真正可复现，应当改用
+      # 具体版本（例如 @1.96.0、toolchain: "1.96.0"）并加 rust-toolchain.toml。
+      # 当前项目 MSRV 是 1.90、本机实测 1.96.0，先保持 stable 以便及时
+      # 发现新版本 rustc 带来的破坏，等版本节奏稳定后再钉死。
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: 缓存 cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 按 job 名分桶，将来加别的 job 不会互相污染缓存
+          key: rust-${{ runner.os }}
+
+      # ── 门禁 1：格式 ──────────────────────────────────────────────────────
+      # 为什么先跑它：几秒出结果，且失败原因永远只有一个（没跑 cargo fmt）。
+      #
+      # 这一步曾经带 `continue-on-error: true`，原因是基线是 30 个文件 / 127 处
+      # 差异，一上线就红。那批差异已经格式化完毕，`rustfmt.toml` 也固化了
+      # edition / max_width / newline_style，实测 `--check` 零 diff，因此转正为
+      # **阻塞门禁**。
+      #
+      # ⚠ 不要为了让它变绿而加回 continue-on-error，也不要把 --check 去掉：
+      #   格式门禁的价值就是「写的时候不用想，提交前跑一次就行」。
+      #   本地跑 `cargo fmt --all` 即可修复，成本是几秒。
+      - name: 格式检查（cargo fmt --check）
+        run: cargo fmt --all -- --check
+
+      # ── 门禁 2：lint ─────────────────────────────────────────────────────
+      # -D warnings：警告即失败。
+      #
+      # ⚠ 这一项与 [workspace.lints] 的叠加关系必须说清：
+      #   工作区把 clippy 的 all 与 pedantic 都设成了 warn，而 clippy 命令行上的
+      #   `-D warnings` 会把这些 warn 一并升成 error —— 两者是叠加的，不是覆盖。
+      #   也就是说这一步的实际严格度是「all + pedantic 全清」，
+      #   比项目 memory.md 记录的「0 错误 0 dead_code 警告」严格得多。
+      #
+      #   为什么仍然这样写：门禁的价值就在于把标准写死。若为了好过而放宽成
+      #   `-D clippy::all`，pedantic 的 warn 就永远不会被看到。
+      #   若这一步实际报错过多，正确做法是在 [workspace.lints.clippy] 里
+      #   逐条 allow 并写理由（已有的做法），而不是在 CI 里降低标准。
+      - name: 静态检查（cargo clippy -D warnings）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # ── 门禁 3：测试 ─────────────────────────────────────────────────────
+      # 注意：不要在这里加 `| Select-String` 之类的管道。
+      # PowerShell 的 $LASTEXITCODE 取的是管道最后一条命令的退出码，
+      # 那样会把失败的测试吞成「看起来通过」（项目里被这个坑误导过多次）。
+      - name: 单元与集成测试（cargo test）
+        run: cargo test --workspace
+
+      # ── 关于「类型契约漂移检查」：本项目**不做**，原因如下 ────────────────
+      #
+      # 这一步曾经是一个 `if: false` + echo 的占位。它被**整段删除**，而不是
+      # 保留成空步骤，因为空步骤会在状态页上多出一个永远绿色的勾，让人误以为
+      # 「有这个门禁」。占位比没有更糟：它挡住的是「这里缺一道检查」这个事实。
+      #
+      # 为什么本项目不需要它：那一步的前提是「后端用 specta / tauri-specta 导出
+      # TypeScript 绑定，Rust 改了类型却忘了重新生成」。而本项目**没有采用
+      # specta**（全仓库零命中，已核实），前后端类型是手写维护的两份文件：
+      #   - Rust 侧：`crates/triage-core/src/model.rs`
+      #   - TS 侧：`src/lib/types.ts`
+      #
+      # 没有代码生成，就不存在「生成物与源码不同步」这一类漂移。
+      # 取而代之的是**显式契约测试**，它们直接断言序列化后的字面量，
+      # 改了枚举值或字段形状就会立刻失败：
+      #   - `crates/triage-core/tests/loader_contract.rs`：加载器与置信度的
+      #     kebab-case 序列化值，逐字对上前端 `LOADER_LABEL` 的键集合；
+      #   - `crates/triage-config/tests/override_shape.rs`：覆写表序列化成数组、
+      #     反序列化兼容数组与对象（前端按数组用，这里锁死形状）；
+      #   - `src-tauri/tests/ipc_contract.rs`：Tauri 命令的入参与返回值形状。
+      #
+      # 这三组测试都跑在下面的 `cargo test --workspace` 里，已经是阻塞门禁。
+      # 将来若真的引入 specta，再按原来的思路（生成 + `git diff --exit-code`）
+      # 新增一步即可，那时它才是真门禁。
+
+      # ── 门禁 5：已知漏洞 ────────────────────────────────────────────────
+      # 从 GitHub Releases 装二进制并校验 SHA256，比 cargo install 快一个数量级，
+      # 也避免为装一个检查工具去编译几百个依赖。
+      - name: 安装 cargo-audit 与 cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      # cargo-audit 查 RustSec 公告。它不做许可证、来源、重复版本检查，
+      # 那部分是下一步 cargo-deny 的职责 —— 两者不重复。
+      - name: 依赖漏洞扫描（cargo audit）
+        run: cargo audit
+
+      # cargo-deny 一次跑完四类检查（advisories / bans / licenses / sources），
+      # 策略全部写在仓库根的 deny.toml 里，含两条公告的处置理由。
+      # 加 --all-features 与 deny.toml 的 [graph] 保持一致，避免两边判断不同。
+      - name: 依赖策略检查（cargo deny）
+        run: cargo deny --all-features check
+
+  # ===========================================================================
+  # 前端侧：类型检查 → 构建 → 依赖审计
+  # ===========================================================================
+  web:
+    name: 前端类型、构建与依赖审计
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          # 与本地实测版本对齐（node v24.19.0）。
+          # vite 8 的 engines 要求是 ^20.19.0 || >=22.12.0，24.x 在范围内。
+          node-version: "24"
+          # setup-node 内置缓存，按 package-lock.json 的哈希做 key
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # npm ci 而不是 npm install：严格按 lock 安装，不会因为
+      # package.json 与 lock 不一致而悄悄改依赖树。
+      - name: 安装依赖（npm ci）
+        run: npm ci
+
+      # tsc --noEmit，与 package.json 的 typecheck 脚本一致
+      - name: 类型检查（tsc --noEmit）
+        run: npm run typecheck
+
+      # 前端构建。这一步同时验证 Vite 配置、Tailwind 4 插件链与产物生成。
+      # 注意 npm run build 本身包含 tsc --noEmit，与上一步有重叠是有意的：
+      # 分开跑能让失败原因一眼可辨（类型错 vs 打包错）。
+      - name: 前端构建（vite build）
+        run: npm run build
+
+      # ── 门禁 6：前端单元测试 ────────────────────────────────────────────
+      # `package.json` 的 `test` 脚本是 `vitest run`（不是 watch 模式），
+      # 因此 CI 里直接跑 `npm test` 即可，不需要额外加 `--run`。
+      #
+      # 这一步曾经是 `if: false` 的占位，理由是「仓库没有 vitest」。
+      # 现在 vitest 已在 devDependencies 里，用例也补齐了（实测 46 passed / 4 个文件），
+      # 所以转正为**阻塞门禁**。
+      #
+      # 顺序说明：放在 `npm run build` 之后而不是之前，是因为构建是最便宜的
+      # 结构性验证（几秒），测试要跑 7~8 秒。先跑快的，失败原因一眼可辨。
+      - name: 前端单元测试（vitest）
+        run: npm test
+
+      # ── 门禁 7：对比度 ──────────────────────────────────────────────────
+      # `scripts/check-contrast.mjs` 从 `src/styles.css` **真实解析**设计令牌
+      # （不抄色值），支持 `var()` 引用链与 `rgb(... / a)` 的 alpha 合成，
+      # 并断言 `--color-primary` 指向 `--color-brand-solid`、
+      # `--color-ring` 指向 `--color-brand`。
+      #
+      # 为什么必须在 CI 里跑：肉眼判断不出 3.94 和 4.5 的差别。
+      # 改任何一个颜色令牌都可能让某个组合跌破 4.5:1，而界面看起来「还是那样」。
+      # 本机实测：24 项门槛 + 2 项结构断言全 PASS。
+      #
+      # 顺序说明：放在 `npm run build` 之后，因为它读的是 `src/styles.css`
+      # 源码而不是构建产物，理论上可以更早跑；排在构建之后是为了让
+      # 「构建挂了」这一类更根本的问题先暴露出来。
+      - name: 对比度门禁（check:contrast）
+        run: npm run check:contrast
+
+      # ── 门禁 8：前端依赖漏洞 ────────────────────────────────────────────
+      # ⚠ 必须显式指定官方源，否则这一步会恒失败。
+      # 原因：本机与 CI 的 npm 默认源是 npmmirror 镜像，
+      # 它**没有实现 audit 接口**，请求会返回 404 / NOT_IMPLEMENTED。
+      # 这不是"发现漏洞"，而是"接口不存在"——但 npm 会当成失败退出，
+      # 于是门禁长期红灯，最后必然被人用 `|| true` 糊过去，等于没有门禁。
+      # 只把 audit 这一步指向官方源，其余安装仍走镜像，速度不受影响。
+      - name: 前端依赖审计（npm audit）
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org
+
+  # ===========================================================================
+  # 可选：端到端冒烟（占位）
+  # ===========================================================================
+  # 说明：Tauri 的 E2E 需要真实 webview 环境（tauri-driver + WebDriver），
+  # Windows 上还要装对应的驱动，单次跑十几分钟。
+  # 当前没有 E2E 用例，所以整段先注释掉，不做成 `if: false` 的空 job ——
+  # 空 job 会让状态页多出一个永远绿色的勾，产生"有这个门禁"的错觉。
+  #
+  # e2e:
+  #   name: 端到端冒烟
+  #   runs-on: windows-latest
+  #   needs: [rust, web]
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #     - run: npm ci
+  #     - run: npm run app:build
+  #     - run: npm run e2e   # 待补：tauri-driver + 用例

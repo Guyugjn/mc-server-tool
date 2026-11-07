@@ -1,0 +1,28 @@
+[package]
+name = "triage-archive"
+description = "读取 jar 内的模组元数据：按格式探测并归一化成领域模型"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# 内部 crate，永不发布。同时是 cargo-deny 的 bans.wildcards 准入条件，
+# 详见 crates/triage-core/Cargo.toml 的说明。
+publish = false
+
+[dependencies]
+triage-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+# 集成测试要自己造真实 jar，所以需要直接写 zip
+zip = { workspace = true }
+
+# 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+# 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
+[lints]
+workspace = true

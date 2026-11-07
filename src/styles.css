@@ -1,0 +1,3570 @@
+@import "tailwindcss";
+
+/* ─────────────────────────────────────────────────────────────
+   设计令牌
+
+   深色为主、浅色可选。两套用同一组语义名，组件里只写语义名，
+   不写具体颜色——换主题时不需要动任何组件。
+
+   配色思路：低亮度中性底 + 紫罗兰主色 + 三分类各自专属色。
+   三类结果的颜色必须能一眼区分，这是这个软件最核心的信息。
+
+   **两种视觉风格共用这些色值**，差别只在表面处理（见下方 .style-*）。
+   ───────────────────────────────────────────────────────────── */
+
+@theme {
+  /* ── 暗色基准（第 19.3 节）──
+     两套主题共用同一组语义名。暗色是默认基线：`html` 不带 .light 时就是这套，
+     明色在下方 `html.light` 块里整组覆盖同名令牌。切换主题时组件代码一行不动。
+
+     ── 这一版调了什么 ──
+     画布从 #09090f 提到 #0b0b12、卡片从 #1e1e2e 提到 #1c1c2b 并整体**拉开一档**：
+     原来画布与卡片只差 21 个亮度级，叠上背景图之后卡片会糊在背景里，
+     分不清「哪一层是内容」。现在三级层次是
+       画布 #0b0b12 → 内容区 #14141f → 卡片 #1c1c2b → 悬浮 #262636
+     每一级差 8–12 级，肉眼能分辨，又不会变成花格子。
+     ⚠ 改这些值必须重跑 `npm run check:contrast`——文字令牌没动，
+     但 ink-faint 对**卡片**的比值会跟着卡片底色变。 */
+
+  /* 背景层次：用亮度差表达层级，而不是到处画边框。
+
+     ⚠⚠ 第十四轮：这五档**跟随统一表面色**，不再各自带蓝调。 ⚠⚠
+     原来它们是一套「夜空蓝」四级层次（画布 #0a0e1a → 悬浮 #32405f），
+     那是为「多层半透明卡片压在蓝紫壁纸上」调的。表面收敛成一个中性灰之后，
+     再保留这套蓝调就会出现：主面板是中性灰 rgb(52 54 57)，
+     而 `bg-canvas/85`、`bg-surface-raised` 这类工具类仍是深蓝——
+     同一屏里两套色相，观感上「脏」，而且从源码完全看不出来哪处在用旧值。
+
+     ── 现在的口径 ──
+     | 令牌 | 值 | 用途 |
+     |---|---|---|
+     | `--color-canvas` | 表面色 | 整屏底色（`bg-canvas/85` 等遮罩） |
+     | `--color-surface` | 表面色 | 界面本体（组件里 `bg-surface` 的 flat 卡） |
+     | `--color-surface-raised` | 表面色 | 弹层本体 |
+     | `--color-surface-hover` | **比表面暗两档** | 行悬浮、可点区域的反馈 |
+     | `--color-surface-active` | **比表面暗三档** | 按下、选中、轨道底 |
+
+     ⚠⚠ **交互反馈必须往「暗」走，不能往「亮」走。** ⚠⚠
+     表面已经抬到 rgb(52 54 57)（相对亮度 0.0368），再往上抬两档
+     （#3d4046 / #45484e）会把这些位置上的 ink-faint 压到 3.9:1 以下——
+     悬浮一行的瞬间，次要列文字就跌出 AA。往下走则对比度只增不减。
+
+     ⚠ 改这些值必须重跑 `npm run check:contrast`。 */
+  --color-canvas: rgb(var(--surface-rgb));
+  --color-surface: rgb(var(--surface-rgb));
+  --color-surface-raised: rgb(var(--surface-rgb));
+  --color-surface-hover: #2b2d30;
+  --color-surface-active: #242629;
+
+  /* 文字：三档足够。再多会让界面失去秩序
+   *
+   * ⚠⚠ 第三十轮：三档都改成「先看自适应变量，没有就回落到静态值」。 ⚠⚠
+   *
+   * 原因：下面这些静态值是**按实色面板 `#343639` 算出来的**。
+   * 背景图一透出，文字实际压的是壁纸，那套值就不再成立。实测（1200×800）：
+   *
+   *   页面标题      3.18:1
+   *   说明文字      3.47:1
+   *   侧栏次要文字  2.51:1
+   *
+   * 全部低于 AA 的 4.5:1。而 `npm run check:contrast` 依然全绿 ——
+   * 因为它算的是「文字 vs `#343639`」，**不是用户看到的底**。
+   * 这就是「背景图修好了但还是看不清」的结构性原因。
+   *
+   * 现在 `--app-ink*` 由 `adaptive_text` 命令按壁纸分区域取样后下发：
+   * 每块区域算「浅色字 vs 深色字」哪个对比度高，再汇总成一套。
+   * 没有结论时（无背景图 / 实色主题 / 解码失败）这三个变量不存在，
+   * `var()` 自动回落到后面的静态值 —— 与改动前完全一致。
+   *
+   * ⚠ 静态值仍然必须过 `npm run check:contrast`：
+   * 它们是「没有背景图」这条路径上的唯一保障，不能因为有了自适应就放松。 */
+  --color-ink: var(--app-ink, #f2f2f7);
+  /* ⚠⚠ 第十四轮：表面统一到 rgb(52 54 57) 之后，这两档**必须提亮**。 ⚠⚠
+     底色从 #131a2e（相对亮度 0.0106）抬到 #343639（0.0368），
+     同一组文字压上去的对比度会明显下降，实测：
+       ink-muted #a0a0b8  6.76 → 4.74（勉强过 4.5）
+       ink-faint #8b8ba3  5.20 → **3.65**（直接跌破 AA）
+     ink-faint 专用于 11px 最小字号，属于正文级文字，必须 ≥ 4.5:1。
+
+     ⚠ 不靠「把底色压暗」来解决：底色是用户明确选定的表格底色，
+     改它等于没按要求做。只能让文字跟着变亮。
+
+     ⚠ 改这两个值必须重跑 `npm run check:contrast`。 */
+  --color-ink-muted: var(--app-ink-muted, #a8a8c0);
+  /* ⚠ 这一档专用于 11px 的最小字号（TopBar 标签、Sidebar 说明文字、
+     Stat 的 hint、表格次要列），属于正文级文字，必须达到 AA 的 4.5:1。
+     历史值 #63637a 只有 3.0–3.4:1，读起来是一片发虚的灰。
+     明色侧同理必须是 #66707f；任何「浅一点更好看」的念头都先跑
+     `npm run check:contrast`，肉眼判断不出 3.9 和 4.5 的差别。
+     #9d9db5 对新表面 4.57:1，是本轮抬亮后的可用值。 */
+  --color-ink-faint: var(--app-ink-faint, #9d9db5);
+
+  /* 主色：紫罗兰。
+     brand 用于图标、边框、选中态与焦点环，**也用于「主色文字」**——
+     这些靠色相辨识，且要压在表面色上读得清。
+     实心按钮底色另用 brand-solid：白字压在 #7c6cf6 上只有 3.94:1，达不到 AA；
+     #5a46e0 是 6.20:1（第 19.3 节已定稿，两种主题同值，
+     所以它同时写在 html 与 html.light 两处，不随主题变化）。
+
+     ⚠⚠ 第十四轮：**brand 提亮到 #a494ff**。 ⚠⚠
+     表面统一到 rgb(52 54 57) 之后，原来的 #7c6cf6 压上去只有 3.08:1，
+     而它承载的是「当前选中的数据源 / 选中的外观方案 / 设置分组小标题」
+     这类必须读得清的文字。#a494ff 在同一底色上是 4.77:1，过 AA。
+
+     ⚠ 提亮 brand 不影响主按钮：按钮底色走 brand-solid，与这个值解耦。
+     这条解耦是本项目刻意的设计（见 @theme 里 --color-primary 的说明）。 */
+  --color-brand: #a494ff;
+  --color-brand-solid: #5a46e0;
+  /* 主按钮上的文字色。
+     ⚠ 它必须跟着皮肤走，不能写死白色：深色皮肤的按钮底色是**亮色**
+     （亮紫 / 亮青 / 亮橙），白字压上去只有 2.4–3.8:1，反而不可读。
+     深色皮肤用近黑字，浅色皮肤用白字，各自都过 AA。 */
+  --color-brand-ink: #12131a;
+  /* 主按钮 hover。原值 #9285ff 的语义是「把 brand 提亮」，但实心底色换成
+     深紫之后，白字压在 #9285ff 上只剩 3.0:1 —— 悬停一下反而变得不可读。
+     这里改成同色相略亮一档的深紫：白字 5.0:1，悬停有明确反馈且仍满足 AA。 */
+  --color-brand-hover: #6a55f0;
+  --color-brand-dim: #453b9e;
+  --color-brand-soft: rgb(164 148 255 / 0.14);
+
+  /* 语义色：三分类各有专属色 */
+  --color-keep: #34d399;
+  --color-drop: #60a5fa;
+  --color-unsure: #fbbf24;
+  /* ⚠ 第十四轮：#f87171 → #fb8484。
+     表面抬亮到 rgb(52 54 57) 之后，原来那个红压上去只有 4.38:1，
+     差一点点跌破 AA——而它承载的是错误提示正文，是最不能读不清的一档。 */
+  --color-danger: #fb8484;
+
+  /* 边框：半透明，深浅主题都能自适应。
+     暗色不用纯灰（深底上发闷），用白色低透明度叠出亮度差。
+
+     ── 发丝线两档**两处都要定义** ──
+     `@theme` 里的那份负责生成 `border-hairline` / `divide-hairline` /
+     `bg-hairline` 这些工具类（Tailwind 4 只为 `@theme` 里的颜色生成类名）；
+     `:root` 里的那份负责 CSS 规则里的 `var(--color-hairline)`。
+
+     ⚠ 只在 `:root` 里定义是不够的：`@theme` 里没有它，Tailwind 就不会
+     生成 `.border-hairline`，而组件里 59 处 `border-hairline` 全部
+     静默失效——边框消失，界面「粘成一片」。反过来只放 `@theme` 有
+     tree-shake 风险（没有类名引用就不输出），所以两处都写。 */
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+
+  /* ── 下沉底色：比卡片**更深**一档 ──
+     用于「卡片里嵌进去的块」：日志预览、路径提示框、缩略图占位。
+     语义与 faint 相反——faint 是「抬起来可以点」，sunken 是「凹进去的容器」。
+     组件里有 8 处 `bg-sunken`，此前这个令牌从未定义，那 8 处全都
+     没有底色（`background` 解析失败 → 整条声明被丢弃）。 */
+  --color-sunken: rgb(0 0 0 / 0.18);
+
+  /* ── 极淡底色两档 ──
+     用于「次要按钮」「侧栏悬浮/选中」「工具条 tab 悬浮」这类**没有描边、
+     只靠一点点底色提示可交互**的表面。
+     深色用白低透明度、明色用黑低透明度——两边各写一份，
+     否则在白底上 `bg-white/6` 等于什么都没画。
+
+     ⚠ 与 `--color-surface-hover` 的分工：
+     surface-hover 是「一块有实体感的悬浮面」（表格行、下拉项），
+     faint 更轻，只作「这里有东西可以点」的暗示，不构成一层新表面。 */
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+
+  --radius-card: 12px;
+  --radius-control: 8px;
+
+  --font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace,
+    monospace;
+
+  /* ── 字号刻度 ──
+     原先全站是 173 处 text-[Npx] 硬编码、13 个档位，其中 5 个是半像素档
+     （9.5 / 10.5 / 11.5 / 12.5 / 13.5）。相邻档只差 0.5px，在 1x 屏上
+     肉眼无法分辨，等于制造了三套「看起来一样但代码不同」的语义。
+
+     现在收敛为 5 档。命名按用途而非数值，避免下次又按像素随手加档：
+       --text-micro  11px  辅助标注、表格次要列
+       --text-meta   12px  说明文字、Badge
+       --text-body   13px  正文（默认）
+       --text-title  14px  区块标题
+       --text-hero   22px  关键数字
+     16 / 18 两档保留给落地页级的 About 标题，不作为常规正文使用。 */
+  --text-micro: 11px;
+  --text-meta: 12px;
+  --text-body: 13px;
+  --text-title: 14px;
+  --text-hero: 22px;
+  /* 页面级标题（第 9.4 节：「页面标题使用 18–20px，而不是和普通区块标题相同」）。
+     原先 TopBar 的 h1 写的是 text-[18px]，是**唯一**一处任意值字号。
+     不压成 title(14)：那会让页面标题和区块标题一样大，层级直接消失；
+     也不复用 hero(22)：hero 是给关键数字的，两者语义不同。
+     ⚠ 新增档位必须同步注册进 src/lib/cn.ts 的 extendTailwindMerge，
+     否则 text-page 会被 twMerge 当成文字颜色删掉（memory.md 17.4）。 */
+  --text-page: 18px;
+  /* ── 关键数字档（22px）──
+     统计卡的数字。历史：原来 30px，是为了让四张卡「一眼看到总量」；
+     但 30px 配 14px 内边距与 8px 行距，把卡片撑到约 100px 高，
+     四张卡横跨整行时显得笨重（用户反馈「这四个模块太大了」）。
+
+     现在收到 22px，与 `hero` 同值——**不再独占一档**。
+     ⚠ 保留 `--text-stat` 这个名字而不是直接改用 `text-hero`：
+     统计卡的数字需要「比正文大、但不抢页面标题」这一层语义，
+     将来若要单独调它，改这里即可，不必动 hero。
+
+     ⚠ 新增/改动档位必须同步注册进 src/lib/cn.ts 的 extendTailwindMerge，
+     否则 `text-stat` 会被 twMerge 当成**文字颜色**删掉（见 7.6）。
+     ⚠ 也不要退回去写 `text-[22px]`：任意值字号绕过 merge 逻辑，
+     全项目任意值字号必须保持 0。 */
+  --text-stat: 22px;
+
+  /* ── 间距刻度 ──
+     保留 Tailwind 的 4px 基数，只补三个具名档位，
+     让「卡片内边距」这个概念不再散落成 p-3 / p-3.5 / p-4 三种。 */
+  --spacing-card: 14px;
+  --spacing-section: 20px;
+  --spacing-gutter: 16px;
+}
+
+/* ── 表面变量 ──
+   ⚠⚠ 默认外观是**玻璃**：`<html>` 上预置 `panel-glass`，见文件末尾「视觉风格」。 ⚠⚠
+
+   ── 两档各自是什么 ──
+   | 档 | 面板 | 壁纸 | 何时用 |
+   |---|---|---|---|
+   | 玻璃（默认） | 半透明 + 磨砂 | 从面板里透出来 | 设置页唯一选项 |
+   | 实色 | 不透明 | 只在四周留白里露出 | 手改配置 `"solid"` |
+
+   实色档曾经是默认，理由是「卡片半透明 = 文字底色不稳定 = 和壁纸打架」。
+   那个判断本身没错，但它是**在壁纸很脏的前提下**得出的；现在默认不配壁纸，
+   半透明面板压在纯色画布上跟实色没有区别，有壁纸时又正是用户想要的氛围。
+
+   | 变量 | 实色 | 毛玻璃（默认） |
+   |---|---|---|
+   | `--surface-tint` | 实色 | 半透明 |
+   | `--chrome-tint` | 实色 | `transparent`（整屏只留一层膜） |
+   | `--surface-blur` | `0px` | 用户设定值 |
+
+   ⚠ 这里**不再有** `--surface-ring`（内描边光）。
+   原来卡片是「底色 + 模糊 + 内描边光 + 双层投影」四层叠加，5 个卡片连续
+   排列时每张都自带一圈高光，视觉上又脏又飘。第 18.4 改动 1 已把它降为
+   「底色 + 边框 + 单层淡投影」，内描边光整体删除，不留变量。
+
+   ⚠ 关于 --surface-shadow 的现状，如实记一笔：
+   第 18.4 节要求精致风格保留「单层淡投影」，而第 19.3 节要求暗色
+   `box-shadow: none`、19.2 节要求明色不用阴影。两条叠加的结果是**两套
+   主题下它都被归零**，这个变量当前不产生任何视觉输出。这里按文档字面
+   执行（主题覆盖优先），变量的定义保留着——将来若要给某一档恢复投影，
+   只需删掉对应的那条收口规则，不必再翻一遍组件。 */
+
+:root {
+  /* ══════════════════════════════════════════════════════════════
+     **唯一表面色**（第十四轮的核心变更）
+     ══════════════════════════════════════════════════════════════
+
+     ⚠⚠ 这一版把「三级表面」收敛成**一级**。 ⚠⚠
+
+     ── 为什么 ──
+     前十三轮一直在调「面板比卡片深几级、侧栏比面板深几阶」，
+     每轮都要手工维护三组色值 + 一个 JS 派生（`+14`）。
+     用户的原话是：「实色和玻璃都使用分类结果这边表格的背景」——
+     他要的不是更好的层次配比，而是**一个色**。
+
+     ── 口径 ──
+     | 模式 | 表面色 |
+     |---|---|
+     | 实色（默认） | `rgb(52 54 57)` 不透明 |
+     | 玻璃（`panel-glass`） | `rgb(52 54 57 / card_opacity)`，壁纸透出 |
+
+     `rgb(52 54 57)` 就是「分类结果表格卡」在玻璃模式下的底色
+     （`surfaceRaised` 每通道 +14 的派生值），也就是用户看到并选定的那个色。
+     两种模式只差**透明度**，色相与明度完全一致，切换时不会「变色」。
+
+     ⚠ 色值只在这一处定义（`--surface-rgb`），其余全部引用它。
+     不要在别处再写 `rgb(...)` 三元组——那正是十一轮「一个在 CSS、
+     一个在 JS 运行时注入、从源码看不出来」的死法（memory.md 11.11 二）。 */
+  --surface-rgb: 52 54 57;
+
+  /* 实色令牌：全部等于同一个表面色。
+     ⚠ 保留这五个名字是因为组件与断点规则仍在引用它们；
+     值必须与 `--surface-rgb` 一致，否则「统一」只是说法。 */
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  /* 悬浮 / 激活：**比表面暗两档**，是交互反馈而不是表面层级。
+     ⚠ 必须往下走：表面已经是 rgb(52 54 57)，再往上抬会让这些位置上的
+     ink-faint 跌出 AA（见 --color-surface-hover 那段说明）。 */
+  --bg-hover-solid: #2b2d30;
+  --bg-active-solid: #242629;
+
+  /* ══════════════════════════════════════════════════════════════
+     表面变量（两套外观共用，由 `html.panel-glass` 切换）
+     ══════════════════════════════════════════════════════════════
+
+     ⚠⚠ 第十三轮：新增 `--card-tint`，表面从两级拆成三级。 ⚠⚠
+     ⚠⚠ 第十四轮：三个 tint **合并成同一个值**，层级改由发丝线与留白承担。 ⚠⚠
+
+     三层为什么合并：
+     玻璃模式下「面板 62% + 卡片 62%」叠起来，第二层几乎看不出差别；
+     而上一版为了做区分，把卡片提亮 14 级——结果是「面板暖灰、卡片偏亮」
+     两块不同色的膜叠在一起，观感上仍然是两层色块。
+     用户要的是**一整块**，那就只留一块。
+
+     ⚠ 三个变量名保留：`--surface-tint`（面板/悬浮）、`--card-tint`（卡片）、
+     `--chrome-tint`（侧栏/顶栏/标题栏）。它们现在的值完全相同，
+     但保留独立命名，将来若真要恢复分层不必改组件。 */
+  --surface-tint: var(--bg-solid);
+  --surface-blur: 0px;
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / 0.25);
+  --chrome-tint: var(--bg-chrome-solid);
+  --card-tint: var(--bg-card-solid);
+
+  /* ── 无边框窗口的圆角 ──
+     Win11 下窗口本身有系统圆角，但 WebView 是矩形，不裁的话四角会露出方角底色。
+     ⚠ 最大化时必须归零：最大化时窗口贴满屏幕，留着圆角会让
+     四角透出桌面底色。归零由 `html.is-maximized` 完成，见下方
+     「窗口最大化」一段，不要在这里写死。
+
+     ── 这个值调过三次，记清楚每次的理由 ──
+     | 值 | 结果 |
+     |---|---|
+     | 16px | 在深色壁纸上几乎看不出是圆角，用户反馈「还是直角」 |
+     | 28px | 一眼能认出，但**过圆**——用户反馈「有点大有点丑」 |
+     | **12px（当前）** | 克制的窗口圆角，接近系统窗口的量级 |
+
+     ⚠ **12px 不是「看不见」的原因。** 之前 16px 看不见，真正原因是
+     另外几层缺陷（`filter` 破坏裁切、`.bg-layer` 漏出方角、外阴影填角），
+     它们修掉之后，12px 是清晰可辨的——只是不再抢眼。
+     **不要因为「怕看不见」又把它调大。**
+
+     ⚠⚠ **不要再写成 `var(--radius-panel)`。** ⚠⚠
+     第十四轮把两者设成同值，理由是「窗口外圆与面板内圆要重合」。
+     但那个理由只在「面板比窗口小一圈」时成立。
+     现在 `--window-inset: 0`，面板**贴满**窗口，两者必须解耦：
+     窗口裁切决定外轮廓，面板圆角只能小于它。 */
+  --window-radius: 12px;
+  /* 窗口内留白：主面板与窗口边缘的距离。
+     ⚠⚠ 第十四轮：**16px → 0**。 ⚠⚠
+     用户要求「把软件多出来的边边去掉」。原来这条 16px 让壁纸
+     沿窗口四周直接露出一圈，加上主面板 16px 圆角与一圈投影，
+     合起来就是那层「框」。现在面板从窗口边缘开始铺满。
+
+     ⚠ 这个值不再承载任何视觉意图，**不要为了让背景图可见而调大它**。
+     背景可见性只由 `panel-glass` 模式与 `--app-bg-opacity` 决定。 */
+  --window-inset: 0px;
+
+  /* ── 发丝线（卡片与表格的分隔线）──
+     `--color-line` 仍是**结构线**：输入框、可交互容器的描边，要看得见才点得准。
+     卡片边框与表格分隔线改用这两档**发丝线**（0.05 / 0.09）：
+     卡片靠底色与投影区分层次，不再靠一圈实线；表格靠一条几乎看不见的横线
+     引导视线，而不是画网格。把「看得见」的线只留给需要被点的地方，
+     是本轮「去容器化」最关键的一条。
+
+     ⚠ 这里与 `@theme` 里的那两档是**同一组值、有意重复**：
+     `@theme` 里的那份负责生成 `border-hairline` / `divide-hairline` 工具类
+     （Tailwind 4 只为 `@theme` 里的颜色生成类名），
+     `:root` 里的这份负责 CSS 规则里的 `var(--color-hairline)`。
+     只写一处都不行：少了 `@theme` 那份，组件里 59 处 `border-hairline`
+     全部静默失效；只写 `@theme` 那份则可能被 tree-shake。 */
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+
+  /* ── 圆角：三档，各有明确用途 ──
+     card(12)    小卡片、统计卡、步骤卡内部块
+     control(8)  按钮、输入框、开关轨道
+     panel(16)   **模块级**容器：结果表格壳、构建步骤卡、设置分组
+     与 card 拉开 4px，读者能看出「这是一个大块」而不是又一张小卡。
+     组件里用 `rounded-panel`，不要写 `rounded-2xl`——后者是 Tailwind 内置档，
+     与本项目这套令牌不是同一来源，改令牌时会漏掉。 */
+  --radius-panel: 16px;
+
+  /* ── 投影：只留两档 ──
+     深色半透明卡片上，「浮起」几乎全靠投影。这一档刻意很轻：
+     0 1px 2px 是贴地的一层（让卡片边缘不糊），0 12px 32px -18px 是氛围层。
+     ⚠ 不要到处写 `shadow-lg` / `shadow-2xl`：多档投影叠在连续排列的卡片上，
+     每张都自带一圈黑边，视觉上又脏又飘（第 18.4 节记过同一条）。
+     需要强调浮起时用 `--shadow-card-strong`，别另造数值。 */
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.22), 0 12px 32px -18px rgb(0 0 0 / 0.55);
+  --shadow-card-strong:
+    0 2px 4px rgb(0 0 0 / 0.28), 0 18px 44px -20px rgb(0 0 0 / 0.66);
+}
+/* ─────────────────────────────────────────────────────────────
+   shadcn 语义层（双写）
+
+   目的：让 shadcn 体系与本项目既有的 --color-* 令牌**同时生效**，
+   从而可以逐个替换组件，而不是"改一半就整站不能看"。
+
+   关键点是这里的每个变量都**引用**上面的既有令牌，而不是另写一份色值：
+   - 单一事实来源仍是 @theme 里那 15 个 --color-*；
+   - 深浅主题切换、两套视觉风格的覆盖逻辑完全不需要改；
+   - 将来若删掉 shadcn 层，只需删这一段，不会留下孤儿色值。
+
+   命名遵循 shadcn 约定，这样从上游复制组件代码时不必改写 class。
+   ───────────────────────────────────────────────────────────── */
+
+@theme {
+  /* 背景 / 前景 */
+  --color-background: var(--color-canvas);
+  --color-foreground: var(--color-ink);
+
+  /* 卡片与浮层：用 raised 而不是 surface，因为 shadcn 的 card 语义
+     对应的是"浮在页面之上的一层" */
+  --color-card: var(--color-surface-raised);
+  --color-card-foreground: var(--color-ink);
+  --color-popover: var(--color-surface-raised);
+  --color-popover-foreground: var(--color-ink);
+
+  /* 主色：shadcn 的 primary 语义就是「主按钮底色」，所以它必须指向
+     **brand-solid** 而不是 brand。
+
+     这一处改动一次性修好全部主按钮：`Button variant="primary"` 写的是
+     `bg-primary text-primary-foreground`，而 primary-foreground 是纯白。
+     白字压在 brand(#7c6cf6) 上只有 3.94:1（低于 AA 4.5:1），压在
+     brand-solid(#5a46e0) 上是 6.20:1。
+
+     ⚠ 而 ring / 边框 / 图标仍走 brand——它们不承载文字对比度要求，
+     并且需要那颗更亮的紫来做辨识。别把两件事混成一件。 */
+  --color-primary: var(--color-brand-solid);
+  /* ⚠ 主按钮上的文字色必须跟着皮肤走。
+     深色皮肤的按钮底色是亮色（亮紫/亮青/亮橙），白字压上去只有
+     2.4–3.8:1；浅色皮肤的按钮底色够深，白字才达标。
+     所以这里指向 `--color-brand-ink`，由每套皮肤各自给出。
+
+     ⚠ 值里要留一个**字面量兜底**：对比度门禁与任何静态解析器
+     都只跟一层 `var()` 引用链。写成裸 `var(--color-brand-ink)` 时，
+     解析器取不到就直接判失败，而界面上其实是好的——
+     那种「门禁红、界面正常」的分歧会让人去改本来没错的颜色。 */
+  --color-primary-foreground: var(--color-brand-ink, #12131a);
+  --color-secondary: var(--color-surface-hover);
+  --color-secondary-foreground: var(--color-ink);
+
+  /* 弱化层：muted 用于禁用态与次要容器，accent 用于 hover 高亮 */
+  --color-muted: var(--color-surface-hover);
+  --color-muted-foreground: var(--color-ink-muted);
+  --color-accent: var(--color-surface-active);
+  --color-accent-foreground: var(--color-ink);
+
+  /* 危险色 */
+  --color-destructive: var(--color-danger);
+  --color-destructive-foreground: #ffffff;
+
+  /* 边框、输入框、焦点环 */
+  --color-border: var(--color-line);
+  --color-input: var(--color-line-strong);
+  --color-ring: var(--color-brand);
+
+  /* 圆角：shadcn 约定用 --radius 作为基准，
+     本项目已有 card(14px) 与 control(8px) 两档，这里保留基准值
+     并让 sm/md/lg 与既有两档对齐，避免出现第三套半径。 */
+  --radius: 8px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+}
+
+/* ⚠ color-scheme 必须显式声明。
+   index.html 里已经有 `<meta name="color-scheme" content="dark light">`，
+   但那只是告诉浏览器"本站支持两种"，实际用哪套要由 CSS 决定。
+   缺了这两条时，原生控件（range 轨道、checkbox、select、滚动条默认样式）
+   的配色由系统决定，不跟随应用主题 —— 浅色模式下会露出一截深色控件。
+
+   这两条也进 @layer base：它们是 `html` 元素选择器，未分层会压过任何
+   `scheme-*` 工具类。虽然当前没人用，但规则要一致——见记忆库 17.3。 */
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  html.light {
+    color-scheme: light;
+  }
+}
+
+/* ── 基础 ──
+   ⚠ 这一层必须放在 @layer base 里，不能裸写在顶层。
+
+   CSS 层叠中「未分层的普通声明」优先于「任何分层声明」，且这个优先级
+   高于特异性。原先 `* { border-color }` 裸写在 @import "tailwindcss"
+   之后，于是压过了 utilities 层里的全部边框工具类：
+   `.border-brand`、`.border-keep/20`、`.hover:border-line-strong`、
+   `.focus:border-brand`、`.divide-line/60` —— 这些全都写在组件里、
+   看起来在生效，实际被这条 `*` 静默作废。表现为全站 Badge 彩色边框
+   褪成灰线、hover 边框无反馈、输入框聚焦不显示主色边框，
+   而且不报任何错，极难归因。
+
+   放进 @layer base 之后，utilities 层重新拥有更高优先级，
+   那些本就写好却失效的样式会自动恢复。 */
+@layer base {
+  * {
+    border-color: var(--color-line);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+}
+
+body {
+  margin: 0;
+  /* ⚠⚠ 第十五轮：**body 必须透明**，否则窗口圆角形同虚设。 ⚠⚠
+
+     窗口已改为 `transparent: true`（见 `tauri.conf.json`），
+     为的是让 `.app-frame` 的 16px 圆角外侧真正透出桌面。
+     但只要 body 还有底色，那层底色就会把圆角外的方角**填满**——
+     用户看到的仍然是一个直角矩形窗口，圆角只在「面板与 body 之间」可见，
+     而两者同色，等于看不见。
+
+     历史：第十四轮为了让四角不露斑点，把这里从画布色改成了表面色。
+     那个前提是「窗口不透明、圆角外侧必然是 body」。现在窗口透明了，
+     圆角外侧露的是桌面，body 必须让开。
+
+     ⚠ 不要改回任何实色。要看「四角是否真的透出桌面」，
+     采样窗口矩形四角外侧的像素：应当是桌面内容，而不是界面色。 */
+  background: transparent;
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  /* 桌面应用不需要到处是文本选择光标，但表格内容要能选中复制 */
+  user-select: none;
+  overflow: hidden;
+}
+
+/* 主题切换时整体过渡，避免瞬间闪白/闪黑。
+
+   body 本体留在顶层（见上一条理由：根容器不会被挂 Tailwind 工具类），
+   但下面这条 `body, .theme-transition *` 会波及**后代元素**的
+   `transition` 属性——组件里大量使用 `transition-colors`、`transition-transform`
+   这类工具类，未分层时会被它压掉，表现为「悬停颜色变了但没有过渡」。
+   所以这条必须进 @layer base。 */
+@layer base {
+  body,
+  .theme-transition * {
+    transition:
+      background-color 0.22s ease,
+      border-color 0.22s ease,
+      color 0.22s ease;
+  }
+}
+
+/* 允许局部文本选中：body 关了 user-select，但路径、文件名、
+   日志这类内容必须能复制。这是最常用的工具类之一，别删。
+   进 utilities 层，让调用方的 `select-none` 等工具类仍可覆盖。 */
+@layer utilities {
+  .selectable {
+    user-select: text;
+  }
+}
+
+/* ── 滚动条：细、低调，不抢注意力 ──
+   同样是全局元素（伪元素）选择器，一起放进 @layer base。
+   未分层时它会压过任何 `scrollbar-*` 工具类，机制与 17.3 那条完全相同。 */
+@layer base {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgb(255 255 255 / 0.1);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgb(255 255 255 / 0.22);
+    background-clip: content-box;
+  }
+}
+
+/* ── 焦点：键盘可达，但只在键盘操作时显示 ──
+   ⚠ 这里**不能**设 border-radius。
+   原先写了 `border-radius: 4px`，但它设置的是元素自身的圆角，
+   不是 outline 的圆角。后果是每个可聚焦元素在 Tab 到时会从
+   8px / 14px 瞬间跳变成 4px —— 键盘用户每次 Tab 都能看到的抖动，
+   同时反过来压掉了 Button / Card 的 --radius-control / --radius-card。
+
+   焦点环的圆角应当由 outline 自己跟随元素形状（现代浏览器默认行为），
+   需要时用 outline-offset 控制视觉间距即可。
+   这两条规则同样必须留在 @layer base 之外，因为它是元素状态的
+   兜底样式，需要能被组件级的 focus-visible 工具类覆盖 ——
+   所以放进 base 层，让 utilities 层优先。 */
+@layer base {
+  :focus {
+    outline: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+}
+
+/* ── 信息密度 ──
+   两种密度只影响表格行高，不改字号——
+   改字号会让同一份界面在两种模式下看起来像两个软件。
+
+   放进 components 层：它声明的是自定义属性，而自定义属性同样受层叠约束。
+   未分层会压住 utilities 里任何同名赋值（例如将来加一个 `[--row-py:4px]`
+   的工具类），且不报错。 */
+@layer components {
+  .density-comfortable {
+    --row-py: 9px;
+  }
+
+  .density-compact {
+    --row-py: 5px;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   视觉风格
+
+   `panel-glass` 表示启用玻璃；`data-surface` 区分磨砂、水晶与轻玻璃。
+   无 `panel-glass` 时为不透明纯色，背景参数保留但不参与绘制。
+
+   ⚠⚠ 默认已改为**玻璃**：`index.html` 的 `<html>` 上预置了 `panel-glass`，
+   配置读回来之后由 `applySurface` 决定保留还是摘掉。
+
+   为什么要预置而不是等 JS 挂：这个类要等配置 IPC 返回才生效，在那之前
+   页面已经画了一帧。不预置的话首帧是实色面板、随后才变半透明，
+   表现为「启动时闪一下」——而默认值既然是玻璃，首帧就该是玻璃。
+
+   设置页可直接切换到 solid，界面与配置使用同一枚举。
+
+   ⚠ `style-glass` / `style-refined` 两个类名仍被 `SurfaceStyle` 类型引用，
+   保留兼容但**不再产生任何视觉差异**（见下方两条空规则）。
+   ───────────────────────────────────────────────────────────── */
+
+/* 毛玻璃模式：把表面变量换回带 alpha 的版本。
+   ⚠ 必须用 `html.panel-glass` 而不是 `.panel-glass`：
+   变量要作用到整棵子树（`.app-frame` / `.app-shell` / 所有卡片），
+   挂在 html 上才能被全部继承到。 */
+html.panel-glass {
+  /* ── 玻璃模式：**整屏只允许一层膜** ──
+     ⚠⚠ 第十五轮：`.surface-chrome` / `.titlebar-brand` / `.card-module`
+     在玻璃模式下**不再各自铺膜**。 ⚠⚠
+
+     ── 之前为什么丑 ──
+     这三个类都在 `.app-shell` **内部**，而 `.app-shell` 自己已经铺了一层
+     `rgb(var(--surface-rgb) / card_opacity)`。它们又各自铺一层
+     **同色同 alpha** 的膜，两层叠加后的实际不透明度是
+     `1-(1-0.62)² = 85.6%` —— 肉眼上就是一块「实心灰」。
+     而统计卡只叠 `white/6`（几乎不挡），于是同一屏里
+     顶栏/侧栏是实心色、中间是通透的，两者根本不是一种材质。
+
+     用户原话：「**这个透明的才是对的**」——他要整块界面是同一种膜。
+
+     ⚠ 做法：这两个 tint 改为 `transparent`，让壁纸只透过
+     `.app-shell` 那一层膜。层次改由发丝线、留白与文字色差表达，
+     不再靠「再盖一层」。
+
+     ⚠ `backdrop-filter` 也一并去掉（见下方 `.surface-chrome` 那条）：
+     父层已经糊过一次，子层再糊一次会叠加模糊半径，
+     而且每层都要一次离屏合成，拖动窗口时是纯浪费。
+
+     ⚠ 实色模式（默认）不受影响：那里本来就是同一个不透明色，
+     不存在叠加问题。 */
+  --glass-base-blur: 14px;
+  --glass-edge: rgb(255 255 255 / 0.14);
+  --glass-inner-edge: rgb(255 255 255 / 0.04);
+  --surface-tint: transparent;
+  --surface-blur: calc(var(--glass-base-blur) + var(--user-blur, 0.24px));
+  --chrome-tint: transparent;
+  --card-tint: transparent;
+}
+
+/* 毛玻璃但**没有背景图**时，把表面调实一点：
+   底下就是纯色，模糊看不出区别，只会让文字边缘发虚、白吃一次合成。 */
+html.panel-glass:not(.has-bg) {
+  --surface-tint: var(--bg-solid);
+  --card-tint: var(--bg-card-solid);
+  --chrome-tint: var(--bg-chrome-solid);
+  --surface-blur: 0px;
+}
+
+/* 两档材质与设置页缩略图共用令牌，不叠加多层背景模糊。
+   ⚠ 材质只管「玻璃长什么样」：模糊强度、边缘高光、折射。
+   它**不决定**壁纸透不透——那是 `panel-glass` 这个类的事。
+   所以这里不需要也不应该出现 `solid` 分支。 */
+html[data-material="frosted"],
+.material-preview[data-material="frosted"] {
+  --glass-base-blur: 18px;
+  --glass-edge: rgb(255 255 255 / 0.13);
+  --glass-inner-edge: rgb(255 255 255 / 0.04);
+  --glass-saturate: 1;
+  --glass-brightness: 1;
+  --glass-sheen: rgb(255 255 255 / 0.06);
+}
+
+/* 液态玻璃：更强的折射（饱和度 + 亮度）、更亮更锐的边缘高光。
+   模糊略小是为了「看得见背景轮廓」——全糊掉就没有液态感了。 */
+html[data-material="liquid"],
+.material-preview[data-material="liquid"] {
+  --glass-base-blur: 10px;
+  --glass-edge: rgb(255 255 255 / 0.34);
+  --glass-inner-edge: rgb(255 255 255 / 0.12);
+  --glass-saturate: 1.45;
+  --glass-brightness: 1.06;
+  --glass-sheen: rgb(255 255 255 / 0.14);
+}
+
+/* 旧的风格类：保留选择器以免历史 DOM 里残留的类名触发未知规则，
+   但**不再改任何表面变量**——玻璃开关与材质已完全接管。 */
+html.style-glass,
+html.style-refined {
+  /* 故意留空。不要在这里写 --surface-tint，
+     否则会与上面的 panel-glass 规则争同一属性。 */
+}
+
+/* ══════════════════════════════════════════════════════════════
+   皮肤：八套语义配色
+
+   ── 这一层负责什么 ──
+   每套皮肤给出**一整套**颜色：画布、表面、三档文字、强调色四档、
+   四个语义色、四档边框、弥散光背景。界面里所有组件都只引用
+   `--color-*` / `--bg-*` 这些语义名，所以换皮肤**不需要改组件**。
+
+   ── 为什么用属性选择器而不是类 ──
+   `data-skin` 由 `applyAppearance` 写在 `<html>` 上，与配置字段一一对应，
+   不存在「类名拼错但样式静默失效」那种情况。属性值就是 Rust 侧的
+   序列化值（有测试守着），三端只有一个事实来源。
+
+   ── 明暗与皮肤的关系 ──
+   皮肤自带明暗归属（前五深、后三浅），但 `html.light` 这个类仍然
+   独立存在：它管的是标题栏反色、弹层字色、背景压暗这些**按明暗走**
+   的地方。选浅色皮肤时 `setSkin` 会同时加上 `light` 类。
+
+   ⚠ 所有色值都经过 WCAG 计算：文字三档、强调色、四个语义色
+   压在各自表面色上均 ≥ 4.5:1，白字/深字压主按钮也 ≥ 4.5:1。
+   改任何一个值都必须重新核算，`npm run check:contrast` 会兜住大部分。
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 石墨：graphite ── */
+html[data-skin="graphite"] {
+  color-scheme: dark;
+  --surface-rgb: 36 38 42;
+  --color-canvas: #1b1d20;
+  --color-surface: #24262a;
+  --color-surface-raised: #2b2d31;
+  --color-surface-hover: #27292d;
+  --color-surface-active: #2a2c30;
+  --color-ink: var(--app-ink, #eef0f4);
+  --color-ink-muted: var(--app-ink-muted, #bdc1c9);
+  --color-ink-faint: var(--app-ink-faint, #a2a7b0);
+  --color-brand: #9d8cf7;
+  --color-brand-solid: #7f69f5;
+  --color-brand-hover: #9481f6;
+  --color-brand-dim: #6a55d8;
+  --color-brand-soft: rgb(157 140 247 / 0.14);
+  --color-brand-ink: #12131a;
+  --color-keep: #63d68a;
+  --color-drop: #7fb3f7;
+  --color-unsure: #f2bd52;
+  --color-danger: #f07a72;
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+  --color-sunken: rgb(0 0 0 / 0.18);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #27292d;
+  --bg-active-solid: #2a2c30;
+  --popup-ink: #eef0f4;
+  --popup-ink-muted: #bdc1c9;
+  --popup-ink-faint: #a2a7b0;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(139 124 224 / 0.26), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(47 125 140 / 0.18), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(34 36 42 / 0.55), transparent 76%);
+}
+
+/* ── 港湾：harbor ── */
+html[data-skin="harbor"] {
+  color-scheme: dark;
+  --surface-rgb: 32 39 41;
+  --color-canvas: #161c1e;
+  --color-surface: #202729;
+  --color-surface-raised: #272e30;
+  --color-surface-hover: #232a2c;
+  --color-surface-active: #262d2f;
+  --color-ink: var(--app-ink, #e9f1f2);
+  --color-ink-muted: var(--app-ink-muted, #b7c2c3);
+  --color-ink-faint: var(--app-ink-faint, #9ba7a8);
+  --color-brand: #4bd0d6;
+  --color-brand-solid: #218d91;
+  --color-brand-hover: #26a1a6;
+  --color-brand-dim: #1a7478;
+  --color-brand-soft: rgb(75 208 214 / 0.14);
+  --color-brand-ink: #12131a;
+  --color-keep: #63d68a;
+  --color-drop: #7fb3f7;
+  --color-unsure: #f2bd52;
+  --color-danger: #f07a72;
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+  --color-sunken: rgb(0 0 0 / 0.18);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #232a2c;
+  --bg-active-solid: #262d2f;
+  --popup-ink: #e9f1f2;
+  --popup-ink-muted: #b7c2c3;
+  --popup-ink-faint: #9ba7a8;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(31 154 162 / 0.26), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(47 111 140 / 0.18), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(30 37 39 / 0.55), transparent 76%);
+}
+
+/* ── 苔原：moss ── */
+html[data-skin="moss"] {
+  color-scheme: dark;
+  --surface-rgb: 34 39 34;
+  --color-canvas: #191d19;
+  --color-surface: #222722;
+  --color-surface-raised: #292e29;
+  --color-surface-hover: #252a25;
+  --color-surface-active: #282d28;
+  --color-ink: var(--app-ink, #eef2ec);
+  --color-ink-muted: var(--app-ink-muted, #bec5bb);
+  --color-ink-faint: var(--app-ink-faint, #a3aa9f);
+  --color-brand: #8fd07a;
+  --color-brand-solid: #4a9033;
+  --color-brand-hover: #53a33a;
+  --color-brand-dim: #3d7829;
+  --color-brand-soft: rgb(143 208 122 / 0.14);
+  --color-brand-ink: #12131a;
+  --color-keep: #63d68a;
+  --color-drop: #7fb3f7;
+  --color-unsure: #f2bd52;
+  --color-danger: #f07a72;
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+  --color-sunken: rgb(0 0 0 / 0.18);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #252a25;
+  --bg-active-solid: #282d28;
+  --popup-ink: #eef2ec;
+  --popup-ink-muted: #bec5bb;
+  --popup-ink-faint: #a3aa9f;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(79 154 62 / 0.26), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(47 125 106 / 0.18), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(32 37 31 / 0.55), transparent 76%);
+}
+
+/* ── 陶土：clay ── */
+html[data-skin="clay"] {
+  color-scheme: dark;
+  --surface-rgb: 40 35 32;
+  --color-canvas: #1e1a17;
+  --color-surface: #282320;
+  --color-surface-raised: #2f2a27;
+  --color-surface-hover: #2b2623;
+  --color-surface-active: #2e2926;
+  --color-ink: var(--app-ink, #f4eee9);
+  --color-ink-muted: var(--app-ink-muted, #c6bfb8);
+  --color-ink-faint: var(--app-ink-faint, #aba49d);
+  --color-brand: #e88f60;
+  --color-brand-solid: #d15c1e;
+  --color-brand-hover: #e06829;
+  --color-brand-dim: #b04c16;
+  --color-brand-soft: rgb(232 143 96 / 0.14);
+  --color-brand-ink: #12131a;
+  --color-keep: #63d68a;
+  --color-drop: #7fb3f7;
+  --color-unsure: #e6c65a;
+  --color-danger: #f07a72;
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+  --color-sunken: rgb(0 0 0 / 0.18);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #2b2623;
+  --bg-active-solid: #2e2926;
+  --popup-ink: #f4eee9;
+  --popup-ink-muted: #c6bfb8;
+  --popup-ink-faint: #aba49d;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(194 112 63 / 0.26), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(140 90 98 / 0.18), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(38 33 29 / 0.55), transparent 76%);
+}
+
+/* ── 碳黑：carbon ── */
+html[data-skin="carbon"] {
+  color-scheme: dark;
+  --surface-rgb: 27 27 29;
+  --color-canvas: #131314;
+  --color-surface: #1b1b1d;
+  --color-surface-raised: #222224;
+  --color-surface-hover: #1e1e20;
+  --color-surface-active: #212123;
+  --color-ink: var(--app-ink, #eeeff0);
+  --color-ink-muted: var(--app-ink-muted, #bfc0c2);
+  --color-ink-faint: var(--app-ink-faint, #a2a3a5);
+  --color-brand: #8b9ef2;
+  --color-brand-solid: #5b76ed;
+  --color-brand-hover: #7289ef;
+  --color-brand-dim: #4a5fc4;
+  --color-brand-soft: rgb(139 158 242 / 0.14);
+  --color-brand-ink: #12131a;
+  --color-keep: #63d68a;
+  --color-drop: #7fb3f7;
+  --color-unsure: #f2bd52;
+  --color-danger: #f07a72;
+  --color-line: rgb(255 255 255 / 0.1);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+  --color-hairline: rgb(255 255 255 / 0.05);
+  --color-hairline-strong: rgb(255 255 255 / 0.09);
+  --color-faint: rgb(255 255 255 / 0.06);
+  --color-faint-strong: rgb(255 255 255 / 0.1);
+  --color-sunken: rgb(0 0 0 / 0.18);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #1e1e20;
+  --bg-active-solid: #212123;
+  --popup-ink: #eeeff0;
+  --popup-ink-muted: #bfc0c2;
+  --popup-ink-faint: #a2a3a5;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(95 116 200 / 0.26), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(63 111 154 / 0.18), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(25 26 27 / 0.55), transparent 76%);
+}
+
+/* ── 纸白：paper ── */
+html[data-skin="paper"] {
+  color-scheme: light;
+  --surface-rgb: 247 244 238;
+  --color-canvas: #f2eee7;
+  --color-surface: #f7f4ee;
+  --color-surface-raised: #fbf8f2;
+  --color-surface-hover: #f3f0ea;
+  --color-surface-active: #efece6;
+  --color-ink: var(--app-ink, #26251f);
+  --color-ink-muted: var(--app-ink-muted, #4a4842);
+  --color-ink-faint: var(--app-ink-faint, #5d5b54);
+  --color-brand: #2568b8;
+  --color-brand-solid: #2568b8;
+  --color-brand-hover: #1a569b;
+  --color-brand-dim: #7ea8d6;
+  --color-brand-soft: rgb(37 104 184 / 0.14);
+  --color-brand-ink: #ffffff;
+  --color-keep: #07703a;
+  --color-drop: #1f4fd0;
+  --color-unsure: #846000;
+  --color-danger: #b13330;
+  --color-line: rgb(14 13 10 / 0.14);
+  --color-line-strong: rgb(14 13 10 / 0.2);
+  --color-hairline: rgb(14 13 10 / 0.07);
+  --color-hairline-strong: rgb(14 13 10 / 0.12);
+  --color-faint: rgb(14 13 10 / 0.04);
+  --color-faint-strong: rgb(14 13 10 / 0.07);
+  --color-sunken: rgb(14 13 10 / 0.05);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #f3f0ea;
+  --bg-active-solid: #efece6;
+  --popup-ink: #26251f;
+  --popup-ink-muted: #4a4842;
+  --popup-ink-faint: #5d5b54;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(168 200 232 / 0.3), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(232 208 184 / 0.22), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(249 246 241 / 0.62), transparent 76%);
+}
+
+/* ── 霜白：frost ── */
+html[data-skin="frost"] {
+  color-scheme: light;
+  --surface-rgb: 238 243 248;
+  --color-canvas: #e6edf5;
+  --color-surface: #eef3f8;
+  --color-surface-raised: #f2f7fc;
+  --color-surface-hover: #eaeff4;
+  --color-surface-active: #e6ebf0;
+  --color-ink: var(--app-ink, #23262a);
+  --color-ink-muted: var(--app-ink-muted, #474b50);
+  --color-ink-faint: var(--app-ink-faint, #5c6065);
+  --color-brand: #0a66ad;
+  --color-brand-solid: #0a66ad;
+  --color-brand-hover: #055694;
+  --color-brand-dim: #6aa4d2;
+  --color-brand-soft: rgb(10 102 173 / 0.14);
+  --color-brand-ink: #ffffff;
+  --color-keep: #00703a;
+  --color-drop: #1f4fd0;
+  --color-unsure: #7f5c00;
+  --color-danger: #b13330;
+  --color-line: rgb(14 13 10 / 0.14);
+  --color-line-strong: rgb(14 13 10 / 0.2);
+  --color-hairline: rgb(14 13 10 / 0.07);
+  --color-hairline-strong: rgb(14 13 10 / 0.12);
+  --color-faint: rgb(14 13 10 / 0.04);
+  --color-faint-strong: rgb(14 13 10 / 0.07);
+  --color-sunken: rgb(14 13 10 / 0.05);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #eaeff4;
+  --bg-active-solid: #e6ebf0;
+  --popup-ink: #23262a;
+  --popup-ink-muted: #474b50;
+  --popup-ink-faint: #5c6065;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(147 192 232 / 0.3), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(168 212 212 / 0.22), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(242 247 251 / 0.62), transparent 76%);
+}
+
+/* ── 藕粉：blush ── */
+html[data-skin="blush"] {
+  color-scheme: light;
+  --surface-rgb: 251 240 241;
+  --color-canvas: #f7eaec;
+  --color-surface: #fbf0f1;
+  --color-surface-raised: #fff4f5;
+  --color-surface-hover: #f7eced;
+  --color-surface-active: #f3e8e9;
+  --color-ink: var(--app-ink, #282425);
+  --color-ink-muted: var(--app-ink-muted, #4e4949);
+  --color-ink-faint: var(--app-ink-faint, #655f60);
+  --color-brand: #a44a8c;
+  --color-brand-solid: #a44a8c;
+  --color-brand-hover: #8f3a79;
+  --color-brand-dim: #cc93be;
+  --color-brand-soft: rgb(164 74 140 / 0.14);
+  --color-brand-ink: #ffffff;
+  --color-keep: #00702f;
+  --color-drop: #1f4fd0;
+  --color-unsure: #825c00;
+  --color-danger: #b13330;
+  --color-line: rgb(14 13 10 / 0.14);
+  --color-line-strong: rgb(14 13 10 / 0.2);
+  --color-hairline: rgb(14 13 10 / 0.07);
+  --color-hairline-strong: rgb(14 13 10 / 0.12);
+  --color-faint: rgb(14 13 10 / 0.04);
+  --color-faint-strong: rgb(14 13 10 / 0.07);
+  --color-sunken: rgb(14 13 10 / 0.05);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #f7eced;
+  --bg-active-solid: #f3e8e9;
+  --popup-ink: #282425;
+  --popup-ink-muted: #4e4949;
+  --popup-ink-faint: #655f60;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(224 180 212 / 0.3), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(216 192 220 / 0.22), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(253 243 244 / 0.62), transparent 76%);
+}
+
+
+/* ── 奶油暖白：cream ── */
+html[data-skin="cream"] {
+  color-scheme: light;
+  --surface-rgb: 255 248 235;
+  --color-canvas: #f9eedc;
+  --color-surface: #fff8eb;
+  --color-surface-raised: #fffcf5;
+  --color-surface-hover: #faf0df;
+  --color-surface-active: #f4e7d3;
+  --color-ink: var(--app-ink, #2c261f);
+  --color-ink-muted: var(--app-ink-muted, #50473d);
+  --color-ink-faint: var(--app-ink-faint, #63594e);
+  --color-brand: #8a4d22;
+  --color-brand-solid: #8a4d22;
+  --color-brand-hover: #703914;
+  --color-brand-dim: #c99d6e;
+  --color-brand-soft: rgb(138 77 34 / 0.14);
+  --color-brand-ink: #ffffff;
+  --color-keep: #07703a;
+  --color-drop: #1f4fd0;
+  --color-unsure: #846000;
+  --color-danger: #b13330;
+  --color-line: rgb(42 31 20 / 0.14);
+  --color-line-strong: rgb(42 31 20 / 0.2);
+  --color-hairline: rgb(42 31 20 / 0.07);
+  --color-hairline-strong: rgb(42 31 20 / 0.12);
+  --color-faint: rgb(42 31 20 / 0.04);
+  --color-faint-strong: rgb(42 31 20 / 0.07);
+  --color-sunken: rgb(42 31 20 / 0.05);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #faf0df;
+  --bg-active-solid: #f4e7d3;
+  --popup-ink: #2c261f;
+  --popup-ink-muted: #50473d;
+  --popup-ink-faint: #63594e;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(244 201 135 / 0.32), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(235 185 150 / 0.20), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(255 251 239 / 0.65), transparent 76%);
+}
+
+/* ── 薰衣草白：lavender ── */
+html[data-skin="lavender"] {
+  color-scheme: light;
+  --surface-rgb: 248 245 255;
+  --color-canvas: #f0eafa;
+  --color-surface: #f8f5ff;
+  --color-surface-raised: #fcfaff;
+  --color-surface-hover: #f2edf9;
+  --color-surface-active: #eae3f4;
+  --color-ink: var(--app-ink, #292532);
+  --color-ink-muted: var(--app-ink-muted, #4b4555);
+  --color-ink-faint: var(--app-ink-faint, #605969);
+  --color-brand: #68459a;
+  --color-brand-solid: #68459a;
+  --color-brand-hover: #52367f;
+  --color-brand-dim: #a797c9;
+  --color-brand-soft: rgb(104 69 154 / 0.14);
+  --color-brand-ink: #ffffff;
+  --color-keep: #07703a;
+  --color-drop: #1f4fd0;
+  --color-unsure: #7f5c00;
+  --color-danger: #b13330;
+  --color-line: rgb(34 26 45 / 0.14);
+  --color-line-strong: rgb(34 26 45 / 0.2);
+  --color-hairline: rgb(34 26 45 / 0.07);
+  --color-hairline-strong: rgb(34 26 45 / 0.12);
+  --color-faint: rgb(34 26 45 / 0.04);
+  --color-faint-strong: rgb(34 26 45 / 0.07);
+  --color-sunken: rgb(34 26 45 / 0.05);
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #f2edf9;
+  --bg-active-solid: #eae3f4;
+  --popup-ink: #292532;
+  --popup-ink-muted: #4b4555;
+  --popup-ink-faint: #605969;
+  --app-glow:
+    radial-gradient(1240px 760px at 82% -18%, rgb(190 174 230 / 0.33), transparent 66%),
+    radial-gradient(860px 640px at 2% 104%, rgb(220 185 220 / 0.20), transparent 62%),
+    radial-gradient(1500px 1000px at 46% 28%, rgb(250 247 255 / 0.65), transparent 76%);
+}
+
+/* 光晕层与背景图层：纯装饰，不参与布局、不接收指针事件。
+   类定义在下面「表面工具类」那段 @layer components 里，与表面类同层。
+   这里的两条状态覆盖也归到同一层，避免未分层压掉调用方的 opacity 工具类。 */
+
+@layer components {
+  /* ── 背景层可见性 ──
+     ⚠⚠ 这一版：**有壁纸**与**没有壁纸**都要可见。 ⚠⚠
+
+     原因：背景层现在同时承载皮肤自带的弥散光（见 `.bg-layer::after`）。
+     旧版只在 `has-bg` 时给不透明度，没有壁纸时整层 `opacity: 0`，
+     弥散光会一起被抹掉——而那正是「不选壁纸时的默认氛围」。
+
+     所以拆成两条：
+     - `has-bg`：不透明度跟用户的壁纸滑块走（0 仍然合法，等于只看底色）；
+     - 无 `has-bg`：固定 1，但里面没有图片，只剩弥散光。 */
+  html.panel-glass .bg-layer {
+    opacity: 1;
+  }
+
+  html.has-bg .bg-layer {
+    /* 图片自身的不透明度在这里生效。
+       ⚠ 默认 85%：这一版的口径是「背景铺满、卡片半透明」，
+       壁纸要真的看得见。可读性由 `--app-card-opacity`（卡片浓度）承担，
+       不再靠压低图片存在感。
+       ⚠ 0 仍然是合法值（等于关掉背景），滑块允许拖到 0。 */
+    opacity: var(--app-bg-opacity, 0.85);
+  }
+
+  /* 明色下压暗色改用画布同色系，压暗白底背景图时才不发灰。
+     ⚠ 第十四轮：边缘径向渐隐（原 `::after`）已整体删除，
+     这里只剩「压暗」这一层，见下方 `.bg-layer::before`。 */
+  html.light .bg-layer::before {
+    background: linear-gradient(
+      to bottom,
+      rgb(244 246 250 / var(--app-bg-dim, 0.05)),
+      rgb(238 241 246 / calc(var(--app-bg-dim, 0.05) * 1.6))
+    );
+  }
+
+  /* ── 内容区遮罩（已废弃，改由独立遮罩层承担）──
+     ⚠ 历史教训保留在这里，别再犯：
+     这个容器是 `z-index: 1`，正好压在 `z-index: 0` 的 `.bg-layer` 上。
+     它一旦自带不透明底色，背景图就永远看不见——上一版正是把
+     `background: #0b0b12` 写在这里，于是「选了图、配置对、文件在，
+     界面就是纯色」，而且毫无报错。
+
+     ⚠⚠ **不要用 `color-mix(..., calc(var(--x) * 100%), ...)`。**
+     历史记录：`--app-bg-veil` 曾是无单位数字，而 `color-mix` 的百分比
+     位置只接受 `<percentage>`；`calc(0.55 * 100%)` 属于「百分比乘数字」，
+     浏览器**整条声明判为无效并丢弃**，于是回落到上一条不透明底色，
+     背景图再次消失。而且构建产物里只剩 `background:#0b0b12`，
+     从源码完全看不出来。现在 veil 字段已彻底删除，这条陷阱不再有触发点，
+     但规则本身仍然有效：**给 `color-mix` 传百分比时只传带 % 的字符串**。 */
+}
+
+/* 应用外壳要压在背景之上，否则会被遮住。
+
+   ⚠ 必须放在 `@layer components` 里。
+   这两个宽度变量（--sidebar-w / --detail-w）的默认值是 wide 档，
+   而窄档的覆盖写在 `@layer utilities` 的媒体查询里。
+   自定义属性的声明同样参与层叠：**未分层**的声明优先于所有分层声明，
+   所以如果这条裸写在顶层，窄档那句 `--sidebar-w: 176px` 会**永远失效**——
+   窗口拖到 1000px 宽，侧栏还是 200px，而且不报任何错。
+   放进 components 层之后，utilities 层的覆盖才真正生效。
+   同理，`--sidebar-w` / `--detail-w` 的值必须在这两个层里各出现一次，
+   不要有一处漏回到顶层。 */
+@layer components {
+  /* 最外层：标题栏 + 侧栏 + 内容区的纵向容器。
+     标题栏在顶部横跨整窗（含侧栏上方），所以它不能放在 `.app-shell` 里
+     ——`.app-shell` 是「侧栏 + 内容」的横向容器。
+
+     ── 第十四轮：窗口边缘就是界面边缘 ──
+     背景图仍然铺满整个窗口（`.bg-layer` 是 `position: fixed; inset: 0`），
+     `.app-frame` 只是一层布局容器，没有留白（`--window-inset: 0`）、
+     没有投影。面板从窗口第一像素开始，壁纸不再沿四周露一圈。
+
+     ⚠⚠ **这里不能写 `background`。**
+     上一版把内容区做成实色（`background: var(--color-surface)` +
+     `background-clip: content-box`），结果背景只在缝里可见，
+     用户两次反馈「背景图无法生效」。实色内容区与「让背景显示出来」
+     是互相矛盾的诉求，只能二选一——现在选了后者。 */
+  .app-frame {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    /*
+     * ── 窗口圆角（第十五轮：真圆角，实测过三次才成立）──
+     *
+     * ⚠⚠ **这里必须有自己的 background，否则 `overflow: hidden` 不裁。** ⚠⚠
+     * 这是本轮最后一个、也是最难找的坑：
+     * `.app-frame` 原本没有底色（它只是布局容器），
+     * 于是 WebView 的合成器把「无背景 + body 透明」判定为
+     * **没有可裁的绘制内容**，`border-radius` + `overflow: hidden`
+     * 对子元素完全不生效——`.app-shell` 的不透明方角直接铺到窗口四角，
+     * 桌面亮色则从窗口边缘整条透进来。
+     *
+     * 实测证据（左上角 40×40 灰度矩阵）：
+     *   第 0–3 列整列是桌面亮色（199/237），第 4 列起突然变成窗口内容（126/76），
+     *   **边界是一条垂直直线，没有任何圆弧过渡**。
+     *   → 裁切根本没发生，不是「半径太小」也不是「被阴影盖住」。
+     *
+     * 修法：给 `.app-frame` 一个 `background`（用表面色，与 `.app-shell` 同色，
+     * 所以视觉上无变化）。有了绘制内容，`overflow: hidden` 才会真正裁出圆弧。
+     *
+     * ⚠ 这也解释了为什么前两轮的验证都「看起来生效」：
+     * 那时用 `filter: drop-shadow`，filter 会强制创建合成层，
+     * 反而让裁切「部分」工作了——换成 box-shadow 后合成层消失，
+     * 不裁的问题才暴露出来。**两个缺陷互相掩盖，去掉一个才看见另一个。**
+     *
+     * ⚠ 三样东西必须同时成立，缺一个圆角就看不见：
+     *   1. `tauri.conf.json` 的 `transparent: true`；
+     *   2. body 的 `background: transparent`；
+     *   3. 这里的 `border-radius` + `overflow: hidden` + **`background`**。
+     */
+    background: var(--bg-solid);
+    overflow: hidden;
+    border-radius: var(--window-radius);
+    /*
+     * ⚠ `clip-path` 是**硬裁切**，与 `border-radius` 并存是刻意的双保险：
+     * `border-radius` 负责视觉形状（`box-shadow` 沿它画），
+     * `clip-path` 负责真正切掉溢出内容。只靠前者时，
+     * 若元素被提升为合成层（filter / transform / will-change 任一），
+     * 裁切会失效——本项目已经因为 `filter` 踩过一次。
+     *
+     * ⚠ 半径必须与 `--window-radius` 同值，且与 `.bg-layer` 的
+     * `clip-path` 同值，三层弧才会同心。
+     */
+    clip-path: inset(0 round var(--window-radius));
+    /*
+     * ── 外投影：**改用 box-shadow，不用 filter: drop-shadow** ──
+     *
+     * ⚠⚠ 第十五轮实测踩到的真实坑，别再改回去： ⚠⚠
+     * 一开始这里写的是 `filter: drop-shadow(...)`，理由是「沿裁切后的
+     * 圆弧轮廓投影」。但 `filter` 会为元素创建**新的合成层**，
+     * 而在这个合成层里，`border-radius` **不再裁切子元素的溢出**——
+     * `.app-shell` 的不透明方角直接从圆弧外面漏了出来，
+     * 四角被填成实心方角。
+     *
+     * 实测证据（窗口显示 vs 最小化同坐标做差值）：
+     *   左上角 45×45 区域的差值图是一个**实心方角**，
+     *   从 dx=10 起每一行都是「有内容」，没有任何圆弧过渡。
+     *   → 圆角确实被裁了，但裁出来的位置被一层不透明的东西盖住了。
+     *
+     * 现在改用 `box-shadow`：它**不创建合成层**，不影响裁切，
+     * 而且跟着 `border-radius` 走（圆角元素的外阴影是圆的）。
+     *
+     * ⚠⚠ 第十五轮最终修正：**必须同时关掉 `tauri.conf.json` 的 `shadow`。** ⚠⚠
+     * 这是「外面灰色直角、里面圆」的真因之一：
+     * Windows 10 的 `shadow: true` 给的是**矩形窗口**的 DWM 投影，
+     * 它不认 CSS 的 `border-radius`。
+     *
+     * ⚠⚠ 更关键的第二个真因：**外阴影本身会在四角画出灰色方角。** ⚠⚠
+     * `box-shadow: 0 10px 30px -6px` 这种**外**阴影沿圆弧向外扩散，
+     * 而窗口在矩形处裁切——于是圆弧外侧那四个小三角被阴影填满，
+     * 表现为「外面一圈灰、里面是圆的」。用户看到的正是这个。
+     *
+     * 结论：**透明窗口不能有外阴影。**
+     * 窗口外侧的空间已经被系统裁掉，外阴影只能落在四角变成脏边。
+     * 只保留一圈内描边（`inset`），它沿圆角走、不向外扩散。 */
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.06);
+    /* 窗口内留白。第十四轮起为 0：面板必须从窗口边缘开始。 */
+    padding: var(--window-inset);
+    /*
+     * ── 宽度变量的**真正来源** ──
+     *
+     * ⚠ 这两个变量必须定义在 `.app-frame` 上，不能只放在 `.app-shell` 里。
+     *
+     * 原因：标题栏与侧栏是**兄弟节点**，而标题栏在 `.app-shell`
+     * **外面**（见 App.tsx：`TitleBar` 是 `.app-frame` 的直接子节点，
+     * `.app-shell` 是它的下一个兄弟）。变量只定义在 `.app-shell` 上时，
+     * 标题栏里的 `var(--sidebar-w)` 取不到值，只能吃
+     * `w-[var(--sidebar-w,200px)]` 的兜底 200px——
+     * 于是窗口拖到 1100px 以下、侧栏收成 176px 之后，
+     * **品牌区仍是 200px，与侧栏错开 24px**，L 形骨架当场断掉。
+     *
+     * 定义在 `.app-frame` 上，两者继承到同一个值。
+     * `.app-shell` 里那份保留（断点覆盖的落点，见文件末尾），
+     * 两处读同一组数，不会打架。
+     */
+    --sidebar-w: 200px;
+    --detail-w: 336px;
+  }
+
+  /*
+   * ── 有背景图时，让 `.app-frame` 的底色透明 ──
+   *
+   * ⚠⚠ 这是「背景图不生效」反复出现的**真正根因**。 ⚠⚠
+   *
+   * `.app-frame` 有 `z-index: 1` 且 `background: var(--bg-solid)`
+   * （那个背景是为了让 `overflow: hidden` 能裁出圆角，见上方注释）。
+   * 而 `.bg-layer` 是 `z-index: 0` —— **它被完全盖在不透明面板下面**。
+   *
+   * 于是无论前面链路多正确（URL 写进 CSS 变量、`has-bg` 加上、
+   * `opacity: 0.9`、协议返回 200），**用户永远看不到图**。
+   * 实测证据：诊断打印出 `layer_bgimg` 与 `--app-bg-image` 都正确、
+   * `layer_opacity=0.9`、后端 `served=true`，但截图是纯黑。
+   *
+   * 修法：只在有背景图时把面板底色换成透明。
+   * 无背景图时保持原样（那时需要实色铺满窗口）。
+   *
+   * ⚠ 为什么用 `transparent` 而不是删掉 `background` 声明：
+   * 圆角裁切需要「有绘制内容」，删了声明裁切会失效（第十五轮踩过）。
+   * 声明保留、只把颜色换成透明，两个诉求都能满足。
+   * 万一某些合成路径下透明也算「没有绘制内容」，
+   * `clip-path` 那一条仍在兜底（见 `.app-frame` 里的双保险注释）。
+   */
+  html.has-bg .app-frame {
+    background: transparent;
+  }
+
+  /*
+   * ── 有背景图时，主面板必须半透明 ──
+   *
+   * `.app-shell` 铺满窗口、压在 `.bg-layer` 之上。
+   * 只要它是实色，壁纸就永远出不来。这是那个「背景图老是不生效」
+   * 反复发生几十次的**真正原因**。
+   *
+   * ── 这里必须是**全透明**，不是半透明 ──
+   *
+   * 试过 `rgb(--surface-rgb / --app-card-opacity)`（62%），结果整块界面
+   * 蒙上一层灰纱，壁纸被压得发闷，用户直接反馈「变回旧版特别丑的界面」。
+   * 原因：这一层铺满**整个窗口**，它一旦有一点点底色，
+   * 就等于在壁纸上整体盖了一张滤纸——那不是「通透」，是「脏」。
+   *
+   * 所以口径改为：**有背景图时面板不铺任何底色**，壁纸原样透出；
+   * 层次改由发丝线、留白、文字色差表达（与 `--chrome-tint` /
+   * `--card-tint` 在玻璃模式下的处理同源，见文件上方那条注释）。
+   *
+   * ⚠ 不要「改成 0.3 试试」——任何 > 0 的值都在给壁纸盖滤纸。
+   *   要调观感请用「背景浓度」（`--app-bg-opacity`，管壁纸自身）
+   *   或「压暗」（`--app-bg-dim`，管壁纸明暗），它们作用在壁纸层上，
+   *   不会在面板上多加一层灰。
+   */
+  html.has-bg.panel-glass .app-shell {
+    background: transparent;
+    --chrome-tint: transparent;
+    /*
+     * ── 骨架层也必须让出底色（2026-11-03 补） ──
+     *
+     * 上面把 `.app-shell` 置为透明了，但侧栏、顶栏、标题栏品牌区
+     * 是 `.app-shell` 的**子节点**，各自还铺着一层实色：
+     *
+     *   .surface-chrome { background: var(--bg-chrome-solid) }  ← 侧栏 / 顶栏
+     *   .titlebar-brand { background: var(--bg-chrome-solid) }  ← 标题栏左侧
+     *
+     * 而 `--bg-chrome-solid` 是 `rgb(var(--surface-rgb))`——**完全不透明**。
+     * 后果：中间内容区透出了壁纸，左侧那条 200px 侧栏与整条标题栏
+     * 却还是死灰色的实心块。
+     *
+     * 实测像素（1200×800 截图，`ui.surface = "solid"`）：
+     *   侧栏 (80,400) `#343639` = rgb(52,54,57) = `--surface-rgb`
+     *   标题栏 (600,20) `#657184`
+     *   内容区 (700,300) `#6C6163` ← 同帧已经是壁纸色
+     * 用户说「背景还是不对」，说的就是这条断层。
+     *
+     * ⚠ 为什么不能直接改 `--bg-chrome-solid` 的值：
+     *   无背景图时那一层实色是必需的（要铺满窗口）。
+     *   所以只在 `html.has-bg` 前缀下覆盖，不碰实色模式的观感。
+     *
+     * ⚠ `html.panel-glass .surface-chrome` 那条规则在前面已经写过
+     *   同样的透明，这里对玻璃模式是幂等的。
+     */
+    .surface-chrome,
+    .titlebar-brand {
+      background: transparent;
+    }
+
+    /*
+     * ── 数据块给一层淡淡的玻璃 ──
+     *
+     * 全透明解决了「壁纸看不见」，但把可读性一起丢掉了：
+     * 表格行里的判定依据、右上角「当前显示 9/9」这类浅灰文字
+     * 直接压在画面上，读起来费力。
+     *
+     * 所以分层处理：
+     * - **面板 / 侧栏 / 顶栏**：全透明（壁纸完整可见，这是用户要的）
+     * - **有字有数据的块**（表格、统计卡）：一层淡玻璃
+     *
+     * ── 为什么是 0.30，不是更高的值 ──
+     *
+     * 这一层的作用是「让文字底下别是花里胡哨的图案」，**不是**「把文字
+     * 底下的画面压到可读」——后者做不到，原因很硬：
+     *
+     * 底色越往中性灰靠，浅灰字（`--color-ink-faint` #9d9db5）在上面越糟。
+     * 实测（用 `scripts/check-contrast.mjs` 同一套公式）：
+     *
+     * ```text
+     * 底色                        ink-faint 对比度
+     * 壁纸原样（亮处 #FBFBFD）            2.56:1
+     * + 30% 玻璃（合成 #BFC0C2）          1.46:1   ← 更差
+     * + 55% 玻璃（合成 #8E8F91）          1.23:1   ← 更差
+     * ```
+     *
+     * 也就是说：**铺中性灰玻璃救不了亮壁纸上的浅灰字，反而更糟**，
+     * 因为中灰正是「深字白字都不够」的死区。真正管文字可读性的是
+     * `adaptive_text` 按壁纸解出的 `--app-ink*`，这一层只管观感。
+     *
+     * 0.62 时整块界面像蒙了灰纱（用户原话「特别丑」）；0.55 仍在那个
+     * 区间里。0.30 是「看得出来这块是数据区、又不至于盖住壁纸」的位置。
+     *
+     * ⚠ 这一层是「玻璃」不是「实色」：用 `--surface-rgb` 半透明而非
+     *   `--bg-card-solid`，否则会把壁纸那一块直接涂死，变成不透明的卡片。
+     */
+    --card-tint: rgb(var(--surface-rgb) / var(--app-card-opacity, 0.62));
+  }
+
+  /* 最大化：窗口贴满屏幕，圆角与投影都必须归零。
+     留着圆角会让四角透出桌面；留着投影会在屏幕四边压出一圈暗边
+     （窗口已经铺满，影子无处可投，只会在内侧显形）。
+     `is-maximized` 由 TitleBar 监听 onResized 后写到 `<html>` 上。
+     ⚠ `padding` 这一条保留（值已经是 0），是为了「将来若把
+     `--window-inset` 调回去，最大化时也不会留边」这个不变量。 */
+  html.is-maximized .app-frame {
+    border-radius: 0;
+    /* ⚠ `clip-path` 也必须归零，否则最大化后四角仍被切掉一块。 */
+    clip-path: none;
+    padding: 0;
+    /* 最大化时不要那圈内描边：屏幕边缘已经贴满，它会变成一道亮边。 */
+    box-shadow: none;
+  }
+
+  /* 最大化时壁纸层同样不要圆角，否则屏幕四角会露出桌面。 */
+  html.is-maximized .bg-layer {
+    clip-path: none;
+  }
+
+  /* ── ⚠⚠ 玻璃模式：`.app-frame` 必须让出底色，否则壁纸完全看不见 ⚠⚠ ──
+   *
+   * 这是第十九轮修完排版之后用户立刻反馈的「背景又无法显示了」的真因，
+   * 而且**不是那一轮引入的**——HEAD 里就没有这条规则，它一直缺着。
+   *
+   * ── 为什么会这样 ──
+   * 图层顺序（自下而上）是：
+   *   .bg-layer   z-0   壁纸
+   *   .app-frame  z-1   ← 铺着不透明的 `--bg-solid`（rgb 52 54 57）
+   *   .app-shell        ← 玻璃模式下是 62% 的膜
+   *
+   * `.app-shell` 的半透明是「相对它自己的父级」算的，而它的父级是
+   * `.app-frame`。所以透过 62% 的膜看到的，是 `.app-frame` 那层**不透明的灰**，
+   * 而不是壁纸。壁纸被整整一层实色挡在外面，一点都透不上来。
+   *
+   * ── 为什么实色模式不受影响 ──
+   * 实色模式下 `.app-shell` 本来就是不透明的 `--bg-solid`，
+   * 它自己盖住了 `.app-frame` 的底色，两者同色，看不出来。
+   * **同一个 `background`，在实色下无害、在玻璃下致命**——
+   * 这就是它藏了这么多轮没被发现的原因。
+   *
+   * ── 为什么不能直接删掉 `.app-frame` 的 background ──
+   * 见 `.app-frame` 那条注释：`border-radius` + `overflow: hidden` 要真正裁出
+   * 窗口圆角，**必须有可绘制的背景内容**，否则合成器判定「无内容可裁」，
+   * 裁切完全不生效，窗口变回直角。
+   *
+   * 所以这里保留 `background` 声明（保住裁切），只把**颜色**换成透明。
+   * `transparent` 仍然是一次「绘制」，裁切照常工作。
+   */
+  html.panel-glass .app-frame {
+    background: transparent;
+  }
+
+  /* ── ⚠⚠⚠ 窗口的「桌面隔离层」：`body::before` ⚠⚠⚠ ──
+   *
+   * 用户反馈：**「调节两个透明度设置时，就会导致穿透软件，看到软件下面的东西，
+   * 把两个透明度设置调到 0 时，就把桌面露出来了」**。
+   *
+   * ── 为什么会漏 ──
+   * 窗口是 `transparent: true`（为了圆角），`body` 也是 `transparent`。
+   * 自下而上的图层是：
+   *   桌面 → `.bg-layer`（壁纸，`opacity` 可拖到 0）→ `.app-frame` → `.app-shell`
+   * 两个滑杆都能把「界面自己画的东西」变透明，**但它们下面没有任何实色**，
+   * 于是最底层直接就是桌面。这不是某个滑杆的 bug，是**缺少兜底**。
+   *
+   * ── ⚠⚠ 三条试过但错误的位置，别再试 ⚠⚠ ──
+   * | 写法 | 为什么错 |
+   * |---|---|
+   * | `body { background }` | 把窗口圆角外侧的方角**填平**，圆角看不见（第十五轮实测） |
+   * | `.bg-layer { background-color }` | `opacity` 作用在元素**整体**上，底色跟着一起透明，`opacity:0` 时照样漏 |
+   * | `.app-frame::before { z-index:-1 }` | **它会被 `.app-frame` 的层叠上下文困住**，实际叠在壁纸**之上**——壁纸被整层盖住看不见，标题栏文字与窗口按钮也跟着糊掉 |
+   *
+   * ── 现在为什么对 ──
+   * `body` 是**所有界面图层的祖先**，它的 `::before` 天然在最底下：
+   *   桌面 → **`body::before`（实色兜底）** → `body` 的子内容（壁纸 + 面板）
+   * 于是无论壁纸与卡片怎么调透明，看到的都是这层实色，桌面永远透不上来。
+   * 它也不受任何 `opacity` 影响（`body` 自身没有 opacity）。
+   *
+   * ⚠ `body` 必须保持 `background: transparent`（圆角要求），
+   * 所以底色放在 `::before` 上而不是 `body` 本身——伪元素不参与圆角外侧的填充。
+   * ⚠ 用 `fixed` + `inset: 0` 铺满视口，`z-index: -1` 沉到所有内容之下。
+   *
+   * ── ⚠⚠ 这层必须自己裁圆角，否则窗口四角变回直角 ⚠⚠ ──
+   *
+   * 它是 `inset: 0` 的**矩形**，铺满整个视口。`.app-frame` 虽然裁了 12px 圆角，
+   * 但这层矩形就在它正下方、四角处仍然实心——于是用户看到的是
+   * 「窗口是方的，只是里面内容有圆角」，即「四个角又变成直角了」。
+   *
+   * 修法与 `.bg-layer` 完全一致（见那条注释）：半径取同一个
+   * `--window-radius`，用 `clip-path` 硬裁。两层弧同心，窗口四角才是干净的弧。
+   *
+   * ⚠ 不要再写 `border-radius`：`z-index: -1` 的固定层在某些合成路径下
+   * `border-radius` 不参与裁切，`clip-path` 一定生效。
+   */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background: var(--bg-solid);
+    pointer-events: none;
+    clip-path: inset(0 round var(--window-radius));
+  }
+
+  /* 最大化：窗口贴满屏幕，兜底层同样不能留圆角，否则屏幕四角露出桌面。 */
+  html.is-maximized body::before {
+    clip-path: none;
+  }
+
+  /* ── 外壳：**主面板本体** ──
+   *
+   * | 轮次 | `.app-shell` | 结果 |
+   * |---|---|---|
+   * | 11.7 | 半透明大卡片 | 用户嫌「一层套一层方框」 |
+   * | 11.8 | 退化为纯布局容器（无底色） | 卡片直接铺在壁纸上 |
+   * | 11.9–11.10 | 沿用 11.8 | 「背景图脏、内容区像罩着灰纱」 |
+   * | 11.11 | 实色主面板 | 壁纸被隔绝，只在四周留白露出 |
+   * | **13（本轮）** | 实色/半透明主面板 + **标题栏移入内部** | 顶部不再有一条悬空透明带 |
+   *
+   * ⚠⚠ 本轮的关键结构变更：**标题栏从 `.app-shell` 外面搬到里面。** ⚠⚠
+   *
+   * 原来 `App.tsx` 的结构是：
+   *   .app-frame  (padding 16px，圆角)
+   *     ├─ TitleBar          ← 在面板**外面**，全透明
+   *     └─ .app-shell        ← 圆角面板，从标题栏下方才开始
+   *
+   * 后果：窗口最上方那 36px 是一条**完全没有底的透明带**，
+   * 壁纸直接露出来；它下面是圆角面板的顶边。两者之间没有任何过渡，
+   * 于是顶部读起来像「面板上方悬空浮着三个窗口按钮」。
+   * 品牌文字还要靠 `detectTitlebarTone` 采样壁纸明暗来自动反色——
+   * 那是为一个本不该存在的问题写的补丁。
+   *
+   * 现在标题栏在面板内部，它拿到的是面板的底色：
+   * - 文字对比度**恒定**，不再依赖壁纸明暗（自适应那套仍然保留，作为兜底）；
+   * - 面板的圆角从窗口顶部开始，四条边完整；
+   * - 侧栏与品牌区同色，L 形骨架天然成立，不需要 `--sidebar-w` 对齐技巧。
+   *
+   * ⚠⚠ 第十五轮：`.app-shell` **不再画自己的圆角**。 ⚠⚠
+   *
+   * 第十四轮它是 `border-radius: var(--radius-panel)`（16px），
+   * 与 `--window-radius` 同值。当时两者都贴着窗口边缘，看起来能重合。
+   * 但 `.app-shell` 在 `.app-frame` **内部**，它的 16px 圆角是**向内收**的，
+   * 而 `.app-frame` 的裁切是**向外裁**的——两条弧不同心，
+   * 中间就出现一圈 1–2px 的窄缝，把窗口圆角「啃」成一段短弧。
+   *
+   * 现在：`.app-frame` 负责唯一的圆角裁切（22px），
+   * `.app-shell` 圆角归零、只保留 `overflow: hidden` 裁子元素。
+   * 圆弧只由一层决定，四角才是一条干净的弧。
+   */
+  .app-shell {
+    position: relative;
+    --sidebar-w: 200px;
+    --detail-w: 336px;
+    /*
+     * ⚠⚠ 有背景图时这里**必须是半透明**，否则壁纸永远看不见。 ⚠⚠
+     *
+     * 这是「背景图不生效」反复出现的**最终堵点**：
+     * `.app-shell` 铺满整个窗口、且在 `.bg-layer`（z-index: 0）**之上**。
+     * 它一旦用不透明的 `--bg-solid`，前面链路再正确也没用——
+     * URL 写进 CSS 变量了、`has-bg` 加上了、`opacity: 0.85`、
+     * 协议 serve 也返回 200，但用户在屏幕上只看得到这层实色。
+     *
+     * 实测证据：诊断把 `--app-bg-image` 与 `.bg-layer` 的
+     * `background-image` 都打出来了、`layer_opacity=0.85`、
+     * 后端 `served=true`，而截图仍是纯黑。
+     *
+     * 所以：没背景图 → 实色（原行为）；
+     *       有背景图 → 用 `rgb(--surface-rgb / --app-card-opacity)` 半透明，
+     *       壁纸从面板下透出来，可读性由「卡片浓度」滑块控制。
+     */
+    background: var(--bg-solid);
+    /* ⚠ 归零：圆角由 `.app-frame` 统一裁。见上方说明。 */
+    border-radius: 0;
+    /* ⚠⚠ 第十四轮：**投影已删除**。 ⚠⚠
+       这是全项目唯一一处「大投影」，它原本用来让面板浮在壁纸上。
+       面板现在铺满整个窗口、四周没有缝，这层投影只会把窗口裁切边缘
+       渲染成一圈暗晕——看起来正是那条「多出来的边」。
+       ⚠ 不要加回来。要表达层级请用发丝线与留白。 */
+    /* ⚠ 裁掉侧栏与标题栏的直角，让它们服从窗口的圆角。 */
+    overflow: hidden;
+  }
+
+  /* 毛玻璃模式下主面板改回半透明 + 模糊。
+     ⚠ `overflow: hidden` 必须保留：模糊层超出圆角会露出方角。 */
+  html.panel-glass .app-shell {
+    background: var(--surface-tint);
+    backdrop-filter: blur(var(--surface-blur));
+  }
+}
+
+
+/* 光晕层已整体移除（第十四轮）。
+   它原本是「玻璃风格」的装饰：两团彩色模糊光斑叠在壁纸上。
+   主面板盖住中间之后，这两团只能从边缘漏出来，表现为「背景图边缘发紫」。
+   DOM 里的 `.glow-layer` 已一并删除（见 App.tsx），这里不再留空规则。 */
+
+/* ── 表面工具类 ──
+   组件统一用这些类，代替写死 bg-surface-raised。
+
+   ⚠ 全部放进 `@layer components`，不能裸写在顶层。
+
+   两个原因，都是真实会出问题的：
+   1. 它们设置 `background` / `box-shadow` / `backdrop-filter`，而组件里还
+      同时挂着 `bg-keep/8`（统计卡选中底色）、`shadow-2xl`、`shadow-sm`
+      这类工具类。未分层的声明优先于**所有**分层声明，会把它们全部静默作废：
+      统计卡点了看不出选中、弹层没有浮起感。这就是记忆库 17.3 的同一种机制。
+   2. `.surface-card` 的 `background` 是**简写**，连 `background-color` 一起
+      覆盖。放进 components 层之后，utilities 层的 `bg-*` 能正常压过它。
+
+   三个属性、只来自变量：底色、模糊、投影。
+   边框不在这里写——组件自己带 `border border-line`，且要有被
+   `border-brand` / `border-keep/24` 覆盖的余地。 */
+
+@layer components {
+  /* ── 卡片表面（**弹层**：下拉、对话框、需要盖住内容并强调的块）──
+     ⚠⚠ 第十五轮：弹层**必须自带实底**，不能跟着 `--card-tint` 变透明。 ⚠⚠
+
+     弹层是「浮在内容之上」的一层，它下面可能是表格文字、统计数字。
+     如果它也 `transparent`，底下的字会直接穿过来，读不了。
+
+     所以这里**不取** `--card-tint`（玻璃模式下它已被置为 transparent），
+     改用「同色但更浓」的膜：`calc(card_opacity * 1.35)`，下限 0.86。
+     观感上仍是同一块玻璃，但浓到足以盖住下面的内容。
+
+     ⚠ 实色模式下就是 `--bg-card-solid`（与面板同色），不透明，无叠加问题。
+
+     ⚠ `background` 是**简写**，连 `background-color` 一起覆盖。
+     放进 components 层之后，utilities 层的 `bg-*` 能正常压过它。
+
+     ⚠ 圆角**不在这里写**。组件自己带 `rounded-panel` / `rounded-[var(--radius-card)]`。 */
+  .surface-card {
+    background: var(--bg-card-solid);
+    --color-ink: var(--popup-ink);
+    --color-ink-muted: var(--popup-ink-muted);
+    --color-ink-faint: var(--popup-ink-faint);
+    --color-foreground: var(--popup-ink);
+    --color-muted-foreground: var(--popup-ink-muted);
+    color: var(--color-ink);
+  }
+
+  /* 弹层保持实底与独立字色，防止透出底下文字或继承壁纸专用字色。 */
+  html.panel-glass .surface-card {
+    background: var(--bg-card-solid);
+    backdrop-filter: none;
+  }
+
+  /* ── 模块卡片：内容区里「一组东西」的载体 ──
+     ⚠⚠ 第十四轮：底色与面板**同值**，描边与投影仍然没有。 ⚠⚠
+
+     ── 历史绕的弯子，写清楚免得又被删掉 ──
+     | 轮次 | `.card-module` | 后果 |
+     |---|---|---|
+     | 11.8 | 底色 + 发丝线 + 投影 | 用户嫌「到处都是框」 |
+     | 11.11 | **只有圆角**（底色全删） | 背景图上卡片与面板同色，整屏糊成一片 |
+     | 13 | 底色（比面板亮一阶）+ 发丝线 | 有层次，但两块不同色的膜叠在一起仍像「两层」 |
+     | **14（本轮）** | **同色 + 发丝线，无投影** | 整屏一个色，模块靠发丝线与留白分隔 |
+
+     用户要的是「一整块」，不是「更好的层次配比」。所以卡片不再提亮，
+     改为只留一条几乎看不见的发丝线表达边界。
+
+     ⚠ 保留 `overflow: hidden`：表格壳依赖它裁掉表头圆角与滚动条。 */
+  .card-module {
+    border-radius: var(--radius-panel);
+    overflow: hidden;
+    background: var(--card-tint);
+    /* 发丝线用 inset 阴影而不是 border：
+       border 会占 1px 布局宽度，而卡片与 `.page-pad` 的左对齐线
+       是靠外边距算的——多 1px 会让卡片里的行比页面标题左移一格。
+
+       ⚠ 表面同色之后，这条发丝线是**模块边界唯一的信号**，
+       不要再把它调成 0 或换成更淡的值。 */
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  }
+
+  /* ── 玻璃模式下卡片**不再铺膜、不再糊** ──
+     ⚠⚠ 第十五轮：原来这里有 `backdrop-filter: blur(...)`，
+     而 `.app-shell` 已经糊过一次。两层各糊一次，实际模糊半径翻倍
+     （0.55 → 视觉上约 1.1 × 2px），等于把壁纸完全打散成色块，
+     这正是「中间那层看着脏」的另一半来源。
+
+     现在卡片底色是 `transparent`（见 `html.panel-glass` 里的 `--card-tint`），
+     只保留那条发丝线表达边界。壁纸由外壳那一层膜统一处理。 */
+  html.panel-glass .card-module {
+    backdrop-filter: none;
+  }
+
+  /* ── 内嵌卡片：卡片里的卡片（例如设置页 Section 里的表格壳）──
+     ⚠⚠ 第十四轮修正的真实缺陷：原来这里写的是 `var(--bg-faint)`，
+     而**这个变量在整个项目里从未定义过**（只有 `--color-faint`）。
+     于是 `background` 解析失败，这条声明被浏览器整条丢弃，
+     `.card-inset` 一直没有底色——只是外层卡片也是深色，肉眼看不出来。
+
+     ⚠ 现在用「比表面再抬一档」的极淡白：嵌在卡片里的块必须比卡片
+     稍微亮一点，否则两层同色等于没有边界。 */
+  .card-inset {
+    border-radius: var(--radius-card);
+    overflow: hidden;
+    background: var(--color-faint);
+    box-shadow: inset 0 0 0 1px var(--color-hairline);
+  }
+
+  html.panel-glass .card-inset {
+    background: var(--color-faint);
+  }
+
+  /* ── 侧栏 / 顶栏：结构骨架 ──
+     实色模式下用 `--bg-chrome-solid`（与主面板同色，靠发丝线与留白分隔）。
+
+     ⚠⚠ 第十五轮：玻璃模式下底色改 `transparent` + 去掉 `backdrop-filter`。 ⚠⚠
+     原来这里既铺了一层 `chrome-tint`（62% 同色膜）又糊了一次，
+     叠在 `.app-shell` 的膜上面 → 实际不透明度 85.6%，
+     看上去就是一条实心灰带；而同屏的统计卡只叠 `white/6`，是通透的。
+     两种材质混在一屏里，正是用户圈出来的那两处「错的」。
+
+     现在：壁纸只透过外壳那一层膜，侧栏与顶栏**与内容区完全同一种材质**。
+     导航区与内容区的区分改由文字色阶、选中项的左侧竖线与留白承担。 */
+  .surface-chrome {
+    background: var(--bg-chrome-solid);
+  }
+
+  html.panel-glass .surface-chrome {
+    background: var(--chrome-tint);
+    backdrop-filter: none;
+  }
+
+  /* ── 标题栏品牌区：与侧栏拼成 L 形 ──
+     ⚠ 实色模式下必须与侧栏**同色**（都是 `--bg-chrome-solid`），否则 L 形断成两块。
+     ⚠ 玻璃模式下两者都不铺膜，天然同色，不需要再对齐什么。
+     同时不要 backdrop-filter：标题栏是窗口最顶层，没有可糊的内容。 */
+  .titlebar-brand {
+    background: var(--bg-chrome-solid);
+  }
+
+  html.panel-glass .titlebar-brand {
+    background: var(--chrome-tint);
+  }
+
+  /* 卡片悬浮时轻微提亮，给点击目标一点物理感。
+     ⚠ 本轮去掉 `transform: translateY(-1px)` 与加重投影：
+     在「无框实色」的界面里，卡片位移会显得整块内容在跳。
+     只保留底色变化，反馈更克制。 */
+  .surface-lift {
+    transition: background-color 0.18s ease;
+  }
+
+  .surface-lift:hover {
+    background: var(--bg-hover-solid);
+  }
+
+  /* ── 主题级的表面收口 ──
+     ⚠ 第十四轮：主面板投影已删除，全项目**没有任何「浮起」层**。
+     层级只由发丝线与留白表达。
+
+     明色下 `.surface-card` 保留一条极淡描边：白卡片压在白面板上，
+     没有底色差可用，必须靠这道内描边才看得出边界。 */
+
+  html.light .surface-card {
+    box-shadow: 0 0 0 1px var(--color-hairline);
+  }
+}
+
+/* 关键数字用等宽 + 轻微渐变，比纯色更有质感。
+   进 components 层：它设置 `background` + `color`，
+   调用方可能想用 `text-ink` 之类去覆盖（当前没有使用点，但规则要一致）。 */
+@layer components {
+  .metric-glow {
+    background: linear-gradient(180deg, var(--color-ink) 20%, var(--color-ink-muted));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* 顶部一条极细的主色渐变线，作为品牌锚点 */
+  .brand-hairline {
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgb(124 108 246 / 0.55),
+      rgb(52 211 153 / 0.35),
+      transparent
+    );
+  }
+
+  /* ── 自绘标题栏 ──
+     窗口是无边框的，这条就是「原生标题栏」的替代品。
+
+     ⚠⚠ **第十三轮之后：标题栏在主面板内部，底色来自面板。** ⚠⚠
+     用户要求的「去掉黑色遮罩」已经满足——这里没有任何底色、任何遮罩。
+     品牌区（`.titlebar-brand`）与侧栏同为表面色，右侧完全透明露出面板。
+
+     ── 反色的适用条件 ⚠⚠ 第十四轮修正 ⚠⚠ ──
+     `detectTitlebarTone` 采样壁纸顶部亮度，给 header 挂 `on-light`
+     （背景亮→黑字）或 `on-dark`（背景暗→白字）。
+     **但那只在玻璃模式（壁纸会透上来）下成立。**
+     实色模式下面板把壁纸完全隔绝，标题栏压在 rgb(52 54 57) 上，
+     若还按壁纸亮度反色，遇到亮壁纸就会挂 `on-light` → 近黑文字
+     压在深灰面板上，对比度不到 1.5:1，品牌名和窗口按钮几乎看不见。
+     所以 `TitleBar.tsx` 现在只在 `panel-glass` 时采样，实色下 `tone` 恒为 null，
+     落到下面的「兜底」规则。
+
+     ⚠ 挂着 `on-dark` 时用的仍是 32% 灰度的 `#f4f4f5`：
+     它在**半透明**面板（62% 的膜叠在壁纸上）上是安全的；
+     不要把这个值挪到实色模式，那里应该走 `.adaptive-ink` 的默认色。 */
+  .titlebar {
+    /* 拖拽时不要出现文本选择光标 */
+    user-select: none;
+    -webkit-user-select: none;
+    /* ⚠ 显式声明「没有背景」。这一条是防御性的：
+       一旦有人给 `.titlebar` 加回 background（比如复制了别处的样式），
+       用户看到的又是那条黑带。 */
+    background: transparent;
+  }
+
+  /* ── 背景偏暗 → 白字 ── */
+  .titlebar.on-dark {
+    color: #f4f4f5;
+  }
+
+  /* 次级文字（版本号）：同色相、略降透明度，靠透明度而非另一个色值 */
+  .titlebar.on-dark .adaptive-ink-dim {
+    color: rgb(244 244 245 / 0.62);
+  }
+
+  /* ── 背景偏亮 → 黑字 ── */
+  .titlebar.on-light {
+    color: #18181b;
+  }
+
+  .titlebar.on-light .adaptive-ink-dim {
+    color: rgb(24 24 27 / 0.58);
+  }
+
+  /*
+   * 兜底：还没算出明暗档时（**实色模式正是这种情况** / 无壁纸 / 采样失败 / 首帧）。
+   * 用界面主文字色。注意这里**不写死白或黑**——它必须跟随主题，
+   * 明色主题下 `--color-ink` 是近黑色，写死白字会变成白底白字。
+   */
+  .titlebar .adaptive-ink {
+    color: inherit;
+  }
+
+  /*
+   * ⚠⚠ 第二十三轮：**这里不再有 `text-shadow`。** ⚠⚠
+   *
+   * 原来 `on-dark` 挂 `0 1px 2px rgb(0 0 0 / 0.45)`、`on-light` 挂
+   * `0 1px 2px rgb(255 255 255 / 0.5)`。在 12–13px 的字上，1px 偏移
+   * 不是「辉光」而是**第二份字形**——用户看到的就是「左上角文字有重影，看不清」。
+   *
+   * 阴影本来是给「文字直接压在壁纸上」的旧布局兜底的。现在标题栏在
+   * `.app-shell` 内部，坐在面板色上，对比度由底色保证，不需要阴影；
+   * 而玻璃模式下「壁纸会不会太亮」已经由 `get_titlebar_tone` 算**合成色**解决
+   * （见 palette.rs 的 `ToneContext`），也不再靠阴影救。
+   *
+   * ⚠ 不要因为「某张壁纸下字发飘」就把它加回来。正确做法是让
+   * 明暗判定更准，或者调高 `card_opacity`——阴影只会让字变脏。
+   */
+
+  /* 窗口失焦：整条标题栏压暗，这是桌面应用的通用语汇——
+     用户一眼能看出「这个窗口现在收不到键盘输入」。 */
+  .titlebar-blurred {
+    opacity: 0.62;
+  }
+
+  /* 「最大化 → 还原」图标的背面小方块。
+     ⚠ 它需要一块**实色**遮住前一层的边角，否则两个方框的线叠在一起发糊。
+     原来用 `--chrome-tint`（半透明），在透明标题栏上等于没填。
+     现在跟随文字色的明暗档取一个与之相反的实色：
+     - 深色背景 + 白字 → 用深色填充
+     - 浅色背景 + 黑字 → 用浅色填充
+     这样小方块始终「遮挡」而不是「叠加」。 */
+  .titlebar.on-dark .restore-back {
+    background: #18181b;
+  }
+
+  .titlebar.on-light .restore-back {
+    background: #f4f4f5;
+  }
+
+  /* ── 窗口控制按钮（最小化 / 最大化 / 关闭）──
+   *
+   * ⚠⚠ 第二十三轮：三个按钮必须有**同一套**可见的悬停反馈。 ⚠⚠
+   *
+   * 上一版把悬停底色整体去掉了，只留 `opacity-80 → 100`。
+   * 用户反馈「三个按钮有两个鼠标移上去跟没反应一样」——这不是错觉：
+   * 关闭键有 `hover:bg-[#e81123]`（红色块），另外两个只把不透明度
+   * 从 80% 提到 100%，在本来就半透明的面板上，这点差别肉眼分不出来。
+   *
+   * 现在三条一起给：
+   * 1. **常态就是满强度**（不再打八折），否则图标会和半透明面板
+   *    「融为一体」——这正是用户的原话；
+   * 2. **悬停给一块底色**，让指针位置有明确落点；
+   * 3. 底色用 `currentColor` 的低透明度版本，自动跟随 `on-light` /
+   *    `on-dark` 的明暗档，不需要为两套主题各写一个色值。
+   *
+   * ⚠ 底色用 `background-color` 而不是 `background`：后者是简写，
+   * 会把别的背景属性一起清掉，且不利于后续叠加。
+   * ⚠ 这里**不能**写 `opacity`：`.titlebar-blurred` 靠它压暗整条标题栏，
+   * 两处都设会让失焦态表现不一致。 */
+  .window-btn {
+    color: inherit;
+    background-color: transparent;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  /* ⚠ 悬停底色用**显式变量**，不用 `color-mix`。
+     `color-mix` 在构建时会被降级成 `background-color: currentColor`
+     ——那是一块完全不透明的实心色，降级观感比没有还差。
+     三个明暗档各给一组值，是更可控的做法（见下方 `:root` / `.on-*`）。 */
+  .window-btn:hover {
+    background-color: var(--window-btn-hover);
+  }
+
+  .window-btn:active {
+    background-color: var(--window-btn-active);
+  }
+
+  /* ── 悬停底色的三档取值 ──
+   *
+   * ⚠⚠ **默认档必须显式给出**，否则会「悬停完全没反应」。 ⚠⚠
+   * 实色模式下 `tone` 恒为 null（见 TitleBar.tsx：只有玻璃模式才采样），
+   * 标题栏既没有 `on-dark` 也没有 `on-light`。若只在这两个类里定义变量，
+   * `var(--window-btn-hover)` 就是未定义 → `background-color` 整条失效
+   * → 悬停时什么都不变。用户上一轮看到的「两个按钮移上去没反应」
+   * 有一半就是这个原因。
+   *
+   * 默认档跟着**主题**走，而不是跟着明暗档走：
+   * 深色主题的面板是深灰，需要白膜；明色主题是白面板，需要黑膜。
+   * 这与 `.titlebar` 兜底规则（`.adaptive-ink { color: inherit }`）同一口径。 */
+
+  /* 深色主题（含玻璃模式下的 on-dark） */
+  .titlebar,
+  .titlebar.on-dark {
+    --window-btn-hover: rgb(255 255 255 / 0.14);
+    --window-btn-active: rgb(255 255 255 / 0.22);
+  }
+
+  /* 明色主题 */
+  html.light .titlebar,
+  html.light .titlebar.on-dark {
+    --window-btn-hover: rgb(0 0 0 / 0.10);
+    --window-btn-active: rgb(0 0 0 / 0.18);
+  }
+
+  /* 明暗档判为「亮背景」时，无论主题如何都改用黑膜——
+     这是采样得到的事实，优先于主题默认。 */
+  .titlebar.on-light,
+  html.light .titlebar.on-light {
+    --window-btn-hover: rgb(0 0 0 / 0.10);
+    --window-btn-active: rgb(0 0 0 / 0.18);
+  }
+
+  /* 关闭键：Windows 用户的肌肉记忆就是红色，不要改成中性色。
+     ⚠ 这里必须显式写 `:hover` 且**覆盖**上面那条通用规则，
+     所以它放在后面；`hover:text-white` 让图标在红底上反转。 */
+  .window-btn-danger:hover {
+    background-color: #e81123;
+    color: #fff;
+  }
+
+  .window-btn-danger:active {
+    background-color: #c50f1f;
+    color: #fff;
+  }
+
+  /*
+   * ⚠⚠ 关闭键的**常态**图标色：不能只靠 `#e81123` 这个红。 ⚠⚠
+   *
+   * 实测（浅色主题、标题栏底色 #EAECF2）：`#e81123` 的对比度只有 **3.48:1**，
+   * 低于图形元素要求的 3:1 勉强过、但明显偏弱；在深色主题下更差。
+   * 而它旁边两个按钮用的是 `currentColor`（深色主题白字 15:1、
+   * 明色主题黑字 15:1），三个按钮并排时关闭键会显得「更淡」。
+   *
+   * 修法：常态图标**跟其他按钮同色**（继承 currentColor），
+   * 只在悬停/按下时整块变红。这既保住了「红色 = 关闭」的肌肉记忆
+   * （指针移上去就变红，反馈非常明确），又保证常态三键视觉权重一致。
+   */
+  .window-btn-danger {
+    color: inherit;
+  }
+
+  /* 键盘可达性：三个按钮都要有可见的焦点环。
+     ⚠ 用 `outline` 而不是 `box-shadow`：标题栏有 `overflow: hidden`
+     （被 `.app-shell` 裁圆角），outline 不受裁切影响，且不占布局。 */
+  .window-btn:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -3px;
+  }
+
+  .titlebar-blurred .brand-mark {
+    filter: saturate(0.45);
+  }
+
+  /* 品牌标记：与侧栏 Logo 同一套渐变，但更小。
+     原来侧栏顶部那个 32px 的方块在新布局里挪到了标题栏，
+     侧栏因此能直接从窗口顶端开始，少一层割裂。 */
+  .brand-mark {
+    background: linear-gradient(
+      135deg,
+      var(--color-brand) 0%,
+      var(--color-brand-dim) 100%
+    );
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
+    flex-shrink: 0;
+  }
+
+  /* 页面标题左侧的主色竖条。
+     它把标题行从背景里「拎」出来——原来标题与副标题都是灰白，
+     整块与下面的工具条权重几乎一样，扫视时找不到这一屏从哪开始。
+     用 3px 宽、固定高度，随字号收敛，不写死像素值给行高。 */
+  .title-accent {
+    display: block;
+    width: 3px;
+    /* 与 18px 页面标题的视觉高度对齐（略短于字高，更收敛） */
+    height: 14px;
+    border-radius: 999px;
+    background: linear-gradient(
+      180deg,
+      var(--color-brand) 0%,
+      var(--color-brand-dim) 100%
+    );
+    flex-shrink: 0;
+  }
+
+  /* 统计卡左侧的状态色条。
+     ⚠ 用 ::before 而不是 border-left：border 会改变内容盒宽度，
+     四张卡里有一张被选中时，里面的数字会跟着挪 2px——切换筛选时整排数字跳动。
+     绝对定位不占布局，数字纹丝不动。
+
+     颜色取 `currentColor`，由组件按分类色挂一个 `text-*` 类提供——
+     这样不必在 CSS 里为六种 tone 各写一条规则。
+
+     ⚠ 宽度 3px（选中态）与 2px（常态）之间的差异用 `opacity` 表达，
+     不改 width：改宽度会让色条在选中/取消之间「长出来一截」，
+     在快速点选时很跳。 */
+  .stat-accent {
+    position: absolute;
+    top: 10px;
+    bottom: 10px;
+    left: 0;
+    width: 3px;
+    border-radius: 0 999px 999px 0;
+    background: currentColor;
+    transition: opacity 0.18s ease;
+  }
+
+  /* ── 结果页顶部工具区 ──
+     ⚠ 这一版**取消它的底色与磨砂**。
+     原来它是横跨全屏的一条半透明带子（`rgb(10 14 26 / …)`），
+     在已经半透明的卡片中间横插一条不透明的横带——背景图在那一条上
+     突然消失，比「没有材质差」更难看；而且它自己又成了一个容器，
+     把统计卡、提示条、工具栏全包进去，正是要拆掉的「大框套小框」。
+
+     现在这里只是一个透明的布局容器：统计卡是独立的卡片，
+     提示条是独立的紧凑块，工具栏直接悬浮，靠**间距**分组。
+     保留类名是为了让调用点不必改名，样式退化为无。
+
+     ⚠ 不要给它加回 background / backdrop-filter。 */
+  .results-toolbar {
+    background: transparent;
+  }
+
+  /* ── 扫描完成提示：紧凑卡片 ──
+     原来是横跨全屏的绿色横幅（整条带底色 + 三个按钮横排）。
+     现在它和统计卡同宽、同圆角，是「一排卡片里的第一块」，
+     不再独占一条横带。左上角那道极淡的渐变高光保留——
+     它是「这是好消息」的唯一非文字信号，去掉之后完成态和普通提示没区别。 */
+  .finish-banner {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .finish-banner::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(
+      120% 140% at 0% 0%,
+      rgb(52 211 153 / 0.14),
+      transparent 62%
+    );
+  }
+
+  /* ── 状态胶囊（Badge 的新形态）──
+     原来徽章是「带 1px 描边的小方块」（rounded-md + border + 低透明底色），
+     一屏里出现十几个时，那些边框连成一片小格子，是最典型的「网页后台感」。
+
+     现在：胶囊形状（`rounded-full`）、无描边、底色低透明、文字取状态亮色，
+     左侧一个 4px 的小圆点。颜色不再是唯一线索（还有文字与圆点位置）。
+
+     ⚠ 组件里不要再用 `border-*` 去覆盖它——`.badge-pill` 不带 border，
+     加回来就退回旧形态。需要强调时用 `.badge-pill--strong`（底色加深一档）。 */
+  .badge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: var(--text-micro);
+    font-weight: 500;
+    line-height: 1.45;
+    white-space: nowrap;
+  }
+
+  .badge-dot {
+    width: 4px;
+    height: 4px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: currentColor;
+  }
+
+  /* ── 表格行 ──
+     表头文字弱化（`--color-ink-faint`），行与行之间只留一条发丝线，
+     取消斑马纹与竖分割线。整行悬浮由这里的 `:hover` 负责，
+     组件只管单元格内容。
+
+     ⚠ 不要把 `border-collapse` 改回 `separate`：collapse 下
+     `border-b` 才是一条线而不是每格两条。 */
+  .table-flat {
+    border-collapse: collapse;
+  }
+
+  /* 表头：更小、更暗、更轻。
+     ⚠ 本轮把字重从 500 降到 400，并额外压一档透明度——
+     表头是「说明」，不该和内容争注意力。 */
+  .table-flat th {
+    font-weight: 400;
+    color: var(--color-ink-faint);
+  }
+
+  .table-flat tbody tr {
+    border-bottom: 1px solid var(--color-hairline);
+    transition: background-color 0.12s ease;
+  }
+
+  .table-flat tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  /* 悬浮反馈：极淡（4%），刚好能看出「鼠标在这一行」，
+     又不会形成一块色带。 */
+  .table-flat tbody tr:hover {
+    background: rgb(255 255 255 / 0.04);
+  }
+
+  html.light .table-flat tbody tr:hover {
+    background: rgb(10 10 12 / 0.03);
+  }
+
+  /* ── 背景图系统：**只有图片和一层压暗**（第十四轮）──
+     结构自下而上只有三层：
+
+       z-0  .bg-layer        背景图本体（不透明度 / 自身模糊）
+       z-0  .bg-layer::before 图上压暗（用户可调的 `--app-bg-dim`）
+       z-1  .app-frame       主面板（压在以上之上）
+
+     ⚠⚠ 这一轮删掉了三样东西，它们都是「不需要其他遮罩」的直接落点： ⚠⚠
+     1. `.bg-layer::after` 的**边缘径向渐隐**——四周淡出到画布色。
+        它的存在前提是「面板比窗口小一圈」，用户看到的那圈壁纸之所以
+        「像被烟熏过」，就是它叠出来的。面板现在铺满，它失去作用对象，
+        却会把窗口四边压暗成一条边——正是要去掉的东西。
+     2. `.bg-mask` 独立遮罩层——已停用两轮（opacity 0），直接删掉 DOM。
+     3. `.bg-noise` 噪点层——同上，留着只会多一次离屏合成。
+
+     ⚠ 为什么不再「全局调透明度」（历史结论，仍然有效）：
+     把整层 opacity 调低会让**所有东西一起变淡**——背景变淡的同时，
+     压暗也跟着变淡，最后文字坐在一张灰蒙蒙的图上，既看不清又没质感。
+
+     ⚠ 关于 `filter: blur()` 与负 `inset`：
+     历史教训——负 inset 会改盒模型尺寸，与 `background-size: cover`
+     的裁切基准耦合，图会被拉伸而不是「放大后裁掉」。
+     改用 `transform: scale()`：不参与布局，只做视觉放大，
+     把模糊糊出来的软边推出可视区。 */
+  .bg-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.5s ease;
+    /* 背景图本体。⚠ 现在它只是**弥散光之上的一层**：
+       没有壁纸时这一层为空，弥散光仍然可见。 */
+    background-image: var(--app-bg-image, none);
+    background-size: var(--app-bg-size, cover);
+    background-position: center;
+    background-repeat: var(--app-bg-repeat, no-repeat);
+    /* 背景和额外磨砂均由用户控制；材质基础值不强制模糊整张图片。 */
+    filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)));
+    /*
+     * ⚠⚠ 第十五轮：**壁纸层必须自己圆角，否则它会填满窗口的四个直角。** ⚠⚠
+     *
+     * 这一层是 `position: fixed; inset: 0`——它相对**视口**铺满，
+     * 完全不受 `.app-frame` 的 `overflow: hidden` 约束（它是兄弟节点，
+     * 不是子元素）。于是即使 `.app-frame` 裁出了圆弧，壁纸仍会从
+     * 圆弧外侧那四个小三角里透出来，把圆角「补」成方角。
+     *
+     * 用户描述得非常准确：**「外面是灰色的直角，里面是圆」**——
+     * 里面是 `.app-frame` 裁出的弧，外面是这一层漏出的壁纸方角。
+     *
+     * ⚠ 半径要**与 `--window-radius` 同值**，否则两层弧不同心，
+     * 四角会出现一圈月牙形的错位。
+     * ⚠ 用 `clip-path` 而不是 `border-radius`：`filter: blur()` 会创建
+     * 合成层，`border-radius` 在合成层里的裁切行为不稳定；
+     * `clip-path` 是硬裁切，一定生效。
+     */
+    clip-path: inset(0 round var(--window-radius));
+    /*
+     * ⚠⚠ 这里**不能有 `transform: scale()`**。 ⚠⚠
+     *
+     * 原来写的是 `transform: scale(1.06)`，目的是「把 blur 糊出来的
+     * 软边推出可视区」。但它会把整个元素（**包括圆角**）一起放大并外移：
+     * 放大 6% 后，元素的左上角跑到 `(-3%, -3%)`，圆角也随之跑到窗口外，
+     * 窗口内看到的反而是圆角**内侧**的实心部分——四角仍然是方的。
+     *
+     * 去掉 scale 之后，blur 的软边改由 `clip-path` 直接切掉，
+     * 效果等价而且圆角位置正确。
+     */
+    transform-origin: center;
+  }
+
+  /* ── 弥散光底（皮肤自带）──
+     这是「高级感」的第一层，也是**不选壁纸时的默认背景**。
+
+     ── 为什么单独一层而不是直接铺在 `.bg-layer` 上 ──
+     `.bg-layer` 会跟随用户的「背景模糊 / 不透明度」一起变化：
+     壁纸调到 0% 时整层都不可见。弥散光是皮肤的一部分，
+     它**不该**被壁纸参数连坐——用户关掉壁纸只是想看干净的底色，
+     不是想看到一块死板的纯色。
+
+     所以这里用 `.bg-layer::after`：它画在壁纸**之上**（视觉上是
+     背景的一部分），但只受皮肤控制，不受壁纸参数影响。
+
+     ⚠ `z-index: -1` 让它落到壁纸下面、画布上面。
+     `.bg-layer` 自身是 `z-index: 0` 且建立了定位上下文，
+     所以这里的负值只在它内部生效，不会跑到 `body` 后面去。 */
+  .bg-layer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: var(--app-glow, none);
+    /* 弥散光本身不需要模糊：它已经是柔和渐变，
+       再糊一次只会多一次离屏合成。 */
+  }
+
+  /* 图片模式不叠加弥散光，避免遮挡或改变图片颜色。 */
+  html.has-bg .bg-layer::after {
+    opacity: 0;
+  }
+
+  /* 压暗遮罩（**唯一的遮罩**）。
+     ⚠⚠ 默认压暗接近 0（`--app-bg-dim` 默认 0.05）。
+     用户反馈「背景图显得脏」——压暗正是「脏」的来源之一：
+     一层深色盖在彩色照片上，色彩被拉灰，观感像蒙了层土。
+
+     现在的口径：**背景图要还原它本来的亮度与色彩**。
+     压暗退化成「用户嫌壁纸太亮时的可调项」，默认几乎不生效。
+
+     ⚠ 压暗色用偏中性黑而不是蓝黑：面板改成中性灰之后，
+     用蓝黑压暗会在暖色壁纸上留下冷调脏感。 */
+  .bg-layer::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      to bottom,
+      rgb(8 8 10 / var(--app-bg-dim, 0.05)),
+      rgb(6 6 8 / calc(var(--app-bg-dim, 0.05) * 1.6))
+    );
+  }
+
+  /* ── 文字局部 scrim ──
+     当背景人物/亮部正好落在某组控件后方时，给**那一组控件**铺一层
+     低透明度实色底，让文字坐在「小桌面」上。
+
+     ⚠ 这是刻意的局部手段，**不是**继续调高全局遮罩的理由：
+     全局遮罩一调高，整屏都变灰，背景图等于白选。
+     局部 scrim 只影响那一个区域，其他地方的通透感不受影响。
+
+     用法：给容器加 `.text-scrim`，它会得到一层 `rgba(18,18,20,0.75)`
+     的实色底 + 圆角，正好贴合控件组的边界。 */
+  .text-scrim {
+    background: rgb(18 18 20 / 0.75);
+    border-radius: var(--radius-control);
+    /* 轻微内缩，避免 scrim 边缘与控件边缘严丝合缝显得生硬 */
+    padding: 10px 12px;
+  }
+
+  /* 文字兜底：当文字不可避免地落在亮区上方时，给它一圈极淡的暗色辉光。
+     ⚠ 这是**最后一道**手段，优先级低于「加局部 scrim」，
+     更低于「把背景压暗」。它只解决「个别字在亮斑上发飘」，
+     解决不了「整段文字看不清」。 */
+  .text-on-image {
+    text-shadow: 0 0 6px rgb(0 0 0 / 0.7);
+  }
+
+  /* ── 拖动性能 ──
+     在 144Hz 屏幕上拖动窗口时，`backdrop-filter` 会强制每帧重新合成
+     整个模糊层，掉帧表现为面板内容「跟不上窗口」。
+
+     做法：拖动开始时给 `<html>` 挂 `is-dragging`，把所有磨砂临时关掉；
+     拖动结束移除。用户拖动时注意力在窗口位置上，看不出磨砂消失，
+     但帧率是实打实的。
+
+     ⚠ 只关磨砂，不动不透明度与底色——否则拖动时面板会「闪一下变透明」，
+     比掉帧更刺眼。 */
+  html.is-dragging .app-shell,
+  html.is-dragging .surface-card,
+  html.is-dragging .surface-chrome,
+  html.is-dragging .results-toolbar {
+    backdrop-filter: none;
+    transition: none;
+  }
+
+  /* 拖动时不再需要关窗口投影：
+     第十五轮已把 `.app-frame` 的 `filter: drop-shadow` 换成 `box-shadow`
+     （原因见 `.app-frame` 那条注释——filter 会破坏圆角裁切）。
+     `box-shadow` 不创建合成层，拖动时没有额外开销，因此这里不留规则。 */
+}
+
+/* ─────────────────────────────────────────────────────────────
+   动效：CSS 负责的那一半
+
+   ⚠⚠ 这一节与 `src/lib/motion.ts` 是**分工**关系，不是二选一。 ⚠⚠
+
+   | 场景 | 用哪套 | 为什么 |
+   |---|---|---|
+   | 元素卸载前要过渡（退出） | motion | CSS 无 JS 无法表达 |
+   | 跨元素的位置过渡（指示器滑动） | motion | 需要实时测量两端坐标 |
+   | 无限循环（spinner / 呼吸点 / 条纹） | CSS | 不需要 JS 参与，零开销 |
+   | 一次性进入（行浮现、区块首帧） | CSS | keyframes 更轻，不占 React 渲染 |
+   | 悬停 / 按下 / 状态色变化 | CSS transition | 纯属性过渡，最小代价 |
+
+   **同一个元素不要两套都挂**：motion 写的是行内 `transform`，
+   CSS `animation` 也在改 `transform`，两者会互相覆盖，
+   表现为「动画跑到一半被重置」或「完全不动」。
+
+   时长口径统一到 `src/lib/motion.ts` 的 时长 常量（60 / 120 / 180 / 260ms）。
+   CSS 这边因为无法 import，用相同的数值——**改一处必须同步改另一处**。
+   ───────────────────────────────────────────────────────────── */
+
+/* 仅保留仍在用的三条 keyframes。
+   ⚠ 已删除 `slide-in-right` 与 `progress-stripe`：全项目 0 处引用，
+   留着只会让人以为「还有别的动画在用」，改时长时还要去核对一遍。 */
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 区块进入：同一个屏里换内容（标签切换、设置子页、结果区刷新）。
+   ⚠ 它带 `translateY(8px)`，所以**不能**用在「整块视口换掉」的场合——
+   那种情况标题栏与侧栏是静止的，内容区位移会让整窗看起来在抖。
+   整页切换走 `App.tsx` 的 motion `ViewFade`。 */
+.anim-page {
+  animation: fade-up 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+
+/* ── 视图切换：已改由 motion 负责 ──
+   ⚠ 这里**故意不再有** `.view-fade` / `.view-fade.is-in` 两条规则。
+
+   历史：旧实现把「初始 opacity: 0」写在 CSS、把「终值 1」交给 JS 在
+   rAF 里加类。这个跨文件耦合已经出过两次事故：
+     1. 设置页整页透明 —— 组件自己挂了 `view-fade` 却没有对应的 rAF 逻辑，
+        初始值 0 永远不被推到 1；
+     2. 动画不播放 —— 同一帧里设初值与终值，浏览器只看到终值。
+
+   现在进出场由 `App.tsx` 的 `AnimatePresence` 统一编排，
+   opacacity 由 motion 写成**行内样式**。若这里保留 `.view-fade { opacity: 0 }`，
+   动画结束、行内值被清掉之后元素会掉回 CSS 的 0，表现为
+   「切过去之后整页看不见」——这正是混用两套动画机制的典型后果。
+
+   ⚠ 不要以「保留兜底」为理由把它加回来。要兜底应该在组件里写
+   `initial/animate`，而不是在 CSS 里再铺一层。 */
+
+/* 列表项逐个浮现。delay 由 style 传入，越靠后越晚 */
+.anim-row {
+  animation: fade-in 0.18s ease both;
+}
+
+/* 详情从滑入改成弹出：它现在是居中模态，不再从右侧滑进来 */
+.anim-panel {
+  animation: scale-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* 弹层 */
+.anim-pop {
+  animation: scale-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.anim-pulse {
+  animation: pulse-soft 1.6s ease-in-out infinite;
+}
+
+.anim-spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* 扫描进行中：进度条带流动条纹，明确表示「还在动」 */
+.progress-active {
+  background-image: linear-gradient(
+    115deg,
+    rgb(255 255 255 / 0) 0%,
+    rgb(255 255 255 / 0.28) 45%,
+    rgb(255 255 255 / 0) 70%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+
+/* 骨架屏 */
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-hover) 25%,
+    var(--color-surface-active) 50%,
+    var(--color-surface-hover) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.5s linear infinite;
+}
+
+/* 尊重系统的减少动效偏好。这不是可选项，是无障碍要求。
+   注意：只砍动画与过渡，不砍磨砂——后者是静态外观，不是动效。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .surface-lift:hover {
+    transform: none;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   明色模式（第 19.2 节，对标浅色基准）
+
+   这里整组覆盖同名令牌，组件代码一行不动。
+   明色**不使用阴影与模糊**，完全靠 1px 描边和 canvas/surface 的色差分区。
+
+   ⚠ 两处必须照抄、不能"顺手调浅一点"的值：
+   - `--color-ink-faint: #66707f`。历史值 #8b8ba4 对白底只有 3.34:1、对画布
+     3.09:1，而它专用于 11px 最小字号，属于正文级文字，必须 ≥ 4.5:1。
+     这是文档点名的真实缺陷，不是审美偏好。
+   - `--color-brand: #5a46e0`。它同时承载「主色文字」，白底上 6.20:1；
+     若换成更亮的紫，压在白底上反而掉到 5 以下。
+     ⚠ 这与暗色相反：暗色下表面是深灰，brand 必须**提亮**才达标；
+     明色下表面是白，brand 必须**够深**才达标。同一个语义令牌，
+     两个方向的校正，所以两处必须分开写，不能抽公共值。
+
+   改完必须跑 `npm run check:contrast`，肉眼判断不出 3.9 和 4.5 的差别。
+   ───────────────────────────────────────────────────────────── */
+
+/* ── 明色兜底 ──
+   ⚠⚠ 这一块**不再承载任何一套皮肤的配色**。 ⚠⚠
+
+   皮肤（`html[data-skin="…"]`）才是配色的唯一来源，包括三套浅色皮肤。
+   这里只留「万一 `data-skin` 缺失」时的兜底值，以及那些**必须按明暗走、
+   与具体皮肤无关**的东西。
+
+   ── 为什么必须把配色从 `html.light` 里搬走 ──
+   `html.light` 与 `html[data-skin="ivory"]` 的**特异性相同**（都是 0,1,0），
+   而这块写在皮肤块**之后**。同特异性下后写者胜——于是浅色皮肤会被
+   这里那套旧的 `#f4f6fa / #ffffff` 整个盖掉，表现为
+   「选了象牙暖，界面还是原来那个白」。
+
+   ⚠ 选择器写成 `html.light:not([data-skin])`：只在**没有皮肤属性**时生效。
+   加了 `:not()` 之后特异性升到 0,2,0，看似会压过皮肤——所以皮肤块
+   必须写在它后面，或者靠 `data-skin` 的属性选择器天然更强。
+   这里用「只在不带 data-skin 时生效」把两者彻底解耦：
+   正常运行时永远有 data-skin，这块只在首帧（属性还没写上）起作用。
+   ───────────────────────────────────────────────────────────── */
+
+html.light:not([data-skin]) {
+  /* ⚠ 明色下 `--color-canvas` 保留一点灰，不与表面同白：
+     它是 `bg-canvas/85` 这类**覆盖层遮罩**的底色（引导层），
+     需要比下面的白面板略暗才看得出「上面盖了一层」。 */
+  --color-canvas: #f4f6fa;
+  --color-surface: #ffffff;
+  --color-surface-raised: #ffffff;
+  /* ⚠ 明色的交互反馈必须往**暗**走 */
+  --color-surface-hover: #eef1f6;
+  --color-surface-active: #e2e7ee;
+
+  /* ⚠ 与深色同口径：先看自适应变量，没有就回落到静态值。 */
+  --color-ink: var(--app-ink, #0a0a0c);
+  --color-ink-muted: var(--app-ink-muted, #5a6270);
+  --color-ink-faint: var(--app-ink-faint, #66707f);
+
+  --color-brand: #5a46e0;
+  --color-brand-solid: #5a46e0;
+  --color-brand-hover: #4a38c9;
+  --color-brand-dim: #8e7df0;
+  --color-brand-soft: rgb(90 70 224 / 0.1);
+  --color-brand-ink: #ffffff;
+
+  --color-keep: #047857;
+  --color-drop: #1d4ed8;
+  --color-unsure: #a16207;
+  --color-danger: #d92d20;
+
+  --color-line: #e1e6ec;
+  --color-line-strong: #d3dae3;
+  --color-hairline: rgb(10 10 12 / 0.06);
+  --color-hairline-strong: rgb(10 10 12 / 0.1);
+  --color-faint: rgb(10 10 12 / 0.04);
+  --color-faint-strong: rgb(10 10 12 / 0.07);
+  --color-sunken: rgb(10 10 12 / 0.05);
+
+  --surface-rgb: 255 255 255;
+
+  --bg-solid: rgb(var(--surface-rgb));
+  --bg-chrome-solid: rgb(var(--surface-rgb));
+  --bg-card-solid: rgb(var(--surface-rgb));
+  --bg-hover-solid: #eef1f6;
+  --bg-active-solid: #e2e7ee;
+
+  --popup-ink: #0a0a0c;
+  --popup-ink-muted: #5a6270;
+  --popup-ink-faint: #66707f;
+
+  --app-glow:
+    radial-gradient(1120px 680px at 78% -12%, rgb(153 193 243 / 0.28), transparent 62%),
+    radial-gradient(860px 580px at 6% 106%, rgb(232 184 167 / 0.18), transparent 58%),
+    radial-gradient(1400px 900px at 50% 30%, rgb(255 255 255 / 0.60), transparent 74%);
+}
+
+/* 浅色下滑块与条纹要反过来，否则看不见。
+   这四条都进 @layer base（元素伪元素选择器，同 17.3 的理由），
+   让调用方的 `bg-*` 工具类仍能覆盖。 */
+@layer base {
+  html.light ::-webkit-scrollbar-thumb {
+    background: rgb(0 0 0 / 0.15);
+    background-clip: content-box;
+  }
+
+  html.light ::-webkit-scrollbar-thumb:hover {
+    background: rgb(0 0 0 / 0.28);
+    background-clip: content-box;
+  }
+}
+
+@layer components {
+  html.light .progress-active {
+    background-image: linear-gradient(
+      115deg,
+      rgb(0 0 0 / 0) 0%,
+      rgb(0 0 0 / 0.16) 45%,
+      rgb(0 0 0 / 0) 70%
+    );
+  }
+
+  /* 浅色下「关键数字渐变」要调亮，否则下半截发灰 */
+  html.light .metric-glow {
+    background: linear-gradient(180deg, var(--color-ink) 30%, #3f3f57);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+/* ── 工具类 ──
+   这三个是项目自带的工具类，一起进 utilities 层。
+   未分层时它们会压过同族的 Tailwind 工具类（`truncate`、`no-drag` 之外的
+   `select-none` 等），属于同一个 17.3 机制；进层之后谁写在后面谁生效，
+   与 Tailwind 自带工具类的行为一致。 */
+@layer utilities {
+  /* 单行截断 */
+  .truncate-1 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 两行截断 */
+  .truncate-2 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* 禁止拖拽选中，用于按钮类元素 */
+  .no-drag {
+    -webkit-user-drag: none;
+  }
+}
+
+@layer utilities {
+  /* ── 内容区留白（三档）──
+     去容器化之后，「这一块属于哪里」全靠留白表达，所以留白必须成体系，
+     不能每个页面各写一个 `px-5`。
+
+     | 档     | 水平  | 垂直  | 说明 |
+     |--------|-------|-------|------|
+     | wide   | 24px  | 16px  | ≥1280：两侧留白充足，模块之间看得清边界 |
+     | medium | 20px  | 14px  | 1100–1279：收紧一档，把宽度还给表格 |
+     | narrow | 16px  | 12px  | <1100：内容区占满，靠模块自身间距分区 |
+
+     ⚠⚠ 第十九轮：**垂直留白整体下调 4–6px**（原 20/16/14）。
+     实测 1024×738 窗口下，内容区共 528px，而「顶部工具区」吃掉 290px（55%），
+     表格只剩 238px、一屏看得见 3.8 行。留白本身是对的，
+     但它与「每层各自的 py-3 / mt-2.5」叠加后，一屏有六层纵向间隙。
+     水平值**一律不动**——它决定所有模块的左边缘是否共线，动了就要重测对齐。
+
+     ⚠ 组件里**不要**再写 `px-*` / `py-*` 去覆盖它。
+     留白的决定权在这里，两边各写一半只会互相打架（与宽度变量同一条理由）。 */
+  .page-pad {
+    padding: 16px 24px;
+  }
+
+  /* ── 只取左右留白（顶栏用）──
+     顶栏需要与页面内容共用同一条左右对齐线，但它**不该拿到上下内边距**：
+     `.page-pad` 的 20px 上下会让标题行上方多出一截空白，
+     顶栏高度凭空长 40px，而下面什么都没有。
+     所以顶栏用 `.page-pad-x`：只有水平留白，垂直由它自己的内容撑。
+
+     ⚠ 这两个类的水平值必须**始终相同**，否则顶栏标题与页面内容会错开
+     （实测表现：标题 x 比统计卡 x 左 4px）。改一处就要改另一处。 */
+  .page-pad-x {
+    padding-inline: 24px;
+  }
+
+  /* 模块之间的纵向间距。它是「模块分组」的唯一手段，
+     压缩过度会让卡片重新粘成一片，等于把去容器化又抵消掉。
+     ⚠ 第十九轮：wide 20 → 16，medium 16 → 14，narrow 14 → 12。
+     理由同 `.page-pad`：一屏原本叠了六层间隙，模块边界靠 16px 已经够分辨，
+     20px 在 738px 高的窗口里是奢侈的。 */
+  .module-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  @media (max-width: 1279px) {
+    .page-pad {
+      padding: 14px 20px;
+    }
+
+    .page-pad-x {
+      padding-inline: 20px;
+    }
+
+    .module-stack {
+      gap: 14px;
+    }
+  }
+
+  @media (max-width: 1099px) {
+    .page-pad {
+      padding: 12px 16px;
+    }
+
+    .page-pad-x {
+      padding-inline: 16px;
+    }
+
+    .module-stack {
+      gap: 12px;
+    }
+  }
+
+  /* ── 工具栏：一行装下「筛选 + 计数 + 搜索」 ──
+     ⚠⚠ 第十九轮重写。原实现是「宽档一行、窄档 `flex-wrap: wrap` 并把搜索
+     推到整行」，理由是「240 的固定宽会把筛选按钮压到换行」。
+     实测那个前提**不成立**：1024 宽下四个筛选 Tab 只占 288px，
+     右侧还剩约 500px，搜索框本可以就在同一行——
+     而 `wrap` 让它独占第二行，白耗 37px 纵向空间，一屏少看一行半表格。
+
+     现在：**任何宽度都不换行**，靠「计数文字先被压缩」来腾地方
+     （`.toolbar-row > p` 带 `min-w-0 truncate`，它在 flex 里最先让步）。
+     只有当窗口窄到连 Tab 都放不下时才换行 —— 那是 <900 的事，
+     而 `tauri.conf.json` 的 `minWidth` 就是 1024，正常到不了。 */
+  .toolbar-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: nowrap;
+  }
+
+  /* 搜索框在工具栏里不参与收缩：它的宽度由 `.search-field` 的三档决定，
+     若允许 `flex-shrink`，它会先于计数文字被压扁，输入框窄到打不开字。 */
+  .toolbar-row > .search-field {
+    flex: 0 0 auto;
+  }
+
+  /* 表格行高由 tsx 的 `rowPy` 决定（它与「信息密度」开关联动），
+     **不要在这里再写 `padding-block`**——两处都写会靠书写顺序决胜，
+     表现为「改了密度开关但行高没变」。这里只固定「没有竖线」这件事。 */
+}
+
+/* ─────────────────────────────────────────────────────────────
+   三档响应式布局（第 9.8 节）
+
+   桌面应用，不用移动端断点。三档的判定只看窗口宽度，
+   全部由 CSS 完成——**不在 JS 里监听 resize 算布局**。
+
+   | 档     | 条件        | 侧栏 | 详情面板        | 统计卡 | 搜索框    |
+   |--------|-------------|-----:|-----------------|--------|-----------|
+   | wide   | ≥ 1280      |  200 | 336 固定        | 4 列   | 固定 240  |
+   | medium | 1100–1279   |  176 | 300 固定        | 2×2    | 弹性 160+ |
+   | narrow | < 1100      |  176 | 覆盖层 80%(≤360)| 2×2    | 占满整行  |
+
+   宽度只走两个变量（--sidebar-w / --detail-w），默认值在 `.app-shell` 上
+   定义为 wide 档，下面的 @media 只做覆盖。组件的 tsx 里写
+   `w-[var(--sidebar-w)]` / `w-[var(--detail-w)]` 即可自动跟随，
+   不需要任何 JS。
+
+   ⚠ 这一组放在 `@layer utilities` 内，且是**唯一**的宽度来源。
+   为什么要单独说明：放在 components 层会被 tsx 里的 `w-52`、`grid-cols-4`
+   这类工具类压住，表现为「媒体查询写了但没生效」，而且不报错；
+   放在 utilities 层则按书写顺序排在 Tailwind 生成的工具类之后，能够生效。
+   代价是 tsx 上不要再用 `w-*` / `grid-cols-*` 去覆盖这几个钩子类——
+   宽度的决定权已经交给断点，两边各写一半只会互相打架。
+   ───────────────────────────────────────────────────────────── */
+
+@layer utilities {
+  /* ⚠ 第二十五轮：`.detail-panel` 与 `--detail-w` 已随「详情改居中模态」一起废弃。
+     详情不再占表格宽度，所以它不再需要一套宽度变量。
+     `--detail-w` 变量本身仍保留在 `.app-frame` / `.app-shell` 上
+     （避免其它地方引用时报错），但**没有任何规则再消费它**。
+     若将来要恢复侧栏形态，请重新设计，不要把这套宽度逻辑抄回来。 */
+
+  /* 档二：medium（1100–1279）
+     侧栏收 24px、详情收 36px，把省下的宽度还给表格。
+
+     ⚠⚠ 第十七轮：**这一档的统计卡保持 4 列，不再降 2×2。** ⚠⚠
+     原注释的理由是「1280 以下四列会把数字挤成『…』，
+     而且 96px 的固定高度容不下折行的标签」。
+     **那个前提已经不存在**：数字从 30px 收到 22px、
+     卡片从 96px 固定高度改成内容撑高（约 70px），
+     1024 宽下四列每列还有约 200px，放得下。
+
+     用户原话：「完全可以一行就放下这 4 个」——他要的就是一行 4 个。
+     只有真正放不下时才降 2×2（见 1099 断点）。 */
+  @media (max-width: 1279px) {
+    /* ⚠ 断点必须**同时**覆盖 `.app-frame` 与 `.app-shell`。
+       只改 `.app-shell` 的话，标题栏品牌区读的是 `.app-frame` 上的
+       默认值 200px，与收窄后的侧栏 176px 错开——L 形骨架断开。 */
+    .app-frame,
+    .app-shell {
+      --sidebar-w: 176px;
+      --detail-w: 300px;
+    }
+
+    /* 弹性搜索框：160 起步，最多吃满剩下的空间，不再固定 240 */
+    .search-field {
+      width: clamp(160px, 22vw, 240px);
+    }
+  }
+
+  /* wide 档的固定 240。只在 ≥1280 成立，窄档由上面的媒体查询接管。 */
+  @media (min-width: 1280px) {
+    .search-field {
+      width: 240px;
+    }
+  }
+
+  /* ── 统计卡网格：**默认就是 4 列** ──
+     ⚠⚠ 第十七轮新增这条基础规则。 ⚠⚠
+
+     原来 `.stats-grid` **只在媒体查询里有定义**（`≥1280` 给 4 列、
+     `≤1279` 给 2 列），没有任何基础规则。这意味着：
+     - 1280 以上正常；
+     - 1280 以下被强制 2 列 —— 而用户明确说「完全可以一行就放下这 4 个」。
+
+     现在默认 4 列，**任何宽度都是 4 列**。
+      卡片尺寸收敛之后（数字 22px、卡高约 60px），
+      最小窗口宽 1024（`tauri.conf.json` 的 `minWidth`）下
+      四列每列约 200px，放得下。
+
+     ⚠⚠ **不要在媒体查询里再写 `repeat(2, ...)`。** ⚠⚠
+     这条基础规则与媒体查询里的覆盖**同属 `@layer components`**，
+     同层同特异性时**后者胜出**。曾经有一条 `@media (max-width: 1099px)`
+     里的 2 列规则写在后面，于是 1024 宽永远是 2×2 ——
+     而用户看到的正是「四个模块占两行、明明一行放得下」。
+     排查时我一直盯着 1280 那个断点，方向完全错了。
+
+     ⚠ 组件里不要再加 `grid-cols-*` 工具类：宽度决定权归这里，
+     两处都写会靠书写顺序决胜（见 7.8）。 */
+  .stats-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  /* 承载「表格 + 详情面板」的那个 flex 容器。
+     ⚠ 必须无条件设为 relative：窄档下面板要变 absolute，
+     而没有定位上下文时它会相对**整个视口**定位，在有顶栏/滚动时直接错位
+     （第 13.4 节风险四）。宽档下这条声明无害，所以不必塞进媒体查询——
+     少一处「只在某个宽度下才成立」的隐式前提。
+     不要改成 position: fixed：那会让面板在内容滚动时脱离内容区。 */
+  .results-body {
+    position: relative;
+  }
+
+  /* 档三：narrow（< 1100）
+     详情面板从「并排占位」改为「覆盖在表格上的浮层」。
+
+     宽度这一档把 `--detail-w` 本身改掉（而不是在 `.detail-panel` 上再写一次
+     width）：三档仍然只有 `.detail-panel { width: var(--detail-w) }` 一条规则，
+     不会出现两条规则争同一个属性、靠书写顺序决胜的情况。 */
+  @media (max-width: 1099px) {
+    .app-frame,
+    .app-shell {
+      --sidebar-w: 176px;
+      /* 覆盖层按**剩余空间**算：300px 在 900px 宽的窗口里只占三分之一，
+         读起来太窄。上限 360 是为了在超宽屏也不至于拉成一张大纸。 */
+      --detail-w: min(80%, 360px);
+    }
+
+    /* ⚠⚠ 第十九轮：**窄档搜索框改成弹性，不再占满整行。** ⚠⚠
+       原值是 `width: 100%`，那是配合旧的 `.toolbar-row { flex-wrap: wrap }`
+       ——搜索被推到第二行后占满整行。现在工具栏不再换行，
+       100% 会把它撑到「Tab + 计数」之外，直接溢出。
+       改成弹性：160 起步，最多吃到 240，剩下的空间留给计数文字。 */
+    .search-field {
+      width: clamp(160px, 26vw, 240px);
+    }
+
+    /* ⚠⚠ 第十七轮：**这一档的统计卡也保持 4 列。** ⚠⚠
+
+       原来这里有一条 `repeat(2, ...)`，是真正的元凶：
+       `.stats-grid` 的基础规则写在 `@layer components` 里、
+       而这条 2 列规则**也在同一个 layer 且写在后面**——
+       同层同特异性时后者胜出。
+
+       于是窗口 1024 宽（< 1099）时永远是 2×2，
+       而用户看到的正是「四个模块占两行、明明一行放得下」。
+       ⚠ 之前我一直在查 1280 那个断点，方向就错了。
+
+       现在 4 列在 1024 宽下每列约 200px，放得下（数字已收到 22px）。
+       只有窗口窄到 4 列真的挤不下时才降 2 列 —— 见下面的 900 断点。 */
+
+    /* ⚠ 第二十五轮：详情已改成居中模态，不再占表格空间、也不再走覆盖层，
+       所以这一档**不再需要** `--detail-w` 覆盖、`.detail-panel` 的定位与实底规则。
+       那一整块（absolute / z-30 / 实底 / 左描边 / 投影）已随形态一起删除。
+       若将来要恢复侧栏形态，请重新设计而不是把那几条抄回来——
+       它们当时就导致了「没有底色」「位置错位」两个缺陷。 */
+
+    /* 表格「加载器」列在窄档隐藏——通过详情面板查看。
+       列容器由队友在 tsx 里用 `max-[1099px]:hidden` 处理，
+       这里保留同名钩子，两边都能生效（同一属性、同值，不冲突）。 */
+    .col-loader {
+      display: none;
+    }
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   详情模态框（第二十五轮）
+
+   用户原话：「颜色和其他界面不一样，把这个东西换一种显示方式吧」。
+
+   旧形态是**右侧栏**，有三层叠加的缺陷（见 ResultsTable.tsx 里那段说明）：
+   没有底色、位置错位、内容被截断。换形态是比逐条打补丁更彻底的修法。
+
+   新形态的关键约束：
+   1. **必须有实底。** 弹层下面可能是表格文字与壁纸，
+      玻璃模式的 tint 是 transparent，不能用。所以走 `.surface-card`
+      —— 它是全项目唯一保证「盖得住」的表面类（`max(0.86, card*1.35)`）。
+   2. **宽度自适应、纵向滚动。** 横向挤压长文本是旧形态的核心痛苦；
+      现在最宽 720px，装不下就往下滚。
+   3. **两列在窄窗口自动落成单列。** 用 CSS 容器查询/断点，不用 JS 算宽度。
+   ───────────────────────────────────────────────────────────── */
+@layer components {
+  /* 遮罩：只负责压暗与接收点击，不负责布局 */
+  .detail-modal-scrim {
+    z-index: -1;
+    background: rgb(9 9 15 / 0.52);
+    animation: fade-in 0.18s ease both;
+  }
+
+  html.light .detail-modal-scrim {
+    background: rgb(10 10 12 / 0.28);
+  }
+
+  /* 正文两列：左列短控件、右列长文本。
+     ⚠ 用 `grid` 而不是 `columns`：后者会把一个 section 从中间切开，
+       读起来像两段不相干的内容。 */
+  .detail-modal-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  @media (min-width: 640px) {
+    .detail-modal-grid {
+      grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr);
+    }
+
+    /* 路径跨满两列：它是单行字符串，半列宽会被 `break-all`
+       切成三四行，读起来很跳。 */
+    .detail-modal-grid > section:last-child {
+      grid-column: 1 / -1;
+    }
+  }
+}
+
+/* 无壁纸时浮层保持实底，避免底下的表单文字透过弹窗。 */
+@layer components {
+  html.panel-glass:not(.has-bg) .surface-card {
+    background: var(--bg-card-solid);
+    backdrop-filter: none;
+  }
+}
+
+/* 横向步骤工作台与稳定页面外壳。 */
+@layer components {
+  .workspace-host,
+  .build-workspace-root {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .workspace-host-active {
+    animation: workspace-enter 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .app-navigation nav button {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .app-navigation nav button[aria-current="page"] {
+    background: var(--color-brand-soft);
+  }
+
+  .app-page-header {
+    position: relative;
+  }
+
+  .build-workspace-track {
+    display: flex;
+    flex-shrink: 0;
+    gap: 8px;
+    align-items: center;
+    overflow-x: auto;
+    padding: 0 24px 16px;
+    scrollbar-width: thin;
+  }
+
+  .build-step-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    min-height: 40px;
+    padding: 6px 12px;
+    border-radius: var(--radius-control);
+    color: var(--color-ink-muted);
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .build-step-item[data-active="true"],
+  .build-step-item[aria-current="step"] {
+    color: var(--color-ink);
+    background: var(--color-brand-soft);
+  }
+
+  .build-step-item:not(:disabled):hover {
+    background: var(--color-faint-strong);
+  }
+
+  .build-step-item:disabled {
+    cursor: not-allowed;
+    color: var(--color-ink-faint);
+  }
+
+  .build-workspace-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 240px;
+    align-items: stretch;
+    gap: 24px;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    padding: 0 24px 20px;
+  }
+
+  .build-workspace-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border-radius: var(--radius-card);
+    background: var(--card-tint);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  }
+
+  .build-workspace-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 20px;
+    scrollbar-gutter: stable;
+  }
+
+  .build-workspace-root [hidden] {
+    display: none !important;
+  }
+
+  .build-workspace-footer {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    min-height: 64px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--color-hairline);
+  }
+
+  .build-context-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    align-self: start;
+    min-width: 0;
+    padding: 16px;
+    border-radius: var(--radius-card);
+    background: var(--color-sunken);
+  }
+
+  html.has-bg .build-context-panel {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--color-hairline);
+  }
+
+  @media (max-width: 1279px) {
+    .build-workspace-track { padding-inline: 20px; }
+    .build-workspace-body { padding-inline: 20px; gap: 20px; }
+  }
+
+  @media (max-width: 1099px) {
+    .build-workspace-track { padding-inline: 16px; gap: 4px; }
+    .build-workspace-body { grid-template-columns: minmax(0, 1fr); padding-inline: 16px; }
+    .build-context-panel { display: none; }
+    .build-workspace-scroll { padding: 16px; }
+    .build-step-item { padding-inline: 8px; }
+  }
+}
+
+@keyframes workspace-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-host-active { animation: none; }
+  .build-step-item,
+  .app-navigation nav button { transition: none; }
+}
+
+/* 弹层字色的兜底（没有皮肤属性时的首帧）。
+   ⚠ 每套皮肤各自定义了 `--popup-ink*`，这里只是兜底；
+   选择器带 `:not([data-skin])`，避免盖掉皮肤自己的值。 */
+:root {
+  --popup-ink: #f2f2f7;
+  --popup-ink-muted: #a8a8c0;
+  --popup-ink-faint: #9d9db5;
+}
+html.light:not([data-skin]) {
+  --popup-ink: #0a0a0c;
+  --popup-ink-muted: #5a6270;
+  --popup-ink-faint: #66707f;
+}
+
+/* 材质只对背景做一次模糊；无图和实色不建立模糊合成层。 */
+@layer components {
+  html.panel-glass.has-bg .app-shell {
+    /* 圆角裁切会隔断 backdrop 采样，模糊统一在独立背景层完成。 */
+    backdrop-filter: none;
+    box-shadow: inset 0 1px 0 var(--glass-edge);
+  }
+
+  html.is-dragging .bg-layer {
+    filter: blur(var(--app-bg-blur, 0px));
+  }
+
+  .surface-data {
+    background: var(--card-tint);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  }
+
+  /* 纯色背景下给内容卡片轻微色阶差，图片模式仍遵循用户设置的不透明度。 */
+  html:not(.has-bg) .card-module,
+  html:not(.has-bg) .surface-data,
+  html:not(.has-bg) .build-workspace-main,
+  html:not(.panel-glass) .card-module,
+  html:not(.panel-glass) .surface-data,
+  html:not(.panel-glass) .build-workspace-main {
+    background: color-mix(in srgb, var(--bg-card-solid) 95%, var(--color-ink) 5%);
+  }
+
+  html.panel-glass.has-bg .card-module,
+  html.panel-glass.has-bg .surface-data {
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong),
+      inset 0 1px 0 var(--glass-edge),
+      inset 0 -1px 0 var(--glass-inner-edge);
+  }
+
+  html.panel-glass:not(.has-bg) .app-shell {
+    backdrop-filter: none;
+  }
+
+  html:not(.panel-glass) .bg-layer {
+    display: none;
+  }
+
+  .material-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  /* ── 皮肤选择器 ──
+     八项，默认两列，宽屏四列。每一项的缩略图用**该皮肤自己的令牌**画，
+     所以「看到的就是点下去之后的样子」，不是另画一张示意图。
+
+     ⚠ 缩略图内部的所有颜色都来自 `--color-*`，而皮肤令牌挂在 `<html>` 上。
+     所以这里给每个预览块单独重设 `data-skin` 作用域——
+     用属性选择器把对应皮肤的关键令牌再声明一遍，代价很小（每套 4 个值），
+     收益是「不需要为缩略图维护第二份配色表」。 */
+  .skin-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (min-width: 1100px) {
+    .skin-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+
+  .skin-option { cursor: pointer; min-width: 0; }
+
+  .skin-option-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: 100%;
+    padding: 10px;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    background: var(--color-faint);
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .skin-option:hover .skin-option-body {
+    border-color: var(--color-line-strong);
+  }
+
+  .skin-option input:checked + .skin-option-body {
+    border-color: var(--color-brand);
+    background: var(--color-brand-soft);
+  }
+
+  .skin-option input:focus-visible + .skin-option-body {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 3px;
+  }
+
+  .skin-option-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    color: var(--color-ink);
+    font-weight: 600;
+    font-size: 12px;
+  }
+
+  .skin-option-check { color: var(--color-brand); opacity: 0; flex-shrink: 0; }
+  .skin-option input:checked + span .skin-option-check { opacity: 1; }
+  .skin-option-desc { color: var(--color-ink-muted); font-size: 11px; line-height: 1.65; }
+
+  /* 缩略图外壳：一块该皮肤的「桌面」，用弥散光当背景 */
+  .skin-preview {
+    position: relative;
+    display: flex;
+    gap: 5px;
+    height: 62px;
+    padding: 6px;
+    overflow: hidden;
+    border-radius: calc(var(--radius-control) - 3px);
+    background: var(--skin-preview-glow, var(--color-canvas));
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+  }
+
+  /* 侧栏：比主区略深一档 */
+  .skin-preview-nav {
+    width: 22%;
+    border-radius: 3px;
+    background: var(--skin-preview-chrome, var(--color-surface));
+    opacity: 0.92;
+  }
+
+  /* 主区：一张半透明卡片 + 一个强调点 */
+  .skin-preview-main {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 5px;
+    border-radius: 3px;
+    background: var(--skin-preview-surface, var(--color-surface));
+  }
+
+  .skin-preview-card {
+    height: 6px;
+    border-radius: 2px;
+    background: var(--skin-preview-ink, var(--color-ink));
+    opacity: 0.55;
+  }
+
+  .skin-preview-accent {
+    width: 46%;
+    height: 9px;
+    border-radius: 3px;
+    background: var(--skin-preview-brand, var(--color-brand));
+  }
+
+  /* 每套皮肤给缩略图四个值：弥散光、骨架色、卡片色、强调色。
+     ⚠ 只覆盖缩略图需要的四个变量，不重复整份令牌表——
+     那是「第二份配色来源」，改一处漏一处。 */
+  .skin-preview[data-skin-preview="graphite"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(139 124 224 / 0.55), transparent 64%), #1b1d20;
+    --skin-preview-chrome: #1e2023;
+    --skin-preview-surface: #24262a;
+    --skin-preview-ink: #eef0f4;
+    --skin-preview-brand: #9d8cf7;
+  }
+  .skin-preview[data-skin-preview="harbor"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(31 154 162 / 0.55), transparent 64%), #161c1e;
+    --skin-preview-chrome: #192224;
+    --skin-preview-surface: #202729;
+    --skin-preview-ink: #e9f1f2;
+    --skin-preview-brand: #4bd0d6;
+  }
+  .skin-preview[data-skin-preview="moss"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(79 154 62 / 0.55), transparent 64%), #191d19;
+    --skin-preview-chrome: #1c211c;
+    --skin-preview-surface: #222722;
+    --skin-preview-ink: #eef2ec;
+    --skin-preview-brand: #8fd07a;
+  }
+  .skin-preview[data-skin-preview="clay"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(194 112 63 / 0.55), transparent 64%), #1e1a17;
+    --skin-preview-chrome: #231e1a;
+    --skin-preview-surface: #282320;
+    --skin-preview-ink: #f4eee9;
+    --skin-preview-brand: #e88f60;
+  }
+  .skin-preview[data-skin-preview="carbon"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(95 116 200 / 0.42), transparent 64%), #131314;
+    --skin-preview-chrome: #171718;
+    --skin-preview-surface: #1b1b1d;
+    --skin-preview-ink: #eeeff0;
+    --skin-preview-brand: #8b9ef2;
+  }
+  .skin-preview[data-skin-preview="paper"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(168 200 232 / 0.55), transparent 64%), #f2eee7;
+    --skin-preview-chrome: #f0ece4;
+    --skin-preview-surface: #f7f4ee;
+    --skin-preview-ink: #26251f;
+    --skin-preview-brand: #2568b8;
+  }
+  .skin-preview[data-skin-preview="frost"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(147 192 232 / 0.55), transparent 64%), #e6edf5;
+    --skin-preview-chrome: #e9eff7;
+    --skin-preview-surface: #eef3f8;
+    --skin-preview-ink: #23262a;
+    --skin-preview-brand: #0a66ad;
+  }
+  .skin-preview[data-skin-preview="blush"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(224 180 212 / 0.55), transparent 64%), #f7eaec;
+    --skin-preview-chrome: #f6e7ea;
+    --skin-preview-surface: #fbf0f1;
+    --skin-preview-ink: #282425;
+    --skin-preview-brand: #a44a8c;
+  }
+
+  .skin-preview[data-skin-preview="cream"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(244 201 135 / 0.55), transparent 64%), #f9eedc;
+    --skin-preview-chrome: #faf0df;
+    --skin-preview-surface: #fff8eb;
+    --skin-preview-ink: #2c261f;
+    --skin-preview-brand: #8a4d22;
+  }
+  .skin-preview[data-skin-preview="lavender"] {
+    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(190 174 230 / 0.55), transparent 64%), #f0eafa;
+    --skin-preview-chrome: #f2edf9;
+    --skin-preview-surface: #f8f5ff;
+    --skin-preview-ink: #292532;
+    --skin-preview-brand: #68459a;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .skin-option-body { transition: none; }
+  }
+
+  @media (forced-colors: active) {
+    .skin-option input:checked + .skin-option-body { outline: 2px solid Highlight; }
+    .skin-option-check { color: Highlight; }
+  }
+
+  .material-option { cursor: pointer; min-width: 0; }
+
+  .material-option-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: 100%;
+    padding: 10px;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    background: var(--color-faint);
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .material-option:hover .material-option-body {
+    border-color: var(--color-line-strong);
+  }
+
+  .material-option input:checked + .material-option-body {
+    border-color: var(--color-brand);
+    background: var(--color-brand-soft);
+  }
+
+  .material-option input:focus-visible + .material-option-body {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 3px;
+  }
+
+  .material-option-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    color: var(--color-ink);
+    font-weight: 600;
+    font-size: 12px;
+  }
+
+  .material-option-check { color: var(--color-brand); opacity: 0; flex-shrink: 0; }
+  .material-option input:checked + span .material-option-check { opacity: 1; }
+  .material-option-desc { color: var(--color-ink-muted); font-size: 11px; line-height: 1.65; }
+
+  .material-preview {
+    position: relative;
+    display: block;
+    height: 72px;
+    overflow: hidden;
+    border-radius: calc(var(--radius-control) - 3px);
+    background: radial-gradient(ellipse at 15% 80%, var(--color-brand) 0%, transparent 55%),
+      radial-gradient(ellipse at 85% 10%, var(--color-keep) 0%, transparent 60%),
+      var(--bg-solid);
+  }
+
+  .material-preview-pane {
+    position: absolute;
+    inset: 12px 14px;
+    display: flex;
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 7px;
+    background: rgb(var(--surface-rgb) / 0.50);
+    backdrop-filter: blur(var(--glass-base-blur));
+    box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 -1px 0 var(--glass-inner-edge);
+  }
+
+  /* ⚠ 旧的「纯色缩略图」规则已删除：
+     纯色现在是独立开关，不再是第三种材质，缩略图也就不该有 solid 分支。
+     材质缩略图只区分磨砂与液态两种质感。 */
+
+  .material-preview-nav { width: 18%; border-inline-end: 1px solid var(--color-line); }
+  .material-preview-lines {
+    flex: 1;
+    align-self: center;
+    height: 3px;
+    border-radius: 3px;
+    background: var(--color-ink-muted);
+    box-shadow: 0 7px 0 var(--color-line), 0 -7px 0 var(--color-line);
+  }
+
+  @media (min-width: 1100px) {
+    .material-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .material-option-body { transition: none; }
+  }
+
+  @media (forced-colors: active) {
+    .material-option input:checked + .material-option-body { outline: 2px solid Highlight; }
+    .material-option-check { color: Highlight; }
+  }
+}
+
+html { --global-text-ink: #fff; }
+html.light:not([data-global-ink]) { --global-text-ink: #000; }
+html[data-global-ink="black"] { --global-text-ink: #000; }
+html[data-global-ink="white"] { --global-text-ink: #fff; }
+
+html body,
+html body *,
+html body *::before,
+html body *::after,
+html body *::placeholder {
+  color: var(--global-text-ink) !important;
+  -webkit-text-fill-color: var(--global-text-ink) !important;
+  text-shadow: none !important;
+}
+
+html body *::placeholder { opacity: 1; }
+

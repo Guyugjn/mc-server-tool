@@ -1,0 +1,511 @@
+//! 端到端集成测试：从真实 jar 文件走到最终裁决与报告。
+//!
+//! 这里刻意不 mock 任何东西——真的写 zip、真的读回来、真的跑判定。
+//! 单元测试能保证每个环节正确，但环节之间的拼接只有这种测试能验证。
+//!
+//! 网络部分不参与：`source_ids` 传空数组，只验证本地判定链。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use triage_archive::{default_probes, read_jar};
+use triage_core::{Policy, SideRequirement, adjudicate, evaluate, rules::RuleSet};
+
+/// 造一个临时 jar。
+fn make_jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> PathBuf {
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("创建 jar 失败");
+    let mut zip = zip::ZipWriter::new(file);
+
+    for (entry_name, content) in entries {
+        // SimpleFileOptions 是 zip 9 为「不带额外字段」场景提供的别名，
+        // 用它避免手写 FileOptions 的三个泛型参数
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(*entry_name, opts).expect("写入条目失败");
+        zip.write_all(content.as_bytes()).expect("写入内容失败");
+    }
+    zip.finish().expect("完成 zip 失败");
+    path
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "modtriage_e2e_{}_{}_{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+    dir
+}
+
+/// 完整走一遍：读 jar → 本地判定 → 裁决。
+fn classify(path: &Path) -> (triage_archive::RawMetadata, SideRequirement) {
+    let probes = default_probes();
+    let parsed = read_jar(path, &probes).expect("读取 jar 失败");
+    let rules = RuleSet::default();
+    let outcome = evaluate(&parsed.metadata.to_local_input(), &rules);
+
+    // 模拟扫描器：把本地证据交给裁决器
+    let verdict = adjudicate(vec![outcome.evidence], Policy::default());
+
+    (parsed.metadata, verdict.requirement)
+}
+
+#[test]
+fn fabric_声明客户端环境判为仅客户端() {
+    let dir = temp_dir("fabric_client");
+    let jar = make_jar(
+        &dir,
+        "jei-1.20.1-fabric-15.2.0.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{
+                "id": "jei",
+                "name": "Just Enough Items",
+                "version": "15.2.0",
+                "environment": "client",
+                "entrypoints": {"client": ["mezz.jei.fabric.JEI"]}
+            }"#,
+        )],
+    );
+
+    let (meta, requirement) = classify(&jar);
+    assert_eq!(meta.loader, triage_core::Loader::Fabric);
+    assert_eq!(meta.mod_id, "jei");
+    assert_eq!(meta.display_name, "Just Enough Items");
+    assert_eq!(requirement, SideRequirement::DisplayOnly);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fabric_声明服务端环境判为两端都需要() {
+    let dir = temp_dir("fabric_server");
+    let jar = make_jar(
+        &dir,
+        "lithium-0.11.0.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"lithium","name":"Lithium","environment":"server"}"#,
+        )],
+    );
+
+    let (_, requirement) = classify(&jar);
+    assert_eq!(requirement, SideRequirement::BothSides);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forge_依赖声明服务端判为两端都需要() {
+    let dir = temp_dir("forge_server");
+    let jar = make_jar(
+        &dir,
+        "create-1.20.1-forge-0.5.1.jar",
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "create"
+displayName = "Create"
+version = "0.5.1"
+
+[[dependencies.create]]
+    modId = "minecraft"
+    side = "SERVER"
+"#,
+        )],
+    );
+
+    let (meta, requirement) = classify(&jar);
+    assert_eq!(meta.loader, triage_core::Loader::Forge);
+    assert_eq!(meta.mod_id, "create");
+    assert!(meta.dependency_sides.contains(&"SERVER".to_string()));
+    assert_eq!(requirement, SideRequirement::BothSides);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn neoforge_优先于_forge_被识别() {
+    let dir = temp_dir("neoforge");
+    // 两个 toml 同时存在：这是 NeoForge 环境的真实情形
+    let jar = make_jar(
+        &dir,
+        "neotest-1.21.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId = \"neotest\"\ndisplayName = \"Neo 测试\"\n",
+            ),
+            (
+                "META-INF/mods.toml",
+                "[[mods]]\nmodId = \"oldtest\"\ndisplayName = \"旧格式\"\n",
+            ),
+        ],
+    );
+
+    let (meta, _) = classify(&jar);
+    assert_eq!(
+        meta.loader,
+        triage_core::Loader::NeoForge,
+        "同时存在两个文件时必须先认 NeoForge，否则加载器会判错"
+    );
+    assert_eq!(meta.mod_id, "neotest");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 旧版_mcmod_info_识别为_forge() {
+    let dir = temp_dir("legacy");
+    let jar = make_jar(
+        &dir,
+        "oldmod-1.12.2.jar",
+        &[(
+            "mcmod.info",
+            r#"[{"modid":"oldmod","name":"Old Mod","version":"1.0"}]"#,
+        )],
+    );
+
+    let (meta, _) = classify(&jar);
+    assert_eq!(meta.loader, triage_core::Loader::Forge);
+    assert_eq!(meta.mod_id, "oldmod");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quilt_格式被正确识别() {
+    let dir = temp_dir("quilt");
+    let jar = make_jar(
+        &dir,
+        "quilt-1.0.jar",
+        &[(
+            "quilt.mod.json",
+            r#"{
+                "quilt_loader": {
+                    "id": "quilt_test",
+                    "metadata": {"name": "Quilt 测试"},
+                    "minecraft": {"environment": "client"}
+                }
+            }"#,
+        )],
+    );
+
+    let (meta, requirement) = classify(&jar);
+    assert_eq!(meta.loader, triage_core::Loader::Quilt);
+    assert_eq!(meta.display_name, "Quilt 测试");
+    assert_eq!(requirement, SideRequirement::DisplayOnly);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 无元数据时降级为文件名且不猜结论() {
+    let dir = temp_dir("no_meta");
+    let jar = make_jar(&dir, "mystery-mod-1.0.jar", &[("readme.txt", "没有元数据")]);
+
+    let (meta, requirement) = classify(&jar);
+    assert_eq!(meta.loader, triage_core::Loader::Unknown);
+    assert!(meta.origin.is_none(), "应标记为文件名降级");
+    assert_eq!(
+        requirement,
+        SideRequirement::Unresolved,
+        "元数据不足时必须交给人，不能猜"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 损坏文件返回错误而不是崩溃() {
+    let dir = temp_dir("broken");
+    let path = dir.join("broken.jar");
+    std::fs::write(&path, b"not a zip").expect("写入失败");
+
+    let probes = default_probes();
+    let result = read_jar(&path, &probes);
+    assert!(result.is_err(), "损坏的 jar 应返回错误");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 内容套了一层目录的_jar_仍能读取() {
+    let dir = temp_dir("nested");
+    // 有些打包工具会把内容放进一层子目录
+    let jar = make_jar(
+        &dir,
+        "nested-1.0.jar",
+        &[(
+            "wrapper/fabric.mod.json",
+            r#"{"id":"nested","name":"套目录"}"#,
+        )],
+    );
+
+    let (meta, _) = classify(&jar);
+    assert_eq!(meta.mod_id, "nested", "应能穿透外层目录找到元数据");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 非法_json_经清洗后仍能解析出名称() {
+    let dir = temp_dir("dirty_json");
+    // 老模组常见：描述里有未转义的 Windows 路径
+    let jar = make_jar(
+        &dir,
+        "dirty-1.0.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"dirty","name":"脏数据","description":"位于 C:\mods 目录"}"#,
+        )],
+    );
+
+    let (meta, _) = classify(&jar);
+    assert_eq!(meta.mod_id, "dirty");
+    assert_eq!(meta.display_name, "脏数据");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 报告能从真实结果导出() {
+    let dir = temp_dir("report");
+    let jar = make_jar(
+        &dir,
+        "jei-1.20.1.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"jei","name":"JEI","environment":"client"}"#,
+        )],
+    );
+
+    let probes = default_probes();
+    let parsed = read_jar(&jar, &probes).unwrap();
+    let rules = RuleSet::default();
+    let outcome = evaluate(&parsed.metadata.to_local_input(), &rules);
+    let verdict = adjudicate(vec![outcome.evidence], Policy::default());
+
+    let profile = triage_core::ModProfile {
+        id: "test".into(),
+        file_name: "jei-1.20.1.jar".into(),
+        file_path: jar.display().to_string(),
+        file_size: 100,
+        loader: parsed.metadata.loader,
+        descriptor_read: parsed.metadata.origin.is_some(),
+        warnings: parsed.warnings.clone(),
+        metadata_origin: parsed.metadata.origin.clone(),
+        mod_id: parsed.metadata.mod_id.clone(),
+        display_name: parsed.metadata.display_name.clone(),
+        description: String::new(),
+        version: String::new(),
+        declared_environment: parsed.metadata.environment.clone(),
+        entrypoints: parsed.metadata.entrypoints.clone(),
+        dependency_sides: parsed.metadata.dependency_sides.clone(),
+        depends_on: parsed
+            .metadata
+            .dependencies
+            .iter()
+            .map(|d| d.mod_id.clone())
+            .filter(|id| !triage_archive::is_platform_mod(id))
+            .collect(),
+        provides: parsed.metadata.provides.clone(),
+        nested_jars: parsed.metadata.nested_jars,
+        readable: true,
+        read_error: None,
+        overridden: false,
+        verdict,
+    };
+
+    let summary = triage_core::ScanSummary::tally(std::slice::from_ref(&profile), 42);
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.display_only, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P0-2：必须能区分「读不到描述符」与「读到了但没声明任何东西」。
+///
+/// 这两种情况的 `mod_id`、`loader`、依赖列表会回退成同一组默认值，
+/// 只看结论数据完全不可区分——正是这个不可区分性让 SPC 出过合并 bug。
+#[test]
+fn 无描述符的_jar_会带上降级警告() {
+    let dir = temp_dir("nodescriptor");
+    // 一个只有 class 文件、没有元数据的 jar
+    let jar = make_jar(
+        &dir,
+        "mystery-1.0.jar",
+        &[("com/example/Main.class", "not really a class")],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert!(
+        parsed.metadata.origin.is_none(),
+        "没有描述符时 origin 必须是 None，这是 descriptor_read 的推导依据"
+    );
+    assert!(
+        parsed.warnings.iter().any(|w| w.contains("改用文件名推断")),
+        "必须留下「降级为文件名推断」的现场证据，实际警告：{:?}",
+        parsed.warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 有描述符时 `origin` 必须存在，且**不该**带降级警告。
+///
+/// 两条一起断言才叫「可区分」：只断言一个有 origin、不断言另一个没有警告，
+/// 就可能出现「两者都带警告」的假可区分。
+#[test]
+fn 有描述符的_jar_不带降级警告() {
+    let dir = temp_dir("withdescriptor");
+    let jar = make_jar(
+        &dir,
+        "jei-1.20.1.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"jei","name":"JEI","environment":"client"}"#,
+        )],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert_eq!(parsed.metadata.origin.as_deref(), Some("fabric.mod.json"));
+    assert!(
+        !parsed.warnings.iter().any(|w| w.contains("改用文件名推断")),
+        "读到描述符时不该出现降级警告，实际：{:?}",
+        parsed.warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3-13：嵌套模组只计数，不展开判定。
+#[test]
+fn 统计_meta_inf_jars_下的嵌套模组数量() {
+    let dir = temp_dir("nested");
+    let jar = make_jar(
+        &dir,
+        "host.jar",
+        &[
+            ("fabric.mod.json", r#"{"id":"host"}"#),
+            ("META-INF/jars/lib-a.jar", "inner a"),
+            ("META-INF/jars/lib-b.jar", "inner b"),
+            // 不在 jars 目录下的，不该被计入
+            ("assets/other.jar", "not nested"),
+        ],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert_eq!(
+        parsed.metadata.nested_jars, 2,
+        "只数 META-INF/jars/ 下的，且不展开内部内容"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 大写扩展名也要算进嵌套模组（真实 jar 里确实存在 `.JAR`）。
+#[test]
+fn 嵌套模组统计不区分大小写() {
+    let dir = temp_dir("nestedcase");
+    let jar = make_jar(
+        &dir,
+        "host2.jar",
+        &[
+            ("fabric.mod.json", r#"{"id":"host2"}"#),
+            ("META-INF/jars/LIB.JAR", "upper"),
+        ],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert_eq!(parsed.metadata.nested_jars, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 残桩元数据不能遮蔽同 jar 里内容齐全的另一份。
+///
+/// 「混血 jar」在真实整合包里很常见：打包工具合并、模组作者从 Forge 迁到
+/// Fabric 时保留旧文件、以及大量 `mcmod.info` + `fabric.mod.json` 并存的老包。
+///
+/// 曾经的实现是「第一个 parse 返回 Some 就 return」，而四个探测器对空壳内容
+/// 都返回 Some。于是这个 jar 会被判成 Forge + 空 mod_id：
+/// - 用户对该模组的改判彻底失效（scanner 见空 ID 就跳过）
+/// - 加载器判错污染底座投票
+/// - `descriptor_read = true` 把「读到一个空壳」伪装成「读到了但没声明」
+#[test]
+fn 残桩元数据不会遮蔽真实元数据() {
+    let dir = temp_dir("stub");
+    let jar = make_jar(
+        &dir,
+        "hybrid.jar",
+        &[
+            // 只有 license，没有 [[mods]]——探测器仍会返回 Some（空壳）
+            (
+                "META-INF/mods.toml",
+                "modLoader = \"javafml\"\nloaderVersion = \"[47,)\"\nlicense = \"MIT\"\n",
+            ),
+            // 真正的内容在这里
+            (
+                "fabric.mod.json",
+                r#"{"id":"realmod","name":"真正的名字","environment":"client"}"#,
+            ),
+        ],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert_eq!(
+        parsed.metadata.mod_id, "realmod",
+        "残桩 mods.toml 不能遮蔽内容齐全的 fabric.mod.json"
+    );
+    assert_eq!(
+        parsed.metadata.loader,
+        triage_core::Loader::Fabric,
+        "加载器要跟着真实元数据走，不能跟着残桩走"
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("残桩") || w.contains("没有任何标识字段")),
+        "跳过残桩时要留下警告，否则排查时没有任何线索：{:?}",
+        parsed.warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 两份元数据都有效时，按信息量择优（有 ID 的胜出）。
+#[test]
+fn 多份有效元数据按信息量择优() {
+    let dir = temp_dir("pick");
+    let jar = make_jar(
+        &dir,
+        "multi.jar",
+        &[
+            // 有 id 但只有 id
+            ("fabric.mod.json", r#"{"id":"fabric-side"}"#),
+            // 有 id + 名字 + 版本 + 描述，信息量更大
+            (
+                "META-INF/neoforge.mods.toml",
+                "modLoader = \"javafml\"\nloaderVersion = \"[1,)\"\nlicense = \"MIT\"\n\
+                 [[mods]]\nmodId = \"neo-side\"\ndisplayName = \"NEO\"\nversion = \"2.0\"\n\
+                 description = \"描述\"\n",
+            ),
+        ],
+    );
+
+    let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
+    assert_eq!(
+        parsed.metadata.mod_id, "neo-side",
+        "信息量更大的那份应当胜出（有 ID + 名字 + 版本 + 描述）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,381 @@
+//! 日志与崩溃兜底。
+//!
+//! ## 为什么这个模块存在
+//!
+//! release 构建同时开了 `panic = "abort"`（不可捕获）、`strip = true`（无符号表）
+//! 与 `windows_subsystem = "windows"`（没有控制台）。三者叠加的后果是：
+//! 程序崩溃时用户看到的是「窗口没了」，开发者拿到的是「零线索」——
+//! 连哪一行、哪个线程崩的都无从得知。
+//!
+//! **日志是唯一的入口。** 所以这里做两件事：
+//!
+//! 1. **`tracing` 双文件输出**：一份人类可读（`modtriage.log`，沿用既有格式，
+//!    用户直接发给人看），一份 JSONL（`modtriage.jsonl`，每行一个 JSON 对象，
+//!    便于用脚本过滤、按字段统计、贴给自动化工具分析）。
+//! 2. **自定义 panic hook**：把 payload、位置、线程名写进日志并**强制 flush**。
+//!    `panic = "abort"` 下 hook 仍然会执行（abort 发生在 hook 之后），
+//!    但不要指望 unwind 之后的任何清理代码——所以 flush 必须在 hook 里做完。
+//!
+//! ## 为什么不用 `tracing-appender`
+//!
+//! 它带一整套滚动/清理/后台线程逻辑，而这里只需要「追加写两个文件」。
+//! 多一个依赖换来的复杂度不划算，且它的非阻塞写入在 `abort` 时可能丢掉
+//! 最后几条——而「最后几条」恰恰是崩溃现场最需要的。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use tracing_subscriber::EnvFilter;
+
+/// 人类可读日志的文件名。用户排障时看的就是这个。
+pub const HUMAN_LOG: &str = "modtriage.log";
+
+/// JSONL 日志的文件名。每行一个 JSON 对象。
+pub const JSONL_LOG: &str = "modtriage.jsonl";
+
+/// 一个「追加写文件」的 writer，供 `tracing` 的 fmt 层使用。
+///
+/// `MakeWriter` 要求每次 `write` 返回一个 `io::Write`；这里直接借用内部
+/// `File` 的实现，靠 `Mutex` 串行化（一次只有一条日志在写，竞争极低）。
+///
+/// **为什么自己写而不是用 `tracing_appender::rolling`**：见模块头注释。
+pub struct FileWriter(Mutex<std::fs::File>);
+
+impl FileWriter {
+    /// 打开（或创建）一个追加写的日志文件。
+    ///
+    /// 返回 `None` 表示打不开——此时调用方应当只保留控制台层，
+    /// 而不是让整个程序起不来：日志写不进去不该妨碍用户用软件。
+    pub fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        Some(Self(Mutex::new(file)))
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileWriter {
+    type Writer = FileWriterGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FileWriterGuard(&self.0)
+    }
+}
+
+/// 单次写入的句柄。`drop` 时**显式 flush**。
+///
+/// flush 是必要的：`BufWriter` 之类会攒着，而崩溃现场的日志如果还留在
+/// 用户态缓冲区里就等于没写。这里底层是裸 `File`（无缓冲），
+/// flush 本身几乎零成本，但它保证了「写完就真的落到内核」。
+pub struct FileWriterGuard<'a>(&'a Mutex<std::fs::File>);
+
+impl std::io::Write for FileWriterGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut file) => file.write(buf),
+            // 锁中毒不该让打日志这件事变成 panic 源
+            Err(poisoned) => poisoned.into_inner().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock() {
+            Ok(mut file) => file.flush(),
+            Err(poisoned) => poisoned.into_inner().flush(),
+        }
+    }
+}
+
+/// 日志初始化结果。
+///
+/// 返回它而不是 `()`，是为了让调用方能记一条「日志落在哪、哪一层没起来」——
+/// 日志系统自己的问题也必须能被看见，否则「为什么没有日志」会变成新的盲区。
+pub struct LogGuard {
+    /// 日志目录
+    pub dir: PathBuf,
+    /// 人类可读日志是否成功打开
+    pub human_ok: bool,
+    /// JSONL 日志是否成功打开
+    pub jsonl_ok: bool,
+}
+
+/// 初始化日志：控制台 + 人类可读文件 + JSONL 文件。
+///
+/// **必须在 Tauri 启动之前调用**（见 `run()` 的注释），因为启动早期的
+/// panic 与 setup 阶段的耗时打点都要能被记录下来。
+///
+/// 重复调用是安全的：`try_init` 失败会被忽略（说明已经初始化过），
+/// 但文件仍会打开——测试里多次调用 `run()` 的场景不该 panic。
+pub fn init(data_dir: &Path) -> LogGuard {
+    let log_dir = data_dir.join("logs");
+    let dir_ok = std::fs::create_dir_all(&log_dir).is_ok();
+
+    let human_writer = dir_ok
+        .then(|| FileWriter::open(&log_dir.join(HUMAN_LOG)))
+        .flatten();
+    let jsonl_writer = dir_ok
+        .then(|| FileWriter::open(&log_dir.join(JSONL_LOG)))
+        .flatten();
+
+    let human_ok = human_writer.is_some();
+    let jsonl_ok = jsonl_writer.is_some();
+
+    // 默认只输出 info 以上，避免把依赖库的噪音刷满控制台。
+    // 需要排障时设环境变量 `MODTRIAGE_LOG=debug`。
+    let filter = EnvFilter::try_from_env("MODTRIAGE_LOG")
+        .unwrap_or_else(|_| EnvFilter::new("info,modtriage=debug"));
+
+    use tracing_subscriber::prelude::*;
+
+    let stdout_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stdout)
+        .with_target(false);
+
+    let human_layer = human_writer.map(|w| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(w)
+            .with_ansi(false)
+            .with_target(false)
+    });
+
+    // JSONL 层：`json()` 把每条事件渲染成一个单行 JSON 对象。
+    //
+    // 三个开关都是为了「便于机器处理」：
+    // - `flatten_event(true)`：把 `message` / 各字段摊平到顶层，
+    //   而不是塞进一个 `fields` 子对象——这样 `jq '.message'` 直接可用；
+    // - `with_current_span(false)`：不输出 span 结构（本项目几乎不用 span）；
+    // - `with_span_list(false)`：同上，避免每行都带一个空数组。
+    //
+    // ⚠ 需要 `tracing-subscriber` 的 `json` feature（见 Cargo.toml）。
+    let jsonl_layer = jsonl_writer.map(|w| {
+        tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_ansi(false)
+            .with_writer(w)
+    });
+
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(stdout_layer)
+        .with(human_layer)
+        .with(jsonl_layer);
+
+    // 失败（已经初始化过）不是错误，忽略即可。
+    let _ = registry.try_init();
+
+    LogGuard {
+        dir: log_dir,
+        human_ok,
+        jsonl_ok,
+    }
+}
+
+/// 安装自定义 panic hook：把崩溃现场写进日志并**立刻 flush**。
+///
+/// ## 为什么必须在 hook 里 flush
+///
+/// release 是 `panic = "abort"`。abort 会在 hook 返回后立刻终止进程，
+/// 没有任何 unwind、没有 `Drop`、没有 atexit。此刻若还有日志留在用户态
+/// 缓冲区里，它会跟着进程一起消失——而崩溃前的最后几条恰恰最值钱。
+///
+/// ## 记什么
+///
+/// | 项 | 为什么需要 |
+/// |---|---|
+/// | payload | 是 panic 的消息本身，最直接的线索 |
+/// | location | 文件:行:列，没有它就只能靠猜 |
+/// | thread | 崩溃发生在哪个线程——主线程与 tokio worker 的处置完全不同 |
+/// | 时间戳 | 与其它日志对齐，判断「崩之前最后发生了什么」 |
+///
+/// `strip = true` 意味着 release 版的 backtrace 只有地址没有符号，
+/// 所以这里**不强求** backtrace：`RUST_BACKTRACE=1` 时它才有意义，
+/// 平时输出一堆地址反而干扰阅读。但仍然把它附在最后，
+/// 因为配上符号服务器或同版本 debug 构建时它是有用的。
+pub fn install_panic_hook() {
+    // 记住原来的 hook：我们只负责**追加**记录，最终仍交给默认实现，
+    // 这样 debug 构建下控制台的 panic 输出（含彩色 backtrace）保持原样。
+    let previous = std::panic::take_hook();
+
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .map(std::string::ToString::to_string)
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "（panic 内容不是字符串）".to_string());
+
+        let location = info.location().map_or_else(
+            || "（位置未知）".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("（未命名线程）").to_string();
+
+        // 用 `tracing::error!` 而不是直接写文件：这样崩溃记录会同时进
+        // 人类可读层、JSONL 层与控制台，三处都能看到，不用分别写三遍。
+        //
+        // ⚠ 但 tracing 本身也可能没初始化（例如在 `init` 之前就崩了）。
+        // 那种情况下 `tracing::error!` 是空操作，所以**额外**直接写一次文件，
+        // 保证「启动期崩溃」也留得下痕迹。
+        tracing::error!(
+            panic.message = %message,
+            panic.location = %location,
+            panic.thread = %thread_name,
+            "程序发生 panic，即将终止"
+        );
+
+        append_crash_note(&message, &location, &thread_name);
+
+        // 交给原来的 hook：debug 构建下仍能看到标准输出与 backtrace。
+        previous(info);
+    }));
+}
+
+/// 直接把崩溃记录追加到人类可读日志，并 flush。
+///
+/// 这是 `tracing` 之外的**兜底通道**：`init` 之前的 panic（例如数据目录
+/// 推导失败、日志文件打不开）走 tracing 会完全静默，而那种崩溃恰恰
+/// 是最难排查的一类——程序连窗口都没出来就没了。
+///
+/// 路径从环境变量拿：hook 是全局的、没有上下文参数，而数据目录在
+/// `run()` 里才确定。这里用一个进程级 `OnceLock` 传递，避免为它引入
+/// 全局可变状态。
+fn append_crash_note(message: &str, location: &str, thread: &str) {
+    let Some(path) = crash_log_path() else {
+        return;
+    };
+
+    let stamp = triage_config::now_iso8601();
+    let line =
+        format!("{stamp} ERROR 崩溃记录：message={message} location={location} thread={thread}\n");
+
+    // 用 `OpenOptions::append` 而不是复用 `FileWriter`：崩溃路径上要尽量少依赖
+    // 其它状态（tracing 的全局 registry 可能正处于半初始化状态）。
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+        // **这一步是关键**：abort 会紧接着发生，不 flush 就等于没写。
+        let _ = f.flush();
+    }
+}
+
+/// 崩溃兜底日志的路径。
+///
+/// 用 `OnceLock` 存而不是每次重算：hook 里没有上下文，而路径推导
+/// （`app_data_dir`）需要 `AppHandle`。`run()` 在拿到目录后立刻写入。
+static CRASH_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 登记崩溃兜底日志的路径。由 `run()` 在确定数据目录后调用。
+///
+/// 重复调用只有第一次生效（`OnceLock` 语义），这是刻意的：
+/// 崩溃日志的落点必须稳定，否则「上一次崩溃写哪儿了」会变得不可预测。
+pub fn set_crash_log_path(path: PathBuf) {
+    let _ = CRASH_LOG.set(path);
+}
+
+fn crash_log_path() -> Option<PathBuf> {
+    CRASH_LOG.get().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("modtriage_log_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 文件 writer 能追加写，且 `drop` 之后内容仍在盘上（说明真的 flush 了）。
+    #[test]
+    fn 文件_writer_写入后落盘() {
+        let dir = temp_dir("writer");
+        let path = dir.join("a.log");
+
+        {
+            let writer = FileWriter::open(&path).expect("应当能打开");
+            let mut guard = tracing_subscriber::fmt::MakeWriter::make_writer(&writer);
+            guard.write_all("第一行\n".as_bytes()).unwrap();
+            guard.flush().unwrap();
+        }
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("第一行"));
+
+        // 再开一次应当是**追加**而不是截断
+        {
+            let writer = FileWriter::open(&path).expect("应当能打开");
+            let mut guard = tracing_subscriber::fmt::MakeWriter::make_writer(&writer);
+            guard.write_all("第二行\n".as_bytes()).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("第一行"), "追加写不该覆盖已有内容");
+        assert!(text.contains("第二行"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录不存在时返回 `None` 而不是 panic。
+    ///
+    /// 日志写不进去不该让程序起不来——但必须能被调用方看见（返回 Option）。
+    #[test]
+    fn 打不开文件时返回_none() {
+        // 用一个必然无法当作目录的路径（把文件当目录用）
+        let dir = temp_dir("blocked");
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        assert!(
+            FileWriter::open(&blocker.join("a.log")).is_none(),
+            "父路径是文件时应当打不开，而不是 panic"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 初始化会建出两个文件，且名字就是约定好的那两个。
+    ///
+    /// 这两个文件名是**对外契约**：用户排障时被告知去看 `modtriage.log`，
+    /// 自动化脚本读的是 `modtriage.jsonl`。改名等于让所有既有说明失效。
+    #[test]
+    fn 初始化建出人类可读与_jsonl_两个文件() {
+        let dir = temp_dir("init");
+        let guard = init(&dir);
+
+        assert!(guard.human_ok, "人类可读日志应当能打开");
+        assert!(guard.jsonl_ok, "JSONL 日志应当能打开");
+        assert_eq!(guard.dir, dir.join("logs"));
+
+        assert!(
+            dir.join("logs").join(HUMAN_LOG).is_file(),
+            "应当建出 {HUMAN_LOG}"
+        );
+        assert!(
+            dir.join("logs").join(JSONL_LOG).is_file(),
+            "应当建出 {JSONL_LOG}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 常量名与文件名一致，避免两处各写一份字符串。
+    #[test]
+    fn 文件名常量符合约定() {
+        assert_eq!(HUMAN_LOG, "modtriage.log");
+        assert_eq!(JSONL_LOG, "modtriage.jsonl");
+    }
+}

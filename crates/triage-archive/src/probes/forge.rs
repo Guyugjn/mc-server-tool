@@ -1,0 +1,345 @@
+//! Forge 系格式：`META-INF/mods.toml` 与 `META-INF/neoforge.mods.toml`。
+//!
+//! 两种格式的差异只在文件名与少数字段，结构一致，所以共用一套解析。
+//! 判定相关的信息集中在两处：
+//! - `[[mods]]` 数组表的第一项：ID、名、描述
+//! - `[[dependencies.<modid>]]` 数组表里的 `side` 字段：`CLIENT` / `SERVER` / `BOTH`
+//!
+//! Forge 的 TOML 写法很宽松（键名大小写不统一、用 `modId` 而非 `modid`），
+//! 所以取字段时做了多种写法的兼容。
+
+use triage_core::Loader;
+
+use crate::{Probe, RawMetadata};
+
+pub struct ForgeProbe {
+    neo: bool,
+}
+
+impl ForgeProbe {
+    pub fn forge() -> Self {
+        Self { neo: false }
+    }
+
+    pub fn neoforge() -> Self {
+        Self { neo: true }
+    }
+
+    fn loader(&self) -> Loader {
+        if self.neo {
+            Loader::NeoForge
+        } else {
+            Loader::Forge
+        }
+    }
+}
+
+impl Probe for ForgeProbe {
+    fn name(&self) -> &'static str {
+        if self.neo { "neoforge" } else { "forge" }
+    }
+
+    fn entry_path(&self) -> &'static str {
+        if self.neo {
+            "META-INF/neoforge.mods.toml"
+        } else {
+            "META-INF/mods.toml"
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Option<RawMetadata> {
+        // 用 toml::from_str 而不是 str::parse::<Value>()：
+        // toml 1.x 里后者只接受单个值，不接受带表头的完整文档。
+        let doc: toml::Value = toml::from_str(raw).ok()?;
+        Some(from_value(&doc, self.loader()))
+    }
+}
+
+pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
+    let mut meta = RawMetadata {
+        loader,
+        ..Default::default()
+    };
+
+    // [[mods]] 数组的第一项是主模组
+    if let Some(mods) = doc.get("mods").and_then(|m| m.as_array())
+        && let Some(first) = mods.first()
+    {
+        // 键名在 Forge 各版本间不统一，按可能性依次尝试
+        meta.mod_id = pick_str(first, &["modId", "modid", "id"]);
+        meta.display_name = first_non_empty(&[
+            pick_str(first, &["displayName", "display_name", "name"]),
+            meta.mod_id.clone(),
+        ]);
+        meta.description = pick_str(first, &["description"]);
+        meta.version = pick_str(first, &["version"]);
+        // displayTest 是 Forge/NeoForge 的正式字段（`MATCH_VERSION` /
+        // `IGNORE_SERVER_VERSION` / `IGNORE_ALL_VERSION`）。
+        // `IGNORE_SERVER_VERSION` 是社区标记纯客户端模组的惯用写法，
+        // 取到原文交给规则层判断，这里不做解释。
+        meta.display_test = Some(pick_str(first, &["displayTest"])).filter(|s| !s.is_empty());
+
+        // clientSideOnly 是社区模组常用的自定义字段
+        if first
+            .get("clientSideOnly")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+        {
+            meta.flags.push("clientSideOnly".into());
+        }
+    }
+
+    // dependencies 是「以模组 ID 为键」的表，每个键对应一个数组表。
+    //
+    // ⚠ 这里必须区分两种 side：
+    // - `modId` 是平台自身（forge / neoforge / minecraft）时，它的 side
+    //   才是「本模组要求平台在哪一侧」，也就是本模组的属性；
+    // - 其它依赖的 side 只说明「被依赖方要在哪侧」，只记录、不参与判定。
+    //
+    // 混在一起判会把一个服务端必需的模组判成「仅客户端」：只要它顺带
+    // 声明了一个 `side = "CLIENT"` 的客户端可选依赖，就会命中
+    // `dep-side-client` 规则并以 Certain 置信度落成 DisplayOnly。
+    if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_table()) {
+        for (_, blocks) in deps {
+            let Some(list) = blocks.as_array() else {
+                continue;
+            };
+            for block in list {
+                // side 可能是字符串，也可能被写成嵌套值
+                let side = match block.get("side") {
+                    Some(toml::Value::String(s)) => {
+                        let trimmed = s.trim().to_uppercase();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                    // 有些工具生成 [sideClient] 这类子表，跳过非字符串
+                    _ => None,
+                };
+
+                let dep_mod_id = pick_str(block, &["modId", "modid", "id"]);
+                let is_platform = crate::is_platform_mod(&dep_mod_id);
+
+                if let Some(side) = &side {
+                    if !meta.dependency_sides.contains(side) {
+                        meta.dependency_sides.push(side.clone());
+                    }
+                    // 只有平台依赖的 side 才进 platform_sides
+                    if is_platform && !meta.platform_sides.contains(side) {
+                        meta.platform_sides.push(side.clone());
+                    }
+                }
+
+                // 依赖列表供救援使用：只记有 ID 的条目
+                if !dep_mod_id.is_empty() {
+                    // `mandatory` 缺失时按「硬依赖」处理：宁可多救，不可漏装
+                    let mandatory = block
+                        .get("mandatory")
+                        .and_then(toml::Value::as_bool)
+                        .unwrap_or(true);
+                    let dep = crate::Dependency {
+                        mod_id: dep_mod_id,
+                        mandatory,
+                        side: side.clone(),
+                    };
+                    if !meta.dependencies.contains(&dep) {
+                        meta.dependencies.push(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+fn pick_str(node: &toml::Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(v) = node.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn first_non_empty(values: &[String]) -> String {
+    values
+        .iter()
+        .find(|v| !v.trim().is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORGE_TOML: &str = r#"
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+
+[[mods]]
+modId = "jei"
+version = "15.2.0.27"
+displayName = "Just Enough Items"
+description = "查看配方"
+
+[[dependencies.jei]]
+    modId = "forge"
+    mandatory = true
+    side = "BOTH"
+
+[[dependencies.jei]]
+    modId = "minecraft"
+    mandatory = true
+    side = "SERVER"
+"#;
+
+    #[test]
+    fn 解析主模组字段() {
+        let probe = ForgeProbe::forge();
+        let m = probe.parse(FORGE_TOML).unwrap();
+        assert_eq!(m.loader, Loader::Forge);
+        assert_eq!(m.mod_id, "jei");
+        assert_eq!(m.display_name, "Just Enough Items");
+    }
+
+    #[test]
+    fn 收集依赖_side_并去重() {
+        let probe = ForgeProbe::forge();
+        let m = probe.parse(FORGE_TOML).unwrap();
+        assert!(m.dependency_sides.contains(&"BOTH".to_string()));
+        assert!(m.dependency_sides.contains(&"SERVER".to_string()));
+        // 去重检查
+        let count = m.dependency_sides.iter().filter(|s| *s == "SERVER").count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn neoforge_使用自己的加载器标识() {
+        let probe = ForgeProbe::neoforge();
+        assert_eq!(probe.entry_path(), "META-INF/neoforge.mods.toml");
+        let m = probe.parse(FORGE_TOML).unwrap();
+        assert_eq!(m.loader, Loader::NeoForge);
+    }
+
+    #[test]
+    fn 兼容小写_modid_写法() {
+        let raw = "[[mods]]\nmodid = \"lower\"\nname = \"小写\"\n";
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        assert_eq!(m.mod_id, "lower");
+        assert_eq!(m.display_name, "小写");
+    }
+
+    #[test]
+    fn 识别_client_side_only() {
+        let raw = "[[mods]]\nmodId = \"x\"\nclientSideOnly = true\n";
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        assert!(m.flags.contains(&"clientSideOnly".to_string()));
+    }
+
+    #[test]
+    fn 无_mods_段时返回空元数据而非崩溃() {
+        let m = ForgeProbe::forge().parse("license = \"MIT\"\n").unwrap();
+        assert_eq!(m.mod_id, "");
+        assert_eq!(m.loader, Loader::Forge);
+    }
+
+    #[test]
+    fn 非法_toml_返回_none() {
+        assert!(ForgeProbe::forge().parse("[[[ 这不是 toml").is_none());
+    }
+
+    #[test]
+    fn side_统一为大写() {
+        let raw = "[[mods]]\nmodId=\"x\"\n[[dependencies.x]]\nside = \"client\"\n";
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        assert!(m.dependency_sides.contains(&"CLIENT".to_string()));
+    }
+
+    /// 报告里复现的那个场景：服务端必需的模组 + 一个客户端可选依赖。
+    ///
+    /// `platform_sides` 只能含 `BOTH`（来自 minecraft 依赖）；
+    /// `dependency_sides` 作为展示用的全集，仍含 `CLIENT`。
+    #[test]
+    fn 客户端可选依赖不污染平台_side() {
+        let raw = r#"
+[[mods]]
+modId = "server_core_mod"
+
+[[dependencies.server_core_mod]]
+    modId = "minecraft"
+    mandatory = true
+    side = "BOTH"
+
+[[dependencies.server_core_mod]]
+    modId = "some_hud_mod"
+    mandatory = false
+    side = "CLIENT"
+"#;
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        assert_eq!(m.platform_sides, vec!["BOTH".to_string()]);
+        assert!(m.dependency_sides.contains(&"CLIENT".to_string()));
+        assert!(m.dependency_sides.contains(&"BOTH".to_string()));
+    }
+
+    #[test]
+    fn 平台依赖的_client_仍然进平台_side() {
+        let raw = r#"
+[[mods]]
+modId = "x"
+
+[[dependencies.x]]
+    modId = "forge"
+    side = "CLIENT"
+"#;
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        assert_eq!(m.platform_sides, vec!["CLIENT".to_string()]);
+    }
+
+    #[test]
+    fn 收集依赖列表并区分硬软依赖() {
+        let raw = r#"
+[[mods]]
+modId = "x"
+
+[[dependencies.x]]
+    modId = "create"
+    mandatory = true
+    side = "BOTH"
+
+[[dependencies.x]]
+    modId = "jei"
+    mandatory = false
+    side = "BOTH"
+"#;
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        let create = m
+            .dependencies
+            .iter()
+            .find(|d| d.mod_id == "create")
+            .expect("应记录 create 依赖");
+        assert!(create.mandatory);
+        let jei = m
+            .dependencies
+            .iter()
+            .find(|d| d.mod_id == "jei")
+            .expect("应记录 jei 依赖");
+        assert!(!jei.mandatory);
+    }
+
+    #[test]
+    fn mandatory_缺失时按硬依赖处理() {
+        // 宁可多救一个，不可漏装
+        let raw = "[[mods]]\nmodId=\"x\"\n[[dependencies.x]]\nmodId=\"lib\"\n";
+        let m = ForgeProbe::forge().parse(raw).unwrap();
+        let dep = m.dependencies.iter().find(|d| d.mod_id == "lib").unwrap();
+        assert!(dep.mandatory);
+    }
+}

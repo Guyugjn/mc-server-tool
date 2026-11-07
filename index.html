@@ -1,0 +1,26 @@
+<!doctype html>
+<!--
+  ⚠ `class="light"` 是**首帧**用的，不是最终状态。
+
+  默认主题是浅色，但主题类由 `store.init()` 在配置读回来之后才挂上。
+  在那之前页面已经绘制了一帧——没有这个类，用户会看到深色闪一下再变白。
+  有这个类，首帧就是浅色；配置里存的是深色时，`applyTheme` 会把它摘掉。
+
+  `panel-glass` 同理：默认面板是玻璃，而这个类同样要等配置回来才挂。
+  不预置的话首帧是实色面板、之后才变半透明，表现为「启动时闪一下」。
+
+  ⚠ `color-scheme` 的顺序也别写反：`light` 在前表示「优先按浅色渲染原生控件
+  （滚动条、输入框、焦点环）」。写反了会让浅色界面配着深色滚动条。
+-->
+<html lang="zh-CN" class="light panel-glass">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>MC服务器工具</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

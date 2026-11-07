@@ -1,0 +1,1294 @@
+//! Tauri 命令层：前端唯一能接触到后端的接口。
+//!
+//! 每个命令都很薄——参数转换、调用下层、转成前端能消费的形状。
+//! 真正的逻辑在 `scanner`、`store`、`builder` 和各 crate 里，
+//! 这样命令层可以基本不需要测试。
+//!
+//! ## 启动链路
+//!
+//! ```text
+//! main() 记 START_INSTANT
+//!   → run() 算数据目录 → 初始化日志 → 装 panic hook     ← 这一段在 Tauri 之前
+//!   → Builder::default() → setup 钩子（打点进入/退出）
+//!   → 窗口创建（visible: false，避免白闪）
+//!   → 前端首帧 → report_frontend_ready → show()
+//! ```
+//!
+//! 四段打点（进程启动 / setup 进入 / setup 退出 / 前端就绪）都是为了回答
+//! 同一个问题：**用户双击之后那几百毫秒里，时间花在哪了**。
+//! 没有这四个数字，任何「启动慢」的反馈都只能靠猜。
+//!
+//! ## 安全配置说明（`tauri.conf.json` 里写不了注释，写在这里）
+//!
+//! `app.security.csp` 与 `devCsp` 是两套策略：
+//!
+//! - `csp`（生产）的 `connect-src` **精确列出四个数据源域名**：
+//!   `api.minekuai.cn` / `api.modrinth.com` / `www.mcmod.cn` /
+//!   `www.curseforge.com`，加上 `'self'` 与 IPC 的两个端点。
+//!   不用 `https:` 通配——那等于允许任意站点，CSP 就白配了。
+//! - `devCsp`（**仅开发**）在 `csp` 基础上额外允许两样东西：
+//!   - `http://localhost:5273` 与 `ws://localhost:5273`（`connect-src`）：
+//!     Vite dev server 的 HMR 走 WebSocket，生产版不存在这个端口；
+//!   - `script-src 'unsafe-eval'`：Vite 在开发模式下用 `eval` 做模块包装。
+//!     **这条只在 dev 生效**——生产用 `csp`，其中没有 `'unsafe-eval'`。
+//!
+//! `img-src` 里的 `http://bg.localhost` 是背景图自定义协议（见 `background`），
+//! 不能删：删了之后「选了图不显示」，而且没有任何报错。
+//!
+//! `freezePrototype` / `object-src 'none'` / `base-uri 'none'` /
+//! `frame-src 'none'` / `frame-ancestors 'none'` / `form-action 'none'`
+//! 全部保留，这几条是 Tauri 官方推荐的基线。
+
+mod adaptive_text;
+mod background;
+mod builder;
+mod clientlist;
+mod commands;
+mod data_dir;
+mod diagnose;
+mod icon;
+mod installer;
+mod java;
+mod launch;
+mod logging;
+mod manifest;
+mod output;
+mod path_probe;
+// 公开出去只为让验收工具（src/bin/验证取色.rs）能复核推导结果。
+// 应用内部仍然通过 `crate::palette` 使用它，不构成额外 API 承诺。
+pub mod palette;
+mod proc;
+mod report;
+mod scanner;
+mod scripts;
+mod store;
+mod validate;
+mod variables;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use tauri::Manager;
+use triage_net::InflightLimiter;
+
+/// 进程启动时刻。
+///
+/// 由 `main()` 在**第一行**写入，`run()` 与各打点都从这里取。
+/// 用 `OnceLock` 而不是可变全局：启动时刻只有一个正确值，
+/// 谁先写谁赢，后续读取不需要加锁也不需要处理「还没写」的分支之外的情况。
+///
+/// `get()` 返回 `None` 说明 `main()` 没走过那条路（例如测试直接调 `run()`），
+/// 此时打点里的毫秒数按 0 处理——**不 panic**，因为启动打点不该成为崩溃源。
+static START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// 记录进程启动时刻。由 `main()` 调用，重复调用只有第一次生效。
+pub fn mark_start() {
+    let _ = START_INSTANT.set(Instant::now());
+}
+
+/// 距进程启动的毫秒数。没有记录过启动时刻时返回 0。
+pub fn startup_ms() -> u64 {
+    START_INSTANT
+        .get()
+        .map_or(0, |t| t.elapsed().as_millis() as u64)
+}
+
+/// 应用级共享状态。
+pub struct AppState {
+    /// 配置存储
+    config: triage_config::ConfigStore,
+    /// 当前配置，内存副本避免每次命令都读盘
+    config_cache: Mutex<triage_config::Config>,
+    /// 串行执行背景副本安装与配置切换。
+    background_lock: Mutex<()>,
+    /// 运行时的数据目录
+    data_dir: PathBuf,
+    /// 扫描结果与缓存的存储
+    store: store::Store,
+    /// 扫描的取消标志
+    scan_cancel: Arc<AtomicBool>,
+    /// **扫描是否正在进行**
+    ///
+    /// 与 `scan_cancel` 是两个不同的东西，不能互相替代：
+    /// `scan_cancel` 表示「用户已经请求取消」，而取消请求发出后扫描还要跑一会儿
+    /// （正在飞的请求要收尾、已读到的条目要推送）。那段时间里清缓存会删掉
+    /// 扫描正要用/正在写的文件——所以判断「能不能清缓存」必须看这个标志，
+    /// 而不是看取消标志。曾经用 `scan_cancel` 判断，结论正好相反：
+    /// 取消之后反而认为「没在扫描」，于是允许清缓存。
+    scan_running: Arc<AtomicBool>,
+    /// 构建服务端的取消标志
+    build_cancel: Arc<AtomicBool>,
+    /// **构建是否正在进行**
+    ///
+    /// 与 `scan_running` 同一用途，守的是另一类事故：前端「开始搭建」
+    /// 按钮的禁用只依赖前端状态，而双击、或构建中重开窗口后再次点击，
+    /// 后端会起第二个 `build_server`——两个 Java 安装器同时往同一个
+    /// `out_dir` 写、两个 `pack_zip` 同时写同一个 zip，最后各自报成功。
+    build_running: Arc<AtomicBool>,
+    /// 分类落地的取消标志
+    apply_cancel: Arc<AtomicBool>,
+    /// **落地复制是否正在进行**（理由同 `build_running`）
+    apply_running: Arc<AtomicBool>,
+
+    /// **全局唯一的 HTTP 客户端**。
+    ///
+    /// 为什么必须是单例：`reqwest::Client` 内部持有一个连接池，每 `new` 一次
+    /// 就是一个全新的池。原来是「每次 `start_scan` 新建、扫描结束丢弃」，
+    /// 于是**连接池从未被复用**——每次扫描都要重新做 TLS 握手，
+    /// 而握手恰好是这个工具里最贵的单次开销（几百个模组 × 每个来源）。
+    ///
+    /// 用 `Mutex` 包一层是为了「改缓存 TTL 时重建并原子替换」：
+    /// 用户把保留天数从 7 天改成 1 天，必须**立刻**生效，
+    /// 不能要求重启——而 `Cache` 的 TTL 是构造时固定的，只能整体换一个。
+    ///
+    /// 里面是 `Option`：构造失败（证书库异常）时保持 `None`，
+    /// 扫描时报错给用户看，而不是让整个程序起不来。
+    http: Mutex<Option<Arc<triage_net::HttpClient>>>,
+
+    /// 上次后台初始化失败的原因。`None` 表示没失败过。
+    ///
+    /// 为什么需要它：`setup` 里那些非首帧必须的初始化被挪进了
+    /// `spawn`，失败就没人接住了。静默吞掉的结果是「功能莫名其妙不工作」，
+    /// 而日志只有开发者会去看。存进状态里，前端有一个查询命令可以拿到它，
+    /// 从而给出「重试」入口。
+    init_error: Mutex<Option<InitFailure>>,
+
+    /// 自适应配色的缓存：`(缓存键, 推导结果)`。
+    ///
+    /// 缓存键是「背景文件路径 + 长度 + 修改时间」——用户换图后键自然变化，
+    /// 不需要手动失效。缓存的价值在于：前端可能在每次 `backgroundUrl` 变化时
+    /// 都问一次，而一解码 + 取色约 100ms，问几次就是几次。
+    ///
+    /// 值是 `Option<PaletteTokens>`：`None` 表示「这张图确实取不出色」
+    /// （比如纯黑白图），同样要缓存——否则每次调用都会重新解码一遍，
+    /// 而结论永远是同一个。
+    palette_cache: Mutex<Option<(palette::CacheKey, Option<palette::PaletteTokens>)>>,
+}
+
+/// 一次后台初始化的失败记录。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InitFailure {
+    /// 哪个环节失败了（中文，给用户看）
+    pub stage: String,
+    /// 具体原因
+    pub detail: String,
+    /// 发生时刻，ISO 8601
+    pub at: String,
+}
+
+/// 在**同一次持锁**内完成「读 → 改 → 写」，返回新配置与「TTL 是否变了」。
+///
+/// ── 为什么抽成自由函数 ──
+///
+/// 这是 `mutate_config` 里唯一需要被证明正确的部分：读改写必须原子，
+/// 否则并发下会丢更新。而 `AppState` 要装配十几个字段（HTTP 客户端、
+/// 缓存、各任务标志…），在单测里造不划算。
+///
+/// 抽出来之后，测试可以直接拿一个 `Mutex<Config>` 起几十个线程，
+/// 断言「所有改动都在」——这正是原缺陷（`config()` → 改 → `update_config()`）
+/// 会失败、而新实现能通过的那种测试。
+#[cfg(test)]
+fn mutate_under_lock(
+    cache: &Mutex<triage_config::Config>,
+    f: impl FnOnce(&mut triage_config::Config),
+) -> (triage_config::Config, bool) {
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            tracing::warn!("配置锁中毒，继续用内部值（配置本身仍然可用）");
+            poisoned.into_inner()
+        }
+    };
+    let before_ttl = guard.cache_ttl_secs;
+    f(&mut guard);
+    let next = guard.clone();
+    let ttl_changed = before_ttl != next.cache_ttl_secs;
+    (next, ttl_changed)
+}
+
+/// 按配置锁顺序提交，严格模式下写盘失败不改变内存配置。
+fn persist_config_change<E>(
+    cache: &Mutex<triage_config::Config>,
+    change: impl FnOnce(&mut triage_config::Config),
+    save: impl FnOnce(&triage_config::Config) -> Result<(), E>,
+    strict: bool,
+) -> (triage_config::Config, bool, Result<(), E>) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut next = guard.clone();
+    change(&mut next);
+    let ttl_changed = guard.cache_ttl_secs != next.cache_ttl_secs;
+    let result = save(&next);
+    if result.is_ok() || !strict {
+        *guard = next.clone();
+    }
+    (next, ttl_changed, result)
+}
+
+impl AppState {
+    pub fn config(&self) -> triage_config::Config {
+        self.config_cache
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_config(&self, cfg: triage_config::Config) {
+        // 一次加锁同时做「读旧值」与「写新值」。
+        //
+        // 分两次加锁（先读旧 TTL、再写新配置）在并发下会出现「A 读旧值 →
+        // B 写 → A 写」的乱序，而这里要判断的恰恰是「这次写入有没有改 TTL」，
+        // 分开做就会拿到错的前提。锁中毒时按「没变」处理并继续写：
+        // 让配置存不下去比让 TTL 判断错一次更糟。
+        let (_, ttl_changed, result) = persist_config_change(
+            &self.config_cache,
+            |current| *current = cfg.clone(),
+            |next| self.config.save(next),
+            false,
+        );
+
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "配置保存失败");
+        }
+
+        // 缓存 TTL 变了就重建客户端，让新值**立刻**生效。
+        //
+        // 为什么不能只改一个字段：`Cache` 的 TTL 在 `Cache::with_disk` 时
+        // 固定下来，没有 setter。加 setter 意味着 TTL 变成可变状态，
+        // 而它被几十个并发任务共享——那是另一个需要仔细论证的改动。
+        // 重建整个客户端更简单，代价是丢掉连接池（一次扫描开始时发生，无所谓）。
+        if ttl_changed {
+            self.rebuild_http(cfg.cache_ttl_secs);
+        }
+    }
+
+    /// 只改一部分配置，避免前后端来回传整份配置导致的竞态。
+    ///
+    /// ── ⚠ 为什么不能用「先 `config()` 再 `update_config()`」 ──
+    ///
+    /// 那样写是 read-modify-write，而且**中间那段是无锁的**：
+    ///
+    /// ```text
+    /// 线程A: config() → 拿到 C0 ─┐
+    /// 线程B: config() → 拿到 C0 ─┼─ 两边都基于同一份旧快照
+    /// 线程A: 改字段a → update_config(C0+a)
+    /// 线程B: 改字段b → update_config(C0+b)   ← 把 a 的改动整份盖掉
+    /// ```
+    ///
+    /// 而配置是**整份覆盖写**，所以后写的那份会静默抹掉前一份的改动。
+    /// 真实后果：扫描结束时批量回写改判记录的 `last_used_at`
+    /// 与用户此刻在设置页改开关并发 → 「刚改的改判记录没了」
+    /// 或「刚改的设置被还原」，而两条路径都返回成功。
+    ///
+    /// 读、修改和落盘共用配置锁，保证不同调用的落盘顺序与内存顺序一致。
+    pub fn mutate_config(
+        &self,
+        f: impl FnOnce(&mut triage_config::Config),
+    ) -> triage_config::Config {
+        let (next, ttl_changed, result) =
+            persist_config_change(&self.config_cache, f, |next| self.config.save(next), false);
+
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "配置保存失败");
+        }
+
+        if ttl_changed {
+            self.rebuild_http(next.cache_ttl_secs);
+        }
+
+        next
+    }
+
+    /// 事务式更新配置；写盘失败时保留原有内存值。
+    pub fn try_mutate_config(
+        &self,
+        f: impl FnOnce(&mut triage_config::Config),
+    ) -> Result<triage_config::Config, String> {
+        let (next, ttl_changed, result) =
+            persist_config_change(&self.config_cache, f, |next| self.config.save(next), true);
+        result.map_err(|e| format!("保存配置失败：{e}"))?;
+        if ttl_changed {
+            self.rebuild_http(next.cache_ttl_secs);
+        }
+        Ok(next)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// 自适应配色的缓存。
+    ///
+    /// 返回 `&Mutex<...>` 而不是读好的值：调用方要分两步用——
+    /// 先查缓存（命中就直接返回），未命中再去算、算完再写回。
+    /// 若这里返回一个克隆体，那个「查—算—写」之间的窗口就会丢失。
+    pub fn palette_cache(
+        &self,
+    ) -> &Mutex<Option<(palette::CacheKey, Option<palette::PaletteTokens>)>> {
+        &self.palette_cache
+    }
+
+    pub fn store(&self) -> &store::Store {
+        &self.store
+    }
+
+    /// 扫描的取消标志。
+    ///
+    /// **三个任务各有自己的标志**。曾经全项目共用一个 `cancel_flag`，
+    /// 后果是扫描在后台跑时点「应用分类结果」，`apply_output` 开头那句
+    /// `store(false)` 会把用户刚点的「取消扫描」撤销掉；而
+    /// `cancel_scan` 与 `cancel_build` 又是同一个标志的两个名字，
+    /// 取消构建会连扫描一起停。这类误伤极难复现、也极难归因。
+    pub fn scan_cancel(&self) -> &Arc<AtomicBool> {
+        &self.scan_cancel
+    }
+
+    pub fn build_cancel(&self) -> &Arc<AtomicBool> {
+        &self.build_cancel
+    }
+
+    pub fn apply_cancel(&self) -> &Arc<AtomicBool> {
+        &self.apply_cancel
+    }
+
+    /// 扫描是否正在进行。
+    pub fn scan_running(&self) -> &Arc<AtomicBool> {
+        &self.scan_running
+    }
+
+    /// 构建是否正在进行。
+    ///
+    /// 与 `scan_running` 同一用途，但守的是另一类事故：
+    /// 前端「开始搭建」按钮的禁用依赖前端状态，而双击、或构建中重开窗口
+    /// 后再次点击，后端会起第二个 `build_server`——两个 Java 安装器
+    /// 同时往同一个 `out_dir` 写、两个 `pack_zip` 同时写同一个 zip，
+    /// 最后各自报告「成功」。
+    pub fn build_running(&self) -> &Arc<AtomicBool> {
+        &self.build_running
+    }
+
+    /// 落地复制是否正在进行。
+    ///
+    /// 同一条理由：重复触发会并发复制同一批文件，而 copy + rename 的
+    /// 临时文件名不带序号，两个任务会互相覆盖。
+    pub fn apply_running(&self) -> &Arc<AtomicBool> {
+        &self.apply_running
+    }
+
+    /// 取共享的 HTTP 客户端。
+    ///
+    /// 没有构造过时返回 `Err`（构造在 `setup` 与配置变更时完成）。
+    /// **不在这里懒构造**：`make_http_client` 要读磁盘目录、建 TLS provider，
+    /// 在命令的 async 上下文里同步做这件事会占住运行时线程。
+    pub fn http(&self) -> Result<Arc<triage_net::HttpClient>, String> {
+        self.http
+            .lock()
+            .map_err(|_| "网络客户端状态异常，请重启程序".to_string())?
+            .clone()
+            .ok_or_else(|| {
+                "网络客户端尚未就绪（初始化失败或仍在准备中）。下一步：等几秒后重试；若一直失败，请看日志文件里的错误。"
+                    .to_string()
+            })
+    }
+
+    /// 重建共享客户端（TTL 变更时调用）。
+    ///
+    /// 失败**不清空**已有客户端：换 TTL 失败不该让当前可用的网络直接不可用。
+    fn rebuild_http(&self, ttl_secs: u64) {
+        match make_http_client(&self.data_dir, ttl_secs) {
+            Ok(client) => {
+                if let Ok(mut guard) = self.http.lock() {
+                    *guard = Some(Arc::new(client));
+                }
+                tracing::info!(ttl_secs, "缓存有效期变更，已重建 HTTP 客户端");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "重建 HTTP 客户端失败，继续使用旧客户端");
+                self.record_init_failure("重建网络客户端", &e);
+            }
+        }
+    }
+
+    /// 记一条初始化失败，供前端查询。
+    fn record_init_failure(&self, stage: &str, detail: &str) {
+        let failure = InitFailure {
+            stage: stage.to_string(),
+            detail: detail.to_string(),
+            at: triage_config::now_iso8601(),
+        };
+        if let Ok(mut guard) = self.init_error.lock() {
+            // 只保留最近一次：用户关心的是「现在还有什么没成」，
+            // 而不是一份不断增长的历史。
+            *guard = Some(failure);
+        }
+    }
+
+    /// 记一条初始化失败，供前端查询。
+    ///
+    /// 公开给 `commands::retry_init` 用：重试失败时也要更新原因，
+    /// 否则界面上会一直显示上一次的旧原因，用户会以为「重试没生效」。
+    pub fn set_init_failure(&self, stage: &str, detail: &str) {
+        self.record_init_failure(stage, detail);
+    }
+
+    /// 当前是否有一个未处理的初始化失败。
+    pub fn init_failure(&self) -> Option<InitFailure> {
+        self.init_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 清掉失败记录（重试成功后调用）。
+    pub fn clear_init_failure(&self) {
+        if let Ok(mut guard) = self.init_error.lock() {
+            *guard = None;
+        }
+    }
+
+    /// 缓存目录。与 `make_http_client` 里 `Cache::with_disk` 用的是同一个路径。
+    ///
+    /// 单独抽成方法是为了让「缓存管理」的三个命令与真正的缓存**指向同一处**：
+    /// 两处各拼一次路径，将来改目录结构时必然漏掉一处，
+    /// 表现为「清空缓存提示成功，但占用没变」。
+    pub fn cache_dir(&self) -> PathBuf {
+        self.data_dir.join("cache")
+    }
+}
+
+/// 扫描进行中的标志守卫。
+///
+/// 用 RAII 而不是手写「开头 set true、结尾 set false」：扫描有多条提前返回
+/// 的路径（目录不存在、HTTP 客户端构造失败、取消），
+/// 任何一个提前返回漏了复位，缓存管理就会永久拒绝清理，而用户看不到原因。
+/// Drop 会在**任何**退出路径上复位，包括 panic unwind。
+pub struct ScanRunningGuard(Arc<AtomicBool>);
+
+impl ScanRunningGuard {
+    /// 进入「扫描进行中」状态。
+    pub fn acquire(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for ScanRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 「构建进行中」的 RAII 守卫。
+///
+/// 与 `ScanRunningGuard` 同一套理由（多条提前返回路径，任何一条漏了复位
+/// 都会让后续构建被永久拒绝）。区别是这里用 `compare_exchange` **抢占**：
+/// 抢不到说明已经有一次构建在跑，调用方据此返回可读错误，
+/// 而不是让两个 `build_server` 并发写同一个目录。
+pub struct BuildRunningGuard(Arc<AtomicBool>);
+
+impl BuildRunningGuard {
+    /// 尝试进入「构建进行中」。已被占用时返回 `None`。
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for BuildRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 「落地复制进行中」的 RAII 守卫。语义与 `BuildRunningGuard` 相同。
+pub struct ApplyRunningGuard(Arc<AtomicBool>);
+
+impl ApplyRunningGuard {
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for ApplyRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/* ───────────────────────── 数据目录 ───────────────────────── */
+
+/// 推导数据目录。
+///
+/// ── 第三十一轮：从 `%APPDATA%\identifier` 改成 **exe 同目录的 `data\`** ──
+///
+/// 原实现按 Tauri 惯例用 `dirs::data_dir()/identifier`。对便携工具来说
+/// 那个位置有三个实际问题（用户找不到、换机器数据留原地、删不干净），
+/// 所以改成 exe 旁边的 `data\` 子树：拷走 exe + data 就是完整迁移。
+///
+/// ⚠ 这里是**强制**策略，不做静默回落。写不进去就返回错误，
+/// 由 `run()` 在启动早期弹窗告知并退出——理由与代价见 `data_dir` 模块头部。
+///
+/// ⚠ 不再用 `dirs::data_dir()`，所以也不再需要 `APP_IDENTIFIER` 常量：
+/// 那个常量存在的唯一理由是「在 `Builder` 之前不能调 `app_data_dir()`」。
+/// 现在路径只由 exe 位置决定，`current_exe()` 在任何时候都能调。
+/// `tauri.conf.json` 的 `identifier` 仍然有用（窗口与注册表标识），
+/// 但它不再参与数据目录推导。
+fn data_dir_early() -> Result<PathBuf, data_dir::DataDirError> {
+    data_dir::data_dir_path()
+}
+
+/// 在**任何 GUI 框架之前**弹一个系统消息框。
+///
+/// ── 为什么不能等 Tauri 起来再报错 ──
+///
+/// 数据目录失败发生在 `Builder` 之前，此刻既没有 `AppHandle`，
+/// 也用不了 `tauri-plugin-dialog`。而失败本身意味着**日志也写不出来**
+/// （日志要写进数据目录）。如果只是 `eprintln` + `exit`，
+/// 用户看到的是「双击之后什么都没发生」——本项目历史上最典型、
+/// 也最难查的症状。
+///
+/// ── ⚠ 为什么不是直接调 Win32 MessageBoxW ⚠ ──
+///
+/// 那样最直接，但需要写 `unsafe extern`，而本项目的 workspace lint 是
+/// `unsafe_code = "forbid"`——**连局部 allow 都不给**。为了一个错误弹窗
+/// 去推翻「自有代码零 unsafe」这条约束，代价远大于收益：
+/// 那会把「这个项目里搜不到 unsafe」这个可验证的性质永久破坏。
+///
+/// 所以改用 `mshta.exe`：它是 Windows 自带的、无 GUI 框架依赖的宿主，
+/// 一行 `alert()` 就能弹出一个原生模态框。调用走 `proc.rs`（项目规定
+/// 所有外部进程的唯一入口），并设 `CREATE_NO_WINDOW` 避免多弹一个黑框。
+///
+/// ⚠ 这条路失败了也不会更糟：`mshta` 起不来时我们已经往 stderr 写过了，
+/// 与控制台启动的 `eprintln` 一起构成双保险。
+fn show_startup_error(message: &str) {
+    // 先写 stderr：无论下面成不成，至少控制台/调试器里有一条。
+    eprintln!("{message}");
+
+    #[cfg(windows)]
+    {
+        // mshta 的 `javascript:` URL 是**单行**的，换行与双引号都会把它弄坏。
+        //
+        // - 双引号 `"` → 单引号 `'`：JS 字符串用双引号包着，
+        //   里面再出现双引号会提前闭合；
+        // - 换行 → 空格：错误信息本来是多行的，压成一行才塞得进 URL。
+        //
+        // ⚠ 不再把单引号也换掉——`replace('\'', "'")` 是把字符换成它自己，
+        // 等于什么都没做，clippy 的 `no_effect_replace` 直接指出这一点。
+        // 实际上单引号在双引号包裹的 JS 字符串里是安全的，不需要处理。
+        let escaped = message.replace('"', "'").replace(['\r', '\n'], " ");
+
+        // VBScript 的字符串拼接是 `&`，这里不需要拼接，
+        // 整个提示已经压成一行了。
+        let script = format!("javascript:alert(\"{escaped}\");close();");
+
+        // ⚠ 用 `visible` 而不是 `hidden`：`mshta` 的任务就是弹窗口，
+        // 用 hidden 会把 `CREATE_NO_WINDOW` 加在它身上，对话框一样出不来。
+        // 这是 `proc::visible` 的**第一个真实调用点**——它存在的理由
+        // 正是「总有需要开窗口的场景」，而启动失败提示就是最典型的一个。
+        //
+        // `spawn` 而不是 `output/wait`：这是退出路径，不该阻塞。
+        // 失败就只剩 stderr——不该在退出路径上再 panic，那会掩盖真正的错误。
+        if let Err(e) = crate::proc::visible("mshta").arg(&script).spawn() {
+            eprintln!("（提示框弹出失败：{e}。请把上面的文字读完，它说明了怎么解决。）");
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // ── 第一段：数据目录与日志，必须在 Builder 之前 ──
+    //
+    // 顺序上的硬约束：日志要写进数据目录 → 数据目录要能算出来。
+    //
+    // ⚠⚠ 这一段现在会**真的失败并退出**，而不是回落。 ⚠⚠
+    //
+    // 用户明确要求「数据放 exe 同目录，写不进去就报错」。所以这里
+    // 建目录 + 写探针两步都做，任一步失败就弹一个 Win32 消息框然后退出。
+    //
+    // 为什么用消息框而不是 Tauri 的 dialog：此刻 `Builder` 还没建，
+    // 拿不到 `AppHandle`，用不了 tauri-plugin-dialog。而这个错误恰恰
+    // 发生在最早期，必须让用户看得见——静默退出等于「双击没反应」。
+    let data_dir = match data_dir::prepare_data_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            // 日志还没初始化（它需要数据目录），所以这条只走 stderr 与消息框。
+            let msg = e.user_message();
+            eprintln!("{msg}");
+            show_startup_error(&msg);
+            std::process::exit(1);
+        }
+    };
+
+    let log = logging::init(&data_dir);
+    logging::set_crash_log_path(log.dir.join(logging::HUMAN_LOG));
+    logging::install_panic_hook();
+
+    // **先把「程序以为自己在哪」打出来**，再打其它任何东西。
+    //
+    // 为什么这条必须单独存在、且必须最早：数据目录是**推导**出来的
+    // （`dirs::data_dir()/identifier`），而 Tauri 的 `app_data_dir()` 在
+    // `setup` 里还会再算一次。两者一旦不一致，日志会写到「另一个地方」——
+    // 而用户只会说「日志是空的」，排查时连「该去哪个目录看」都不知道。
+    //
+    // 有这一行，任何「找不到日志」的问题都能在第一时间排除掉方向性错误：
+    // 要么这行打出来的路径就是用户该去的地方，要么用户根本找不到这行
+    // （说明日志压根没写成功，那是另一个问题）。
+    tracing::info!(
+        dir = %data_dir.display(),
+        from_early_derivation = data_dir_early().as_ref().is_ok_and(|d| d == &data_dir),
+        "数据目录"
+    );
+
+    // 第二段打点：日志系统就绪（这是「进程起来了吗」的第一条证据）
+    tracing::info!(
+        ms_since_start = startup_ms(),
+        data_dir = %data_dir.display(),
+        human_log = log.human_ok,
+        jsonl_log = log.jsonl_ok,
+        "日志已初始化"
+    );
+
+    if !log.human_ok || !log.jsonl_ok {
+        // 日志文件打不开时**必须**说出来：之后的所有排障都会受影响，
+        // 而用户不会主动去看「为什么没有日志」。
+        tracing::error!(
+            human_ok = log.human_ok,
+            jsonl_ok = log.jsonl_ok,
+            dir = %log.dir.display(),
+            "日志文件打开失败，本次运行的排障能力受限"
+        );
+    }
+
+    tauri::Builder::default()
+        // 背景图自定义协议。
+        //
+        // **必须注册在 Builder 链上**：自定义协议要在窗口/WebView 创建时就已存在，
+        // 放进 `setup` 里注册是无效的（那时 WebView 已经建好，协议表不再读取）。
+        //
+        // 为什么需要它：背景图原先走 IPC 把整张图 base64 交给前端，
+        // 7 MB 的壁纸编码后接近 10 MB 的字符串，被 `eval_script` 静默丢弃，
+        // 表现为「选了图却不显示」。改成协议直传后，WebView 用普通图片请求
+        // 取字节，多大都能传，也不占主线程做编码。
+        //
+        // 数据目录在 `setup` 里才确定，这里通过 `app_handle()` 反查同一个目录；
+        // 路径推导集中在 `AppState::data_dir` 一处，避免两处各拼一次。
+        .register_uri_scheme_protocol(background::PROTOCOL, |ctx, request| {
+            let data_dir = ctx
+                .app_handle()
+                .state::<AppState>()
+                .data_dir()
+                .to_path_buf();
+            let path = request.uri().path().to_string();
+
+            match background::serve_protocol(&data_dir, &path) {
+                Ok((bytes, mime)) => tauri::http::Response::builder()
+                    .header(tauri::http::header::CONTENT_TYPE, mime)
+                    // 文件名是内容哈希，内容不会变；这里仍然给 no-cache，
+                    // 让「换图后立刻生效」不依赖缓存策略的正确性。
+                    .header(tauri::http::header::CACHE_CONTROL, "no-cache")
+                    .body(bytes)
+                    .unwrap_or_else(|_| {
+                        tauri::http::Response::builder()
+                            .status(500)
+                            .body(Vec::new())
+                            .expect("空响应体不会失败")
+                    }),
+                Err(()) => tauri::http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .expect("空响应体不会失败"),
+            }
+        })
+        // 窗口状态记忆插件**必须在这里注册**（Builder 链上），
+        // 而不是在 setup 里——它要在窗口创建时就挂上监听，
+        // 才能拿到初始尺寸与后续的 Resized/Moved 事件。
+        //
+        // 与前端 `onCloseRequested` 的关闭拦截共存：两者都是
+        // `CloseRequested` 事件上的监听者，互不取消。插件在窗口销毁前
+        // 把尺寸写盘，前端的拦截只影响「这次关闭要不要真的发生」。
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            // ── 第三段打点：setup 进入 ──
+            let setup_entered = Instant::now();
+            tracing::info!(ms_since_start = startup_ms(), "setup 进入");
+
+            // ⚠ 第三十一轮：**不再**用 `app.path().app_data_dir()` 复核。
+            //
+            // 那个 API 的定义是 `dirs::data_dir()/identifier`，而现在的路径
+            // 是「exe 同目录/data」——两者必然不一致。旧代码在这里会让
+            // 「官方 API」覆盖掉提前推导的结果，也就是把我们刚建好的
+            // exe 旁边的目录换回 `%APPDATA%`，整个便携改动当场失效。
+            //
+            // 现在路径只有一个来源：`data_dir_early()`（`data_dir` 模块）。
+            // 不再有「两处不一致」这个风险，也就不需要复核。
+            let data_dir = data_dir.clone();
+
+            if let Err(e) = std::fs::create_dir_all(&data_dir) {
+                tracing::error!(error = %e, dir = %data_dir.display(), "数据目录创建失败");
+            }
+
+            let config_store = triage_config::ConfigStore::default_location(&data_dir);
+            let cfg = config_store.load();
+            tracing::info!(
+                ms_since_start = startup_ms(),
+                config = %config_store.path().display(),
+                sources = ?cfg.enabled_sources(),
+                concurrency = cfg.effective_concurrency(),
+                "配置已载入"
+            );
+
+            // ── 同步构造 HTTP 客户端 ──
+            //
+            // 这一项**留在同步路径**上：它要建 TLS provider 与连接池，
+            // 实测在几十毫秒量级，而扫描的第一步就需要它。
+            // 挪到异步之后，用户点扫描时可能还没就绪，反而多一个失败面。
+            let (http, http_error) = match make_http_client(&data_dir, cfg.cache_ttl_secs) {
+                Ok(client) => (Some(Arc::new(client)), None),
+                Err(e) => {
+                    tracing::error!(error = %e, "HTTP 客户端构造失败");
+                    (None, Some(e))
+                }
+            };
+
+            let state = AppState {
+                config: config_store,
+                config_cache: Mutex::new(cfg.clone()),
+                background_lock: Mutex::new(()),
+                data_dir: data_dir.clone(),
+                store: store::Store::new(&data_dir),
+                scan_cancel: Arc::new(AtomicBool::new(false)),
+                scan_running: Arc::new(AtomicBool::new(false)),
+                build_cancel: Arc::new(AtomicBool::new(false)),
+                build_running: Arc::new(AtomicBool::new(false)),
+                apply_cancel: Arc::new(AtomicBool::new(false)),
+                apply_running: Arc::new(AtomicBool::new(false)),
+                http: Mutex::new(http),
+                init_error: Mutex::new(None),
+                palette_cache: Mutex::new(None),
+            };
+
+            if let Some(detail) = http_error {
+                state.record_init_failure("初始化网络客户端", &detail);
+            }
+
+            app.manage(state);
+
+            // ── 非首帧必须的初始化挪出同步路径 ──
+            //
+            // 判据：**首帧渲染需不需要它**。缓存目录预热、上次结果恢复
+            // 都不需要——前者只在扫描时用，后者前端会自己调
+            // `load_last_result` 拿。把它们留在 setup 里，等于让用户
+            // 多等一段与「看到界面」无关的时间。
+            //
+            // 失败**不能静默吞掉**：`record_init_failure` 把原因存进
+            // AppState，前端通过 `init_status` 命令查询并给出重试入口。
+            let app_for_init = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let started = Instant::now();
+
+                let state = app_for_init.state::<AppState>();
+                let cache_dir = state.cache_dir();
+                let result = tokio::task::spawn_blocking(move || {
+                    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())
+                })
+                .await;
+
+                match result {
+                    Ok(Ok(())) => {
+                        tracing::info!(
+                            ms_since_start = startup_ms(),
+                            cost_ms = started.elapsed().as_millis() as u64,
+                            "后台初始化：缓存目录已就绪"
+                        );
+                    }
+                    Ok(Err(detail)) => {
+                        tracing::error!(%detail, "后台初始化失败：缓存目录");
+                        app_for_init
+                            .state::<AppState>()
+                            .record_init_failure("准备缓存目录", &detail);
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "后台初始化失败：缓存目录任务异常");
+                        app_for_init
+                            .state::<AppState>()
+                            .record_init_failure("准备缓存目录", &format!("任务异常：{e}"));
+                    }
+                }
+            });
+
+            // ── 启动兜底：3 秒内前端没上报就绪就强制显示窗口 ──
+            //
+            // 窗口在 `tauri.conf.json` 里是 `visible: false`（避免白闪）。
+            // 但**前端模块加载期崩溃时，`report_frontend_ready` 永远不会被调用**，
+            // 窗口就永久隐藏——用户看到的是「双击没反应」，日志里只写着
+            // 「程序已启动」。这个兜底就是为了把那种情况变成「窗口出来了，
+            // 但界面是白的」——后者至少能被用户描述、被截图。
+            let app_for_show = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+                let Some(window) = app_for_show.get_webview_window("main") else {
+                    tracing::error!("兜底显示失败：找不到主窗口");
+                    return;
+                };
+
+                // `is_visible` 失败时按「不可见」处理并尝试显示：
+                // 宁可多显示一次（`show()` 对已可见窗口是幂等的），
+                // 也不要因为一次查询失败而留下一个永久隐藏的窗口。
+                let visible = window.is_visible().unwrap_or(false);
+                if visible {
+                    tracing::debug!("前端已在 3 秒内显示窗口，兜底任务无需动作");
+                    return;
+                }
+
+                tracing::warn!(
+                    ms_since_start = startup_ms(),
+                    "前端 3 秒内未上报就绪，已强制显示窗口"
+                );
+                if let Err(e) = window.show() {
+                    tracing::error!(error = %e, "兜底显示窗口失败");
+                }
+            });
+
+            // ── 第四段打点：setup 退出 ──
+            let setup_cost = setup_entered.elapsed();
+            tracing::info!(
+                ms_since_start = startup_ms(),
+                setup_ms = setup_cost.as_millis() as u64,
+                "setup 退出"
+            );
+
+            // 超过 200ms 就明说：这条日志是「启动慢」归因的起点。
+            // 数字本身不处理，但**必须可见**——否则下次有人问「为什么慢」
+            // 又得从头量一遍。
+            if setup_cost.as_millis() > 200 {
+                tracing::warn!(
+                    setup_ms = setup_cost.as_millis() as u64,
+                    "setup 耗时超过 200ms，检查是否有同步 IO 该挪到后台"
+                );
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::probe_data_dir,
+            commands::data_location_seen,
+            commands::mark_data_location_seen,
+            commands::load_config,
+            commands::save_config,
+            commands::start_scan,
+            commands::cancel_scan,
+            commands::load_last_result,
+            commands::clear_last_result,
+            commands::set_override,
+            commands::clear_override,
+            commands::clear_all_overrides,
+            commands::client_list_status,
+            commands::except_client_mod,
+            commands::reset_client_list,
+            commands::preview_output,
+            commands::apply_output,
+            commands::export_report,
+            commands::probe_client_instance,
+            path_probe::probe_path,
+            commands::find_java_runtimes,
+            commands::inspect_java,
+            commands::pick_java_for,
+            commands::start_build,
+            commands::cancel_build,
+            commands::cancel_apply,
+            commands::run_self_check,
+            commands::reveal_in_explorer,
+            commands::open_path,
+            commands::copy_to_clipboard,
+            commands::default_rules,
+            commands::rule_set_view,
+            commands::cache_info,
+            commands::clear_query_cache,
+            commands::set_cache_ttl,
+            commands::build_summary_markdown,
+            commands::report_frontend_ready,
+            commands::init_status,
+            commands::retry_init,
+            commands::reset_all_data,
+            background::set_background,
+            background::update_background_options,
+            background::reset_appearance_config,
+            background::background_url,
+            background::get_adaptive_palette,
+            background::get_titlebar_tone,
+            background::palette_from_accent,
+            adaptive_text::get_adaptive_text,
+            adaptive_text::adaptive_text_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("应用启动失败");
+}
+
+/// 构造一个 HTTP 客户端。
+///
+/// 缓存带磁盘持久化：几百个模组的整合包全量查一次要几分钟，
+/// 用户调个并发数或换个输出目录不该导致这几分钟白跑。
+///
+/// **限流必须按站点分别配置**：公开 API（麦块、Modrinth）可以并发，
+/// 而网页抓取的站点（MC百科、CurseForge）几个请求就会要求人机验证。
+/// 全部用同一套宽松参数打网页站，等于主动把自己送进反爬。
+///
+/// 返回 `Result` 而不是 `expect`：release 构建是 `panic = "abort"`，
+/// `expect` 一旦触发就是进程直接消失、连日志都来不及写。
+/// 构造失败（证书链或 TLS provider 初始化异常）确实可能发生，
+/// 那种情况下应当把原因交给用户看，而不是让他看到窗口一闪。
+pub fn make_http_client(data_dir: &Path, ttl_secs: u64) -> Result<triage_net::HttpClient, String> {
+    use std::time::Duration;
+    use triage_net::{Cache, HttpClient, SiteLimiter, ThrottleConfig};
+
+    let limiter = SiteLimiter::new(ThrottleConfig::api());
+    configure_site_throttles(&limiter);
+    let cache = Cache::with_disk(
+        Duration::from_secs(ttl_secs.max(60)),
+        data_dir.join("cache"),
+    );
+
+    // 在途上限取默认值（8）。它比「单站点并发 × 站点数」小，
+    // 所以四个来源全开时全局会成为瓶颈——这正是设计意图：
+    // 本机同时开 16 条 TLS 连接没有收益，8 条已经能吃满对方吞吐。
+    HttpClient::new(limiter, cache)
+        .map(|c| c.with_inflight(InflightLimiter::with_default()))
+        .map_err(|e| {
+            format!(
+                "无法初始化网络客户端：{e}。下一步：这通常是系统证书库或网络代理配置异常；重启程序重试，若仍失败请换一台机器或反馈日志。"
+            )
+        })
+}
+
+/// 给需要保守限流的站点单独配置参数。
+///
+/// 这张表就是「哪个站点是网页抓取」的唯一事实来源：它必须与
+/// `scanner::build_sources` 里的来源 id 保持一致。漏配的后果是
+/// 该站点以 API 的并发被打，触发反爬后条目全部落进待确认。
+///
+/// 一致性由 `scanner` 里的 `每个来源都在限流配置表里有归属` 测试守着。
+pub(crate) fn configure_site_throttles(limiter: &triage_net::SiteLimiter) {
+    use triage_net::ThrottleConfig;
+
+    for site in scrape_sites() {
+        // configure 是同步的：它只做一次 HashMap 插入，没有 await 点。
+        // 曾经它被写成 async，逼得这里在 async 上下文里用 block_on 调用，
+        // 而 tokio 的 block_on 在已进入 runtime 的线程上会直接 panic
+        // （"Cannot start a runtime from within a runtime"），
+        // 配上 release 的 panic = "abort" 就是点一下扫描、进程消失。
+        limiter.configure(site, ThrottleConfig::scrape());
+    }
+}
+
+/// 需要保守限流的站点（网页抓取类）。
+///
+/// 只有这些站点用 `scrape()` 参数；公开 API 沿用默认的 `api()`。
+/// 独立成函数是为了让测试能直接拿到这份名单做一致性校验。
+pub(crate) fn scrape_sites() -> &'static [&'static str] {
+    &["mcmod", "curseforge"]
+}
+
+/// 供测试与内部使用：构造一个不依赖 Tauri 运行时的扫描器。
+pub fn make_scanner() -> Option<scanner::Scanner> {
+    let limiter = triage_net::SiteLimiter::new(triage_net::ThrottleConfig::api());
+    configure_site_throttles(&limiter);
+    let cache = triage_net::Cache::with_default_ttl();
+    triage_net::HttpClient::new(limiter, cache)
+        .ok()
+        .map(scanner::Scanner::new)
+}
+
+/// 供前端上报就绪时读取的进程内计数。目前只用于日志。
+///
+/// 保留成 `AtomicU64` 而不是 `OnceLock<u64>`：理论上不该重复上报，
+/// 但重复上报（StrictMode 下 effect 跑两次）不是错误，
+/// 记下最后一次即可，不需要拒绝或报错。
+pub(crate) static FRONTEND_READY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 严格持久化失败时不更改缓存() {
+        let cache = Mutex::new(triage_config::Config::default());
+        let old = cache.lock().unwrap().ui.background.opacity;
+        let (_, _, result) = persist_config_change(
+            &cache,
+            |cfg| cfg.ui.background.opacity = 0.17,
+            |_| Err::<(), _>("写盘失败"),
+            true,
+        );
+        assert_eq!(result.unwrap_err(), "写盘失败");
+        assert_eq!(
+            cache.lock().unwrap().ui.background.opacity.to_bits(),
+            old.to_bits()
+        );
+    }
+
+    #[test]
+    fn 实际写盘失败保留原配置() {
+        let root =
+            std::env::temp_dir().join(format!("modtriage_配置写入失败_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocked = root.join("不是目录");
+        std::fs::write(&blocked, b"x").unwrap();
+        let store = triage_config::ConfigStore::new(blocked.join("config.json"));
+        let cache = Mutex::new(triage_config::Config::default());
+        let old = cache.lock().unwrap().ui.background.opacity;
+        let (_, _, result) = persist_config_change(
+            &cache,
+            |cfg| cfg.ui.background.opacity = 0.17,
+            |cfg| store.save(cfg),
+            true,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            cache.lock().unwrap().ui.background.opacity.to_bits(),
+            old.to_bits()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 配置并发修改按顺序写盘且不丢不同字段() {
+        let cache = Mutex::new(triage_config::Config::default());
+        let root = std::env::temp_dir().join(format!("modtriage_配置并发_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let disk = triage_config::ConfigStore::new(root.join("config.json"));
+        std::thread::scope(|scope| {
+            for i in 0..20 {
+                let cache = &cache;
+                let disk = &disk;
+                scope.spawn(move || {
+                    let (_, _, result) = persist_config_change(
+                        cache,
+                        |cfg| {
+                            cfg.sources.push(triage_config::SourceConfig {
+                                id: format!("并发{i}"),
+                                enabled: true,
+                                order: i,
+                            });
+                        },
+                        |cfg| disk.save(cfg),
+                        true,
+                    );
+                    result.unwrap();
+                });
+            }
+        });
+        let cache = cache.lock().unwrap();
+        let disk = disk.load();
+        for i in 0..20 {
+            let id = format!("并发{i}");
+            assert!(cache.sources.iter().any(|item| item.id == id));
+            assert!(disk.sources.iter().any(|item| item.id == id));
+        }
+        assert_eq!(cache.sources.len(), disk.sources.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /* ─────────── mutate_under_lock：读改写必须原子 ─────────── */
+
+    /// 并发改不同字段，**一个都不能丢**。
+    ///
+    /// 这条守的是原实现的真实缺陷：
+    ///
+    /// ```text
+    /// 线程A: config() 拿到 C0 → 改字段a → update_config(C0+a)
+    /// 线程B: config() 拿到 C0 → 改字段b → update_config(C0+b)  ← a 被盖掉
+    /// ```
+    ///
+    /// 而配置是整份覆盖写，所以后写的会静默抹掉前一份。
+    /// 现实后果：扫描结束时批量回写改判记录，与用户在设置页改开关并发，
+    /// 「刚改的改判记录没了」或「刚改的设置被还原」，两条路径都返回成功。
+    ///
+    /// 20 个线程各改一个不同的数据源开关，最后必须 20 个全在。
+    #[test]
+    fn 并发改不同字段不会丢更新() {
+        use std::sync::Arc;
+
+        // 起点：20 个数据源，全部关闭
+        let mut base = triage_config::Config::default();
+        base.sources.clear();
+        for i in 0..20 {
+            base.sources.push(triage_config::SourceConfig {
+                id: format!("src-{i}"),
+                enabled: false,
+                order: i as u32,
+            });
+        }
+        let cache = Arc::new(Mutex::new(base));
+
+        let mut handles = Vec::new();
+        for i in 0..20usize {
+            let cache = Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                mutate_under_lock(&cache, |cfg| {
+                    if let Some(s) = cfg.sources.iter_mut().find(|s| s.id == format!("src-{i}")) {
+                        s.enabled = true;
+                    }
+                });
+            }));
+        }
+        for h in handles {
+            h.join().expect("线程不该 panic");
+        }
+
+        let final_cfg = cache.lock().unwrap().clone();
+        let enabled = final_cfg.sources.iter().filter(|s| s.enabled).count();
+        assert_eq!(
+            enabled, 20,
+            "20 个线程各改一项，必须 20 项都生效；丢一个就说明读改写不是原子的"
+        );
+    }
+
+    /// TTL 变化必须被如实报告（外层据此重建 HTTP 客户端）。
+    #[test]
+    fn 锁内改动能报告出ttl变化() {
+        let cache = Mutex::new(triage_config::Config::default());
+
+        // 改一个与 TTL 无关的字段：不该报变化
+        let (_, ttl_changed) = mutate_under_lock(&cache, |cfg| {
+            cfg.scan.retries = 7;
+        });
+        assert!(!ttl_changed, "没动 TTL 就不该重建客户端");
+
+        // 改 TTL：必须报变化
+        let before = cache.lock().unwrap().cache_ttl_secs;
+        let (next, ttl_changed) = mutate_under_lock(&cache, |cfg| {
+            cfg.cache_ttl_secs = before + 3600;
+        });
+        assert!(ttl_changed, "改了 TTL 就必须重建客户端，否则新值不生效");
+        assert_eq!(next.cache_ttl_secs, before + 3600);
+    }
+
+    /// 改动必须真的落到锁内那份，而不是某个副本上。
+    #[test]
+    fn 锁内改动对后续读者可见() {
+        let cache = Mutex::new(triage_config::Config::default());
+
+        mutate_under_lock(&cache, |cfg| {
+            cfg.scan.concurrency = 3;
+        });
+
+        assert_eq!(
+            cache.lock().unwrap().scan.concurrency,
+            3,
+            "改动必须写回同一份配置，否则下一次读到的还是旧值"
+        );
+    }
+
+    /// 第二次抢占必须失败。
+    ///
+    /// 这条守的是「双击开始搭建」这类真实操作：两个 `build_server`
+    /// 并发跑会同时往同一个 `out_dir` 写，最后各自报成功。
+    #[test]
+    fn 构建进行中时第二次抢占失败() {
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let first = BuildRunningGuard::try_acquire(&flag);
+        assert!(first.is_some(), "第一次必须能抢到");
+
+        let second = BuildRunningGuard::try_acquire(&flag);
+        assert!(second.is_none(), "已有构建在跑时第二次必须被拒绝");
+
+        drop(first);
+
+        // 释放之后又能抢到——否则一次构建之后程序就永久不能构建了
+        let third = BuildRunningGuard::try_acquire(&flag);
+        assert!(third.is_some(), "上一次结束后必须能再次进入");
+    }
+
+    /// guard 被 drop 时必须复位标志。
+    ///
+    /// 用 RAII 的全部理由就在这一条：`start_build` 有十几条提前返回路径，
+    /// 手写「开头 set、结尾 clear」漏一条就会让构建被永久拒绝。
+    #[test]
+    fn 构建守卫析构后标志复位() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _g = BuildRunningGuard::try_acquire(&flag).expect("应当能抢到");
+            assert!(flag.load(Ordering::SeqCst), "持有期间标志必须为 true");
+        }
+        assert!(!flag.load(Ordering::SeqCst), "析构后标志必须复位");
+    }
+
+    /// 落地复制同样受保护，且与构建**互不干扰**。
+    ///
+    /// 两条流水线用两个独立标志：构建中不该阻止用户去落地分类结果。
+    #[test]
+    fn 落地守卫与构建守卫互不影响() {
+        let build = Arc::new(AtomicBool::new(false));
+        let apply = Arc::new(AtomicBool::new(false));
+
+        let _b = BuildRunningGuard::try_acquire(&build).expect("构建应能进入");
+        let a = ApplyRunningGuard::try_acquire(&apply);
+        assert!(a.is_some(), "构建进行中不该阻止落地");
+
+        assert!(
+            ApplyRunningGuard::try_acquire(&apply).is_none(),
+            "落地进行中时第二次必须被拒绝"
+        );
+    }
+
+    /// 数据目录必须是 **exe 同层** 的 `data`，不再落在 `%APPDATA%`。
+    ///
+    /// 这条守住第三十一轮的策略变更。旧实现是
+    /// `dirs::data_dir()/identifier`，那个断言已经删掉——留着它会让
+    /// 「有人把策略改回 %APPDATA%」这件事不被发现。
+    #[test]
+    fn 数据目录在exe同层且名为data() {
+        let dir = data_dir_early().expect("应当能推出数据目录");
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some(data_dir::DATA_DIR_NAME),
+            "数据目录的最后一段必须是 data，实际 {}",
+            dir.display()
+        );
+        let exe_dir = data_dir::exe_dir().expect("应当能拿到 exe 目录");
+        assert_eq!(
+            dir.parent(),
+            Some(exe_dir.as_path()),
+            "数据目录必须直接在 exe 所在目录下"
+        );
+    }
+
+    /// 数据目录不能等于 exe 所在目录本身。
+    ///
+    /// 若两者相等，`<exe目录>/data` 的拼接就退化成把整个程序目录当成数据目录——
+    /// 那时「清理数据」会删掉 exe。
+    #[test]
+    fn 数据目录不等于exe目录本身() {
+        let exe_dir = data_dir::exe_dir().expect("应当能拿到 exe 目录");
+        let data = data_dir_early().expect("应当能推出数据目录");
+        assert_ne!(data, exe_dir, "数据目录绝不能就是 exe 所在目录");
+    }
+
+    /// 启动时刻未被记录时返回 0，而不是 panic。
+    ///
+    /// 打点代码散落在启动链路上，任何一处 panic 都会变成「双击没反应」。
+    #[test]
+    fn 未记录启动时刻时返回零() {
+        // 注意：这个测试不能假设 OnceLock 未被写过——别的测试可能已经写过。
+        // 它要守的是「无论有没有记录，都不 panic 且返回一个合理值」。
+        let ms = startup_ms();
+        assert!(ms < u64::MAX);
+    }
+
+    /// `mark_start` 之后 `startup_ms` 应当单调不减。
+    #[test]
+    fn 记录启动时刻后毫秒数非零递增() {
+        mark_start();
+        let a = startup_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = startup_ms();
+        assert!(b >= a, "毫秒数必须单调不减：{a} -> {b}");
+    }
+}

@@ -1,0 +1,221 @@
+/**
+ * 开服检测失败诊断页。
+ *
+ * 目的很具体：让用户能**一次点完、拿着就能去问 AI**。
+ * 所以这一页给三样东西，且都有各自的复制按钮：
+ * 1. 一句人话结论（哪类问题、缺了谁）；
+ * 2. 关键报错行（几十行，不是几千行）；
+ * 3. 完整日志（折叠，需要时展开或直接复制）。
+ *
+ * 为什么不是弹窗而是页面内一整块：报告里几个字根本放不下异常栈，
+ * 而弹窗在小窗口下会变成内部双层滚动条——用户按 Ctrl+A 选不全，
+ * 复制出来是断的。
+ */
+
+import { useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  FileText,
+  FolderOpen,
+  ServerCrash,
+  Stethoscope,
+} from "lucide-react";
+
+import { Button, Callout, Section } from "../components/ui";
+import { copyToClipboard } from "../lib/bridge";
+import { t } from "../i18n";
+import type { LaunchDiagnosis } from "../lib/types";
+
+/** 生成一份可直接粘贴给他人的诊断报告文本。 */
+function buildReport(d: LaunchDiagnosis): string {
+  const lines: string[] = [
+    "以下为 Minecraft 服务端启动失败的开服检测结果，请协助定位原因并给出修复步骤。",
+    "",
+    `【判定】${d.title}`,
+    `【说明】${d.summary}`,
+  ];
+
+  if (d.mods.length > 0) {
+    lines.push(`【日志中提及的模组】${d.mods.join("、")}`);
+  }
+
+  lines.push(`【建议】${d.advice}`);
+
+  if (d.highlights.length > 0) {
+    lines.push("", "【关键报错行】");
+    lines.push(...d.highlights);
+  }
+
+  lines.push("", "【完整日志】", d.log_text);
+  return lines.join("\n");
+}
+
+export function LaunchDiagnosisPanel({
+  diagnosis,
+  onOpenLog,
+  onDismiss,
+}: {
+  diagnosis: LaunchDiagnosis;
+  onOpenLog: () => void;
+  onDismiss: () => void;
+}) {
+  // 两个复制按钮各自记状态：共用一个会让「复制日志」显示成「复制报告」的反馈
+  const [copiedReport, setCopiedReport] = useState(false);
+  const [copiedLog, setCopiedLog] = useState(false);
+  const [showFullLog, setShowFullLog] = useState(false);
+
+  async function copyReport() {
+    try {
+      await copyToClipboard(buildReport(diagnosis));
+      setCopiedReport(true);
+      window.setTimeout(() => setCopiedReport(false), 2000);
+    } catch {
+      // 复制失败时把全文展开，至少让用户能手选
+      setShowFullLog(true);
+    }
+  }
+
+  async function copyLog() {
+    try {
+      await copyToClipboard(diagnosis.log_text);
+      setCopiedLog(true);
+      window.setTimeout(() => setCopiedLog(false), 2000);
+    } catch {
+      setShowFullLog(true);
+    }
+  }
+
+  return (
+    <Section title={t("diag.title")} panel={false}>
+      <div className="card-module">
+        <div className="divide-y divide-hairline">
+          {/* 标题行：失败态用 danger 底色，与「搭建完成」的绿底区分开 */}
+          <div className="flex items-start gap-2 bg-danger/8 px-4 py-2.5">
+            <ServerCrash size={20} className="mt-px shrink-0 text-danger" />
+            <div className="min-w-0 flex-1">
+              <p className="text-title font-semibold text-ink">{t("diag.title")}</p>
+              <p className="mt-0.5 text-micro leading-relaxed text-muted-foreground">
+                {t("diag.subtitle")}
+              </p>
+            </div>
+          </div>
+
+          {/* 结论 */}
+          <div className="space-y-1.5 px-4 py-2.5">
+            <Row label={t("diag.kind")} value={diagnosis.title} />
+            <Row label={t("diag.summary")} value={diagnosis.summary} />
+            {diagnosis.mods.length > 0 && (
+              <Row label={t("diag.mods")} value={diagnosis.mods.join("、")} mono />
+            )}
+          </div>
+
+          {/* 下一步：这条必须是能直接做的动作 */}
+          <div className="px-4 py-2.5">
+            <Callout tone="info" icon={<Stethoscope size={12} />}>
+              <p className="text-micro leading-relaxed">{diagnosis.advice}</p>
+            </Callout>
+          </div>
+
+          {/* 关键行 */}
+          <div className="space-y-1 px-4 py-2.5">
+            <p className="text-micro font-medium text-muted-foreground">
+              {t("diag.highlights")}
+            </p>
+            {diagnosis.highlights.length === 0 ? (
+              <p className="text-micro text-muted-foreground">
+                {t("diag.noHighlights")}
+              </p>
+            ) : (
+              <pre className="max-h-72 overflow-auto rounded-sm bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
+                {diagnosis.highlights.join("\n")}
+              </pre>
+            )}
+          </div>
+
+          {/* 全文：默认折叠，避免把关键行挤出视野 */}
+          <div className="space-y-1.5 px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <p className="text-micro font-medium text-muted-foreground">
+                {t("diag.fullLog")}
+              </p>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setShowFullLog((v) => !v)}
+              >
+                {showFullLog ? "收起" : "展开"}
+              </Button>
+            </div>
+            {showFullLog && (
+              <pre className="max-h-80 overflow-auto rounded-sm bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
+                {diagnosis.log_text}
+              </pre>
+            )}
+          </div>
+
+          {/* 操作 */}
+          <div className="space-y-2 px-4 py-2.5">
+            <div className="flex flex-wrap gap-1">
+              <Button
+                size="sm"
+                icon={copiedReport ? <Check size={12} /> : <Copy size={12} />}
+                onClick={() => void copyReport()}
+              >
+                {copiedReport ? t("diag.copied") : t("diag.copyAll")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={copiedLog ? <Check size={12} /> : <FileText size={12} />}
+                onClick={() => void copyLog()}
+              >
+                {copiedLog ? t("diag.copied") : t("diag.copyLog")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<FolderOpen size={12} />}
+                onClick={onOpenLog}
+              >
+                {t("diag.openLog")}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={onDismiss}>
+                {t("diag.dismiss")}
+              </Button>
+            </div>
+            <p className="flex items-start gap-1.5 text-micro leading-relaxed text-muted-foreground">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span>{t("diag.copyHint")}</span>
+            </p>
+          </div>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+/** 一行「标签：值」。值可换行、可等宽。 */
+function Row({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="flex items-start gap-2 text-micro leading-relaxed">
+      <span className="w-20 shrink-0 text-muted-foreground">{label}</span>
+      <span
+        className={
+          mono ? "min-w-0 flex-1 font-mono break-all text-ink" : "min-w-0 flex-1 text-ink"
+        }
+      >
+        {value}
+      </span>
+    </div>
+  );
+}

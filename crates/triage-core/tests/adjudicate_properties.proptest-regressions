@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f7d4843af5d112b1d6e88a012f39530c562c5d4ebc5840cb0eff12d79ee59548 # shrinks to evidence = [Evidence { provider: "源-0", kind: Data, provider_label: "来源 0", supports: Some(Unresolved), confidence: Hint, rationale: "理由 0", reference: None, elapsed_ms: 0 }]
+cc cf8678c5326a04821a93703d91aa253b1da63ca27490495fe8b1b920e11808dd # shrinks to evidence = [Evidence { provider: "源-0", kind: Data, provider_label: "来源 0", supports: Some(BothSides), confidence: Certain, rationale: "理由 0", reference: None, elapsed_ms: 0 }, Evidence { provider: "源-1", kind: Data, provider_label: "来源 1", supports: Some(Unresolved), confidence: Hint, rationale: "理由 1", reference: None, elapsed_ms: 0 }], policy = HighestConfidenceWins
+cc 8a7959e542736b099f1a9e5ba9569a5be39e03406a0ed2a01e8e5beb38685ef4 # shrinks to evidence = [Evidence { provider: "源-0", kind: Data, provider_label: "来源 0", supports: Some(BothSides), confidence: Hint, rationale: "理由 0", reference: None, elapsed_ms: 0 }, Evidence { provider: "源-1", kind: Data, provider_label: "来源 1", supports: Some(Unresolved), confidence: Probable, rationale: "理由 1", reference: None, elapsed_ms: 0 }]
+cc 6317f69c9247b8ea35820df8d31b8ada358a43abcd743a75491617cbd22f4b5e # shrinks to evidence = [Evidence { provider: "源-0", kind: Data, provider_label: "来源 0", supports: Some(BothSides), confidence: Hint, rationale: "理由 0", reference: None, elapsed_ms: 0 }], policy = HighestConfidenceWins
+cc fb420da6def351016c0a2c9752c7432806a53fd914c209804f8f82bfdedc9d55 # shrinks to evidence = [Evidence { provider: "源-0", kind: Data, provider_label: "来源 0", supports: Some(BothSides), confidence: Hint, rationale: "理由 0", reference: None, elapsed_ms: 0 }]
