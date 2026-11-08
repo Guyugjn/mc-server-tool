@@ -12,24 +12,24 @@
  */
 
 import clsx from "clsx";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { FolderOpen, Play, Settings2, Square, X } from "lucide-react";
+import { FileText, FolderOpen, Play, Settings2, Square, X } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Button, IconButton, TaskBar } from "./ui";
-import { 条件区块 } from "./motion";
+import { Button, IconButton } from "./ui";
 import {
   useApp,
   type ClassifyTab,
 } from "../store/app";
-import { IN_TAURI, NOT_IN_TAURI_HINT } from "../lib/bridge";
-import { checkPath } from "../lib/path-check";
+import { formatUserError, IN_TAURI, NOT_IN_TAURI_HINT } from "../lib/bridge";
+import { checkPath, invalidatePathCheck } from "../lib/path-check";
 import { loaderLabel } from "../lib/types";
 import { t } from "../i18n";
 import { formatWhen } from "../lib/units";
 
 const CLASSIFY_TABS: { id: ClassifyTab; label: string }[] = [
   { id: "results", label: t("classify.tab.results") },
+  { id: "logs", label: t("classify.tab.logs") },
   { id: "output", label: t("classify.tab.output") },
   { id: "about", label: t("classify.tab.about") },
 ];
@@ -74,12 +74,9 @@ export function TopBar() {
  *    窄窗口下会先看到按钮、再看到「这是哪一屏」，阅读顺序是反的。
  *    所以左边列先渲染，右边列用 `justify-between` 推到右侧。
  *
- * 2. **右侧操作与标题对齐，不是垂直居中于整个 header**。
- *    header 里除标题外还有副标题、目录选择器、二级标签，
- *    整体居中会让按钮浮到那几行的中间，与「标题是主角」相反。
- *    这里给操作区一个与标题行高等高（`h-6` = 24px = `leading-6`）的
- *    容器并 `items-center`，于是按钮的**中线恰好落在标题那一行**；
- *    按钮本身 36px 会上下各溢出 6px，不参与撑高，标题行高度因此恒定。
+ * 2. **右侧操作与标题区域顶部对齐**。
+ *    操作区保留按钮的真实高度，不压缩到标题行高；
+ *    空间不足时整体换行，不让按钮覆盖副标题或目录选择器。
  *
  * 副标题单独占一个固定 16px（`h-4`/`leading-4`）的槽位：
  * 换文案、甚至短暂为空时，标题行总高都不变（`h-6 + mt-0.5 + h-4`）。
@@ -90,11 +87,11 @@ function PageHeading({
   actions,
 }: {
   title: string;
-  subtitle: string;
+  subtitle: React.ReactNode;
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="mb-2 flex items-start justify-between gap-3">
+    <div className="page-heading mb-2 flex flex-wrap items-start justify-between gap-3">
       {/* 左：标题 + 副标题（DOM 顺序在前，阅读顺序才对） */}
       <div className="min-w-0 flex-1">
         {/*
@@ -110,16 +107,16 @@ function PageHeading({
             {title}
           </h1>
         </div>
-        <p
+        <div
           className="mt-0.5 h-4 truncate text-meta leading-4 text-ink-muted"
-          title={subtitle}
+          title={typeof subtitle === "string" ? subtitle : undefined}
         >
           {subtitle}
-        </p>
+        </div>
       </div>
-      {/* 右：主操作。容器高 = 标题行高，按钮中线与标题基线同一行 */}
+      {/* 右：主操作按自身高度布局，窄窗口允许整体换行。 */}
       {actions && (
-        <div className="flex h-6 shrink-0 items-center gap-2">{actions}</div>
+        <div className="page-heading-actions flex shrink-0 items-center gap-2">{actions}</div>
       )}
     </div>
   );
@@ -141,53 +138,53 @@ function ClassifyBar() {
   const setTab = useApp((s) => s.setClassifyTab);
   const setModule = useApp((s) => s.setModule);
 
+  const pickRevision = useRef(0);
+  const [picking, setPicking] = useState(false);
+  useEffect(() => () => {
+    pickRevision.current++;
+    invalidatePathCheck("mods-choice");
+  }, []);
+
   async function pickDirectory() {
-    if (!IN_TAURI) {
-      setSelectedDir(t("error.browserPreviewDir"));
-      return;
-    }
+    if (!IN_TAURI || picking || useApp.getState().scanning) return;
+    const revision = ++pickRevision.current;
     const previous = useApp.getState().selectedDir;
-    const picked = await open({ directory: true, multiple: false });
-    if (typeof picked === "string" && await checkPath(picked, "mods", { scope: "mods-choice" }) && useApp.getState().selectedDir === previous) {
-      setSelectedDir(picked);
+    setPicking(true);
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string" || revision !== pickRevision.current) return;
+      const accepted = await checkPath(picked, "mods", { scope: "mods-choice" });
+      const current = useApp.getState();
+      if (accepted && revision === pickRevision.current && current.selectedDir === previous && !current.scanning) {
+        setSelectedDir(picked);
+      }
+    } catch (error) {
+      if (revision === pickRevision.current) {
+        useApp.getState().notify.error(t("error.withNextStep", { detail: formatUserError(error) }));
+      }
+    } finally {
+      if (revision === pickRevision.current) setPicking(false);
     }
   }
 
   const canScan = Boolean(selectedDir) && !scanning && IN_TAURI;
 
-  /**
-   * 副标题随状态变化，但**始终只有一行**（第 18.4 改动 3）。
-   * 三种状态互斥，用同一行文字替换，不新增行高。
-   */
-  const subtitle = (() => {
+  const failed = scanTask.status === "failed";
+  const statusText = (() => {
+    if (scanTask.status === "cancelling") return t("task.cancelling");
     if (scanning) {
-      return t("classify.subtitle.scanning", {
-        done: scanTask.done,
-        total: scanTask.total,
-      });
+      const progress = t("classify.subtitle.scanning", { done: scanTask.done, total: scanTask.total });
+      return scanTask.stage ? `${progress} · ${scanTask.stage}` : progress;
     }
-    if (result) {
-      return restored
-        ? t("classify.subtitle.restored", { count: result.summary.total })
-        : t("classify.subtitle.done", { count: result.summary.total });
-    }
+    if (failed) return scanTask.error || t("task.failed", { title: t("task.scanTitle") });
+    if (restored && result) return t("classify.restoredHint", { when: formatWhen(result.finished_at) });
     return t("classify.subtitle.idle");
   })();
-
-  /**
-   * 任务状态条显示条件。
-   *
-   * ⚠ 不能用 `scanning` 判断：扫描失败时 `scanning` 已经被置回 false，
-   * 用它会**让失败条直接消失**——而失败恰好是最需要被看见、
-   * 且必须带「重试 / 查看日志 / 打开目录」的那一档。
-   *
-   * 成功态刻意不在这里显示：结果页顶部有自己的完成区块，
-   * 两处都放一块「已完成」只会重复占地方。
-   */
-  const showTask =
-    scanTask.status === "running" ||
-    scanTask.status === "cancelling" ||
-    scanTask.status === "failed";
+  const subtitle = (
+    <span className="classify-task-line block truncate" role="status" aria-live={failed ? "assertive" : "polite"} aria-atomic="true" data-status={scanTask.status} title={statusText}>
+      {statusText}
+    </span>
+  );
 
   return (
     <>
@@ -209,44 +206,23 @@ function ClassifyBar() {
            * 「标题 / 主操作 / 二级标签」——扫描才是主动作。
            */
           actions={
-            /*
-             * 扫描相关只有一个按钮：
-             * - 未运行 → `primary` 的「开始分类」；
-             * - 运行中 → `danger` 的「停止」；
-             * - 取消中 → 同一个「停止」位置变成禁用的「正在停止…」。
-             *
-             * 取消中**保留按钮而不移走**：位置稳定，用户能看到
-             * 「你刚才那下点到了，正在处理」，而不是按钮凭空消失。
-             */
-            scanning || scanTask.status === "cancelling" ? (
+            <div className="flex items-center gap-2">
+              {failed && scanTask.logPath && (
+                <IconButton icon={<FileText size={14} />} label={t("task.viewLog")} onClick={() => openLog(scanTask.logPath!)} />
+              )}
+              {failed && selectedDir && (
+                <IconButton icon={<FolderOpen size={14} />} label={t("task.openDir")} onClick={() => openFolder(selectedDir)} />
+              )}
               <Button
-                variant="danger"
-                icon={<Square size={14} />}
-                disabled={scanTask.status === "cancelling"}
-                disabledReason={t("task.cancelling")}
-                onClick={() => void cancel()}
+                variant={scanning || scanTask.status === "cancelling" ? "danger" : "primary"}
+                icon={scanning || scanTask.status === "cancelling" ? <Square size={14} /> : <Play size={14} />}
+                disabled={scanTask.status === "cancelling" || (!scanning && !canScan)}
+                disabledReason={scanTask.status === "cancelling" ? t("task.cancelling") : !IN_TAURI ? t("error.browserPreview") : !selectedDir ? t("classify.dirPlaceholder") : undefined}
+                onClick={() => scanning || scanTask.status === "cancelling" ? void cancel() : void runScan()}
               >
-                {scanTask.status === "cancelling"
-                  ? t("classify.stopping")
-                  : t("classify.stop")}
+                {scanTask.status === "cancelling" ? t("classify.stopping") : scanning ? t("classify.stop") : failed && scanTask.retryable ? t("task.retry") : t("classify.startScan")}
               </Button>
-            ) : (
-              <Button
-                variant="primary"
-                icon={<Play size={14} />}
-                disabled={!canScan}
-                disabledReason={
-                  !IN_TAURI
-                    ? t("error.browserPreview")
-                    : !selectedDir
-                      ? t("classify.dirPlaceholder")
-                      : undefined
-                }
-                onClick={() => void runScan()}
-              >
-                {t("classify.startScan")}
-              </Button>
-            )
+            </div>
           }
         />
 
@@ -256,12 +232,12 @@ function ClassifyBar() {
           与旁边的按钮、下面的统计卡一起，构成「满屏小方框」的观感。
           现在它像一条「可点击的路径行」，悬浮才亮一档。
         */}
-        <div className={clsx("flex items-center gap-2", result && !scanning && "button-group-surface")}>
+        <div className="classify-path-row flex items-center gap-2">
           <button
             type="button"
             onClick={() => void pickDirectory()}
-            disabled={scanning}
-            title={selectedDir || NOT_IN_TAURI_HINT}
+            disabled={scanning || picking || !IN_TAURI}
+            title={!IN_TAURI ? NOT_IN_TAURI_HINT : selectedDir || t("classify.dirPlaceholder")}
             className={clsx(
               "group flex h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-control)]",
               "bg-faint px-2.5 text-left",
@@ -283,35 +259,14 @@ function ClassifyBar() {
             </span>
           </button>
 
-          {result && !scanning && (
-            <IconButton
-              icon={<X size={14} />}
-              label={t("classify.clearResult")}
-              onClick={() => void clearResult()}
-            />
-          )}
+          <IconButton
+            icon={<X size={14} />}
+            label={t("classify.clearResult")}
+            disabled={!result || scanning}
+            onClick={() => void clearResult()}
+          />
         </div>
 
-        {/* 任务状态条：扫描/取消/失败三态共用，规则全部收在组件里。
-            ⚠ 外面套「条件区块」：它出现时会把下面的表格整块推下去约 90px。
-            原来那一下是瞬时的，看起来像页面跳了一下；现在高度做过渡。 */}
-        <条件区块 show={showTask} className="mt-2.5">
-          <TaskBar
-            task={scanTask}
-            title={t("task.scanTitle")}
-            onCancel={() => void cancel()}
-            onRetry={() => void runScan()}
-            onViewLog={scanTask.logPath ? () => openLog(scanTask.logPath!) : undefined}
-            onOpenDir={selectedDir ? () => openFolder(selectedDir) : undefined}
-          />
-        </条件区块>
-
-        {/* 恢复上次结果的提示 */}
-        {restored && !scanning && result && (
-          <p className="mt-2 text-micro text-ink-faint">
-            {t("classify.restoredHint", { when: formatWhen(result.finished_at) })}
-          </p>
-        )}
       </div>
 
       <TabRow

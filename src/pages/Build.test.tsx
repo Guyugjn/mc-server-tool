@@ -35,6 +35,7 @@ function scan(unresolved = 0, overrides: Partial<ScanResult> = {}): ScanResult {
   const profiles = [{
     id: "示例模组",
     file_name: "示例模组.jar",
+    readable: true,
     verdict: { requirement: unresolved ? "unresolved" : "both-sides", dissenting: [] },
   }] as unknown as ModProfile[];
   return {
@@ -112,12 +113,13 @@ describe("结果页扫描完成语义", () => {
   it("取消后的部分结果不显示分类完成", () => {
     useApp.setState({ result: scan(0, { cancelled: true }) });
     render(<Results />);
-    expect(screen.queryByText(t("results.complete.title"))).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(t("results.status.cancelled", { total: 1, seconds: "0.0" }));
+    expect(screen.getByRole("status").textContent).not.toContain(t("results.complete.title"));
   });
 
   it("真正完成的新扫描仍显示分类完成", () => {
     render(<Results />);
-    expect(screen.getByText(t("results.complete.title"))).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe(t("results.status.complete", { total: 1, seconds: "0.0" }));
   });
 });
 
@@ -206,6 +208,128 @@ describe("客户端存档选择", () => {
     fireEvent.change(select, { target: { value: "" } });
     expect(saves.disabled).toBe(false);
     expect(saves.getAttribute("aria-checked")).toBe("true");
+  });
+});
+
+describe("生成服务端异步动作回归", () => {
+  it.each(["D:/其他实例/mods", ""]) ("共享目录为%s时本流程恢复当前实例再扫描", async (directory) => {
+    useApp.setState({ selectedDir: directory, result: null });
+    runScan.mockImplementationOnce(async () => {
+      expect(useApp.getState().selectedDir.replace(/\\/g, "/")).toBe("D:/实例/mods");
+    });
+    render(<Build />);
+    const run = screen.getByRole("button", { name: t("build.classify.run") }) as HTMLButtonElement;
+    expect(run.disabled).toBe(false);
+    fireEvent.click(run);
+    await waitFor(() => expect(runScan).toHaveBeenCalledOnce());
+  });
+
+  it("共享目录不匹配时不显示可生成或其他实例的待确认决策", () => {
+    useApp.setState({ selectedDir: "D:/其他实例/mods", result: scan(1, { directory: "D:/其他实例/mods" }) });
+    render(<Build />);
+    expect(stageButton(t("build.section.generate")).disabled).toBe(true);
+    expect(screen.queryByRole("checkbox", { name: /忽略这/ })).toBeNull();
+    expect(screen.queryByTestId("分类结果表")).toBeNull();
+  });
+
+  it("待确认决策位于嵌入表格之前，不藏在长表格后面", () => {
+    useApp.setState({ result: scan(1) });
+    render(<Build />);
+    const accept = screen.getByRole("checkbox", { name: /忽略这/ });
+    const table = screen.getByTestId("分类结果表");
+    expect(accept.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("路径确认等待中更改打包选项会作废旧生成请求", async () => {
+    let finish!: (value: boolean) => void;
+    vi.mocked(checkPath).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<Build />);
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    expect(generateButton().disabled).toBe(true);
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.zipOnly") }));
+    await act(async () => { finish(true); });
+    expect(startBuild).not.toHaveBeenCalled();
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ zipOnly: true })));
+  });
+
+  it("生成前确认未结束时重复点击只检查一次，拒绝后能重新点击", async () => {
+    let finish!: (value: boolean) => void;
+    vi.mocked(checkPath).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<Build />);
+    const start = generateButton();
+    fireEvent.click(start);
+    fireEvent.click(start);
+    expect(checkPath).toHaveBeenCalledOnce();
+    await act(async () => { finish(false); });
+    expect(start.disabled).toBe(false);
+    expect(startBuild).not.toHaveBeenCalled();
+    fireEvent.click(start);
+    await waitFor(() => expect(startBuild).toHaveBeenCalledOnce());
+  });
+
+  it("仅开服检测也按实际启动行为显示失败，页面重进不误称未开启验证", async () => {
+    const { unmount } = render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.acceptEula") }));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.checkLaunch") }));
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ verifyLaunch: false, checkLaunch: true })));
+    update({ buildResult: {
+      run_id: 1, out_dir: "D:/输出", zip_path: null, copied_mods: 1, copied_configs: 0,
+      warnings: [], launch_verified: false, launch_failed: true, launch_log: null, diagnosis: null,
+    } });
+    expect(screen.getByText(t("build.launchVerifiedFailed"))).toBeTruthy();
+    expect(screen.queryByText(t("build.launchVerifiedSkipped"))).toBeNull();
+    unmount();
+    render(<Build />);
+    expect(screen.getByText(t("build.launchVerifiedFailed"))).toBeTruthy();
+    expect(screen.queryByText(t("build.launchVerifiedSkipped"))).toBeNull();
+  });
+
+  it("路径检查失败显示错误并允许恢复，不留下未处理拒绝", async () => {
+    const notify = { ...useApp.getState().notify, error: vi.fn() };
+    useApp.setState({ notify });
+    vi.mocked(checkPath).mockRejectedValueOnce(new Error("路径检查不可用"));
+    render(<Build />);
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(notify.error).toHaveBeenCalledWith(expect.stringContaining("路径检查不可用")));
+    expect(generateButton().disabled).toBe(false);
+    expect(startBuild).not.toHaveBeenCalled();
+  });
+
+  it("输出浏览旧确认不会覆盖后来手填的新目录", async () => {
+    let finish!: (value: boolean) => void;
+    vi.mocked(open).mockResolvedValueOnce("D:/浏览的旧目录");
+    vi.mocked(checkPath).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    const panel = screen.getByRole("region", { name: t("build.section.options") });
+    fireEvent.click(within(panel).getAllByRole("button", { name: t("common.browse") })[0]!);
+    await waitFor(() => expect(checkPath).toHaveBeenCalledOnce());
+    const input = screen.getByRole("textbox", { name: t("build.kv.outDir") }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "D:/手填新目录" } });
+    await act(async () => { finish(true); });
+    expect(input.value).toBe("D:/手填新目录");
+  });
+
+  it.each(["Java", "输出", "图标"]) ("%s文件对话框失败会显示错误", async (kind) => {
+    const notify = { ...useApp.getState().notify, error: vi.fn() };
+    useApp.setState({ notify });
+    vi.mocked(open).mockRejectedValueOnce(new Error(`${kind}选择失败`));
+    render(<Build />);
+    if (kind === "Java") {
+      fireEvent.click(stageButton(t("build.section.java")));
+      fireEvent.click(screen.getByRole("button", { name: t("build.pickJavaManually") }));
+    } else {
+      fireEvent.click(stageButton(t("build.section.options")));
+      const panel = screen.getByRole("region", { name: t("build.section.options") });
+      fireEvent.click(within(panel).getAllByRole("button", { name: t("common.browse") })[kind === "输出" ? 0 : 1]!);
+    }
+    await waitFor(() => expect(notify.error).toHaveBeenCalledWith(expect.stringContaining(`${kind}选择失败`)));
   });
 });
 
@@ -464,7 +588,7 @@ describe("生成服务端的线性流程", () => {
     render(<Build />);
     expect(screen.queryByRole("button", { name: t("task.retry") })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: new RegExp(t("build.section.classify")) }));
-    expect((screen.getByRole("button", { name: t("build.classify.rerun") }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: new RegExp(t("build.classify.rerun")) }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("生成前使用服务端输出路径专用检查，拒绝后不生成", async () => {

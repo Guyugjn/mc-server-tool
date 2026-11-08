@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Check, ChevronLeft, ChevronRight, Info } from "lucide-react";
 import { Button } from "./ui";
 import { t } from "../i18n";
@@ -28,11 +28,19 @@ export function BuildWorkspace({
   children: ReactNode;
 }) {
   const next = steps[activeStep];
+  const scrollArea = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (scrollArea.current) scrollArea.current.scrollTop = 0;
+  }, [activeStep]);
 
   return (
     <div className="build-workspace-root flex min-h-0 flex-1 flex-col">
       <nav className="build-workspace-track page-pad-x shrink-0" aria-label={t("build.workspace.currentStep")}>
-        <ol className="button-group-surface build-step-group flex w-full items-center gap-2 overflow-x-auto">
+        <ol
+          className="button-group-surface build-step-group"
+          style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))`, minWidth: `${steps.length * 148 + 4}px` }}
+        >
           {steps.map((step, index) => {
             const number = index + 1;
             const active = number === activeStep;
@@ -43,11 +51,11 @@ export function BuildWorkspace({
                 ? t("build.status.current")
                 : t("build.status.locked");
             return (
-              <li key={step.id} className="flex min-w-0 flex-1 items-center gap-2">
-                {index > 0 && <span aria-hidden className="build-step-connector h-px min-w-2 flex-1 bg-line" />}
+              <li key={step.id} className="build-step-cell">
+                {index > 0 && <span aria-hidden className="build-step-connector" />}
                 <button
                   type="button"
-                  className="build-step-item flex shrink-0 items-center gap-2 rounded-[var(--radius-control)] px-1 py-1.5 text-meta text-ink disabled:cursor-not-allowed"
+                  className="build-step-item text-meta text-ink disabled:cursor-not-allowed"
                   data-state={step.state}
                   data-active={active ? "true" : undefined}
                   aria-current={active ? "step" : undefined}
@@ -71,7 +79,20 @@ export function BuildWorkspace({
 
       <div className="build-workspace-body">
           <div className="build-workspace-main">
-            <div className="build-workspace-scroll">{children}</div>
+            <div ref={scrollArea} className="build-workspace-scroll">
+              <details className="build-context-bar mb-3">
+                <summary className="flex cursor-pointer items-center gap-2 text-meta font-medium text-ink-muted">
+                  <Info size={14} aria-hidden />
+                  {t("build.workspace.helpTitle")}
+                </summary>
+                <div className="mt-3 grid gap-3 text-meta leading-relaxed text-ink-muted sm:grid-cols-2">
+                  <p>{t("build.workspace.safeHint")}</p>
+                  <p>{t("build.workspace.stepHint")}</p>
+                  {context}
+                </div>
+              </details>
+              {children}
+            </div>
             <footer className="build-workspace-footer flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-4">
               <Button
                 variant="ghost"
@@ -95,19 +116,6 @@ export function BuildWorkspace({
               )}
             </footer>
           </div>
-          <aside className="build-context-panel">
-            <details open>
-              <summary className="flex cursor-pointer items-center gap-2 text-meta font-medium text-ink-muted">
-                <Info size={14} aria-hidden />
-                {t("build.workspace.helpTitle")}
-              </summary>
-              <div className="mt-3 space-y-3 text-meta leading-relaxed text-ink-muted">
-                <p>{t("build.workspace.safeHint")}</p>
-                <p>{t("build.workspace.stepHint")}</p>
-                {context}
-              </div>
-            </details>
-          </aside>
       </div>
     </div>
   );

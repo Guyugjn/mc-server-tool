@@ -34,6 +34,8 @@ vi.mock("../lib/bridge", () => {
     clearLastResult: vi.fn(async () => {}),
     onScanProgress: vi.fn(async () => () => {}),
     onScanRow: vi.fn(async () => () => {}),
+    onClassifyLog: vi.fn(async () => () => {}),
+    readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0 })),
     onBuildProgress: vi.fn(async () => () => {}),
     startBuild: vi.fn(),
     cancelBuild: vi.fn(async () => true),
@@ -174,6 +176,21 @@ const idleTask = {
 };
 
 describe("扫描行更新与进度", () => {
+  it("实时日志订阅失败不阻断分类，并提供提示和快照回退", async () => {
+    vi.mocked(api.onClassifyLog).mockRejectedValueOnce(new Error("分类日志订阅失败"));
+    vi.mocked(api.startScan).mockResolvedValueOnce({
+      run_id: 2, directory: "D:/mods", profiles: [], cancelled: false,
+      summary: { total: 0, both_sides: 0, display_only: 0, unresolved: 0, contested: 0, damaged: 0, elapsed_ms: 1 },
+      finished_at: "2026-11-08T06:00:00Z",
+    } as never);
+    useApp.setState({ config: baseConfig() as never, selectedDir: "D:/mods", notices: [] });
+    await useApp.getState().runScan();
+    expect(useApp.getState().scanning).toBe(false);
+    expect(useApp.getState().result?.run_id).toBe(2);
+    expect(useApp.getState().notices.some((n) => n.message.includes("分类日志订阅失败"))).toBe(true);
+    expect(api.readClassifyLog).toHaveBeenCalled();
+  });
+
   it("乱序和重复行更新不应改变阶段进度", async () => {
     let onRow: ((event: never) => void) | undefined;
     let onProgress: ((event: never) => void) | undefined;
@@ -658,6 +675,45 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
     expect(vi.mocked(api.startBuild).mock.calls[0]![0]).toMatchObject({
       server_mods: [], server_mods_resolved: true,
     });
+  });
+});
+
+describe("生成任务取消", () => {
+  beforeEach(() => {
+    vi.mocked(api.cancelBuild).mockReset().mockResolvedValue(true);
+    useApp.setState({ building: true, buildTask: { ...idleTask, status: "running" }, notices: [] });
+  });
+
+  it("取消命令失败后恢复运行态，允许用户再次停止", async () => {
+    vi.mocked(api.cancelBuild).mockRejectedValueOnce(new Error("取消请求失败"));
+    await useApp.getState().cancelBuild();
+    expect(useApp.getState().buildTask.status).toBe("running");
+    expect(useApp.getState().buildTask.stage).not.toContain("停止");
+    expect(useApp.getState().notices.some((n) => n.message.includes("取消请求失败"))).toBe(true);
+    await useApp.getState().cancelBuild();
+    expect(api.cancelBuild).toHaveBeenCalledTimes(2);
+    expect(useApp.getState().buildTask.status).toBe("cancelling");
+  });
+
+  it("等待取消响应期间不重复发送命令", async () => {
+    let 完成!: (value: boolean) => void;
+    vi.mocked(api.cancelBuild).mockImplementationOnce(() => new Promise((resolve) => { 完成 = resolve; }));
+    const 首次 = useApp.getState().cancelBuild();
+    await useApp.getState().cancelBuild();
+    expect(api.cancelBuild).toHaveBeenCalledTimes(1);
+    完成(true);
+    await 首次;
+  });
+
+  it("任务已经结束时，迟到的取消失败不能恢复运行状态", async () => {
+    let 拒绝!: (error: Error) => void;
+    vi.mocked(api.cancelBuild).mockImplementationOnce(() => new Promise((_resolve, reject) => { 拒绝 = reject; }));
+    const 取消 = useApp.getState().cancelBuild();
+    useApp.setState({ building: false, buildTask: { ...idleTask, status: "success" } });
+    拒绝(new Error("迟到的取消失败"));
+    await 取消;
+    expect(useApp.getState().buildTask.status).toBe("success");
+    expect(useApp.getState().building).toBe(false);
   });
 });
 

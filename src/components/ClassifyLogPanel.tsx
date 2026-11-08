@@ -21,7 +21,7 @@ import { AlertTriangle, Download, FileText, Info, Loader2, Search } from "lucide
 import { Badge, Button, Callout, Input, Section } from "../components/ui";
 import { useApp } from "../store/app";
 import type { ClassifyLogEntry, ClassifyLogLevel } from "../lib/bridge";
-import { formatUserError } from "../lib/bridge";
+import { formatUserError, IN_TAURI } from "../lib/bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../i18n";
 
@@ -52,7 +52,7 @@ function entryText(e: ClassifyLogEntry): string {
   return `${head}${e.message}`;
 }
 
-export function ClassifyLogPanel() {
+export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean } = {}) {
   const log = useApp((s) => s.classifyLog);
   const dropped = useApp((s) => s.classifyLogDropped);
   const exportLog = useApp((s) => s.exportClassifyLog);
@@ -86,8 +86,10 @@ export function ClassifyLogPanel() {
   const problems = log.filter((e) => e.level !== "info").length;
 
   async function doExport() {
+    if (exporting || log.length === 0 || !IN_TAURI) return;
     setExporting(true);
     setError(null);
+    setExported(null);
     try {
       const dir = await open({ directory: true, multiple: false, title: t("log.pickDir") });
       if (typeof dir !== "string") {
@@ -111,10 +113,11 @@ export function ClassifyLogPanel() {
       title={t("log.title")}
       description={t("log.desc")}
       panel={false}
+      className={standalone ? "flex min-h-0 flex-1 flex-col" : undefined}
     >
-      <div className="card-module divide-y divide-hairline">
+      <div className={standalone ? "card-module flex min-h-0 flex-1 flex-col divide-y divide-hairline" : "card-module divide-y divide-hairline"}>
         {/* 工具条：筛选 + 搜索 + 导出 */}
-        <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5">
           <div className="flex items-center gap-1">
             <Button
               variant={filter === "problems" ? "primary" : "ghost"}
@@ -134,7 +137,7 @@ export function ClassifyLogPanel() {
             </Button>
           </div>
 
-          <div className="ms-auto flex items-center gap-2">
+          <div className="ms-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <Input
               dense
               value={keyword}
@@ -142,9 +145,9 @@ export function ClassifyLogPanel() {
               placeholder={t("log.searchPlaceholder")}
               aria-label={t("log.searchPlaceholder")}
               leading={<Search size={12} />}
-              wrapperClassName="w-44 flex-none"
+              wrapperClassName="min-w-0 max-w-full flex-1 basis-44"
             />
-            <Button size="sm" onClick={() => void doExport()} disabled={exporting || log.length === 0}>
+            <Button size="sm" onClick={() => void doExport()} disabled={exporting || log.length === 0 || !IN_TAURI} disabledReason={!IN_TAURI ? t("results.exportNeedDesktop") : undefined}>
               {exporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
               {t("log.export")}
             </Button>
@@ -153,15 +156,15 @@ export function ClassifyLogPanel() {
 
         {/* 空状态：区分「还没扫描」与「筛选后为空」 */}
         {log.length === 0 ? (
-          <div className="px-4 py-6 text-center text-meta text-muted-foreground">
+          <div className={standalone ? "min-h-0 flex-1 overflow-auto px-4 py-6 text-center text-meta text-muted-foreground" : "px-4 py-6 text-center text-meta text-muted-foreground"}>
             {t("log.empty")}
           </div>
         ) : shown.length === 0 ? (
-          <div className="px-4 py-6 text-center text-meta text-muted-foreground">
+          <div className={standalone ? "min-h-0 flex-1 overflow-auto px-4 py-6 text-center text-meta text-muted-foreground" : "px-4 py-6 text-center text-meta text-muted-foreground"}>
             {t("log.noMatch")}
           </div>
         ) : (
-          <div className="max-h-80 overflow-auto">
+          <div className={standalone ? "classify-log-scroll min-h-0 flex-1 overflow-auto" : "max-h-80 overflow-auto"}>
             {truncated > 0 && (
               <div className="sticky top-0 z-10 bg-surface px-4 py-1.5 text-micro text-ink-faint">
                 {t("log.truncated", { shown: shown.length, total: visible.length })}
@@ -186,7 +189,7 @@ export function ClassifyLogPanel() {
         )}
 
         {/* 说明与结果：丢弃条数必须如实告知，否则用户会以为日志是完整的 */}
-        <div className="space-y-1.5 px-4 py-2.5">
+        <div className="shrink-0 space-y-1.5 px-4 py-2.5">
           <p className="flex items-start gap-1.5 text-micro leading-relaxed text-ink-faint">
             <Info size={12} className="mt-0.5 shrink-0" />
             {dropped > 0 ? t("log.droppedHint", { count: dropped }) : t("log.keepHint")}

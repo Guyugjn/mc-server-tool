@@ -17,7 +17,6 @@ import type {
   BuildResult,
   ClientInstance,
   Config,
-  ConfigView,
   Density,
   JavaRuntime,
   ModProfile,
@@ -44,6 +43,8 @@ import { modsDirOf } from "../lib/paths";
 import { isCompleteScanFor } from "../lib/flow";
 import { t } from "../i18n";
 
+/** 初始配置读取合并，避免 StrictMode 或重试入口并发恢复两份视图。 */
+let initFlight: Promise<void> | null = null;
 /** 背景图请求序号，用于丢弃过期的读取结果 */
 let bgSeq = 0;
 /** 背景参数请求串行化，避免旧结果覆盖新修改。 */
@@ -328,7 +329,7 @@ if (typeof window !== "undefined") {
 export type Module = "classify" | "build" | "settings";
 
 /** 分类模块内的二级标签 */
-export type ClassifyTab = "results" | "output" | "about";
+export type ClassifyTab = "results" | "logs" | "output" | "about";
 
 /** 设置模块内的二级标签 */
 export type SettingsTab =
@@ -1138,77 +1139,69 @@ export const useApp = create<AppState>((set, get) => ({
   showWizard: false,
 
   async init() {
-    set({ loadingConfig: true, configError: null });
-    try {
-      const info = await api.getAppInfo();
-      const view: ConfigView = await api.loadConfig();
-
-      applyTheme(view.config.ui.theme);
-      applyDensity(view.config.ui.density);
-      applyAppearance(
-        view.config.ui.skin,
-        view.config.ui.material,
-        view.config.ui.glass,
-      );
-
-      // 背景图需要读盘，可能慢也可能没有。
-      // 刻意不 await 在这里：它不该拖慢首屏，界面先用底色渲染出来，
-      // 图到了再淡入。
-      void get().refreshBackground();
-
-      // 恢复上次的结果与目录
-      let restored = false;
-      let result: ScanResult | null = null;
-      let live: ModProfile[] = [];
-      let baseline: ModProfile[] = [];
-
+    if (initFlight) return initFlight;
+    const before = get();
+    const token = scanToken;
+    const flight = (async () => {
+      set({ loadingConfig: true, configError: null });
       try {
-        const last = await api.loadLastResult();
-        if (last) {
-          // 恢复时要重新套用覆写表。
-          //
-          // 存盘的 last-result 是**上次扫描那一刻**的快照。之后用户可能
-          // 又改判了几条（改判只写 config，不会回头改结果文件）。
-          // 直接展示快照会让改判看起来失效了——用户关掉再打开，
-          // 发现自己刚才改的东西变回去了，这显然不对。
-          // 所以这里以覆写表为准，重新覆盖一遍。
-          //
-          // `baseline` 必须存**覆盖之前**的那份：撤销改判时要靠它把
-          // 自动结论还回去，拿覆盖后的列表当基线只会把手工结论再抄一遍。
-          baseline = last.profiles;
-          const patched = applyOverrides(last.profiles, view.config.overrides);
-          result = { ...last, profiles: patched, summary: recountAll(patched, last.summary) };
-          live = patched;
-          restored = true;
-        } else {
-          console.warn("[init] load_last_result 返回空");
+        const [info, view, last] = await Promise.all([
+          api.getAppInfo(),
+          api.loadConfig(),
+          api.loadLastResult().catch((error: unknown) => {
+            console.warn("[init] 恢复上次结果失败：", error);
+            return null;
+          }),
+        ]);
+        // 重试期间的新配置修改优先，不用迟到的整份配置覆盖用户输入。
+        if (get().config !== before.config) return;
+
+        applyTheme(view.config.ui.theme);
+        applyDensity(view.config.ui.density);
+        applyAppearance(view.config.ui.skin, view.config.ui.material, view.config.ui.glass);
+
+        // 只在首次初始化恢复磁盘结果；重试不能覆盖已经开始的新扫描与改判。
+        const restore = before.config === null && token === scanToken &&
+          get().selectedDir === before.selectedDir && !get().scanning;
+        const patched = restore && last ? applyOverrides(last.profiles, view.config.overrides) : [];
+        set({
+          appInfo: info,
+          config: view.config,
+          sources: view.sources,
+          ...(restore ? {
+            selectedDir: view.config.paths.last_mods_dir ?? "",
+            result: last ? { ...last, profiles: patched, summary: recountAll(patched, last.summary) } : null,
+            live: patched,
+            // 撤销改判仍必须还原到磁盘快照里未经覆写的自动结论。
+            baselineProfiles: last?.profiles ?? [],
+            restored: last !== null,
+          } : {}),
+          showWizard: !view.config.ui.first_run_done,
+        });
+
+        // 配置先可读，再准备背景和字色；首屏不显示默认皮肤后的第二次换色。
+        // 可选背景最多等 1200ms，故障时仍放行可操作的界面，慢响应保留原序号保护。
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            get().refreshBackground().catch(() => {}),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, 1200); }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
-      } catch (e) {
-        // 恢复失败不该阻断启动，但必须留下痕迹——
-        // 静默 catch 会让人以为「程序没记住上次结果」是设计如此。
-        console.warn("[init] 恢复上次结果失败：", e);
+      } catch (error) {
+        set({ configError: error instanceof Error ? error.message : String(error) });
+      } finally {
+        // 配置或可选外观读取失败也必须释放首屏，供用户查看原因并重试。
+        set({ loadingConfig: false });
       }
-
-      const lastDir = view.config.paths.last_mods_dir ?? "";
-
-      set({
-        appInfo: info,
-        config: view.config,
-        sources: view.sources,
-        loadingConfig: false,
-        selectedDir: lastDir,
-        result,
-        live,
-        baselineProfiles: baseline,
-        restored,
-        showWizard: !view.config.ui.first_run_done,
-      });
-    } catch (e) {
-      // 浏览器预览时后端不存在，这是预期情况，不当成错误弹窗
-      set({
-        loadingConfig: false,
-        configError: e instanceof Error ? e.message : String(e),
-      });
+    })();
+    initFlight = flight;
+    try {
+      await flight;
+    } finally {
+      if (initFlight === flight) initFlight = null;
     }
   },
 
@@ -1709,7 +1702,10 @@ export const useApp = create<AppState>((set, get) => ({
     // 不该推迟扫描启动，否则「点了开始要等一下才动」。
     // 补拉一次全量兜住「事件在订阅完成前就发出」的窗口。
     set({ classifyLog: [], classifyLogDropped: 0 });
-    void get().resetClassifyLog();
+    void get().resetClassifyLog().catch((error: unknown) => {
+      get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
+      void get().refreshClassifyLog();
+    });
 
     set({
       scanning: true,
@@ -2720,6 +2716,8 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async cancelBuild() {
+    const task = get().buildTask;
+    if (!get().building || task.status !== "running") return;
     // 立刻切到「取消中」，按钮随即不可点（文档 P2 明确要求）
     set((s) => ({
       buildStageText: t("classify.stopping"),
@@ -2732,6 +2730,9 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       await api.cancelBuild();
     } catch (e) {
+      set((s) => s.building && s.buildTask.status === "cancelling"
+        ? { buildStageText: t("task.buildTitle"), buildTask: { ...s.buildTask, status: "running", stage: t("task.buildTitle") } }
+        : {});
       get().notify.warning(
         t("error.withNextStep", { detail: formatUserError(e) }),
       );

@@ -25,23 +25,29 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-it("统计、分类标签和相邻操作共用背景并保持筛选语义", () => {
+it("分类计数仅保留表格标签，相邻操作共用背景并保持筛选语义", () => {
   render(<Results />);
   const tabs = screen.getByRole("tablist");
   expect(tabs.classList.contains("button-group-surface")).toBe(true);
   const selectedTab = screen.getByRole("tab", { name: /待确认/ });
   fireEvent.click(selectedTab);
   expect(selectedTab.getAttribute("aria-selected")).toBe("true");
-  const stats = document.querySelector(".stats-grid");
-  expect(stats?.classList.contains("button-group-surface")).toBe(true);
-  expect(stats?.querySelectorAll(":scope > button")).toHaveLength(4);
+  expect(document.querySelector(".stats-grid")).toBeNull();
+  expect(document.querySelector(".finish-banner")).toBeNull();
   const copyButton = screen.getByRole("button", { name: t("results.copySummary") });
   expect(copyButton.parentElement?.classList.contains("button-group-surface")).toBe(true);
   expect(copyButton.parentElement?.querySelectorAll(":scope > button")).toHaveLength(2);
-  const completion = screen.getByRole("button", { name: t("results.complete.viewUnresolved") });
-  expect(completion.parentElement?.classList.contains("button-group-surface")).toBe(true);
-  fireEvent.click(completion);
+  const attention = screen.getByRole("button", { name: t("results.check.only") });
+  fireEvent.click(attention);
+  expect(attention.getAttribute("aria-pressed")).toBe("true");
   expect(useApp.getState().filter).toBe("unresolved");
+});
+
+it("仅依赖关系需要核对时异常摘要不留空", () => {
+  const dependency = { ...profile, verdict: { requirement: "both-sides" as const, supporting: [], dissenting: [], inconclusive: [{ provider: "dependency-rescue", provider_label: "依赖提示", supports: null, confidence: "hint" as const, rationale: "依赖需核对", elapsed_ms: 0 }] } };
+  act(() => useApp.setState({ result: { ...useApp.getState().result!, profiles: [dependency], summary: { ...useApp.getState().result!.summary, both_sides: 1, unresolved: 0 } }, live: [dependency] }));
+  render(<Results />);
+  expect(screen.getByTitle("需要检查：1 个依赖关系需要核对")).toBeTruthy();
 });
 
 it("仅有一个空结果操作时不添加共享背景", () => {

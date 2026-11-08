@@ -25,8 +25,7 @@ import { decideDroppedPaths } from "./lib/drop-path";
 import { DataLocationNotice } from "./components/DataLocationNotice";
 import { WorkspaceHost } from "./components/WorkspaceHost";
 import { Results } from "./pages/Results";
-import { Output } from "./pages/Output";
-import { About } from "./pages/About";
+import { ClassifyWorkspace } from "./components/ClassifyWorkspace";
 import { Build } from "./pages/Build";
 import { Settings } from "./pages/Settings";
 import { clearConfigSaveError, pendingSaveState, useApp } from "./store/app";
@@ -43,24 +42,11 @@ export default function App() {
   const configError = useApp((s) => s.configError);
   const showWizard = useApp((s) => s.showWizard);
   const loadingConfig = useApp((s) => s.loadingConfig);
-  const reduce = useReducedMotion();
+  const initialLoadSettled = useRef(!loadingConfig);
+  if (!loadingConfig) initialLoadSettled.current = true;
+  const showInitialLoading = !initialLoadSettled.current;
   const [noticeSettled, setNoticeSettled] = useState(!IN_TAURI);
   const finishDataNotice = useCallback(() => setNoticeSettled(true), []);
-
-  /*
-   * 「这一批结果」的身份，用来给结果区做刷新过渡。
-   *
-   * `run_id` 每跑一轮就变；`finished_at` 兜住「同一 run_id 但结果被重新载入」
-   * 的情况（例如启动时恢复上次结果）。两者拼起来才能唯一标识一批数据。
-   *
-   * ⚠ 扫描进行中归零成常量 `"scanning"`：那期间逐条填充会不断产生新结果，
-   * 若跟着变 key，整个结果区会每来一条就重新挂载一次——表格疯狂闪烁。
-   */
-  const 结果标识 = useApp((s) => {
-    if (s.scanning) return "scanning";
-    const r = s.result;
-    return r ? `${r.run_id}:${r.finished_at}` : "empty";
-  });
 
   // 只初始化一次。
   //
@@ -98,35 +84,8 @@ export default function App() {
           背景图现在**只有一层压暗**，其余全交给主面板自己的底色。 */}
       <div className="bg-layer" aria-hidden />
 
-      {/*
-        ── 启动入场：整窗淡入 + 轻微上浮 ──
-
-        为什么放在 `.app-frame` 而不是 `<App>` 根节点：
-        `.bg-layer`（壁纸）必须是**静止**的。壁纸跟着上浮会让人以为
-        桌面在动，而它其实是「已经在那里的背景」。只有面板浮起来，
-        「软件起来了」这个信号才清楚。
-
-        ── 参数为什么是 0.5s / 10px ──
-        启动动画比普通切换**允许慢一档**：用户此刻本来就在等软件打开，
-        0.5 秒属于「等待的一部分」而不是「多出来的延误」。
-        但也不能更长——窗口是 `visible: false` 启动、首帧画完才 show，
-        用户看到的第一帧就已经是这个动画的起点，再慢就会显得拖沓。
-
-        ⚠ 位移只有 10px：整窗大幅上浮会与「窗口刚出现在屏幕上」这个
-        系统动画叠在一起，看起来像抖了两下。
-
-        ⚠ 减少动效时完全不做位移，只 120ms 淡入——启动阶段的前庭
-        敏感度最高（视野整体移动），这一条比别处更严格。
-      */}
-      <motion.div
-        className="app-frame"
-        initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10 }}
-        animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0 }}
-        transition={{
-          duration: reduce ? 0.12 : 0.5,
-          ease: [0.16, 1, 0.3, 1],
-        }}
-      >
+      {/* 窗口在初始配置与首屏就绪后显示，外壳不再从透明和位移状态重播入场。 */}
+      <div className="app-frame">
         {/*
           ── 主面板：标题栏 + 侧栏 + 内容区 ──
           标题栏在主面板**内部**（第十三轮变更）。
@@ -194,7 +153,7 @@ export default function App() {
                   </div>
                 )}
 
-                {loadingConfig ? (
+                {showInitialLoading ? (
                   <LoadingSkeleton />
                 ) : (
                   /* ── 视图切换淡入 ──
@@ -212,14 +171,12 @@ export default function App() {
                     </WorkspaceHost>
                     {module !== "build" && (
                       <ViewFade
-                        viewKey={`${module}:${module === "classify" ? classifyTab : module === "settings" ? settingsTab : ""}`}
+                        viewKey={`${module}:${module === "settings" ? settingsTab : ""}`}
                       >
                         {module === "classify" && (
-                          <>
-                            {classifyTab === "results" && <Results key={结果标识} />}
-                            {classifyTab === "output" && <Output />}
-                            {classifyTab === "about" && <About />}
-                          </>
+                          <ClassifyWorkspace tab={classifyTab}>
+                            <Results />
+                          </ClassifyWorkspace>
                         )}
                         {module === "settings" && <Settings />}
                       </ViewFade>
@@ -246,7 +203,7 @@ export default function App() {
             {dragDropLayer}
           </div>
         </div>
-      </motion.div>
+      </div>
 
       {/* 关闭拦截弹窗：保存失败时让用户决定「重试 / 不保存直接关」。
           由 `useCloseGuard()` 返回，必须在这里渲染——
@@ -265,13 +222,15 @@ function ViewFade({
   children: React.ReactNode;
 }) {
   const reduce = useReducedMotion();
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; }, []);
 
   return (
     <motion.div
       key={viewKey}
       data-view={viewKey}
       className="flex min-h-0 flex-1 flex-col"
-      initial={reduce ? false : { opacity: 0 }}
+      initial={reduce || !mounted.current ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: reduce ? 0 : 0.12, ease: [0.16, 1, 0.3, 1] }}
     >
@@ -703,14 +662,9 @@ function useDragDrop() {
 /** 配置读取时的占位。比白屏友好，也让布局不跳 */
 function LoadingSkeleton() {
   return (
-    <div className="page-pad module-stack">
-      <div className="skeleton h-9 w-full rounded-[var(--radius-control)]" />
-      <div className="stats-grid grid gap-3">
-        {[0, 1, 2, 3].map((i) => (
-          <div key={i} className="skeleton h-24 rounded-[var(--radius-card)]" />
-        ))}
-      </div>
-      <div className="space-y-1.5">
+    <div className="page-pad flex min-h-0 flex-1 flex-col gap-3" role="status" aria-label={t("common.loading")}>
+      <div className="skeleton h-8 w-full shrink-0 rounded-[var(--radius-control)]" />
+      <div className="min-h-0 flex-1 space-y-1.5 overflow-hidden">
         {[0, 1, 2, 3, 4, 5].map((i) => (
           <div key={i} className="skeleton h-8 rounded-md" />
         ))}

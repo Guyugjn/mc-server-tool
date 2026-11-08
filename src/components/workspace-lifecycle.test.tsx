@@ -49,11 +49,13 @@ describe("工作台生命周期", () => {
     expect(screen.getByText("2")).toBeTruthy();
   });
 
-  it("应用只把扫描批次用于结果页刷新，不用于整个模块的key", () => {
+  it("扫描批次只更新数据，不用于结果或整个模块的挂载key", () => {
     const 源码 = readFileSync("src/App.tsx", "utf8");
     expect(源码).toContain('<WorkspaceHost active={module === "build"}>');
-    expect(源码).toContain('<Results key={结果标识} />');
-    expect(源码).not.toContain(':${结果标识}`}');
+    expect(源码).toContain('<Results />');
+    expect(源码).not.toContain('<Results key=');
+    expect(源码).toContain('viewKey={`${module}:${module === "settings" ? settingsTab : ""}`}');
+    expect(源码).not.toContain('结果标识');
     expect(源码).not.toContain('<AnimatePresence mode="wait" initial={false}>');
   });
 });

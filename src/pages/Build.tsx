@@ -321,6 +321,10 @@ export function Build() {
   const javaPath = useApp((s) => s.javaPath);
   const setJavaPath = useApp((s) => s.setJavaPath);
   const javaPickSeq = useRef(0);
+  const outputPickSeq = useRef(0);
+  const iconPickSeq = useRef(0);
+  const submittingBuild = useRef(false);
+  const [checkingBuildPath, setCheckingBuildPath] = useState(false);
 
   /* ── 分类步骤所需的 store 状态 ──
      「生成服务端」这条线自己就带分类，所以本页要能读扫描结果、
@@ -405,6 +409,20 @@ export function Build() {
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const [pickingInstance, setPickingInstance] = useState(false);
   const previousRoot = useRef(clientInstance?.root);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      javaPickSeq.current++;
+      outputPickSeq.current++;
+      iconPickSeq.current++;
+      invalidatePathCheck("build-java");
+      invalidatePathCheck("build-output");
+      invalidatePathCheck("build-icon");
+    };
+  }, []);
 
   const resultRef = useRef<HTMLDivElement | null>(null);
 
@@ -436,6 +454,12 @@ export function Build() {
     setAcceptedScan(null);
     if (previousRoot.current !== clientInstance?.root) {
       previousRoot.current = clientInstance?.root;
+      javaPickSeq.current++;
+      outputPickSeq.current++;
+      iconPickSeq.current++;
+      invalidatePathCheck("build-java");
+      invalidatePathCheck("build-output");
+      invalidatePathCheck("build-icon");
       setActiveStep(1);
     }
   }, [clientInstance?.root]);
@@ -537,12 +561,11 @@ export function Build() {
     ? `${clientInstance?.root}:${result.directory}:${result.run_id}:${result.finished_at}:${result.summary.unresolved}`
     : null;
   const acceptUnresolved = !scanning && scanKey !== null && acceptedScan === scanKey;
-  const hasClassification = isCompleteScanFor(
-    result,
-    clientInstance ? modsDirOf(clientInstance.root) : "",
-  );
   const normalizeModsPath = (path: string) => path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   const instanceMods = clientInstance ? normalizeModsPath(modsDirOf(clientInstance.root)) : "";
+  const selectedInstanceMods = Boolean(instanceMods && normalizeModsPath(selectedDir) === instanceMods);
+  const hasClassification = selectedInstanceMods && isCompleteScanFor(result, instanceMods);
+  const instanceResult = result && normalizeModsPath(result.directory) === instanceMods ? result : null;
   const showClassificationResults = Boolean(instanceMods && (
     scanning
       ? normalizeModsPath(selectedDir) === instanceMods
@@ -583,11 +606,23 @@ export function Build() {
     hasClassification &&
     canGenerate(flowInput) &&
     !building &&
+    !pickingInstance &&
     !javaLoading &&
     blockers.length === 0 &&
     buildTask.status !== "running" &&
     buildTask.status !== "cancelling" &&
     IN_TAURI;
+
+  const buildIntentKey = JSON.stringify({
+    source: clientInstance?.root, javaPath, selectedMajor, copyDirs: effectiveCopyDirs,
+    worldName: currentWorld?.selected ?? null, outDir: effectiveOut,
+    verifyLaunch: effectiveVerifyLaunch, checkLaunch: effectiveCheckLaunch,
+    zipAfter: effectiveZipAfter, zipOnly, serverIcon, acceptEula, javaRiskAccepted,
+    scanKey, selectedDir, acceptUnresolved, jvm: config?.server.jvm,
+    properties: config?.server.properties,
+  });
+  const latestBuild = useRef({ key: buildIntentKey, canBuild });
+  latestBuild.current = { key: buildIntentKey, canBuild };
 
   /* ── 步骤状。──
      全部交给 `flow.ts` 算，页内不再自己维护一套「第几步」的判断。     两套判断并存时必然出现「进度条。2/5、卡片说。3 步」这种矛盾。*/
@@ -674,84 +709,117 @@ export function Build() {
     }
   }
 
+  function reportActionError(error: unknown) {
+    if (mounted.current) useApp.getState().notify.error(t("error.loadFailed", {
+      detail: error instanceof Error ? error.message : String(error),
+    }));
+  }
+
   async function pickJava() {
-    if (!IN_TAURI) return;
+    if (!IN_TAURI || building) return;
     const seq = ++javaPickSeq.current;
-    const picked = await open({
-      multiple: false,
-      filters: [{ name: t("build.javaFilter"), extensions: ["exe"] }],
-    });
-    if (typeof picked === "string" && seq === javaPickSeq.current && await checkPath(picked, "java", { scope: "build-java" })) {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: t("build.javaFilter"), extensions: ["exe"] }],
+      });
+      if (typeof picked !== "string" || seq !== javaPickSeq.current ||
+          !await checkPath(picked, "java", { scope: "build-java" })) return;
       if (seq !== javaPickSeq.current || !await inspectJava(picked) || seq !== javaPickSeq.current) return;
       setJavaPath(picked);
       setJavaRiskAccepted(false);
+    } catch (error) {
+      if (seq === javaPickSeq.current) reportActionError(error);
     }
   }
 
   async function pickOut() {
-    if (!IN_TAURI) return;
-    const picked = await open({ directory: true, multiple: false });
-    if (typeof picked === "string" && await checkPath(picked, "server-output", { scope: "build-output", sourcePath: clientInstance?.root })) {
-      setOutDir(picked);
+    if (!IN_TAURI || building) return;
+    const seq = ++outputPickSeq.current;
+    const source = clientInstance?.root;
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked === "string" && seq === outputPickSeq.current &&
+          await checkPath(picked, "server-output", { scope: "build-output", sourcePath: source }) &&
+          seq === outputPickSeq.current && useApp.getState().clientInstance?.root === source) {
+        outputRef.current = picked;
+        setOutDir(picked);
+      }
+    } catch (error) {
+      if (seq === outputPickSeq.current) reportActionError(error);
     }
   }
 
-  /**
-   * 直接指定 mods 目录。
-   * 存在的理由：实例探测成功。`mods` 为空时（整合包还没下载完），
-   * 用户可能想扫另一个目录。不提供这个入口，本页的分类步骤就
-   * 只能干等——而那正是「两条线互相依赖」要避免的情况。
-   * 选中的路径会写进 store 的 `selectedDir`，与「分类模组」页共用同一份。
-   * 这不是耦合，是**复用**：扫几百个模组要几分钟，没必要扫两遍。
-   */
-  async function pickModsDir() {
-    if (!IN_TAURI) return;
-    const picked = await open({ directory: true, multiple: false });
-    if (typeof picked === "string" && await checkPath(picked, "mods", { scope: "mods-choice" })) {
-      setSelectedDir(picked);
+  async function scanInstanceMods() {
+    const current = useApp.getState();
+    if (!IN_TAURI || !current.clientInstance || current.scanning || current.building || pickingInstance) return;
+    setSelectedDir(modsDirOf(current.clientInstance.root));
+    setActiveStep(2);
+    try {
+      await runScan();
+    } catch (error) {
+      reportActionError(error);
     }
   }
 
   async function pickIcon() {
-    if (!IN_TAURI) return;
-    const picked = await open({
-      multiple: false,
-      filters: [
-        { name: t("build.iconFilter"), extensions: ["png", "jpg", "jpeg"] },
-      ],
-    });
-    if (typeof picked === "string" && await checkPath(picked, "image", { scope: "build-icon" })) {
-      setServerIcon(picked);
+    if (!IN_TAURI || building) return;
+    const seq = ++iconPickSeq.current;
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: t("build.iconFilter"), extensions: ["png", "jpg", "jpeg"] }],
+      });
+      if (typeof picked === "string" && seq === iconPickSeq.current &&
+          await checkPath(picked, "image", { scope: "build-icon" }) && seq === iconPickSeq.current) {
+        setServerIcon(picked);
+      }
+    } catch (error) {
+      if (seq === iconPickSeq.current) reportActionError(error);
     }
   }
 
   async function doBuild() {
-    if (!clientInstance || !canBuild) return;
+    if (!clientInstance || !canBuild || submittingBuild.current || pickingInstance) return;
+    submittingBuild.current = true;
+    setCheckingBuildPath(true);
     const output = effectiveOut;
     const source = clientInstance.root;
     const selectedWorld = currentWorld?.selected ?? null;
-    if (!await checkPath(output, "server-output", { scope: "build-output", sourcePath: source }) ||
-        outputRef.current !== output || useApp.getState().clientInstance?.root !== source ||
-        (worldRef.current?.selected ?? null) !== selectedWorld) return;
-    // 记下这次实际用的验证开关：结果区靠它区分「没开启」与「失败」
-    builtVerifyRef.current = effectiveVerifyLaunch;
-    // 新一轮构建：上一次的诊断页要重新可显示
-    setDismissedDiagnosis(false);
-    void startBuild({
-      clientRoot: clientInstance.root,
-      worldName: selectedWorld,
-      outDir: effectiveOut,
-      javaPath,
-      copyDirs: effectiveCopyDirs,
-      verifyLaunch: effectiveVerifyLaunch,
-      checkLaunch: effectiveCheckLaunch,
-      zipAfter: effectiveZipAfter,
-      zipOnly,
-      serverIcon,
-      acceptEula,
-      acceptJavaRisk: javaTooLow && javaRiskAccepted,
-      acceptUnresolved,
-    });
+    const intent = buildIntentKey;
+    const scan = result;
+    try {
+      const accepted = await checkPath(output, "server-output", { scope: "build-output", sourcePath: source });
+      const current = useApp.getState();
+      if (!accepted || !mounted.current || !latestBuild.current.canBuild ||
+          latestBuild.current.key !== intent || outputRef.current !== output ||
+          current.clientInstance?.root !== source || current.result !== scan || current.scanning || current.building ||
+          current.javaPath !== javaPath || (worldRef.current?.selected ?? null) !== selectedWorld) return;
+      // 启动验证与开服检测都会真正启动服务端，结果应按本次请求解释。
+      builtVerifyRef.current = effectiveVerifyLaunch || effectiveCheckLaunch;
+      setDismissedDiagnosis(false);
+      setCheckingBuildPath(false);
+      await startBuild({
+        clientRoot: source,
+        worldName: selectedWorld,
+        outDir: output,
+        javaPath,
+        copyDirs: effectiveCopyDirs,
+        verifyLaunch: effectiveVerifyLaunch,
+        checkLaunch: effectiveCheckLaunch,
+        zipAfter: effectiveZipAfter,
+        zipOnly,
+        serverIcon,
+        acceptEula,
+        acceptJavaRisk: javaTooLow && javaRiskAccepted,
+        acceptUnresolved,
+      });
+    } catch (error) {
+      reportActionError(error);
+    } finally {
+      submittingBuild.current = false;
+      if (mounted.current) setCheckingBuildPath(false);
+    }
   }
 
   /* ── 顶部状态区 ── */
@@ -1026,14 +1094,16 @@ export function Build() {
             title={t("build.section.classify")}
             state={stepClassify}
             summary={
-              result ? (
+              instanceResult && !scanning ? (
                 <SummaryLine>
-                  {t("build.classify.done", { total: result.summary.total })}
+                  {instanceResult.cancelled
+                    ? t("build.classify.incomplete")
+                    : t("build.classify.done", { total: instanceResult.summary.total })}
                   {" · "}
                   {t("build.classify.summary", {
-                    both: result.summary.both_sides,
-                    client: result.summary.display_only,
-                    unresolved: result.summary.unresolved,
+                    both: instanceResult.summary.both_sides,
+                    client: instanceResult.summary.display_only,
+                    unresolved: instanceResult.summary.unresolved,
                   })}
                 </SummaryLine>
               ) : undefined
@@ -1044,48 +1114,33 @@ export function Build() {
                 <p className="text-micro leading-relaxed text-muted-foreground">
                   {t("build.section.classifyDesc")}
                 </p>
-                <p className="mt-1 truncate font-mono text-micro text-ink-faint">
-                  {selectedDir
-                    ? t("build.classify.dirHint", { dir: selectedDir })
-                    : t("build.classify.noDir")}
+                <p className="mt-1 break-all font-mono text-micro text-ink-faint">
+                  {t("build.classify.dirHint", { dir: modsDirOf(clientInstance!.root) })}
                 </p>
               </div>
               <Button
                 size="sm"
-                variant={result ? "ghost" : "primary"}
+                variant={instanceResult ? "ghost" : "primary"}
                 icon={<ListFilter size={12} />}
-                loading={scanning}
-                disabled={!selectedDir || scanning || building || !IN_TAURI}
-                onClick={() => void runScan()}
+                loading={scanning && selectedInstanceMods}
+                disabled={scanning || building || pickingInstance || !IN_TAURI}
+                disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
+                onClick={() => void scanInstanceMods()}
               >
-                {result ? t("build.classify.rerun") : t("build.classify.run")}
+                {instanceResult ? t("build.classify.rerun") : t("build.classify.run")}
               </Button>
             </div>
 
-            {/* 没有 mods 目录时给一个直接指定的入口。                实例探测成功。mods 为空时，用户仍可能想扫别的目。*/}
-            {!selectedDir && (
-              <div className="px-4 py-2.5">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<FolderOpen size={12} />}
-                  onClick={() => void pickModsDir()}
-                >
-                  {t("build.classify.pickDir")}
-                </Button>
-              </div>
-            )}
-
             {/* 失败与取消也保留任务反馈，并提供本页内的恢复入口。 */}
-            {scanTask.status !== "idle" && scanTask.status !== "success" && (
+            {selectedInstanceMods && scanTask.status !== "idle" && scanTask.status !== "success" && (
               <div className="px-4 py-2.5">
                 <TaskBar
                   task={scanTask}
                   title={t("task.scanTitle")}
                   onCancel={scanTask.status === "running" || scanTask.status === "cancelling" ? () => void cancelScan() : undefined}
                   onRetry={
-                    scanTask.status === "failed" && scanTask.retryable && !scanning && !building && selectedDir && IN_TAURI
-                      ? () => void runScan()
+                    scanTask.status === "failed" && scanTask.retryable && !scanning && !building && !pickingInstance && IN_TAURI
+                      ? () => void scanInstanceMods()
                       : undefined
                   }
                 />
@@ -1104,42 +1159,23 @@ export function Build() {
               </div>
             )}
 
-            {currentStep === 2 && showClassificationResults && (
-              <div className="h-[620px] min-h-0">
-                <Results embedded />
+            {hasClassification && instanceResult && !scanning && instanceResult.summary.unresolved > 0 && (
+              <div className="space-y-2 px-4 py-2.5">
+                <p className="text-micro leading-relaxed text-ink-faint">
+                  {t("build.classify.pendingNote", { count: instanceResult.summary.unresolved })}
+                </p>
+                <Checkbox
+                  checked={acceptUnresolved}
+                  onChange={(accepted) => setAcceptedScan(accepted ? scanKey : null)}
+                  label={t("build.classify.acceptUnresolved", { count: instanceResult.summary.unresolved })}
+                  hint={t("build.classify.acceptUnresolvedHint")}
+                />
               </div>
             )}
 
-            {result && !scanning && (
-              <div className="px-4 py-2.5">
-                <p className="text-meta text-ink">
-                  {t("build.classify.summary", {
-                    both: result.summary.both_sides,
-                    client: result.summary.display_only,
-                    unresolved: result.summary.unresolved,
-                  })}
-                </p>
-
-                {/* 待确认项的处理：**这是本步骤唯一需要决策的地方**。                    没有逃生舱的话，永远查不清的模组会让这类整合。                    永久生成不了服务端。*/}
-                {result.summary.unresolved > 0 && (
-                  <div className="mt-2">
-                    <p className="text-micro leading-relaxed text-ink-faint">
-                      {t("build.classify.pendingNote", {
-                        count: result.summary.unresolved,
-                      })}
-                    </p>
-                    <div className="mt-1.5">
-                      <Checkbox
-                        checked={acceptUnresolved}
-                        onChange={(accepted) => setAcceptedScan(accepted ? scanKey : null)}
-                        label={t("build.classify.acceptUnresolved", {
-                          count: result.summary.unresolved,
-                        })}
-                        hint={t("build.classify.acceptUnresolvedHint")}
-                      />
-                    </div>
-                  </div>
-                )}
+            {currentStep === 2 && showClassificationResults && (
+              <div className="build-classification-results flex min-h-0 flex-col">
+                <Results embedded />
               </div>
             )}
           </StepShell>
@@ -1360,9 +1396,9 @@ export function Build() {
                   </span>
                 </div>
 
-                {/* 目录勾选：不再套小卡片，每一项就是本节的一。*/}
+                <div className="grid gap-x-4 px-4 sm:grid-cols-2">
                 {clientInstance.dirs.map((d) => (
-                  <div key={d.name} className="px-4 py-2.5">
+                  <div key={d.name} className="min-w-0 py-2.5">
                     <Checkbox
                       checked={effectiveCopyDirs.includes(d.name)}
                       disabled={isModsDir(d.name) || (currentWorld?.selected != null && d.name.toLowerCase() === "saves")}
@@ -1374,8 +1410,8 @@ export function Build() {
                         )
                       }
                       label={
-                        <span className="flex items-center gap-1.5">
-                          <span className="font-mono">{d.name}</span>
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="break-all font-mono">{d.name}</span>
                           {isModsDir(d.name) ? (
                             <Badge>{t("build.dirs.modsHandled")}</Badge>
                           ) : CLIENT_DIRS.has(d.name.toLowerCase()) ? (
@@ -1392,6 +1428,7 @@ export function Build() {
                     />
                   </div>
                 ))}
+                </div>
 
                 {/* 合计：勾了几个、一共多。*/}
                 <p className="px-4 py-2.5 font-mono text-micro text-ink-muted tabular-nums">
@@ -1460,7 +1497,10 @@ export function Build() {
                   宽度算法多绕一层，也就没必要了。直接交给 Input。 */}
               <Input
                 value={effectiveOut}
+                aria-label={t("build.kv.outDir")}
+                disabled={building}
                 onChange={(e) => {
+                  outputPickSeq.current++;
                   invalidatePathCheck("build-output");
                   outputRef.current = e.target.value;
                   setOutDir(e.target.value);
@@ -1473,7 +1513,9 @@ export function Build() {
                 size="sm"
                 variant="ghost"
                 icon={<FolderOpen size={12} />}
-                onClick={pickOut}
+                disabled={!IN_TAURI || building}
+                disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
+                onClick={() => void pickOut()}
               >
                 {t("common.browse")}
               </Button>
@@ -1519,7 +1561,12 @@ export function Build() {
                     size="sm"
                     variant="ghost"
                     icon={<X size={12} />}
-                    onClick={() => setServerIcon(null)}
+                    disabled={building}
+                    onClick={() => {
+                      iconPickSeq.current++;
+                      invalidatePathCheck("build-icon");
+                      setServerIcon(null);
+                    }}
                   >
                     {t("common.clear")}
                   </Button>
@@ -1635,8 +1682,10 @@ export function Build() {
                   variant="primary"
                   size="lg"
                   icon={<Hammer size={14} />}
-                  disabled={!canBuild}
-                  onClick={doBuild}
+                  disabled={!canBuild || checkingBuildPath}
+                  loading={checkingBuildPath}
+                  disabledReason={navigationReason}
+                  onClick={() => void doBuild()}
                 >
                   {t("build.start")}
                 </Button>
@@ -1648,8 +1697,10 @@ export function Build() {
                   size="lg"
                   variant="secondary"
                   icon={<RotateCcw size={14} />}
-                  disabled={!canBuild}
-                  onClick={doBuild}
+                  disabled={!canBuild || checkingBuildPath}
+                  loading={checkingBuildPath}
+                  disabledReason={navigationReason}
+                  onClick={() => void doBuild()}
                 >
                   {t("task.retry")}
                 </Button>
@@ -1737,14 +1788,15 @@ function DonePanel({
 }) {
   // 四种状态要能分开，不能只有「已验证 / 未验证」两档：
   // 没开验证和开了但失败，用户的下一步动作完全不同
+  const launchWasAttempted = verifyWasOn || result.launch_failed || Boolean(result.launch_log);
   const launchTone = result.launch_verified
     ? "keep"
-    : verifyWasOn
+    : launchWasAttempted
       ? "unsure"
       : "neutral";
   const launchLabel = result.launch_verified
     ? t("build.launchVerifiedYes")
-    : verifyWasOn
+    : launchWasAttempted
       ? t("build.launchVerifiedFailed")
       : t("build.launchVerifiedSkipped");
 
@@ -1806,7 +1858,7 @@ function DonePanel({
           </div>
 
           {/* 验证失败要单独说一句：它不是「没验证」，而是「试了但没起来。*/}
-          {!result.launch_verified && verifyWasOn && result.launch_log && (
+          {!result.launch_verified && launchWasAttempted && result.launch_log && (
             <div className="px-4 py-2.5">
               <Callout tone="warning" icon={<AlertTriangle size={12} />}>
                 <p>{t("build.launchVerifiedFailed")}</p>

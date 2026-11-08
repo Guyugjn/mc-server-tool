@@ -28,7 +28,7 @@ export function PathCheckDialog() {
   const canContinue = result.severity === "warning" && result.can_continue;
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-canvas/85 p-6" role="presentation">
-      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="path-check-title" aria-describedby="path-check-message" className="surface-card w-full max-w-xl rounded-[var(--radius-panel)] p-5 shadow-2xl">
+      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="path-check-title" aria-describedby="path-check-message" className="surface-card max-h-[calc(100dvh-48px)] w-full max-w-xl overflow-y-auto rounded-[var(--radius-panel)] p-5 shadow-2xl">
         <h2 id="path-check-title" className="text-title font-semibold text-ink">{t("pathCheck.title")}</h2>
         <p id="path-check-message" className="mt-3 whitespace-pre-wrap break-all text-meta text-ink-muted">{result.message}</p>
         <p className="mt-2 break-all font-mono text-micro text-ink-muted">{path}</p>

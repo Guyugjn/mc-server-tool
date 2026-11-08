@@ -1,0 +1,84 @@
+/** 使用真实 App 宿主验证初始化与扫描不会重挂结果工作区。 */
+import { useEffect } from "react";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import App from "./App";
+import { useApp } from "./store/app";
+import type { ScanResult } from "./lib/types";
+
+const 记录 = vi.hoisted(() => ({ 挂载: vi.fn(), 卸载: vi.fn() }));
+vi.mock("./lib/bridge", async (original) => ({ ...(await original<typeof import("./lib/bridge")>()), IN_TAURI: false }));
+vi.mock("./components/Sidebar", () => ({ Sidebar: () => null }));
+vi.mock("./components/TopBar", () => ({ TopBar: () => null }));
+vi.mock("./components/TitleBar", () => ({ TitleBar: () => null }));
+vi.mock("./components/Wizard", () => ({ Wizard: () => null }));
+vi.mock("./components/DataLocationNotice", () => ({ DataLocationNotice: () => null }));
+vi.mock("./components/PathCheckDialog", () => ({ PathCheckDialog: () => null }));
+vi.mock("./components/ClassifyLogPanel", () => ({ ClassifyLogPanel: () => <div>日志页</div> }));
+vi.mock("./pages/Build", () => ({ Build: () => null }));
+vi.mock("./pages/Settings", () => ({ Settings: () => null }));
+vi.mock("./pages/Output", () => ({ Output: () => null }));
+vi.mock("./pages/About", () => ({ About: () => null }));
+vi.mock("./pages/Results", () => ({ Results: () => {
+  const scanning = useApp((s) => s.scanning);
+  const result = useApp((s) => s.result);
+  useEffect(() => { 记录.挂载(); return () => { 记录.卸载(); }; }, []);
+  return <div data-testid="结果宿主">{scanning ? "当前扫描" : result ? `批次${result.run_id}` : "尚无结果"}<input aria-label="结果草稿" defaultValue="" /></div>;
+} }));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, scanError: null, scanning: false, result: null, live: [], showWizard: false, notices: [] });
+});
+afterEach(cleanup);
+
+const 批次 = (run_id: number) => ({ run_id, finished_at: `2026-11-08T00:00:0${run_id}Z`, profiles: [], directory: "D:/mods" } as unknown as ScanResult);
+
+it("扫描开始、首行、完成和取消只更新同一个结果宿主", () => {
+  act(() => useApp.setState({ result: 批次(1) }));
+  render(<App />);
+  const 宿主 = screen.getByTestId("结果宿主");
+  const 输入 = screen.getByRole("textbox", { name: "结果草稿" }) as HTMLInputElement;
+  输入.value = "保留当前筛选";
+  act(() => useApp.setState({ scanning: true, result: null, live: [] }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  expect(宿主.textContent).toContain("当前扫描");
+  expect(宿主.textContent).not.toContain("批次1");
+  act(() => useApp.setState({ live: [{ id: "首行" }] as never }));
+  act(() => useApp.setState({ scanning: false, result: 批次(2) }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  act(() => useApp.setState({ scanning: true, result: null }));
+  act(() => useApp.setState({ scanning: false, result: { ...批次(3), cancelled: true } }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  expect(输入.value).toBe("保留当前筛选");
+  expect(记录.挂载).toHaveBeenCalledTimes(1);
+  expect(记录.卸载).not.toHaveBeenCalled();
+});
+
+it("首次初始化结束才挂载结果，配置重试不会再替换为加载骨架", () => {
+  useApp.setState({ loadingConfig: true });
+  const { container } = render(<App />);
+  expect(screen.queryByTestId("结果宿主")).toBeNull();
+  expect(container.querySelector(".stats-grid")).toBeNull();
+  expect(记录.挂载).not.toHaveBeenCalled();
+  act(() => useApp.setState({ loadingConfig: false, result: 批次(1) }));
+  const 宿主 = screen.getByTestId("结果宿主");
+  act(() => useApp.setState({ loadingConfig: true }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  act(() => useApp.setState({ loadingConfig: false, configError: "读取失败" }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  expect(记录.挂载).toHaveBeenCalledTimes(1);
+});
+
+it("应用外壳首帧不再从透明或偏移状态开始，日志标签保持独立", () => {
+  const { container } = render(<App />);
+  const 外壳 = container.querySelector<HTMLElement>(".app-frame")!;
+  expect(外壳.style.opacity).toBe("");
+  expect(外壳.style.transform).toBe("");
+  const 宿主 = screen.getByTestId("结果宿主");
+  act(() => useApp.setState({ classifyTab: "logs" }));
+  expect(screen.getByText("日志页")).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "结果草稿" })).toBeNull();
+  act(() => useApp.setState({ classifyTab: "results" }));
+  expect(screen.getByTestId("结果宿主")).toBe(宿主);
+});

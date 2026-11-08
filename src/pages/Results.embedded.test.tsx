@@ -28,6 +28,15 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
+it("嵌入视图不重复展示概览，保留表格分类计数与导出", () => {
+  const { container } = render(<Results embedded />);
+  expect(container.querySelector(".finish-banner")).toBeNull();
+  expect(container.querySelector(".stats-grid")).toBeNull();
+  expect(screen.getByRole("tab", { name: /两端都需要/ })).toBeTruthy();
+  expect(container.querySelector(".results-status-row")).toBeTruthy();
+  expect(screen.getByRole("button", { name: t("results.export") })).toBeTruthy();
+});
+
 it("嵌入结果视图保留真实表格的筛选、搜索和详情交互", () => {
   render(<Results embedded />);
   expect(screen.getByText("苹果模组")).toBeTruthy();

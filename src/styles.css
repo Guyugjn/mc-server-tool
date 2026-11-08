@@ -3064,6 +3064,13 @@ html.light:not([data-skin]) {
   }
 }
 
+/* 首屏就绪前不播放表面换色过渡，入场动画由各宿主显式控制。 */
+html[data-booting] *,
+html[data-booting] *::before,
+html[data-booting] *::after {
+  transition: none !important;
+}
+
 /* 横向步骤工作台与稳定页面外壳。 */
 @layer components {
   .workspace-host,
@@ -3073,10 +3080,6 @@ html.light:not([data-skin]) {
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-  }
-
-  .workspace-host-active {
-    animation: workspace-enter 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
   .app-navigation nav button {
@@ -3101,16 +3104,41 @@ html.light:not([data-skin]) {
     scrollbar-width: thin;
   }
 
+  .build-step-cell {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .build-step-connector {
+    position: absolute;
+    inset-inline-start: -8px;
+    top: 50%;
+    width: 16px;
+    height: 1px;
+    background: var(--color-line);
+    pointer-events: none;
+  }
+
   .build-step-item {
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
-    flex-shrink: 0;
+    width: calc(100% - 16px);
+    min-width: 0;
     min-height: 40px;
-    padding: 6px 12px;
+    padding: 6px;
+    white-space: nowrap;
     border-radius: var(--radius-control);
     color: var(--color-ink-muted);
     transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .build-step-item:focus-visible {
+    outline-offset: -2px;
   }
 
   .build-step-item[data-active="true"],
@@ -3132,7 +3160,7 @@ html.light:not([data-skin]) {
 
   .build-workspace-body {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 240px;
+    grid-template-columns: minmax(0, 1fr);
     align-items: stretch;
     gap: 24px;
     flex: 1;
@@ -3180,20 +3208,68 @@ html.light:not([data-skin]) {
     border-top: 1px solid var(--color-hairline);
   }
 
-  .build-context-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    align-self: start;
+  .build-context-bar {
     min-width: 0;
-    padding: 16px;
-    border-radius: var(--radius-card);
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-control);
     background: var(--color-sunken);
   }
 
-  html.has-bg .build-context-panel {
+  html.has-bg .build-context-bar {
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--color-hairline);
+  }
+
+  .build-classification-results {
+    height: clamp(22rem, calc(100dvh - 24rem), 44rem);
+    min-width: 0;
+  }
+
+  .results-workspace {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .results-workspace .anim-page {
+    animation: none;
+  }
+
+  .results-workspace > .results-toolbar {
+    flex-shrink: 0;
+    min-width: 0;
+    padding-block: 6px;
+  }
+
+  .results-status-row {
+    display: flex;
+    min-width: 0;
+    min-height: 32px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .results-table-shell {
+    min-width: 0;
+    min-height: 160px;
+  }
+
+  .results-table-shell > .results-frame,
+  html.panel-glass.has-bg .results-table-shell > .results-frame {
+    isolation: isolate;
+    box-shadow: none;
+  }
+
+  .results-frame::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    border: 1px solid var(--color-hairline-strong);
+    border-radius: inherit;
+    pointer-events: none;
   }
 
   @media (max-width: 1279px) {
@@ -3204,19 +3280,12 @@ html.light:not([data-skin]) {
   @media (max-width: 1099px) {
     .build-workspace-track { padding-inline: 16px; gap: 4px; }
     .build-workspace-body { grid-template-columns: minmax(0, 1fr); padding-inline: 16px; }
-    .build-context-panel { display: none; }
     .build-workspace-scroll { padding: 16px; }
-    .build-step-item { padding-inline: 8px; }
+    .build-step-item { padding-inline: 6px; }
   }
 }
 
-@keyframes workspace-enter {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .workspace-host-active { animation: none; }
   .build-step-item,
   .app-navigation nav button { transition: none; }
 }
@@ -3653,6 +3722,9 @@ html.panel-glass.has-bg .button-group-surface {
 }
 
 .build-step-group {
+  display: grid;
+  width: 100%;
+  align-items: center;
   padding: 2px;
 }
 

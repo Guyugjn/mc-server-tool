@@ -76,7 +76,8 @@ describe("导航共享背景分组", () => {
     render(<TopBar />);
     const 标签组 = screen.getByRole("tablist");
     const 标签 = within(标签组).getAllByRole("tab");
-    expect(标签).toHaveLength(3);
+    expect(标签).toHaveLength(4);
+    expect(标签.map((项) => 项.textContent)).toEqual(["分类结果", "分类日志", "复制到目录", "判定说明"]);
     expect(标签[0]!.parentElement?.classList.contains("button-group-surface")).toBe(true);
     expect(标签.every((项) => 项.parentElement === 标签[0]!.parentElement)).toBe(true);
     expect(标签[0]!.getAttribute("aria-selected")).toBe("true");
@@ -85,13 +86,18 @@ describe("导航共享背景分组", () => {
     expect(within(标签组).getByRole("button").parentElement).not.toBe(标签[0]!.parentElement);
   });
 
-  it("仅有目录按钮时不创建分组，存在结果时与清除按钮合并", () => {
-    const { rerender } = render(<TopBar />);
+  it("目录与清除按钮保持常驻，不因扫描状态变更伸缩工具行", () => {
+    const { container } = render(<TopBar />);
     const 目录 = screen.getByRole("button", { name: /选择一个.*目录/ });
-    expect(目录.parentElement?.classList.contains("button-group-surface")).toBe(false);
+    const 清除 = screen.getByRole("button", { name: "清空结果" }) as HTMLButtonElement;
+    const 工具行 = container.querySelector(".classify-path-row");
+    expect(清除.disabled).toBe(true);
     act(() => useApp.setState({ result: { summary: { total: 1, unresolved: 0 }, finished_at: "2026-01-01T00:00:00Z" } as never }));
-    rerender(<TopBar />);
-    expect(目录.parentElement?.classList.contains("button-group-surface")).toBe(true);
-    expect(目录.parentElement?.querySelectorAll(":scope > button")).toHaveLength(2);
+    expect(清除.disabled).toBe(false);
+    expect(目录.parentElement).toBe(工具行);
+    act(() => useApp.setState({ scanning: true }));
+    expect(screen.getByRole("button", { name: "清空结果" })).toBe(清除);
+    expect(清除.disabled).toBe(true);
+    expect(工具行?.querySelectorAll(":scope > button")).toHaveLength(2);
   });
 });

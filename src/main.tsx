@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import App from "./App";
 import { IN_TAURI, reportFrontendReady } from "./lib/bridge";
+import { useApp } from "./store/app";
 import "./styles.css";
 
 const container = document.getElementById("root");
@@ -64,9 +65,9 @@ window.addEventListener("unhandledrejection", (e) => {
  * 代价是**必须有人把它显示出来**，否则程序启动了但窗口永远不出现。
  *
  * ── 时机 ──
- * 放在 `createRoot().render()` 之后调用 `requestAnimationFrame`：
- * React 的 render 是同步提交的，rAF 回调时首帧已经绘制完成，
- * 这时 show 出来用户看到的就是成品界面。
+ * 等待 store 的初始配置、历史结果和有界的背景准备结束，再经过两次 rAF 显示。
+ * `createRoot().render()` 只安排 React 挂载，不代表异步初始化已经结束；
+ * 仅等首帧会先显示默认主题骨架，随后再切换成用户主题和真实结果。
  *
  * ⚠ 双重保障：Rust 侧有一个 3 秒定时兜底（见 `lib.rs` 的 setup），
  * 前端若在这之前崩溃、或模块加载期就挂了，兜底会强制显示窗口。
@@ -77,7 +78,10 @@ window.addEventListener("unhandledrejection", (e) => {
  * 这里多写一处 invoke 就等于在这条约定上开了个口子。
  */
 async function showWindow() {
-  if (!IN_TAURI) return;
+  if (!IN_TAURI) {
+    requestAnimationFrame(() => document.documentElement.removeAttribute("data-booting"));
+    return;
+  }
 
   try {
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -85,6 +89,8 @@ async function showWindow() {
   } catch {
     // 拿不到窗口句柄：Rust 侧的 3 秒兜底会补上，这里不阻断
   }
+  // 保留首屏首个可见绘制的静态样式，随后恢复正常交互与模块切换动效。
+  requestAnimationFrame(() => document.documentElement.removeAttribute("data-booting"));
 
   // 打点独立于 show：即使 show 失败，也要留下「前端何时挂载完成」这条记录
   try {
@@ -124,10 +130,20 @@ try {
     </StrictMode>,
   );
 
-  // 首帧绘制完成后显示窗口。见上面 showWindow 的注释。
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => void showWindow());
-  });
+  const showPreparedFrame = () => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => void showWindow());
+    });
+  };
+  if (useApp.getState().loadingConfig) {
+    const unsubscribe = useApp.subscribe((state) => {
+      if (state.loadingConfig) return;
+      unsubscribe();
+      showPreparedFrame();
+    });
+  } else {
+    showPreparedFrame();
+  }
 } catch (e) {
   showFatal(e);
 }

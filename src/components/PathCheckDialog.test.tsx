@@ -15,6 +15,9 @@ it("路径提示展示建议，焦点循环并通过 Escape 取消后恢复", as
   let action!: Promise<boolean>;
   await act(async () => { action = checkPath("D:/实例", "mods", { scope: "dialog-test" }); await Promise.resolve(); });
   expect(screen.getByText(/D:\/实例\/mods/)).toBeTruthy();
+  const 弹窗 = screen.getByRole("alertdialog");
+  expect(弹窗.classList.contains("overflow-y-auto")).toBe(true);
+  expect(弹窗.classList.contains("max-h-[calc(100dvh-48px)]")).toBe(true);
   const first = screen.getByText("重新选择");
   const last = screen.getByText("仍使用此路径");
   expect(document.activeElement).toBe(first);

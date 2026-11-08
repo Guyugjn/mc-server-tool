@@ -98,6 +98,57 @@ afterEach(() => {
 });
 
 describe("结果表：键盘导航", () => {
+  it("空表、准备、首行、完成与清空始终复用表格和搜索节点", () => {
+    act(() => useApp.setState({ result: null, live: [] }));
+    const { container } = render(<ResultsTable />);
+    const table = screen.getByRole("table");
+    const heading = container.querySelector("thead");
+    const search = screen.getByPlaceholderText(/搜索/);
+    act(() => useApp.setState({ scanning: true }));
+    expect(screen.getByRole("table")).toBe(table);
+    expect(screen.getByText("准备中…")).toBeTruthy();
+    const result = makeResult(2);
+    act(() => useApp.setState({ live: result.profiles }));
+    expect(screen.getByRole("table")).toBe(table);
+    act(() => useApp.setState({ scanning: false, result }));
+    expect(screen.getByRole("table")).toBe(table);
+    act(() => useApp.setState({ result: null, live: [] }));
+    expect(screen.getByRole("table")).toBe(table);
+    expect(container.querySelector("thead")).toBe(heading);
+    expect(screen.getByPlaceholderText(/搜索/)).toBe(search);
+  });
+
+  it("两张常驻结果表并存时隐藏表不抢搜索焦点且方向键只走一格", () => {
+    const { container } = render(<>
+      <div hidden inert aria-hidden="true" style={{ display: "none" }}><ResultsTable /></div>
+      <div><ResultsTable /></div>
+    </>);
+    const inputs = container.querySelectorAll<HTMLInputElement>("input");
+    fireEvent.keyDown(document, { key: "f", ctrlKey: true });
+    expect(document.activeElement).toBe(inputs[1]);
+    inputs[1]!.blur();
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    expect(useApp.getState().inspectingId).toBe("id-0");
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    expect(useApp.getState().inspectingId).toBe("id-1");
+  });
+
+  it("隐藏宿主内的详情不阻断活动结果表快捷键", () => {
+    render(<><div hidden><div role="dialog" aria-modal="true" /></div><ResultsTable /></>);
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    expect(useApp.getState().inspectingId).toBe("id-0");
+  });
+
+  it("路径确认 alertdialog 打开时不拦截 Ctrl+F 与方向键", () => {
+    render(<><ResultsTable /><div role="alertdialog" aria-modal="true"><input aria-label="确认路径" /></div></>);
+    const input = screen.getByRole("textbox", { name: "确认路径" });
+    input.focus();
+    fireEvent.keyDown(input, { key: "f", ctrlKey: true });
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(input);
+    expect(useApp.getState().inspectingId).toBeNull();
+  });
+
   it("Ctrl+F 把焦点送进搜索框", async () => {
     render(<ResultsTable />);
     await screen.findAllByRole("button", { name: /展开详情/ });
@@ -130,14 +181,20 @@ describe("结果表：键盘导航", () => {
     }
   });
 
-  it("扫描中和大列表不重复播放行动画", async () => {
+  it("扫描开始结束及筛选不会触发整批行淡入", async () => {
     const { container } = render(<ResultsTable />);
     await screen.findAllByRole("button", { name: /展开详情/ });
-    expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(5);
+    const first = container.querySelector("tbody tr");
+    expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
     act(() => { useApp.setState({ scanning: true }); });
+    expect(container.querySelector("tbody tr")).toBe(first);
+    act(() => { useApp.setState({ scanning: false }); });
+    expect(container.querySelector("tbody tr")).toBe(first);
+    expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
+    act(() => { useApp.setState({ search: "模组1" }); });
     expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
     const 大结果 = makeResult(121);
-    act(() => { useApp.setState({ result: 大结果, live: 大结果.profiles, scanning: false }); });
+    act(() => { useApp.setState({ result: 大结果, live: 大结果.profiles, search: "" }); });
     await screen.findByText("模组120");
     expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
   }, 30000);

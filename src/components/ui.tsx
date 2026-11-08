@@ -154,7 +154,7 @@ export function Button({
       {children}
       {trailing}
       {showReason && (
-        <span id={reasonId} className="sr-only">
+        <span id={reasonId} className="sr-only" aria-hidden="true">
           {disabledReason}
         </span>
       )}
@@ -537,7 +537,7 @@ export function Radio({
   return (
     <label
       className={cn(
-        "flex cursor-pointer items-start gap-2.5 select-none",
+        "relative flex cursor-pointer items-start gap-2.5 select-none",
         disabled && "cursor-not-allowed opacity-50",
       )}
     >
@@ -1306,8 +1306,8 @@ export function TaskBar({
         />
         <p
           className={cn(
-            "min-w-0 flex-1 truncate text-meta font-medium",
-            failed ? "text-destructive" : "text-ink",
+            "min-w-0 flex-1 text-meta font-medium",
+            failed ? "whitespace-pre-wrap break-words text-destructive" : "truncate text-ink",
           )}
           title={headline}
         >

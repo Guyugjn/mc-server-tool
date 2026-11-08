@@ -152,6 +152,7 @@ export const zhCN = {
   /* ═══════════════ 分类模块：二级标签 ═══════════════ */
 
   "classify.tab.results": "分类结果",
+  "classify.tab.logs": "分类日志",
   "classify.tab.output": "复制到目录",
   "classify.tab.about": "判定说明",
 
@@ -160,6 +161,12 @@ export const zhCN = {
   "results.empty.title": "先选一个 mods 目录",
   "results.empty.desc":
     "在上方选择整合包的 mods 目录，然后点「开始分类」。程序不会改动原目录里的任何文件。",
+
+  "results.status.scanning": "分类中 · 已读取 {total} 个",
+  "results.status.complete": "分类完成 · {total} 个 · {seconds} 秒",
+  "results.status.restored": "上次结果 · {total} 个 · {seconds} 秒",
+  "results.status.cancelled": "已停止 · {total} 个 · {seconds} 秒",
+  "results.status.review": "{count} 个需检查",
 
   "results.stat.total": "总数",
   "results.stat.elapsed": "耗时 {seconds} 秒",
@@ -182,6 +189,7 @@ export const zhCN = {
   "results.exportPickDir": "选择目录并导出",
   "results.exported": "已导出 {count} 个文件：",
   "results.exportNeedDesktop": "导出需要在桌面版中使用。",
+  "results.exportNeedFormat": "请至少选择一种报告格式。",
 
   "results.contested": "{count} 个有分歧",
   "results.damaged": "{count} 个无法读取",
@@ -194,6 +202,7 @@ export const zhCN = {
   "results.check.partUnresolved": "{count} 个待确认",
   "results.check.partContested": "{count} 个来源有分歧",
   "results.check.partDamaged": "{count} 个文件无法读取",
+  "results.check.partDependency": "{count} 个依赖关系需要核对",
   "results.check.only": "只看需要检查",
   "results.check.clear": "显示全部",
 

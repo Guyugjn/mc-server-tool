@@ -18,7 +18,7 @@
  * 键盘用户照样可能完全用不了这个界面。所以单独钉一遍。
  */
 
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ResultsTable, DetailPanel } from "./ResultsTable";
 import { useApp } from "../store/app";
@@ -266,6 +266,42 @@ describe("详情面板：关闭与焦点回收", () => {
     });
   });
 
+  it("点击遮罩子层关闭，面板内拖选与点击不误关", () => {
+    let closed = 0;
+    const { container } = render(<DetailPanel profile={ONE} onClose={() => (closed += 1)} />);
+    fireEvent.mouseDown(screen.getByRole("dialog"));
+    expect(closed).toBe(0);
+    fireEvent.mouseDown(container.querySelector(".detail-modal-scrim")!);
+    expect(closed).toBe(1);
+  });
+
+  it("隐藏详情副本不抢焦点也不响应 Escape", () => {
+    let hiddenClosed = 0;
+    let activeClosed = 0;
+    render(<>
+      <DetailPanel profile={ONE} onClose={() => (activeClosed += 1)} />
+      <div hidden inert aria-hidden="true"><DetailPanel profile={ONE} onClose={() => (hiddenClosed += 1)} /></div>
+    </>);
+    const activeDialog = screen.getByRole("dialog");
+    expect(activeDialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(activeClosed).toBe(1);
+    expect(hiddenClosed).toBe(0);
+  });
+
+  it("详情内 Tab 与 Shift+Tab 不逃到背景控件", () => {
+    render(<><button>背景按钮</button><DetailPanel profile={ONE} onClose={() => {}} /></>);
+    const dialog = screen.getByRole("dialog");
+    const buttons = dialog.querySelectorAll<HTMLButtonElement>("button");
+    const first = buttons[0]!;
+    const note = screen.getByRole("textbox");
+    note.focus();
+    fireEvent.keyDown(note, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(note);
+  });
+
   it("Escape 触发关闭", async () => {
     let closed = 0;
     render(<DetailPanel profile={ONE} onClose={() => (closed += 1)} />);
@@ -352,6 +388,16 @@ describe("详情面板：关闭与焦点回收", () => {
 });
 
 describe("搜索：清除按钮", () => {
+  it("空匹配提示中的清除搜索不改变关注筛选", () => {
+    const changeAttention = vi.fn();
+    act(() => useApp.setState({ search: "不存在的模组" }));
+    render(<ResultsTable attentionOnly onAttentionOnlyChange={changeAttention} />);
+    const buttons = screen.getAllByRole("button", { name: "清除搜索" });
+    fireEvent.click(buttons[buttons.length - 1]!);
+    expect(useApp.getState().search).toBe("");
+    expect(changeAttention).not.toHaveBeenCalled();
+  });
+
   it("没有输入时不显示清除按钮", async () => {
     render(<ResultsTable />);
     await screen.findAllByRole("button", { name: /展开详情/ });

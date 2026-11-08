@@ -163,16 +163,6 @@ export function ResultsTable({
     return { all: source.length, "both-sides": both, "display-only": client, unresolved };
   }, [source]);
 
-  if (source.length === 0 && !scanning) {
-    return (
-      <EmptyState
-        icon={<Search size={20} />}
-        title={t("table.empty.title")}
-        description={t("table.empty.desc")}
-      />
-    );
-  }
-
   const density = config?.ui.density ?? "comfortable";
   /*
    * 行高：**压缩**。
@@ -242,7 +232,7 @@ export function ResultsTable({
    * - 两者都有 → 「已叠加「待确认」筛选与搜索词」
    * - 都没有 → 只报数字
    */
-  const hasFilter = filter !== "all";
+  const hasFilter = filter !== "all" || attentionOnly;
   const hasQuery = query.length > 0;
 
   const visibleLabel = (() => {
@@ -281,10 +271,10 @@ export function ResultsTable({
   const waitingFirstRows = scanning && source.length === 0;
 
   // 键盘导航：Ctrl+F 聚焦搜索、↑↓ 移动选中行、Home/End 跳首尾
-  useTableKeyboard(rows, searchId, scrollToRowRef);
+  useTableKeyboard(rows, searchId, scrollToRowRef, bodyRef);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="results-table flex min-h-0 min-w-0 flex-1 flex-col">
       {/*
         ── 筛选工具栏：拆成左右两部分，**不带背景容器** ──
         左边是 Tabs（选中项下方主色下划线、取消背景块），右边是搜索框。
@@ -424,31 +414,7 @@ export function ResultsTable({
         ref={bodyRef}
         className="results-body relative min-h-0 flex-1 overflow-auto"
       >
-        {rows.length === 0 && !waitingFirstRows ? (
-          <NoMatchState
-            query={query}
-            filtered={filter !== "all" || attentionOnly}
-            filterLabel={filterLabel}
-            onClearSearch={() => {
-              setSearch("");
-              onAttentionOnlyChange?.(false);
-            }}
-            onViewAll={clearAll}
-          />
-        ) : (
-          /*
-            ── 表格：无外框、无竖分割线、无斑马纹 ──
-            `table-flat` 负责：表头文字弱化、行与行之间只留一条发丝线、
-            整行悬浮高亮。表头仍然 sticky（滚动时内容从下面穿过）。
-            ⚠ 不要再给 thead / th 加 `border`：那会把表头画成网格。
-
-            ── 虚拟滚动（见下方 `useVirtualRows`） ──
-            行数少时 `windowed` 为 null，走原来的「全部渲染」路径，DOM 与
-            改造前**逐字节相同**——小列表不该为一个用不上的优化付任何代价。
-            行数多时只渲染可视区那几十行，上下各垫一个占位 `<tr>` 撑出滚动高度。
-            `<table>` 语义、列宽、发丝线、`aria-current` 全部保持原样。
-          */
-          <table className="table-flat w-full min-w-[720px] text-meta">
+        <table className="table-flat w-full min-w-[720px] text-meta" aria-busy={scanning}>
             {/*
               ⚠ 表头**没有背景**（本轮去掉 `surface-chrome`）。
               原来每个 `<th>` 都带 chrome 底色，拼起来就是表头那一整条灰带——
@@ -490,6 +456,19 @@ export function ResultsTable({
               </tr>
             </thead>
             <tbody>
+              {rows.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="p-0">
+                    {waitingFirstRows ? (
+                      <div role="status" className="px-4 py-6 text-center text-meta text-ink-muted">{t("classify.preparing")}</div>
+                    ) : source.length === 0 ? (
+                      <EmptyState icon={<Search size={20} />} title={t("table.empty.title")} description={t("table.empty.desc")} compact />
+                    ) : (
+                      <NoMatchState query={query} filtered={filter !== "all" || attentionOnly} filterLabel={filterLabel} onClearSearch={() => setSearch("")} onViewAll={clearAll} />
+                    )}
+                  </td>
+                </tr>
+              )}
               {/* 上方占位：把可视区起点之前的行高「空」出来 */}
               {windowed && windowed.padTop > 0 && (
                 <tr aria-hidden>
@@ -497,24 +476,15 @@ export function ResultsTable({
                 </tr>
               )}
 
-              {(windowed ? windowed.slice : rows).map((p, i) => {
-                // 动画延迟只对「前 40 行」生效；虚拟化后要用真实下标，
-                // 否则每次滚动都会有一批行重新播放入场动画
-                const realIndex = windowed ? windowed.start + i : i;
-                return (
-                  <Row
-                    key={p.id}
-                    profile={p}
-                    active={inspectingId === p.id}
-                    onToggle={toggleInspect}
-                    rowPy={rowPy}
-                    // 扫描中**不加**逐行延迟：新结果要立刻出现，
-                    // 否则用户看到的是「扫描卡住了」。结束后才用错峰动画。
-                    animate={!scanning && rows.length <= VIRTUAL_THRESHOLD && realIndex < 40}
-                    delay={Math.min(realIndex * 4, 60)}
-                  />
-                );
-              })}
+              {(windowed ? windowed.slice : rows).map((p) => (
+                <Row
+                  key={p.id}
+                  profile={p}
+                  active={inspectingId === p.id}
+                  onToggle={toggleInspect}
+                  rowPy={rowPy}
+                />
+              ))}
 
               {/* 下方占位：把剩余行高「空」出来，滚动条长度才是对的 */}
               {windowed && windowed.padBottom > 0 && (
@@ -523,8 +493,7 @@ export function ResultsTable({
                 </tr>
               )}
             </tbody>
-          </table>
-        )}
+        </table>
       </div>
     </div>
   );
@@ -652,6 +621,7 @@ function useTableKeyboard(
   rows: ModProfile[],
   searchId: string,
   scrollToRowRef: React.RefObject<(index: number) => void>,
+  bodyRef: React.RefObject<HTMLDivElement | null>,
 ) {
   // 行列表会随扫描/筛选变化，用 ref 读最新值，避免把监听器频繁解绑重绑
   // （几百行的列表滚动时会很浪费）。
@@ -665,7 +635,8 @@ function useTableKeyboard(
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (event.defaultPrevented || !isAvailable(bodyRef.current)) return;
+      if (Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some(isAvailable)) return;
       const target = event.target;
       const inEditable =
         target instanceof HTMLElement &&
@@ -747,9 +718,9 @@ function useTableKeyboard(
          * 而且滚动失败本身不该让「按 ↓ 选中下一行」这个主行为失败。
          */
         requestAnimationFrame(() => {
-          const triggers = document.querySelectorAll<HTMLElement>("[data-expand-for]");
+          const triggers = bodyRef.current?.querySelectorAll<HTMLElement>("[data-expand-for]") ?? [];
           for (const el of triggers) {
-            if (el.dataset.expandFor === target.id) {
+            if (el.dataset.expandFor === target.id && isAvailable(el)) {
               el.scrollIntoView?.({ block: "nearest" });
               return;
             }
@@ -782,7 +753,18 @@ function useTableKeyboard(
     // ⚠ 依赖只有 searchId：它是监听器的身份。滚动回调走 ref，
     // 不进依赖——多一个依赖就多一次 effect 重挂，也就多挂一个监听器，
     // 表现为「按一次 ↓ 选中项走两格」（键盘导航测试抓到过）。
-  }, [searchId, scrollToRowRef]);
+  }, [searchId, scrollToRowRef, bodyRef]);
+}
+
+/** 常驻工作台隐藏后不再接收快捷键、抢焦点或充当活动模态。 */
+function isAvailable(element: HTMLElement | null): boolean {
+  if (!element?.isConnected) return false;
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hidden || node.hasAttribute("inert") || node.getAttribute("aria-hidden") === "true") return false;
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
 }
 
 /**
@@ -867,15 +849,11 @@ const Row = memo(function Row({
   active,
   onToggle,
   rowPy,
-  delay,
-  animate,
 }: {
   profile: ModProfile;
   active: boolean;
   onToggle: (id: string) => void;
   rowPy: string;
-  delay: number;
-  animate: boolean;
 }) {
   const meta = SIDE_META[profile.verdict.requirement];
   const evidence = primaryEvidence(profile);
@@ -896,10 +874,6 @@ const Row = memo(function Row({
       // 当前行两种标记：aria-current 给屏幕阅读器，data-active 供样式选择
       aria-current={active ? "true" : undefined}
       data-active={active ? "true" : undefined}
-      style={animate ? { animationDelay: `${delay}ms` } : undefined}
-      /*
-       * 小列表的前几行可以短淡入；扫描中与虚拟列表始终立即显示。
-       */
       /*
        * ⚠ 行底边由 `.table-flat tbody tr` 统一给（发丝线），
        * 这里**不要再写 `border-b`**——两处都写会叠成两条线。
@@ -911,7 +885,6 @@ const Row = memo(function Row({
        */
       className={clsx(
         "cursor-pointer transition-colors duration-100",
-        animate && "anim-row",
         active
           ? clsx(
               "bg-primary/8",
@@ -1058,6 +1031,8 @@ export function DetailPanel({
   const headingId = useId();
   const noteId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const copiedTimer = useRef<number | null>(null);
 
   const meta = SIDE_META[profile.verdict.requirement];
@@ -1083,6 +1058,8 @@ export function DetailPanel({
 
   // 打开时焦点进入标题：屏幕阅读器立刻读出「这是哪一条」
   useEffect(() => {
+    if (!isAvailable(dialogRef.current)) return;
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     headingRef.current?.focus();
   }, [profile.id]);
 
@@ -1106,9 +1083,13 @@ export function DetailPanel({
     // `CSS.escape` 在部分运行环境（含测试用的 jsdom）里并不存在。
     // 遍历一遍属性比较最稳：没有选择器语法参与，任何字符都安全。
     requestAnimationFrame(() => {
+      if (isAvailable(returnFocusRef.current)) {
+        returnFocusRef.current?.focus();
+        return;
+      }
       const triggers = document.querySelectorAll<HTMLElement>("[data-expand-for]");
       for (const el of triggers) {
-        if (el.dataset.expandFor === id) {
+        if (el.dataset.expandFor === id && isAvailable(el)) {
           el.focus();
           return;
         }
@@ -1120,7 +1101,25 @@ export function DetailPanel({
   // 用户可能先点了表格再看面板，此时焦点不在面板里，挂在面板上会收不到。
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.defaultPrevented || !isAvailable(dialogRef.current)) return;
+      if (Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some((modal) => modal !== dialogRef.current && isAvailable(modal))) return;
+      if (event.key === "Tab") {
+        const focusable = Array.from(dialogRef.current!.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]',
+        )).filter(isAvailable);
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (active === first || active === headingRef.current || !dialogRef.current!.contains(active))) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && (active === last || !dialogRef.current!.contains(active))) {
+          event.preventDefault();
+          first?.focus();
+        }
+        return;
+      }
+      if (event.key !== "Escape") return;
 
       // 正在备注框里打字时，第一次 Escape 只退出输入框、不关面板。
       // 直接关掉会把用户刚敲的备注连同面板一起丢掉，而备注是可选输入、
@@ -1206,7 +1205,8 @@ export function DetailPanel({
       // 点遮罩关闭。用 mousedown 而不是 click：从面板内拖选文字、
       // 松手时落在遮罩上，click 会把面板误关掉。
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close();
+        if (event.target === event.currentTarget ||
+            (event.target instanceof HTMLElement && event.target.classList.contains("detail-modal-scrim"))) close();
       }}
       /*
        * 遮罩淡入淡出。
@@ -1228,6 +1228,7 @@ export function DetailPanel({
       <div className="detail-modal-scrim absolute inset-0" aria-hidden />
 
       <motion.aside
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={headingId}

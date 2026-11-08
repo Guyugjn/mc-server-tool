@@ -35,7 +35,7 @@ import {
 } from "../components/ui";
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
-import { IN_TAURI } from "../lib/bridge";
+import { formatUserError, IN_TAURI } from "../lib/bridge";
 import { SIDE_META } from "../lib/types";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
@@ -48,6 +48,7 @@ const COPIED_FLASH_MS = 2200;
 
 export function Output() {
   const result = useApp((s) => s.result);
+  const scanning = useApp((s) => s.scanning);
   const live = useApp((s) => s.live);
   const config = useApp((s) => s.config);
   const patchConfig = useApp((s) => s.patchConfig);
@@ -62,12 +63,14 @@ export function Output() {
   const openPathSafe = useApp((s) => s.openPathSafe);
 
   const [overwrite, setOverwrite] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const previewingRef = useRef(false);
   const [showAllFailed, setShowAllFailed] = useState(false);
   /** 复制成功后按钮短暂显示「已复制」 */
   const [justCopied, setJustCopied] = useState(false);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const profiles = result?.profiles ?? live.filter(Boolean);
+  const profiles = scanning ? live.filter(Boolean) : result?.profiles ?? live.filter(Boolean);
 
   useEffect(() => {
     invalidateOutputPreview();
@@ -128,7 +131,17 @@ export function Output() {
     applyTask.status === "running" || applyTask.status === "cancelling";
 
   async function doPreview() {
-    await previewOutput(overwrite);
+    if (previewingRef.current || busy || scanning || !IN_TAURI) return;
+    previewingRef.current = true;
+    setPreviewing(true);
+    try {
+      await previewOutput(overwrite);
+    } catch (error) {
+      useApp.getState().notify.error(t("error.withNextStep", { detail: formatUserError(error) }));
+    } finally {
+      previewingRef.current = false;
+      setPreviewing(false);
+    }
   }
 
   async function doApply() {
@@ -234,6 +247,7 @@ export function Output() {
             <div className="px-4 py-2.5">
               <Radio
                 checked={config.paths.output_mode === "subdir"}
+                disabled={busy || previewing || scanning}
                 onChange={() =>
                   void patchConfig((c) => {
                     c.paths.output_mode = "subdir";
@@ -246,6 +260,7 @@ export function Output() {
             <div className="px-4 py-2.5">
               <Radio
                 checked={config.paths.output_mode === "sibling"}
+                disabled={busy || previewing || scanning}
                 onChange={() =>
                   void patchConfig((c) => {
                     c.paths.output_mode = "sibling";
@@ -282,6 +297,7 @@ export function Output() {
                 label={t("output.overwrite")}
                 hint={t("output.overwriteHint")}
                 checked={overwrite}
+                disabled={busy || previewing || scanning}
                 onChange={(value) => {
                   invalidateOutputPreview();
                   setOverwrite(value);
@@ -294,8 +310,9 @@ export function Output() {
               <Button
                 icon={<Copy size={12} />}
                 onClick={() => void doPreview()}
-                loading={applyTask.status === "running" && !report}
-                disabled={!IN_TAURI || busy}
+                loading={previewing}
+                disabled={!IN_TAURI || busy || scanning}
+                disabledReason={!IN_TAURI ? t("output.needDesktop") : t("task.running")}
               >
                 {t("output.preview")}
               </Button>
@@ -320,8 +337,8 @@ export function Output() {
                     justCopied ? <Check size={12} /> : <CheckCircle2 size={12} />
                   }
                   onClick={() => void doApply()}
-                  disabled={!IN_TAURI || !preview}
-                  title={!preview ? t("output.applyNeedPreview") : undefined}
+                  disabled={!IN_TAURI || !preview || previewing || scanning}
+                  disabledReason={!IN_TAURI ? t("output.needDesktop") : scanning || previewing ? t("task.running") : t("output.applyNeedPreview")}
                 >
                   {justCopied
                     ? t("output.copied", { count: report?.copied.length ?? 0 })
