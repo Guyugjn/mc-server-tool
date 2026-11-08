@@ -29,7 +29,7 @@ const SITE: &str = "minekuai";
 /// 站点上可能只有 `Cloth Config` 或 `cloth_config` 能命中。
 /// 上限 3 与 MC百科、Modrinth 一致——再多收益递减，
 /// 而每个词都是一次真实请求。
-const QUERY_ATTEMPTS: usize = 3;
+const QUERY_ATTEMPTS: usize = 6;
 
 pub struct MinekuaiSource;
 
@@ -155,7 +155,9 @@ impl RemoteSource for MinekuaiSource {
             };
 
             // 从候选里挑名称最贴合的一条
-            if let Some(best) = pick_best(&list.items, query) {
+            if let Some(best) = pick_best(&list.items, query)
+                && item_matches_identity(best, &profile.display_name, &profile.mod_id)
+            {
                 return vec![from_item(best, &url, query)];
             }
         }
@@ -170,56 +172,40 @@ impl RemoteSource for MinekuaiSource {
     }
 }
 
-/// 在候选里挑一条最匹配的。
-///
-/// 用双向匹配度而不是单向覆盖率：`sodium` 对 `Sodium Extra` 的单向
-/// 覆盖率是满分，但它们是两个模组。双向度量会把候选里的冗余词计入惩罚。
-///
-/// 同时比对英文标题与中文标题：国内模组的英文名常是空的，
-/// 只看 `title` 会漏掉大量结果。
+/// 对中英文标题及项目标识做精确匹配；多个不同项目同时命中则不选择。
 fn pick_best<'a>(items: &'a [Item], query: &str) -> Option<&'a Item> {
-    items
-        .iter()
-        .filter_map(|item| {
-            // 三个候选名各算一次，取最强的那个
-            let names = [
-                item.title.as_str(),
-                item.title_zh.as_str(),
-                item.slug.as_str(),
-            ];
-            let best = names
-                .iter()
-                .filter(|n| !n.is_empty())
-                .map(|n| text::match_score(query, n))
-                .fold(0.0f64, f64::max);
+    let mut matching = items.iter().filter(|item| identity_matches(item, query));
+    let first = matching.next()?;
+    if first.slug.is_empty() || matching.any(|item| item.slug != first.slug) {
+        None
+    } else {
+        Some(first)
+    }
+}
 
-            // 低于这个线的不算命中，避免把「Create」匹配到
-            // 「Cobblemon: Create Industries」这种衍生模组上。
-            // 阈值与 triage_core::text::name_relation 保持一致，
-            // 否则「选中了候选」和「置信度判定」会用两套标准。
-            if best >= 0.9 {
-                Some((best, item))
-            } else {
-                None
-            }
-        })
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(_, item)| item)
+fn identity_matches(item: &Item, query: &str) -> bool {
+    [&item.title, &item.title_zh, &item.slug]
+        .iter()
+        .any(|name| text::name_relation(query, name) == text::NameMatch::Exact)
+}
+
+fn item_matches_identity(item: &Item, display_name: &str, mod_id: &str) -> bool {
+    [display_name, mod_id]
+        .iter()
+        .any(|identity| text::is_searchable(identity) && identity_matches(item, identity))
 }
 
 /// 把一条条目翻译成证据。
 fn from_item(item: &Item, url: &str, matched_query: &str) -> Evidence {
-    let requirement = match (item.server_side, item.client_side) {
-        // 服务端必需 → 两端都要。
-        // 与下一条合并成 or-模式：这两条的理由不同（一个是 server_side=required，
-        // 一个是 server_side=optional 但 client_side=required），但结论一致——
-        // 都是保守取向：宁可多装，不可漏装。
-        (SideTag::Required, _) | (SideTag::Optional, SideTag::Required) => {
-            Some(SideRequirement::BothSides)
+    if !identity_matches(item, matched_query) || item.slug.is_empty() {
+        return inconclusive("minekuai", "麦块", "项目身份无法确认")
+            .with_reference(url.to_string());
+    }
+    let requirement = match item.server_side {
+        SideTag::Required => Some(SideRequirement::BothSides),
+        SideTag::Unsupported if item.client_side != SideTag::Unsupported => {
+            Some(SideRequirement::DisplayOnly)
         }
-        // 服务端明确不支持：仅客户端
-        (SideTag::Unsupported, _) => Some(SideRequirement::DisplayOnly),
-        // 其余不构成判断
         _ => None,
     };
 
@@ -234,24 +220,19 @@ fn from_item(item: &Item, url: &str, matched_query: &str) -> Evidence {
         _ => format!("麦块未给出明确的服务端需求（{name}）"),
     };
 
-    let confidence = if requirement.is_some() && item.server_side != SideTag::Unknown {
-        Confidence::Certain
-    } else if requirement.is_some() {
+    let confidence = if requirement.is_some() {
         Confidence::Probable
     } else {
         Confidence::Hint
     };
-
-    let mut e = Evidence::new("minekuai", "麦块", requirement, confidence, rationale)
-        .with_reference(url.to_string());
-
-    // 名字不完全一致时降一档：说明可能是同系列但不是同一个模组。
-    // 比对用展示名（中文优先），因为国内模组英文名常为空。
-    if requirement.is_some() && text::name_relation(matched_query, &name) == text::NameMatch::None {
-        e.confidence = Confidence::Probable;
-    }
-
-    e
+    Evidence::new(
+        "minekuai",
+        "麦块",
+        requirement,
+        confidence,
+        format!("{rationale}；这是项目级声明，未核实当前文件版本"),
+    )
+    .with_reference(url.to_string())
 }
 
 /// 优先用中文标题展示，没有就退回英文。
@@ -333,13 +314,12 @@ mod tests {
             SideTag::Required,
             SideTag::Optional,
         );
-        // 用英文名查询时，中文展示名对不上，会降一档——这是预期行为
         let e = from_item(&it, "u", "create");
         assert_eq!(e.supports, Some(SideRequirement::BothSides));
     }
 
     #[test]
-    fn 中文名匹配时保持确定() {
+    fn 中文名匹配也仅为项目级较可信证据() {
         let it = item(
             "create",
             "Create",
@@ -349,7 +329,7 @@ mod tests {
         );
         let e = from_item(&it, "u", "机械动力");
         assert_eq!(e.supports, Some(SideRequirement::BothSides));
-        assert_eq!(e.confidence, Confidence::Certain);
+        assert_eq!(e.confidence, Confidence::Probable);
     }
 
     #[test]
@@ -360,10 +340,10 @@ mod tests {
     }
 
     #[test]
-    fn 服务端可选且客户端必需时保守处理() {
+    fn 服务端可选不等于必需() {
         let it = item("x", "X", "", SideTag::Optional, SideTag::Required);
         let e = from_item(&it, "u", "x");
-        assert_eq!(e.supports, Some(SideRequirement::BothSides));
+        assert_eq!(e.supports, None);
     }
 
     #[test]
@@ -435,6 +415,44 @@ mod tests {
             SideTag::Required,
         )];
         assert!(pick_best(&items, "完全不同某的名字").is_none());
+    }
+
+    #[test]
+    fn 近似名称或不同项目同名不得直接采用() {
+        let fuzzy = vec![item(
+            "create-api",
+            "Create API",
+            "",
+            SideTag::Required,
+            SideTag::Required,
+        )];
+        assert!(pick_best(&fuzzy, "Create").is_none());
+        let same_name = vec![
+            item("one", "Create", "", SideTag::Required, SideTag::Required),
+            item("two", "Create", "", SideTag::Unsupported, SideTag::Required),
+        ];
+        assert!(pick_best(&same_name, "Create").is_none());
+        assert!(from_item(&fuzzy[0], "u", "Create").supports.is_none());
+    }
+
+    #[test]
+    fn 简化查询词不能代替模组真实身份() {
+        let it = item(
+            "create",
+            "Create",
+            "机械动力",
+            SideTag::Required,
+            SideTag::Required,
+        );
+        assert!(identity_matches(&it, "Create"));
+        assert!(!item_matches_identity(&it, "Create API", "create_api"));
+        assert!(item_matches_identity(&it, "机械动力", "create"));
+    }
+
+    #[test]
+    fn 两侧均不支持时不给结论() {
+        let it = item("x", "X", "", SideTag::Unsupported, SideTag::Unsupported);
+        assert!(from_item(&it, "u", "x").supports.is_none());
     }
 
     #[test]

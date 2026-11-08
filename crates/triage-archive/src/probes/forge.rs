@@ -65,6 +65,9 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
     if let Some(mods) = doc.get("mods").and_then(|m| m.as_array())
         && let Some(first) = mods.first()
     {
+        if mods.len() > 1 {
+            meta.flags.push("multipleMods".into());
+        }
         // 键名在 Forge 各版本间不统一，按可能性依次尝试
         meta.mod_id = pick_str(first, &["modId", "modid", "id"]);
         meta.display_name = first_non_empty(&[
@@ -77,13 +80,18 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
         // `IGNORE_SERVER_VERSION` / `IGNORE_ALL_VERSION`）。
         // `IGNORE_SERVER_VERSION` 是社区标记纯客户端模组的惯用写法，
         // 取到原文交给规则层判断，这里不做解释。
-        meta.display_test = Some(pick_str(first, &["displayTest"])).filter(|s| !s.is_empty());
+        let display_test = pick_str(first, &["displayTest"]);
+        if !display_test.is_empty()
+            && mods
+                .iter()
+                .all(|entry| pick_str(entry, &["displayTest"]) == display_test)
+        {
+            meta.display_test = Some(display_test);
+        }
 
-        // clientSideOnly 是社区模组常用的自定义字段
-        if first
-            .get("clientSideOnly")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false)
+        if mods
+            .iter()
+            .all(|entry| entry.get("clientSideOnly").and_then(toml::Value::as_bool) == Some(true))
         {
             meta.flags.push("clientSideOnly".into());
         }
@@ -242,6 +250,21 @@ description = "查看配方"
         let raw = "[[mods]]\nmodId = \"x\"\nclientSideOnly = true\n";
         let m = ForgeProbe::forge().parse(raw).unwrap();
         assert!(m.flags.contains(&"clientSideOnly".to_string()));
+    }
+
+    #[test]
+    fn 多模组不能只按第一项声明判断客户端() {
+        let raw = r#"
+            [[mods]]
+            modId = "client"
+            clientSideOnly = true
+            displayTest = "IGNORE_SERVER_VERSION"
+            [[mods]]
+            modId = "common"
+        "#;
+        let meta = ForgeProbe::forge().parse(raw).unwrap();
+        assert!(!meta.flags.iter().any(|flag| flag == "clientSideOnly"));
+        assert!(meta.display_test.is_none());
     }
 
     #[test]

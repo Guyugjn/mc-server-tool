@@ -52,6 +52,7 @@ export function Output() {
   const config = useApp((s) => s.config);
   const patchConfig = useApp((s) => s.patchConfig);
   const previewOutput = useApp((s) => s.previewOutput);
+  const invalidateOutputPreview = useApp((s) => s.invalidateOutputPreview);
   const applyOutput = useApp((s) => s.applyOutput);
   const preview = useApp((s) => s.outputPreview);
   const report = useApp((s) => s.outputReport);
@@ -67,6 +68,11 @@ export function Output() {
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const profiles = result?.profiles ?? live.filter(Boolean);
+
+  useEffect(() => {
+    invalidateOutputPreview();
+    return invalidateOutputPreview;
+  }, [invalidateOutputPreview]);
 
   // 「已复制」闪一下就走。定时器必须在卸载时清掉，
   // 否则快速切页面后还会对一个已卸载组件 setState。
@@ -160,11 +166,6 @@ export function Output() {
           <TaskBar
             task={applyTask}
             title={t("task.applyTitle")}
-            onRetry={
-              applyTask.status === "failed" && applyTask.retryable
-                ? () => void doApply()
-                : undefined
-            }
             onOpenDir={
               lastApplyTargets
                 ? () => void openPathSafe(lastApplyTargets.server)
@@ -281,7 +282,10 @@ export function Output() {
                 label={t("output.overwrite")}
                 hint={t("output.overwriteHint")}
                 checked={overwrite}
-                onChange={setOverwrite}
+                onChange={(value) => {
+                  invalidateOutputPreview();
+                  setOverwrite(value);
+                }}
                 last
               />
             </div>
@@ -428,7 +432,8 @@ export function Output() {
                   目标目录取自 `lastApplyTargets`——预览在复制成功后已被清空，
                   从 `preview` 取会让这两个按钮永远置灰。 */}
               {IN_TAURI && report.copied.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 px-4 py-2.5">
+                <div className="px-4 py-2.5">
+                  <div className="button-group-surface flex w-fit max-w-full flex-wrap gap-1.5">
                   <Button
                     size="sm"
                     icon={<FolderOpen size={12} />}
@@ -452,6 +457,7 @@ export function Output() {
                   >
                     {t("output.openPendingDir")}
                   </Button>
+                  </div>
                 </div>
               )}
 

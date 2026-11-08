@@ -50,40 +50,19 @@ const PAGE_BASE: &str = "https://www.mcmod.cn";
 /// **名字真正对得上**的候选发一次。
 const MAX_CANDIDATES: usize = 30;
 
-/// 同名条目最多**额外**核对几个（不含最优候选本身）。
-///
-/// 站上确实存在同名的不同模组（实测 `Canary` 有两个条目）。同名时只取第一个
-/// 等于赌运气，所以要把同名的核一遍。但每个都要一次详情页请求——
-/// 而 `MAX_CANDIDATES` 放大到 30 之后，每多核一个的成本更明显了，
-/// 所以上限取 **1**：真实的重名几乎都是「原版 + 一个分支」，再多的极少见。
-///
-/// 最坏情况下的详情页请求数：3 个查询词 × 2 条 = 6 次。
-/// 但这是**上界**——只有「站上真有同名条目」时才付这个代价；
-/// 绝大多数模组只有唯一同名条目（甚至没有能对上的），仍然只发 1 次。
-const MAX_SAME_NAME: usize = 1;
-
 /// 最多按顺序试几个查询词。
 ///
 /// ⚠ 只试第一个是错的。实测：`display_name` 常常是「Curios API」这种
 /// 带后缀的形态，在 MC百科 上搜不到；而 `mod_id`（`curios`）能搜到。
 /// 只试第一个词的后果是「明明收录了，却报未收录」。
 ///
-/// 上限取 3：再多的查询词收益递减，而每次多一轮请求对站点是实实在在的负担。
-const QUERY_ATTEMPTS: usize = 3;
+/// 上限取 6：候选里现在包含「文件名方括号中的中文译名」与「首字母缩写」，
+/// 这两类常常排在第 4 位之后；只试 3 个会让它们永远没有机会。
+/// 仍然设上限——每个词都是一次真实请求，对站点是实实在在的负担。
+const QUERY_ATTEMPTS: usize = 6;
 
-/// 遇到「搜索太频繁」时，总共尝试几次（含首次）。
-///
-/// 取 2 的依据是实测：8 并发下 5/8 返回限流页，而间隔 1.2 秒串行请求
-/// 6/6 正常。所以「等一会儿再来一次」的命中率极高，而第三次的收益
-/// 抵不过对站点的额外压力。
+/// 遇到搜索软限流时的最大尝试次数（含首次）。
 const SEARCH_RETRIES: usize = 2;
-
-/// 重试前等多久。
-///
-/// 1.5 秒：站点要的是「稍后再试」而不是「立刻重试」。实测串行间隔
-/// 1.2 秒就已经稳定拿到正常页，取 1.5 秒留一点余量，且单次最坏只多等
-/// 1.5 秒——不至于让用户明显感觉到卡顿。
-const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// 一条查询的结局，用于最后汇总成一句如实的话。
 ///
@@ -93,18 +72,12 @@ const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1500
 enum AttemptOutcome {
     /// 站点这一页就没有结果
     NoHits,
-    /// 有结果，但没有一条名字对得上
-    NoNameMatch,
-    /// 名字对上了，但详情页没读到「运行环境」
-    PageWithoutEnv,
 }
 
 impl AttemptOutcome {
     fn describe(self) -> &'static str {
         match self {
             Self::NoHits => "站点没有结果",
-            Self::NoNameMatch => "有候选但名字对不上",
-            Self::PageWithoutEnv => "条目里没写运行环境",
         }
     }
 }
@@ -128,22 +101,9 @@ enum SearchPage {
     Failed(String),
 }
 
-/// 取一次搜索页，遇到软限流时隔一会儿重试一次。
-///
-/// 为什么重试值得写：实测 8 个并发请求同一个搜索页，5 个返回「太频繁」，
-/// 而串行间隔 1.2 秒连打 6 次全部正常。也就是说这类失败**是瞬时的**，
-/// 隔一会儿重试几乎必然成功；不重试就等于把可救回的查询直接判死。
-///
-/// 为什么只重试一次：站点明确要求「稍后再试」，多试是在加压。
-/// 一次仍失败就当作「站点此刻整体不可用」返回，让扫描器跳过本来源，
-/// 而不是继续拿后面的查询词去撞同一堵墙。
+/// 取搜索页；软限流时最多重试一次，等待由 HTTP 层的站点共享退避控制。
 async fn fetch_search_page(http: &HttpClient, url: &str, version: &str) -> SearchPage {
-    for attempt in 0..SEARCH_RETRIES {
-        // 第二次尝试前先等一会儿：站点要的是「稍后」，不是「立刻」。
-        if attempt > 0 {
-            tokio::time::sleep(RETRY_BACKOFF).await;
-        }
-
+    for _ in 0..SEARCH_RETRIES {
         let page = match http
             .get_text_versioned(SITE, "mcmod-search", url, version)
             .await
@@ -202,37 +162,18 @@ impl RemoteSource for McModSource {
             return vec![inconclusive("mcmod", "MC百科", "没有可用的查询词")];
         };
 
-        let mut last_evidence: Option<Evidence> = None;
-        // 已试过的词与各自的结局，最后汇总成一句「试了什么、各自什么结果」。
-        // 只报最后一次是错的：前面明明搜到了条目，会被后面的「未找到」盖掉。
+        let mut candidates: Vec<Candidate> = Vec::new();
         let mut tried: Vec<(&str, AttemptOutcome)> = Vec::new();
-        // 已经靠「名字对得上」拿到条目、只是页面没写运行环境的那一条。
-        // 后续查询词再搜到同一批候选也只会是同一个条目，不必重复请求详情页。
-        let mut page_without_env: Option<Evidence> = None;
-
         for query in queries.iter().take(QUERY_ATTEMPTS) {
             let search_url = format!("{SEARCH_BASE}?key={}&filter=1&mold=0", urlencode(query));
-
             let html = match fetch_search_page(http, &search_url, &profile.version).await {
-                // 「直接拿到」与「缓存命中」对下游是同一件事：都有内容可解析。
                 SearchPage::Html(h) => h,
-                // 站点说「搜索太频繁」，且重试一次仍然如此 → 站点整体不可用，
-                // 换查询词没有意义，直接返回。
-                SearchPage::TooFrequent => {
+                SearchPage::TooFrequent | SearchPage::RateLimited => {
                     return vec![inconclusive_kind(
                         "mcmod",
                         "MC百科",
                         EvidenceKind::RateLimited,
-                        "站点提示搜索太频繁（已重试一次仍如此），本轮跳过",
-                    )];
-                }
-                // HTTP 429
-                SearchPage::RateLimited => {
-                    return vec![inconclusive_kind(
-                        "mcmod",
-                        "MC百科",
-                        EvidenceKind::RateLimited,
-                        "站点提示访问过于频繁，本轮跳过",
+                        "站点提示搜索过于频繁，本轮无法完整核对候选",
                     )];
                 }
                 SearchPage::NotFound => {
@@ -240,7 +181,7 @@ impl RemoteSource for McModSource {
                         "mcmod",
                         "MC百科",
                         EvidenceKind::NotFound,
-                        "搜索页不可用",
+                        "搜索页不可用，无法完整核对候选",
                     )];
                 }
                 SearchPage::Failed(msg) => {
@@ -252,10 +193,6 @@ impl RemoteSource for McModSource {
                     )];
                 }
             };
-
-            // 检测验证码页：出现这些词就没法继续。
-            // 这类证据标成 Captcha——重试无用，且应当让扫描器知道
-            // 「这个站点此刻整体不可用」，别对后续每个模组再撞一次。
             if looks_like_captcha(&html) {
                 return vec![inconclusive_kind(
                     "mcmod",
@@ -264,155 +201,79 @@ impl RemoteSource for McModSource {
                     "遇到安全验证，需要人工通过后重试",
                 )];
             }
-
-            let candidates = find_class_candidates(&html, MAX_CANDIDATES);
-            if candidates.is_empty() {
+            let found = find_class_candidates(&html, MAX_CANDIDATES);
+            if found.is_empty() {
                 tried.push((query, AttemptOutcome::NoHits));
-                last_evidence = Some(inconclusive_kind(
-                    "mcmod",
-                    "MC百科",
-                    EvidenceKind::NotFound,
-                    format!("搜索「{query}」未找到模组条目"),
-                ));
-                continue;
-            }
-
-            // 按名字挑候选：先 Exact，再 Fuzzy，全不中就不查——
-            // 「拿错条目」比「没查到」危险得多。
-            let ranked = rank_candidates(
-                &candidates,
-                &queries,
-                &profile.display_name,
-                &profile.mod_id,
-            );
-            let Some(&(relation, idx)) = ranked.first() else {
-                let shown: Vec<&str> = candidates
-                    .iter()
-                    .take(3)
-                    .map(|c| c.title.as_str())
-                    .collect();
-                tried.push((query, AttemptOutcome::NoNameMatch));
-                last_evidence = Some(inconclusive_kind(
-                    "mcmod",
-                    "MC百科",
-                    EvidenceKind::NotFound,
-                    format!(
-                        "搜索「{query}」的候选里没有名字对得上的（{}）",
-                        shown.join("、")
-                    ),
-                ));
-                continue;
-            };
-
-            // 换一个查询词搜出来的往往还是同一批条目。既然已经从这个条目
-            // 读到过「页面没有运行环境」，再请求一次只会得到同一份页面。
-            if page_without_env.is_some() {
-                tried.push((query, AttemptOutcome::PageWithoutEnv));
-                continue;
-            }
-
-            // 与最优候选**同强**的其它条目：站上确实存在同名的不同模组
-            // （`Canary` 有两个，运行环境未必一致）。这种情况必须逐个核对，
-            // 只取第一个等于在赌运气。
-            let rivals: Vec<usize> = ranked
-                .iter()
-                .filter(|(rel, i)| *rel == relation && *i != idx)
-                .map(|(_, i)| *i)
-                .take(MAX_SAME_NAME)
-                .collect();
-
-            let mut checked: Vec<(String, String)> =
-                vec![(candidates[idx].url.clone(), candidates[idx].title.clone())];
-            for r in &rivals {
-                checked.push((candidates[*r].url.clone(), candidates[*r].title.clone()));
-            }
-
-            let mut decided: Option<Evidence> = None;
-            let mut last_without_env: Option<Evidence> = None;
-
-            for (url, title) in &checked {
-                let Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) = http
-                    .get_text_versioned(SITE, "mcmod-page", url, &profile.version)
-                    .await
-                else {
-                    // 找到条目但详情页读不到：换词也还是同一个条目，不必再试
-                    return vec![inconclusive_kind(
-                        "mcmod",
-                        "MC百科",
-                        EvidenceKind::NetworkError,
-                        "找到条目但详情页读取失败",
-                    )];
-                };
-                let evidence = extract_environment_evidence(&page, url, title, relation);
-                if evidence.supports.is_some() {
-                    if decided.is_none() {
-                        decided = Some(evidence);
+            } else {
+                for candidate in found {
+                    if !candidates.iter().any(|old| old.url == candidate.url) {
+                        candidates.push(candidate);
                     }
-                } else {
-                    last_without_env = Some(evidence);
                 }
-            }
-
-            if let Some(mut best) = decided {
-                // 同名条目只有一条给出运行环境 → 用它，但**降一档到 Probable**，
-                // 并在理由里写明「站上有同名条目」。
-                //
-                // ⚠ 绝对不能降到 `Confidence::Hint`。`adjudicate` 的契约是
-                // 「Hint 只供展示、不参与裁决」，它一律落进 `inconclusive`。
-                // 实测：单条 `Hint` 级 `DisplayOnly` → `requirement=Unresolved`。
-                // 也就是说降到 Hint 等于**把刚查到的数据直接丢掉**，
-                // 用户看到的是「待确认」，与「压根没查」没有区别。
-                if !rivals.is_empty() {
-                    best.confidence = Confidence::Probable;
-                    best.rationale = format!(
-                        "{}（站上有 {} 个同名条目，这是其中之一，无法确认是同一个模组）",
-                        best.rationale,
-                        checked.len()
-                    );
-                }
-                return vec![best];
-            }
-
-            // 所有同名条目都没写运行环境：如实记下来
-            tried.push((query, AttemptOutcome::PageWithoutEnv));
-            if let Some(e) = last_without_env {
-                last_evidence = Some(e.clone());
-                page_without_env = Some(e);
             }
         }
 
-        // 所有查询词都没能给出结论。这里**必须把每个词各自的结局写出来**：
-        // 「站点没有结果」和「有候选但名字对不上」是两回事，用户据此才知道
-        // 该去站上补条目、还是该检查模组名。原来只报最后一次，
-        // 恰好把「搜到了、只是没匹配上」这一关键事实丢掉了。
-        //
-        // ⚠ 不能写成 `last_evidence.unwrap_or_else(|| 汇总说明)`——
-        // 那样只要有任何一条「最后一次」的证据，汇总说明就永远不出现，
-        // `tried` 白记了。正确做法是**两条并成一句**。
-        let detail = tried
-            .iter()
-            .map(|(q, o)| format!("「{q}」{}", o.describe()))
-            .collect::<Vec<_>>()
-            .join("；");
-
-        vec![last_evidence.map_or_else(
-            || {
-                inconclusive(
+        let ranked = rank_candidates(
+            &candidates,
+            &queries,
+            &profile.display_name,
+            &profile.mod_id,
+        );
+        let selected = match unique_exact_candidate(&ranked) {
+            Ok(selected) => selected,
+            Err(count) => {
+                return vec![inconclusive(
                     "mcmod",
                     "MC百科",
-                    if detail.is_empty() {
-                        format!("查询词「{first_query}」等都没有给出结论")
-                    } else {
-                        format!("试过的查询词：{detail}")
-                    },
-                )
-            },
-            |mut e| {
-                if !detail.is_empty() {
-                    e.rationale = format!("{}（试过的查询词：{detail}）", e.rationale);
-                }
-                e
-            },
+                    format!("搜索发现 {count} 个同名或别名匹配的条目，无法确定模组身份"),
+                )];
+            }
+        };
+        let Some(idx) = selected else {
+            let detail = if candidates.is_empty() {
+                tried
+                    .iter()
+                    .map(|(q, o)| format!("「{q}」{}", o.describe()))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            } else {
+                "候选名称相似或不匹配，无法确认模组身份".to_string()
+            };
+            return vec![inconclusive(
+                "mcmod",
+                "MC百科",
+                if detail.is_empty() {
+                    format!("查询词「{first_query}」等都没有给出结论")
+                } else {
+                    detail
+                },
+            )];
+        };
+        let candidate = &candidates[idx];
+        let Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) = http
+            .get_text_versioned(SITE, "mcmod-page", &candidate.url, &profile.version)
+            .await
+        else {
+            return vec![inconclusive_kind(
+                "mcmod",
+                "MC百科",
+                EvidenceKind::NetworkError,
+                "找到条目但详情页读取失败",
+            )];
+        };
+        if looks_like_captcha(&page) || looks_like_too_frequent(&page) {
+            return vec![inconclusive_kind(
+                "mcmod",
+                "MC百科",
+                EvidenceKind::Captcha,
+                "条目页面需要验证或访问受限",
+            )];
+        }
+        vec![extract_environment_evidence(
+            &page,
+            &candidate.url,
+            &candidate.title,
+            text::NameMatch::Exact,
         )]
     }
 }
@@ -585,16 +446,12 @@ fn absolute_url(href: &str) -> String {
 /// 同分时保持搜索顺序（站点相关度本身就是一条证据）。
 fn rank_candidates(
     candidates: &[Candidate],
-    queries: &[String],
+    _queries: &[String],
     display_name: &str,
     mod_id: &str,
 ) -> Vec<(text::NameMatch, usize)> {
-    // 参与比对的名字：查询词候选 + 元数据里的展示名与 ID。
-    // 用多个名字而不是只用第一个查询词——`Create` 这种通用词
-    // 对不上「Create: Neapolitan」，但 `create` 这个 modId 能对上。
-    let mut probes: Vec<&str> = queries.iter().map(String::as_str).collect();
-    probes.push(display_name);
-    probes.push(mod_id);
+    // 查询词可能由文件名、缩写或删减词生成，不能作为身份凭据。
+    let mut probes: Vec<&str> = vec![display_name, mod_id];
     probes.retain(|p| !p.trim().is_empty());
 
     let mut ranked: Vec<(text::NameMatch, usize, usize)> = Vec::new();
@@ -634,6 +491,19 @@ fn rank_candidates(
     ranked.into_iter().map(|(rel, _, idx)| (rel, idx)).collect()
 }
 
+fn unique_exact_candidate(ranked: &[(text::NameMatch, usize)]) -> Result<Option<usize>, usize> {
+    let mut matches = ranked
+        .iter()
+        .filter_map(|(relation, idx)| (*relation == text::NameMatch::Exact).then_some(*idx));
+    let first = matches.next();
+    let remaining = matches.count();
+    if remaining > 0 {
+        Err(remaining + 1)
+    } else {
+        Ok(first)
+    }
+}
+
 /// 把「中文名 (English Name)」拆成若干可比较的名字。
 ///
 /// ⚠ **第 0 项永远是完整原标题，后面才是拆分出来的别名**，顺序有意义：
@@ -671,6 +541,9 @@ fn title_variants(title: &str) -> Vec<String> {
         let Some(end) = end else {
             continue; // 括号没闭合，整段不算别名
         };
+        if chars[end + 1..].iter().any(|c| !c.is_whitespace()) {
+            continue;
+        }
         let inner: String = chars[start + 1..end].iter().collect();
         let inner = inner.trim();
         if !inner.is_empty() {
@@ -713,15 +586,19 @@ pub fn extract_environment_evidence(
         "mcmod",
         "MC百科",
         requirement,
-        Confidence::Probable,
+        if relation == text::NameMatch::Exact {
+            Confidence::Probable
+        } else {
+            Confidence::Hint
+        },
         format!("MC百科「{shown}」运行环境：{}", env.raw),
     )
     .with_reference(url.to_string());
 
     // 置信度分档：
     // - 名字完全一致 + 字段明确 → 确定。这是本项目最可信的一条证据。
-    // - 名字只是相近，或字段是「可选」这类需要解释的取值 → 较可信，
-    //   留给其它来源反驳的余地。
+    // - 名字只是相近 → 仅供展示，不参与裁决；
+    // - 名字一致但字段是「可选」→ 较可信，留给其它来源反驳的余地。
     let decisive = matches!(
         requirement,
         Some(SideRequirement::BothSides | SideRequirement::DisplayOnly)
@@ -951,11 +828,6 @@ mod tests {
     #[test]
     fn 限流重试只多试一次() {
         assert_eq!(SEARCH_RETRIES, 2, "只允许「首次 + 重试一次」");
-        assert_eq!(
-            RETRY_BACKOFF,
-            std::time::Duration::from_millis(1500),
-            "退避时长必须与实测结论一致（串行 1.2 秒即稳定拿正常页）"
-        );
     }
 
     // ── 运行环境字段 ──
@@ -982,10 +854,14 @@ mod tests {
     /// 实测依据：`display_name` 常是「Curios API」这种带后缀的形态，
     /// 在 MC百科 上搜不到；`mod_id`（`curios`）能搜到。所以必须试多个词。
     /// 但每多试一个词就是一轮真实请求，上限必须钉死。
+    ///
+    /// 从 3 调到 6 的理由：候选里新增了「文件名方括号中的中文译名」与
+    /// 「首字母缩写」，这两类常常排在第 4 位之后；只试 3 个等于让它们
+    /// 永远没有机会，而那正是「手动能搜到、软件搜不到」的成因之一。
     #[test]
-    fn 查询词上限是_3_个() {
+    fn 查询词上限有明确契约() {
         assert_eq!(
-            QUERY_ATTEMPTS, 3,
+            QUERY_ATTEMPTS, 6,
             "调大这个数等于给目标站点加压，改之前先测一遍命中率收益"
         );
     }
@@ -1231,14 +1107,14 @@ mod tests {
         assert_eq!(e.confidence, Confidence::Certain);
         assert!(e.reference.is_some());
 
-        // 名字只是相近 → 只到较可信
+        // 名字只是相近 → 只作提示
         let e = extract_environment_evidence(
             html,
             "https://example/x",
             "BetterF3 附属",
             text::NameMatch::Fuzzy,
         );
-        assert_eq!(e.confidence, Confidence::Probable);
+        assert_eq!(e.confidence, Confidence::Hint);
     }
 
     #[test]
@@ -1260,81 +1136,60 @@ mod tests {
         assert!(e.supports.is_none());
     }
 
-    /// ⚠ 同名条目降级只能用 `Probable`，**绝不能用 `Hint`**。
-    ///
-    /// `adjudicate` 的契约是「`Hint` 只供展示、不参与裁决」，它一律落进
-    /// `inconclusive`。实测：单条 `Hint` 级 `DisplayOnly` →
-    /// `requirement = Unresolved`。也就是说降到 Hint 等于把刚查到的
-    /// 运行环境**直接丢掉**，用户看到「待确认」，与压根没查一模一样。
-    ///
-    /// ⚠ 这条测试**必须读源码**。只测 `adjudicate(Hint)` 的行为是没用的：
-    /// 那样测的是「裁决层怎么处理 Hint」，改的是别处的代码，
-    /// 而真正会写错的地方是 `probe` 里那一行赋值。
-    /// 早先写成了纯行为测试，反向验证时把 `Probable` 改回 `Hint`
-    /// **测试照样全绿**——那等于没有守护。
     #[test]
-    fn 同名降级不得使用_hint_置信度() {
-        // 只看 `probe` 那一段：从 `if !rivals.is_empty()` 到 `return vec![best];`
-        let src = include_str!("mcmod.rs");
-        let start = src
-            .find("if !rivals.is_empty()")
-            .expect("找不到同名降级那段代码，测试要跟着改");
-        let tail = &src[start..];
-        let end = tail.find("return vec![best];").expect("找不到降级段结尾");
-        let block = &tail[..end];
+    fn 生成的搜索词不能冒充身份() {
+        let candidates = vec![Candidate {
+            url: "u".into(),
+            title: "Create".into(),
+        }];
+        let ranked = rank_candidates(&candidates, &["Create".into()], "其他模组", "unrelated");
+        assert!(ranked.is_empty());
+    }
 
-        assert!(
-            !block.contains("Confidence::Hint"),
-            "同名降级不能降到 Hint——裁决层会直接丢弃它，查到的数据等于白查"
-        );
-        assert!(
-            block.contains("Confidence::Probable"),
-            "同名降级应降到 Probable"
+    #[test]
+    fn 真实名称与别名的多个精确候选均视为歧义() {
+        let candidates = vec![
+            Candidate {
+                url: "u1".into(),
+                title: "BetterF3".into(),
+            },
+            Candidate {
+                url: "u2".into(),
+                title: "另一个模组 (BetterF3)".into(),
+            },
+            Candidate {
+                url: "u3".into(),
+                title: "另一个版本 (BetterF3)".into(),
+            },
+        ];
+        let ranked = rank_candidates(&candidates, &[], "BetterF3", "betterf3");
+        assert_eq!(unique_exact_candidate(&ranked), Err(3));
+        assert_eq!(unique_exact_candidate(&ranked[..1]), Ok(Some(ranked[0].1)));
+        assert_eq!(
+            unique_exact_candidate(&[(text::NameMatch::Fuzzy, 0)]),
+            Ok(None)
         );
     }
 
-    /// 对照组：确认 `Hint` 确实会被裁决层丢弃。
-    ///
-    /// 这条解释「为什么不能用 Hint」，与上一条配合。
     #[test]
-    fn hint_级证据确实会被裁决层丢弃() {
+    fn 括号后缀不能当作独立名称() {
+        let names = title_variants("Create (Forge) 扩展");
+        assert!(!names.iter().any(|name| name == "Create" || name == "Forge"));
+    }
+
+    #[test]
+    fn 模糊匹配的运行环境只作提示不参与裁决() {
         use triage_core::adjudicate::{Policy, adjudicate};
-
-        let hint_ev = Evidence::new(
-            "mcmod",
-            "MC百科",
-            Some(SideRequirement::DisplayOnly),
-            Confidence::Hint,
-            "同名条目之一",
+        let evidence = extract_environment_evidence(
+            "<li>运行环境: 客户端需装, 服务端无效</li>",
+            "u",
+            "相似名称",
+            text::NameMatch::Fuzzy,
         );
-        let verdict = adjudicate(vec![hint_ev], Policy::PreferServerWhenConfident);
+        assert_eq!(evidence.confidence, Confidence::Hint);
         assert_eq!(
-            verdict.requirement,
-            SideRequirement::Unresolved,
-            "Hint 会被丢弃——这正是同名降级不能用它的原因"
-        );
-
-        let prob_ev = Evidence::new(
-            "mcmod",
-            "MC百科",
-            Some(SideRequirement::DisplayOnly),
-            Confidence::Probable,
-            "同名条目之一",
-        );
-        let verdict = adjudicate(vec![prob_ev], Policy::PreferServerWhenConfident);
-        assert_eq!(
-            verdict.requirement,
-            SideRequirement::DisplayOnly,
-            "Probable 能产出结论，所以同名降级要用它"
-        );
-    }
-
-    /// 同名核对上限是契约的一部分：每多核一个就多一次详情页请求。
-    #[test]
-    fn 同名核对上限是_1() {
-        assert_eq!(
-            MAX_SAME_NAME, 1,
-            "调大这个数等于给站点加压，改之前先测一遍命中率收益"
+            adjudicate(vec![evidence], Policy::PreferServerWhenConfident).requirement,
+            SideRequirement::Unresolved
         );
     }
 }

@@ -32,6 +32,9 @@ pub struct SourceConfig {
     pub enabled: bool,
     /// 查询顺序，小的先查
     pub order: u32,
+    /// 单来源并发上限；旧配置缺失时使用对应来源的默认值。
+    #[serde(default)]
+    pub concurrency: Option<usize>,
 }
 
 impl SourceConfig {
@@ -40,7 +43,25 @@ impl SourceConfig {
             id: id.to_string(),
             enabled,
             order,
+            concurrency: None,
         }
+    }
+
+    /// 返回有效并发上限；全局请求上限为 12。
+    pub fn effective_concurrency(&self) -> usize {
+        self.concurrency
+            .unwrap_or_else(|| default_source_concurrency(&self.id))
+            .clamp(1, 12)
+    }
+}
+
+/// 老配置和尚未设置的来源使用的并发上限。
+pub fn default_source_concurrency(id: &str) -> usize {
+    match id {
+        "mcmod" | "curseforge" => 1,
+        "minekuai" => 3,
+        "modrinth" => 4,
+        _ => 1,
     }
 }
 
@@ -1240,6 +1261,29 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 旧来源配置并发默认值及边界() {
+        for (id, expected) in [
+            ("mcmod", 1),
+            ("minekuai", 3),
+            ("modrinth", 4),
+            ("curseforge", 1),
+        ] {
+            let old = format!(r#"{{"id":"{id}","enabled":true,"order":1}}"#);
+            let mut source: SourceConfig = serde_json::from_str(&old).unwrap();
+            assert_eq!(source.concurrency, None);
+            assert_eq!(source.effective_concurrency(), expected);
+            source.concurrency = Some(0);
+            assert_eq!(source.effective_concurrency(), 1);
+            source.concurrency = Some(usize::MAX);
+            assert_eq!(source.effective_concurrency(), 12);
+            source.concurrency = Some(7);
+            let roundtrip: SourceConfig =
+                serde_json::from_str(&serde_json::to_string(&source).unwrap()).unwrap();
+            assert_eq!(roundtrip.concurrency, Some(7));
+        }
+    }
 
     #[test]
     fn 默认启用三个结构化来源() {

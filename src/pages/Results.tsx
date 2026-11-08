@@ -34,6 +34,7 @@ import {
   Stat,
 } from "../components/ui";
 import { DetailPanel, ResultsTable } from "../components/ResultsTable";
+import { ClassifyLogPanel } from "../components/ClassifyLogPanel";
 import { useApp, summaryStats } from "../store/app";
 import { IN_TAURI } from "../lib/bridge";
 import * as api from "../lib/bridge";
@@ -41,7 +42,7 @@ import { needsAttention } from "../lib/types";
 import type { OutputConfig as ExportFormats } from "../lib/types";
 import { t } from "../i18n";
 
-export function Results() {
+export function Results({ embedded = false }: { embedded?: boolean } = {}) {
   const inspectingId = useApp((s) => s.inspectingId);
   const inspect = useApp((s) => s.inspect);
   const live = useApp((s) => s.live);
@@ -360,7 +361,7 @@ export function Results() {
                       seconds: secondsText(stats.seconds),
                     })}
               </p>
-              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              <div className={`mt-1.5 flex w-fit max-w-full flex-wrap items-center gap-1 ${pendingCount > 0 || (hasUsableResult && !embedded) ? "button-group-surface" : ""}`}>
                 {pendingCount > 0 && (
                   <Button
                     size="sm"
@@ -383,7 +384,7 @@ export function Results() {
                   {t("results.complete.export")}
                 </Button>
                 {/* 只有存在可用分类结果时才给「生成服务端」 */}
-                {hasUsableResult && (
+                {hasUsableResult && !embedded && (
                   <Button
                     size="sm"
                     variant="soft"
@@ -422,7 +423,7 @@ export function Results() {
           一排指标的卡间距应当明显小于它们与下方表格的间距，
           否则读起来像四个互不相关的块。
         */}
-        <div className="stats-grid grid gap-2">
+        <div className="stats-grid button-group-surface grid gap-2">
           <Stat
             label={t("results.stat.total")}
             value={stats.total}
@@ -499,7 +500,7 @@ export function Results() {
             </div>
           )}
 
-          <div className="ml-auto flex items-center gap-1">
+          <div className="button-group-surface ml-auto flex items-center gap-1">
             <Button
               size="sm"
               variant="ghost"
@@ -573,7 +574,8 @@ export function Results() {
                 hint={t("results.exportMarkdownHint")}
               />
             </div>
-            <div className="mt-2.5 flex justify-end gap-2">
+            <div className="mt-2.5 flex justify-end">
+              <div className="button-group-surface flex items-center gap-2">
               <Button
                 size="sm"
                 variant="ghost"
@@ -595,6 +597,7 @@ export function Results() {
               >
                 {t("results.exportPickDir")}
               </Button>
+              </div>
             </div>
           </Card>
         )}
@@ -637,6 +640,15 @@ export function Results() {
           还提醒，只会让用户以为自己漏看了什么。
           三类都清零就说明没什么要检查的，安静本来就是这个状态该有的样子。
         */}
+
+        {/* 分类日志：排查「明明站上有、这里却判待确认」的第一入口。
+            放在工具区末尾，表格仍占满剩余高度；嵌入模式（生成流程里的
+            分类阶段）不显示，那里空间要给结果表。 */}
+        {!embedded && (
+          <div className="mt-3">
+            <ClassifyLogPanel />
+          </div>
+        )}
       </div>
 
       {/* 主体：表格 + 详情。
@@ -655,8 +667,7 @@ export function Results() {
           这是加了留白包裹层之后最容易踩的一处。 */}
       <div className="page-pad-x flex min-h-0 flex-1 flex-col pt-2.5 pb-3">
         <div className="card-module relative flex min-h-0 flex-1">
-          <ResultsTable
-            attentionOnly={attentionOnly}
+          <ResultsTable            attentionOnly={attentionOnly}
             onAttentionOnlyChange={setAttentionOnly}
           />
           {inspecting && (

@@ -92,6 +92,17 @@ pub fn name_from_filename(file_name: &str) -> String {
     }
 }
 
+/// 去掉扩展名的文件名。
+///
+/// 只用于「从 jar 名里取括号标注」：`[更多箱子] ironchest-1.0.jar` 的主干是
+/// `[更多箱子] ironchest-1.0`，去掉 `.jar` 不影响括号内容，但能避免把扩展名
+/// 带进查询词。
+fn file_stem(file_name: &str) -> &str {
+    file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(head, _)| head)
+}
+
 /// 判断某个片段是否更像版本号 / 平台标识，而不是名字的一部分。
 fn looks_like_version_or_platform(part: &str) -> bool {
     const PLATFORM_WORDS: &[&str] = &[
@@ -403,6 +414,20 @@ pub fn query_candidates(
         push(&inner, &mut out);
     }
 
+    // ③-b 文件名方括号里的标注。
+    //
+    // 中文整合包作者习惯把译名写进 jar 名：`[更多箱子] ironchest-1.20.1.jar`、
+    // `【机械动力】create-0.5.jar`。这个中文名往往正是国内站点收录时用的标题，
+    // 而 `name_from_filename` 会**主动剥掉括号**（因为它对「猜模组名」是噪音），
+    // 于是最有价值的那一截从来没被发出去过——这是「手动能搜到、软件搜不到」
+    // 最常见的原因。
+    //
+    // 排在元数据名之后：它仍来自整合包作者的标注，可信度低于模组自己的名字，
+    // 但高于「剥完括号剩下的英文文件名」。
+    for inner in bracket_contents(file_stem(file_name)) {
+        push(&inner, &mut out);
+    }
+
     // ④ 模组 ID。下划线/连字符换成空格也要试：
     //    站点标题里写的是 `ClothConfig API` 这种连写形式，而 ID 是 `cloth_config`，
     //    直接拿 ID 去搜会因为分隔符不同而落空。
@@ -413,6 +438,15 @@ pub fn query_candidates(
     //    是所有候选里最不可信的一个，只在前面的都没得到结论时才轮到它。
     let from_file = name_from_filename(file_name);
     push(&from_file, &mut out);
+
+    // ⑥ 首字母缩写。中文社区普遍用 AE2 / IC2 / RS 这类简称称呼模组，
+    //    而站点标题里通常只有全名，两边对不上。只从**元数据名**生成缩写：
+    //    文件名是包作者改的，从它推缩写会造出大量无意义的字母组合。
+    for source in [display_name, &search_form(display_name)] {
+        for acronym in acronym_candidates(source) {
+            push(&acronym, &mut out);
+        }
+    }
 
     for alias in extra_aliases {
         push(alias, &mut out);
@@ -865,26 +899,69 @@ mod tests {
         assert_eq!(c.iter().filter(|s| fold(s) == "jei").count(), 1);
     }
 
-    /// ⚠ **查询词里绝不能出现文件名中的版本号与方括号标注。**
+    /// ⚠ **查询词里绝不能出现文件名中的版本号。**
     ///
     /// 2026-11-05 用真实 21 个模组实测：旧实现在三个模组上把改名后的
     /// 完整文件名当查询词发了出去（`[星光] starlight 1.0.2+forge.546ae87`
     /// 等），站点上全部 0 结果。整合包作者改过的名字不是模组名。
+    ///
+    /// 但**方括号里的中文译名要保留**：`[更多箱子] ironchest.jar` 里的
+    /// 「更多箱子」往往是国内站点收录时用的标题，正是最该发的查询词。
+    /// 旧实现把它连同版本号一起剥掉了，于是中文整合包里大量模组
+    /// 「手动能搜到、软件搜不到」。区别在于：整串带版本号的标注是噪音，
+    /// 括号里那一截中文是名字。
     #[test]
-    fn 查询候选不含文件名里的版本号与标注() {
+    fn 查询候选剔除版本号但保留方括号中文名() {
         let c = query_candidates(
             "Starlight",
             "starlight",
             "[星光] starlight-1.0.2+forge.546ae87.jar",
             &[],
         );
+        // 元数据里的名字仍然排第一
         assert_eq!(c.first().map(String::as_str), Some("Starlight"));
+        // 版本号与加载器标记不得进入任何查询词
         for q in &c {
             assert!(
-                !q.contains("1.0.2") && !q.contains("星光") && !q.contains("forge"),
-                "查询词不该带版本号或包作者的标注，实际：{c:?}"
+                !q.contains("1.0.2") && !q.contains("forge") && !q.contains("546ae87"),
+                "查询词不该带版本号或加载器标记，实际：{c:?}"
             );
         }
+        // 括号里的中文译名必须出现，且是独立的候选（不是与英文粘在一起）
+        assert!(
+            c.iter().any(|q| q == "星光"),
+            "方括号里的中文译名应当作为独立查询词，实际：{c:?}"
+        );
+    }
+
+    /// 中文整合包最常见的形态：中文译名在方括号里，英文名在后。
+    #[test]
+    fn 中文方括号译名成为候选() {
+        let c = query_candidates(
+            "Iron Chests",
+            "ironchest",
+            "[更多箱子] ironchest-1.20.1.jar",
+            &[],
+        );
+        assert!(
+            c.iter().any(|q| q == "更多箱子"),
+            "「更多箱子」是站上真正用的标题，必须被发出去，实际：{c:?}"
+        );
+    }
+
+    /// 缩写候选：中文社区常用 AE2 / IC2 这类简称。
+    #[test]
+    fn 缩写成为候选() {
+        let c = query_candidates(
+            "Applied Energistics 2",
+            "appliedenergistics2",
+            "appliedenergistics2-15.0.jar",
+            &[],
+        );
+        assert!(
+            c.iter().any(|q| fold(q) == "ae2"),
+            "应产出 ae2 这类社区常用缩写，实际：{c:?}"
+        );
     }
 
     /// 元数据里的名字优先于文件名推断——文件名是包作者改过的，可信度最低。

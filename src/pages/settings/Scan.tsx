@@ -1,18 +1,12 @@
 /**
  * 扫描行为设置。
  *
- * 四块：并发、重试、缓存，以及末尾一张卡里两个独立开关（复筛 / 拖放目录）。
- * 每块都给出「推荐值」——并发默认 4 不是随手定的，是实测出来的（见 scan.measured），
- * 用户看到理由才不会随手拉到 32。
+ * 包含重试、缓存和扫描行为设置。
  *
  * ── 为什么复筛与拖放目录合成一张卡 ──
  * 两者各自只有一个开关，单独成节时「标题 + 一句话说明 + 一张卡」占掉的高度
  * 比开关本身还多，两节叠起来接近半屏。合成一张卡、两行发丝线之后，
  * 它们仍然是两个独立的开关，但纵向只花两行。
- *
- * ── 说明文字的取舍 ──
- * 并发那一块的刻度文字已经写了「4（推荐）」，所以行尾不再挂一枚「推荐」标记——
- * 同一件事在同一行里说两遍。重试没有刻度，标记保留。
  *
  * 缓存这一块原来只有一行只读文字「保留 X 天」，改不了也清不掉：
  * 用户想清缓存只能自己去数据目录删文件夹，而那正是「功能缺口」而不是功能。
@@ -24,8 +18,6 @@ import {
   AlertTriangle,
   Database,
   FolderOpen,
-  Gauge,
-  Info,
   RotateCw,
   RotateCcw,
   Trash2,
@@ -62,7 +54,6 @@ function toDays(id: TtlId): number {
 
 export function ScanSettings() {
   const config = useApp((s) => s.config);
-  const setConcurrency = useApp((s) => s.setConcurrency);
   const setRecheck = useApp((s) => s.setRecheck);
   const patchConfig = useApp((s) => s.patchConfig);
   const notify = useApp((s) => s.notify);
@@ -140,7 +131,6 @@ export function ScanSettings() {
     );
   }
 
-  const n = config.scan.concurrency;
   const retries = config.scan.retries;
   const ttlDays = Math.round(config.cache_ttl_secs / 86400);
   /** 配置里若是历史遗留的非标准档位（例如手改过 1 天），就近归到某一档显示 */
@@ -190,66 +180,6 @@ export function ScanSettings() {
 
   return (
     <div className="module-stack">
-      {/* ── 并发 ── */}
-      <Section
-        title={t("scan.concurrency.title")}
-        description={t("scan.concurrency.desc")}
-        panel
-      >
-        <div className="divide-y divide-hairline">
-          <div className="space-y-2 px-4 py-2.5">
-            <div className="flex items-center gap-3">
-              <Gauge size={14} className="shrink-0 text-ink-faint" />
-              <Slider
-                value={n}
-                min={1}
-                max={16}
-                onChange={(v) => void setConcurrency(v)}
-              />
-              <Badge tone={n > 8 ? "unsure" : "brand"} mono>
-                {t("scan.concurrency.lanes", { count: n })}
-              </Badge>
-            </div>
-
-            {/* 刻度：三档语义各自写在刻度上，「4」那一档自带「推荐」二字，
-                所以行尾不再另挂一枚「推荐」标记 */}
-            <div className="flex justify-between font-mono text-micro text-ink-faint">
-              <span>{t("scan.concurrency.scale1")}</span>
-              <span>{t("scan.concurrency.scale2")}</span>
-              <span>{t("scan.concurrency.scale3")}</span>
-            </div>
-
-            {n > 8 && (
-              <Callout tone="warning" icon={<Info size={12} />}>
-                {t("scan.concurrency.warn")}
-              </Callout>
-            )}
-          </div>
-
-          {/* 实测数据：这是「为什么默认 4」的依据，不是又一个说明 */}
-          <div className="space-y-1 px-4 py-2.5">
-            <p className="text-meta font-medium text-ink">
-              {t("scan.measured.title")}
-            </p>
-            {[
-              [t("scan.measured.serial"), t("scan.measured.serialValue")],
-              [t("scan.measured.conc16"), t("scan.measured.conc16Value")],
-              [t("scan.measured.detail"), t("scan.measured.detailValue")],
-            ].map(([k, v]) => (
-              <div key={k} className="flex justify-between gap-3 text-meta">
-                <span className="text-muted-foreground">{k}</span>
-                <span className="shrink-0 font-mono text-ink-faint tabular-nums">
-                  {v}
-                </span>
-              </div>
-            ))}
-            <p className="pt-0.5 text-micro leading-relaxed text-ink-faint">
-              {t("scan.measured.conclusion")}
-            </p>
-          </div>
-        </div>
-      </Section>
-
       {/* ── 重试 ── */}
       <Section
         title={t("scan.retries.title")}

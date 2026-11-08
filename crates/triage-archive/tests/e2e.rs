@@ -101,7 +101,7 @@ fn fabric_声明服务端环境判为两端都需要() {
 }
 
 #[test]
-fn forge_依赖声明服务端判为两端都需要() {
+fn forge_依赖侧别不能判定模组服务端需求() {
     let dir = temp_dir("forge_server");
     let jar = make_jar(
         &dir,
@@ -125,7 +125,7 @@ version = "0.5.1"
     assert_eq!(meta.loader, triage_core::Loader::Forge);
     assert_eq!(meta.mod_id, "create");
     assert!(meta.dependency_sides.contains(&"SERVER".to_string()));
-    assert_eq!(requirement, SideRequirement::BothSides);
+    assert_eq!(requirement, SideRequirement::Unresolved);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

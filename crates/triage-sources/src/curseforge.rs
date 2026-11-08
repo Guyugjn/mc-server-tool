@@ -3,12 +3,11 @@
 //! 定位是最后的兜底：收录最全（大量老模组只有这里有），但网页结构复杂、
 //! 有反爬，且国内访问常需代理。所以默认不启用，由用户在设置里打开。
 //!
-//! 实现方式与 MC百科类似：搜索页 → 取项目页 → 从文本里识别侧别信息。
-//! CurseForge 的项目页有「Client-side only」这类标签，比自由文本可靠。
+//! 通过搜索页寻找身份匹配的项目；网页自由文本仅用于人工核查。
 
 use async_trait::async_trait;
-use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequirement, text};
-use triage_net::{FetchOutcome, HttpClient};
+use triage_core::{Evidence, EvidenceKind, ModProfile, text};
+use triage_net::{FetchOutcome, HttpClient, client::FetchError};
 
 use crate::{RemoteSource, inconclusive, inconclusive_kind};
 
@@ -23,7 +22,7 @@ pub struct CurseForgeSource;
 /// 只试第一个会让「显示名带后缀」的模组整条落空，理由与 MC百科 相同。
 /// CurseForge 在国内需要代理、响应慢，所以这里**不调大**上限，
 /// 只把它和另外三个来源对齐。
-const QUERY_ATTEMPTS: usize = 3;
+const QUERY_ATTEMPTS: usize = 6;
 
 #[async_trait]
 impl RemoteSource for CurseForgeSource {
@@ -52,7 +51,6 @@ impl RemoteSource for CurseForgeSource {
         }
 
         let mut tried: Vec<&str> = Vec::new();
-        let mut not_found_query: Option<&str> = None;
 
         for query in queries.iter().take(QUERY_ATTEMPTS) {
             tried.push(query);
@@ -71,7 +69,14 @@ impl RemoteSource for CurseForgeSource {
                         "请求被限流，本轮跳过",
                     )];
                 }
-                Ok(FetchOutcome::NotFound) => continue,
+                Ok(FetchOutcome::NotFound) => {
+                    return vec![inconclusive_kind(
+                        "curseforge",
+                        "CurseForge",
+                        EvidenceKind::NetworkError,
+                        "搜索页面不可用（HTTP 404），无法确认是否收录",
+                    )];
+                }
                 Ok(FetchOutcome::Failed(msg)) => {
                     return vec![inconclusive_kind(
                         "curseforge",
@@ -80,49 +85,93 @@ impl RemoteSource for CurseForgeSource {
                         format!("搜索失败：{msg}"),
                     )];
                 }
-                Err(e) => {
+                Err(e) => return vec![search_error_evidence(&e)],
+            };
+
+            let project_path = match classify_search_page(&html, query) {
+                SearchPage::Challenge => {
                     return vec![inconclusive_kind(
                         "curseforge",
                         "CurseForge",
-                        EvidenceKind::NetworkError,
-                        format!("请求异常：{e}（可能需要代理）"),
+                        EvidenceKind::Captcha,
+                        "搜索页面要求安全验证，请在浏览器查看站点访问条件后重试",
                     )];
                 }
+                SearchPage::Project(path) => path,
+                SearchPage::Unrecognized => continue,
             };
-
-            let Some(project_path) = find_minecraft_mod_link(&html) else {
-                not_found_query = Some(query);
+            let slug = project_path.trim_start_matches("/minecraft/mc-mods/");
+            if ![profile.display_name.as_str(), profile.mod_id.as_str()]
+                .iter()
+                .any(|identity| {
+                    text::is_searchable(identity)
+                        && text::name_relation(identity, slug) == text::NameMatch::Exact
+                })
+            {
                 continue;
-            };
+            }
 
             let page_url = format!("{PAGE_ORIGIN}{project_path}");
-            // let-else 把「成功的一条路」与「其余全部当作失败」分开写，
-            // 比 match + 通配失败分支更能表达意图：这里不区分失败的具体种类。
-            let Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) = http
-                .get_text_versioned(SITE, "curseforge-page", &page_url, &profile.version)
-                .await
-            else {
-                return vec![inconclusive_kind(
-                    "curseforge",
-                    "CurseForge",
-                    EvidenceKind::NetworkError,
-                    "找到条目但详情页读取失败",
-                )];
-            };
-
-            return vec![extract_side_evidence(&page, &page_url, query)];
+            return vec![extract_side_evidence("", &page_url, query)];
         }
 
         vec![inconclusive_kind(
             "curseforge",
             "CurseForge",
-            EvidenceKind::NotFound,
-            match not_found_query {
-                Some(q) => format!("搜索「{q}」未找到模组条目"),
-                None => format!("试过「{}」，都没有结果", tried.join("」「")),
-            },
+            EvidenceKind::NetworkError,
+            format!(
+                "搜索「{}」的页面结构无法识别或没有可确认的精确项目，无法判断是否收录；请在浏览器手动核查",
+                tried.join("」「")
+            ),
         )]
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SearchPage {
+    Challenge,
+    Project(String),
+    Unrecognized,
+}
+
+fn classify_search_page(html: &str, query: &str) -> SearchPage {
+    if is_verification_challenge(html) {
+        SearchPage::Challenge
+    } else if let Some(path) = find_matching_mod_link(html, query) {
+        SearchPage::Project(path)
+    } else {
+        SearchPage::Unrecognized
+    }
+}
+
+/// 仅对明确要求验证的页面特征标记验证，普通脚本外壳不作此判断。
+fn is_verification_challenge(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "<title>just a moment...</title>",
+        "checking your browser before accessing",
+        "verify you are human",
+        "performing security verification",
+        "请完成安全验证",
+        "请先完成人机验证",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn search_error_evidence(error: &FetchError) -> Evidence {
+    let message = match error {
+        FetchError::Status { status: 403 } => {
+            "搜索请求被站点拒绝（HTTP 403）；请在浏览器手动查看或检查网络访问条件".to_owned()
+        }
+        _ => format!("搜索请求异常：{error}（请检查网络访问条件）"),
+    };
+    inconclusive_kind(
+        "curseforge",
+        "CurseForge",
+        EvidenceKind::NetworkError,
+        message,
+    )
 }
 
 /// 从搜索结果里找 Minecraft 模组详情页。
@@ -150,59 +199,50 @@ pub fn find_minecraft_mod_link(html: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// 从项目页文本里识别侧别。
-pub fn extract_side_evidence(html: &str, url: &str, query: &str) -> Evidence {
-    let plain = strip_tags(html);
-    let lower = plain.to_lowercase();
-
-    // CurseForge 有结构化的侧别标签，优先用
-    if lower.contains("client-side only") || lower.contains("仅客户端") {
-        return Evidence::new(
-            "curseforge",
-            "CurseForge",
-            Some(SideRequirement::DisplayOnly),
-            Confidence::Probable,
-            "CurseForge 页面标注为仅客户端",
-        )
-        .with_reference(url.to_string());
+fn find_matching_mod_link(html: &str, query: &str) -> Option<String> {
+    const PREFIX: &str = "/minecraft/mc-mods/";
+    let mut matched: Option<String> = None;
+    for (index, _) in html.match_indices("href=") {
+        let value = &html[index + 5..];
+        let quote = value.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            continue;
+        }
+        let rest = &value[1..];
+        let Some(end) = rest.find(quote) else {
+            continue;
+        };
+        let path = &rest[..end];
+        let Some(slug) = path.strip_prefix(PREFIX) else {
+            continue;
+        };
+        if slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || text::name_relation(query, slug) != text::NameMatch::Exact
+        {
+            continue;
+        }
+        if matched.as_deref().is_some_and(|previous| previous != path) {
+            return None;
+        }
+        matched = Some(path.to_owned());
     }
+    matched
+}
 
-    if lower.contains("server-side") || lower.contains("服务端") {
-        return Evidence::new(
-            "curseforge",
-            "CurseForge",
-            Some(SideRequirement::BothSides),
-            Confidence::Probable,
-            "CurseForge 页面提到服务端需求",
-        )
-        .with_reference(url.to_string());
-    }
-
+/// 网页自由文本缺少可验证的字段来源与版本范围，不直接用于裁决。
+pub fn extract_side_evidence(_html: &str, url: &str, query: &str) -> Evidence {
     inconclusive(
         "curseforge",
         "CurseForge",
-        format!("页面未标注侧别（{}）", truncate(query, 20)),
+        format!(
+            "仅凭搜索结果无法验证当前文件侧别，请手动核对（{}）",
+            truncate(query, 20)
+        ),
     )
     .with_reference(url.to_string())
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
-            }
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn urlencode(input: &str) -> String {
@@ -253,17 +293,93 @@ mod tests {
     }
 
     #[test]
-    fn 识别仅客户端标注() {
-        let html = "<div>Client-side only</div>";
-        let e = extract_side_evidence(html, "u", "x");
-        assert_eq!(e.supports, Some(SideRequirement::DisplayOnly));
+    fn 页面模糊文本或否定语句不作为分类依据() {
+        for html in [
+            "<div>Client-side only</div>",
+            "<div>Not client-side only</div>",
+            "<div>Requires on server-side</div>",
+            "<div>不需要安装在服务端</div>",
+            "<script>client-side only</script>",
+        ] {
+            let e = extract_side_evidence(html, "u", "x");
+            assert_eq!(e.supports, None);
+            assert_eq!(e.confidence, triage_core::Confidence::Hint);
+        }
     }
 
     #[test]
-    fn 识别服务端需求() {
-        let html = "<div>Requires on server-side</div>";
-        let e = extract_side_evidence(html, "u", "x");
-        assert_eq!(e.supports, Some(SideRequirement::BothSides));
+    fn 搜索只采用精确项目标识而非首条结果() {
+        let html = r#"<a href="/minecraft/mc-mods/sodium-extra">a</a><a href="/minecraft/mc-mods/sodium">b</a>"#;
+        assert_eq!(
+            find_matching_mod_link(html, "sodium"),
+            Some("/minecraft/mc-mods/sodium".into())
+        );
+        assert_eq!(find_matching_mod_link(html, "other"), None);
+        assert_eq!(
+            find_matching_mod_link(
+                r#"<a href="/minecraft/mc-mods/sodium/files">x</a>"#,
+                "sodium"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn 明确挑战优先于页面中的项目链接() {
+        let html = r#"<title>Just a moment...</title><a href="/minecraft/mc-mods/sodium">x</a>"#;
+        assert_eq!(classify_search_page(html, "sodium"), SearchPage::Challenge);
+        assert_eq!(
+            classify_search_page("<div>Verify you are human</div>", "sodium"),
+            SearchPage::Challenge
+        );
+    }
+
+    #[test]
+    fn 脚本外壳与未知页面不视为未收录() {
+        for html in [
+            "<html><div id=\"__next\"></div><script src=\"app.js\"></script></html>",
+            "<html><div>No results found</div></html>",
+            "<html><script src=\"captcha-library.js\"></script></html>",
+            "<html></html>",
+        ] {
+            assert_eq!(
+                classify_search_page(html, "sodium"),
+                SearchPage::Unrecognized
+            );
+        }
+    }
+
+    #[test]
+    fn 精确匹配可返回项目但不接受相近项目() {
+        let html = r#"<a href="/minecraft/mc-mods/sodium-extra">x</a><a href="/minecraft/mc-mods/sodium">y</a>"#;
+        assert_eq!(
+            classify_search_page(html, "sodium"),
+            SearchPage::Project("/minecraft/mc-mods/sodium".into())
+        );
+        assert_eq!(
+            classify_search_page(html, "other"),
+            SearchPage::Unrecognized
+        );
+    }
+
+    #[test]
+    fn 站点拒绝访问与普通错误分别提示() {
+        let denied = search_error_evidence(&FetchError::Status { status: 403 });
+        assert_eq!(denied.kind, EvidenceKind::NetworkError);
+        assert!(denied.rationale.contains("HTTP 403"));
+        assert!(denied.supports.is_none());
+
+        let failure = search_error_evidence(&FetchError::Status { status: 500 });
+        assert!(failure.rationale.contains("500"));
+        assert!(!failure.rationale.contains("HTTP 403"));
+    }
+
+    #[test]
+    fn 找到项目时无需详情页文本也保留链接且不推断侧别() {
+        let url = "https://www.curseforge.com/minecraft/mc-mods/sodium";
+        let e = extract_side_evidence("", url, "sodium");
+        assert!(e.supports.is_none());
+        assert_eq!(e.reference.as_deref(), Some(url));
     }
 
     #[test]

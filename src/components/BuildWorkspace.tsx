@@ -32,7 +32,7 @@ export function BuildWorkspace({
   return (
     <div className="build-workspace-root flex min-h-0 flex-1 flex-col">
       <nav className="build-workspace-track page-pad-x shrink-0" aria-label={t("build.workspace.currentStep")}>
-        <ol className="flex w-full items-center gap-2 overflow-x-auto">
+        <ol className="button-group-surface build-step-group flex w-full items-center gap-2 overflow-x-auto">
           {steps.map((step, index) => {
             const number = index + 1;
             const active = number === activeStep;

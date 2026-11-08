@@ -9,6 +9,219 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use triage_core::Loader;
 
+pub(crate) fn world_is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn reject_world_link_ancestors(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if world_is_link(&meta) => {
+                return Err(format!(
+                    "路径包含符号链接或重解析点：{}",
+                    ancestor.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法检查路径 {}：{e}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+fn world_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("无法读取存档路径 {}：{e}", path.display()))?;
+    if world_is_link(&meta) {
+        return Err(format!(
+            "存档路径包含符号链接或重解析点：{}",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+fn valid_world_name(name: &str) -> bool {
+    use std::path::Component;
+    !name.is_empty()
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.ends_with([' ', '.'])
+        && matches!(
+            (
+                Path::new(name).components().next(),
+                Path::new(name).components().nth(1)
+            ),
+            (Some(Component::Normal(_)), None)
+        )
+}
+
+/// 读取客户端实例下可识别的存档名称。
+pub fn list_worlds(client: &Path) -> Result<Vec<String>, String> {
+    reject_world_link_ancestors(client)?;
+    if !world_metadata(client)?.is_dir() {
+        return Err("客户端路径不是目录".into());
+    }
+    let saves = client.join("saves");
+    match std::fs::symlink_metadata(&saves) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("无法读取存档目录：{e}")),
+        Ok(meta) if world_is_link(&meta) || !meta.is_dir() => {
+            return Err("saves 不是安全的普通目录".into());
+        }
+        Ok(_) => {}
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&saves).map_err(|e| format!("读取存档列表失败：{e}"))? {
+        let entry = entry.map_err(|e| format!("读取存档列表失败：{e}"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !valid_world_name(&name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if world_is_link(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let level = entry.path().join("level.dat");
+        let Ok(meta) = std::fs::symlink_metadata(&level) else {
+            continue;
+        };
+        if !world_is_link(&meta) && meta.is_file() && std::fs::File::open(&level).is_ok() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// 校验存档并检查整棵目录树，不跟随符号链接或重解析点。
+pub fn validate_world(
+    client: &Path,
+    name: &str,
+    cancel: &dyn Fn() -> bool,
+    scan_tree: bool,
+) -> Result<PathBuf, String> {
+    if cancel() {
+        return Err("存档预检查已取消".into());
+    }
+    reject_world_link_ancestors(client)?;
+    if !valid_world_name(name) {
+        return Err("存档名称必须是 saves 下的直接子目录名称".into());
+    }
+    if !world_metadata(client)?.is_dir() {
+        return Err("客户端路径不是目录".into());
+    }
+    let saves = client.join("saves");
+    if !world_metadata(&saves)?.is_dir() {
+        return Err("saves 不是目录".into());
+    }
+    let world = saves.join(name);
+    if !world_metadata(&world)?.is_dir() {
+        return Err("存档不是目录".into());
+    }
+    let level = world.join("level.dat");
+    if !world_metadata(&level)?.is_file() {
+        return Err("存档缺少有效的 level.dat".into());
+    }
+    std::fs::File::open(&level).map_err(|e| format!("无法读取 level.dat：{e}"))?;
+    let mut pending = if scan_tree {
+        vec![world.clone()]
+    } else {
+        Vec::new()
+    };
+    while let Some(dir) = pending.pop() {
+        if cancel() {
+            return Err("存档预检查已取消".into());
+        }
+        for item in std::fs::read_dir(&dir)
+            .map_err(|e| format!("无法读取存档目录 {}：{e}", dir.display()))?
+        {
+            if cancel() {
+                return Err("存档预检查已取消".into());
+            }
+            let path = item.map_err(|e| format!("读取存档条目失败：{e}"))?.path();
+            let meta = world_metadata(&path)?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if !meta.is_file() {
+                return Err(format!("存档包含不支持的文件类型：{}", path.display()));
+            }
+        }
+    }
+    Ok(world)
+}
+
+/// 只创建新目标，绝不覆盖现有存档。
+pub fn copy_world(source: &Path, target: &Path, cancel: &dyn Fn() -> bool) -> Result<(), String> {
+    std::fs::create_dir(target).map_err(|e| format!("无法创建 World，目标可能已存在：{e}"))?;
+    let mut pending = vec![(source.to_path_buf(), target.to_path_buf())];
+    while let Some((src, dst)) = pending.pop() {
+        if cancel() {
+            return Err("复制存档已取消；已复制的 World 保留，请手动检查。".into());
+        }
+        for item in std::fs::read_dir(&src).map_err(|e| format!("读取存档失败：{e}"))? {
+            let item = item.map_err(|e| format!("读取存档条目失败：{e}"))?;
+            let from = item.path();
+            let meta = world_metadata(&from)?;
+            let name = item.file_name();
+            if src == source && name.to_string_lossy().eq_ignore_ascii_case("session.lock") {
+                continue;
+            }
+            let to = dst.join(name);
+            if meta.is_dir() {
+                std::fs::create_dir(&to).map_err(|e| format!("创建存档目录失败：{e}"))?;
+                pending.push((from, to));
+            } else if meta.is_file() {
+                let mut input =
+                    std::fs::File::open(&from).map_err(|e| format!("读取存档文件失败：{e}"))?;
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)
+                    .map_err(|e| format!("创建存档文件失败：{e}"))?;
+                use std::io::{Read, Write};
+                let mut buffer = [0u8; 65536];
+                loop {
+                    if cancel() {
+                        return Err(
+                            "复制存档已取消；部分 World 保留，请重选输出目录或手动检查。".into(),
+                        );
+                    }
+                    let n = input
+                        .read(&mut buffer)
+                        .map_err(|e| format!("读取存档文件失败：{e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buffer[..n])
+                        .map_err(|e| format!("复制存档文件失败：{e}"))?;
+                }
+            } else {
+                return Err(format!("存档包含不支持的文件类型：{}", from.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 客户端实例里可复制的目录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopyableDir {
@@ -33,10 +246,7 @@ pub struct ClientInstance {
     pub dirs: Vec<CopyableDir>,
 }
 
-/// 值得考虑复制到服务端的目录。
-///
-/// 判断标准：这个目录里的东西会不会影响**服务端行为**。
-/// `resourcepacks`、`shaderpacks`、`screenshots` 纯客户端，不列。
+/// 已知目录的默认勾选状态；其他目录也列出，但默认不勾选。
 const CANDIDATE_DIRS: &[(&str, bool)] = &[
     ("config", true),
     ("defaultconfigs", true),
@@ -566,9 +776,15 @@ fn dir_stats(dir: &Path, max_files: usize) -> (usize, u64) {
                 break;
             }
             let p = e.path();
-            if p.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(p);
-            } else if let Ok(meta) = p.metadata() {
+            } else if meta.is_file() {
                 count += 1;
                 bytes += meta.len();
             }
@@ -755,22 +971,41 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
 
     let required_java = game_version.as_deref().and_then(required_java_for);
 
-    // 列出可复制目录
+    // 列出实例根目录下的所有目录；未知目录不自动勾选。
+    let entries = std::fs::read_dir(root)
+        .map_err(|e| format!("无法读取客户端目录 {}：{e}", root.display()))?;
     let mut dirs = Vec::new();
-    for (name, recommended) in CANDIDATE_DIRS {
-        let path = root.join(name);
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取客户端目录条目失败：{e}"))?;
+        let path = entry.path();
         if !path.is_dir() {
             continue;
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let recommended = CANDIDATE_DIRS
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(&name))
+            .is_some_and(|(_, recommended)| *recommended);
         let (file_count, bytes) = dir_stats(&path, 5000);
         dirs.push(CopyableDir {
-            name: (*name).to_string(),
+            name,
             path: path.display().to_string(),
             file_count,
             bytes,
-            recommended: *recommended,
+            recommended,
         });
     }
+    dirs.sort_by(|a, b| {
+        let position = |name: &str| {
+            CANDIDATE_DIRS
+                .iter()
+                .position(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                .unwrap_or(CANDIDATE_DIRS.len())
+        };
+        position(&a.name)
+            .cmp(&position(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     Ok(ClientInstance {
         root: root.display().to_string(),
@@ -945,18 +1180,23 @@ pub struct ServerPaths {
 /// 返回 zip 的完整路径。同名 zip 已存在时自动加数字后缀，
 /// 不覆盖——覆盖掉用户上一份可开服包是危险的。
 pub fn pack_zip(out_dir: &Path) -> Result<PathBuf, String> {
+    pack_zip_named(out_dir, out_dir)
+}
+
+/// 将目录内容打包到指定输出目录名对应的 ZIP，不覆盖已有文件。
+pub fn pack_zip_named(out_dir: &Path, output_name: &Path) -> Result<PathBuf, String> {
     use zip::write::SimpleFileOptions;
 
     if !out_dir.is_dir() {
         return Err(format!("不是一个目录：{}", out_dir.display()));
     }
 
-    let name = out_dir
+    let name = output_name
         .file_name()
         .map_or_else(|| "服务端".into(), |n| n.to_string_lossy().to_string());
 
     // 选一个不冲突的文件名
-    let parent = out_dir.parent().unwrap_or(out_dir);
+    let parent = output_name.parent().unwrap_or(output_name);
     let mut zip_path = parent.join(format!("{name}.zip"));
     let mut n = 1;
     while zip_path.exists() {
@@ -967,7 +1207,20 @@ pub fn pack_zip(out_dir: &Path) -> Result<PathBuf, String> {
         }
     }
 
-    let file = std::fs::File::create(&zip_path).map_err(|e| format!("创建 zip 失败：{e}"))?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&zip_path)
+        .map_err(|e| format!("创建 zip 失败：{e}"))?;
+    struct PartialZip(PathBuf, bool);
+    impl Drop for PartialZip {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut partial = PartialZip(zip_path.clone(), false);
     let mut zw = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -978,40 +1231,45 @@ pub fn pack_zip(out_dir: &Path) -> Result<PathBuf, String> {
     let mut written = 0usize;
 
     while let Some(cur) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
+        let entries =
+            std::fs::read_dir(&cur).map_err(|e| format!("读取目录失败 {}：{e}", cur.display()))?;
+        for entry in entries {
+            let p = entry.map_err(|e| format!("读取目录项失败：{e}"))?.path();
+            let kind = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("读取文件信息失败 {}：{e}", p.display()))?;
+            if kind.file_type().is_symlink() {
+                return Err(format!("不能打包符号链接：{}", p.display()));
+            }
+            if kind.is_dir() {
                 stack.push(p);
                 continue;
             }
 
             // zip 里的路径用相对路径，且统一用正斜杠——
             // Windows 的反斜杠在其他平台上解析不出来
-            let Ok(rel) = p.strip_prefix(out_dir) else {
-                continue;
-            };
-            let Some(rel_str) = rel.to_str() else {
-                continue;
-            };
+            if !kind.is_file() {
+                return Err(format!("不能打包特殊文件：{}", p.display()));
+            }
+            let rel = p
+                .strip_prefix(out_dir)
+                .map_err(|e| format!("计算压缩路径失败：{e}"))?;
+            let rel_str = rel
+                .to_str()
+                .ok_or_else(|| format!("文件路径不是有效文本：{}", p.display()))?;
             let entry_name = rel_str.replace('\\', "/");
 
-            if zw.start_file(&entry_name, options).is_err() {
-                continue;
-            }
-
-            let Ok(mut src) = std::fs::File::open(&p) else {
-                continue;
-            };
-            if std::io::copy(&mut src, &mut zw).is_ok() {
-                written += 1;
-            }
+            let mut src = std::fs::File::open(&p)
+                .map_err(|e| format!("打开文件失败 {}：{e}", p.display()))?;
+            zw.start_file(&entry_name, options)
+                .map_err(|e| format!("写入压缩包条目失败 {entry_name}：{e}"))?;
+            std::io::copy(&mut src, &mut zw)
+                .map_err(|e| format!("压缩文件失败 {}：{e}", p.display()))?;
+            written += 1;
         }
     }
 
     zw.finish().map_err(|e| format!("完成 zip 失败：{e}"))?;
+    partial.1 = true;
 
     tracing::info!(
         zip = %zip_path.display(),
@@ -1031,6 +1289,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn 识别中文存档并复制而不覆盖() {
+        let root = temp_dir("world_copy");
+        let client = root.join("客户端");
+        let world = client.join("saves").join("中文存档");
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        std::fs::write(world.join("region").join("r.0.0.mca"), b"region").unwrap();
+        std::fs::write(world.join("session.lock"), b"lock").unwrap();
+        assert_eq!(list_worlds(&client).unwrap(), vec!["中文存档"]);
+        assert!(validate_world(&client, "../中文存档", &|| false, true).is_err());
+        assert!(validate_world(&client, "中文存档", &|| true, true).is_err());
+        let checked = validate_world(&client, "中文存档", &|| false, true).unwrap();
+        let target = root.join("World");
+        copy_world(&checked, &target, &|| false).unwrap();
+        assert_eq!(std::fs::read(target.join("level.dat")).unwrap(), b"level");
+        assert!(!target.join("session.lock").exists());
+        assert!(copy_world(&checked, &target, &|| false).is_err());
+        assert_eq!(std::fs::read(world.join("session.lock")).unwrap(), b"lock");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 存档中的符号链接必须拒绝() {
+        let root = temp_dir("world_symlink");
+        let client = root.join("客户端");
+        let world = client.join("saves").join("存档");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        std::os::unix::fs::symlink(root.join("外部"), world.join("链接")).unwrap();
+        assert!(validate_world(&client, "存档", &|| false, true).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 指定名称打包不覆盖原目录和已有压缩包() {
+        let root = temp_dir("zip_named");
+        let staging = root.join("临时目录");
+        let target = root.join("服务端");
+        std::fs::create_dir_all(staging.join("mods")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(staging.join("mods").join("测试.jar"), b"mod").unwrap();
+        std::fs::write(target.join("用户文件"), "保留".as_bytes()).unwrap();
+        std::fs::write(root.join("服务端.zip"), "旧包".as_bytes()).unwrap();
+        let path = pack_zip_named(&staging, &target).unwrap();
+        assert_eq!(path, root.join("服务端 (1).zip"));
+        assert_eq!(
+            std::fs::read(root.join("服务端.zip")).unwrap(),
+            "旧包".as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(target.join("用户文件")).unwrap(),
+            "保留".as_bytes()
+        );
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        use std::io::Read;
+        let mut data = Vec::new();
+        zip.by_name("mods/测试.jar")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"mod");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 打包失败时保留生成目录() {
+        let root = temp_dir("zip_failure");
+        let staging = root.join("临时目录");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("文件.txt"), b"data").unwrap();
+        let invalid_parent = root.join("不是目录");
+        std::fs::write(&invalid_parent, b"data").unwrap();
+        assert!(pack_zip_named(&staging, &invalid_parent.join("服务端")).is_err());
+        assert_eq!(std::fs::read(staging.join("文件.txt")).unwrap(), b"data");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1129,20 +1466,39 @@ mod tests {
         std::fs::write(dir.join("config").join("a.toml"), b"12345").unwrap();
         std::fs::create_dir_all(dir.join("shaderpacks")).unwrap();
         std::fs::write(dir.join("shaderpacks").join("s.zip"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("自定义数据").join("子目录")).unwrap();
+        std::fs::write(
+            dir.join("自定义数据").join("子目录").join("数据.txt"),
+            b"123",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("worldgen")).unwrap();
+        std::fs::write(dir.join("普通文件.txt"), b"x").unwrap();
 
         let inst = probe(&dir).unwrap();
         let names: Vec<&str> = inst.dirs.iter().map(|d| d.name.as_str()).collect();
 
-        assert!(names.contains(&"config"), "config 应被列出");
-        assert!(
-            !names.contains(&"shaderpacks"),
-            "光影包是纯客户端的，不该列出"
+        assert_eq!(
+            names,
+            ["config", "worldgen", "mods", "shaderpacks", "自定义数据"]
         );
-
         let config = inst.dirs.iter().find(|d| d.name == "config").unwrap();
         assert_eq!(config.file_count, 1);
         assert_eq!(config.bytes, 5);
         assert!(config.recommended);
+        for name in ["worldgen", "mods", "shaderpacks", "自定义数据"] {
+            assert!(
+                !inst
+                    .dirs
+                    .iter()
+                    .find(|d| d.name == name)
+                    .unwrap()
+                    .recommended
+            );
+        }
+        let custom = inst.dirs.iter().find(|d| d.name == "自定义数据").unwrap();
+        assert_eq!((custom.file_count, custom.bytes), (1, 3));
+        assert_eq!(Path::new(&custom.path), dir.join("自定义数据"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

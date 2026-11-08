@@ -1,0 +1,101 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useApp } from "../store/app";
+import { ClassifyLogPanel } from "./ClassifyLogPanel";
+import type { ClassifyLogEntry } from "../lib/bridge";
+
+vi.mock("../lib/bridge", () => ({
+  IN_TAURI: true,
+  formatUserError: String,
+  exportClassifyLog: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+const entry = (
+  seq: number,
+  level: ClassifyLogEntry["level"],
+  message: string,
+  extra: Partial<ClassifyLogEntry> = {},
+): ClassifyLogEntry => ({
+  seq,
+  elapsed_ms: seq * 100,
+  level,
+  category: "query",
+  mod_id: "",
+  file_name: "",
+  source: "",
+  message,
+  ...extra,
+});
+
+beforeEach(() => {
+  useApp.setState({
+    classifyLog: [],
+    classifyLogDropped: 0,
+    exportClassifyLog: vi.fn() as never,
+    notify: { success: vi.fn(), error: vi.fn() } as never,
+  });
+});
+afterEach(cleanup);
+
+describe("分类日志面板", () => {
+  it("没有日志时给出可操作的空状态", () => {
+    render(<ClassifyLogPanel />);
+    expect(screen.getByText(/还没有日志/)).toBeTruthy();
+  });
+
+  it("默认只看问题，切到全部才显示信息级", () => {
+    useApp.setState({
+      classifyLog: [
+        entry(0, "info", "读取到描述符 fabric.mod.json"),
+        entry(1, "warn", "试过「星光」，搜索没有命中"),
+      ],
+    });
+    render(<ClassifyLogPanel />);
+
+    // 默认过滤掉 info
+    expect(screen.queryByText(/读取到描述符/)).toBeNull();
+    expect(screen.getByText(/搜索没有命中/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText(/全部/));
+    expect(screen.getByText(/读取到描述符/)).toBeTruthy();
+  });
+
+  it("按模组名筛选，且同时匹配文件名与正文", () => {
+    useApp.setState({
+      classifyLog: [
+        entry(0, "warn", "没有命中", { mod_id: "jei", file_name: "jei-1.20.jar" }),
+        entry(1, "warn", "没有命中", { mod_id: "sodium", file_name: "sodium.jar" }),
+      ],
+    });
+    render(<ClassifyLogPanel />);
+
+    const box = screen.getByLabelText("按模组名或内容搜索");
+    fireEvent.change(box, { target: { value: "jei" } });
+    expect(screen.getByText(/jei/)).toBeTruthy();
+    expect(screen.queryByText(/sodium/)).toBeNull();
+  });
+
+  it("超长列表只渲染最近若干条并如实提示", () => {
+    const many = Array.from({ length: 620 }, (_, i) =>
+      entry(i, "warn", `第 ${i} 条`),
+    );
+    useApp.setState({ classifyLog: many });
+    render(<ClassifyLogPanel />);
+
+    expect(screen.getByText(/仅显示最近 500 条/)).toBeTruthy();
+    // 最新的一条在，最早的被截断
+    expect(screen.getByText(/第 619 条/)).toBeTruthy();
+    expect(screen.queryByText(/第 0 条/)).toBeNull();
+  });
+
+  it("丢弃过旧日志时如实告知，不假装日志完整", () => {
+    useApp.setState({
+      classifyLog: [entry(0, "warn", "x")],
+      classifyLogDropped: 12,
+    });
+    render(<ClassifyLogPanel />);
+    expect(screen.getByText(/更早的 12 条/)).toBeTruthy();
+  });
+});

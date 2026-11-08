@@ -15,6 +15,8 @@
 
 import { Children, useEffect, useRef, useState } from "react";
 import { BuildWorkspace } from "../components/BuildWorkspace";
+import { Results } from "./Results";
+import { ServerSettings } from "./settings/Server";
 import { PackDropHint } from "../components/PackDropHint";
 import {
   AlertTriangle,
@@ -47,7 +49,7 @@ import {
 } from "../components/ui";
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
-import { IN_TAURI } from "../lib/bridge";
+import { IN_TAURI, listClientWorlds } from "../lib/bridge";
 import { LaunchDiagnosisPanel } from "../components/LaunchDiagnosisPanel";
 import { loaderLabel, type BuildResult } from "../lib/types";
 import { t } from "../i18n";
@@ -68,6 +70,12 @@ import {
  * 本程序能自动装起来的服务端加载器。
  * Quilt 。unknown 在后端会被拒绝，前端也必须一致地阻断—— * 只靠后端拒绝的话，用户会先把整套流程走完，最后一步才被告知不行。 * 前端置灰是体验层，真正的拦截在后端（那边会返回可读错误） */
 const SUPPORTED_LOADERS = new Set(["fabric", "forge", "neo-forge"]);
+
+const CLIENT_DIRS = new Set([
+  "assets", "libraries", "versions", "resourcepacks", "shaderpacks", "screenshots",
+  "logs", "crash-reports", "pcl", "webcache", "saves",
+]);
+const isModsDir = (name: string) => name.toLowerCase() === "mods";
 
 /** 已完成的步骤折叠成一行时的摘要样式。 */
 function SummaryLine({ children }: { children: React.ReactNode }) {
@@ -332,9 +340,42 @@ export function Build() {
   // 曾经用 `[]` 同时表示这两件事，导致用户取消掉最后一个勾选后
   // 立刻被回退成推荐项——看起来像点击无效，也永远生不成不带配置目录的服务端
   const [copyDirs, setCopyDirs] = useState<string[] | null>(null);
+  const [worlds, setWorlds] = useState<{
+    root: string;
+    names: string[];
+    selected: string | null;
+    status: "loading" | "ready" | "error";
+    error?: string;
+  } | null>(null);
+  const currentWorld = worlds?.root === clientInstance?.root ? worlds : null;
+  const worldRef = useRef(currentWorld);
+  worldRef.current = currentWorld;
+
+  useEffect(() => {
+    const root = clientInstance?.root;
+    if (!root || !IN_TAURI) {
+      setWorlds(null);
+      return;
+    }
+    let cancelled = false;
+    setWorlds({ root, names: [], selected: null, status: "loading" });
+    void listClientWorlds(root).then(
+      (names) => {
+        if (!cancelled) setWorlds({ root, names, selected: null, status: "ready" });
+      },
+      (error: unknown) => {
+        if (!cancelled) setWorlds({
+          root, names: [], selected: null, status: "error",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+    return () => { cancelled = true; };
+  }, [clientInstance?.root]);
   // 初始值取设置页里的「服务端默认值」。那些开关一直存在，
   // 但之前从来没有被读回来过，等于设置页里那一整块是纯装饰
   const [zipAfter, setZipAfter] = useState<boolean | null>(null);
+  const [zipOnly, setZipOnly] = useState(false);
   const [verifyLaunch, setVerifyLaunch] = useState<boolean | null>(null);
   // 开服检测：与启动验证并列的独立开关。它执行同一次启动，
   // 差别只在失败时交出一份能直接给 AI 的诊断
@@ -415,15 +456,16 @@ export function Build() {
 
   // 探测到实例后，按「用户明确选过的 → 设置页默认值 → 推荐项」逐级回落
   const knownDirs = clientInstance?.dirs.map((d) => d.name) ?? [];
-  const effectiveCopyDirs: string[] =
+  const requestedCopyDirs: string[] = (
     copyDirs ??
     (config?.server.copy_dirs?.length
-      ? // 设置页里的默认值可能包含这个实例没有的目录，滤掉后再用；
-        // 否则会传一批不存在的目录名给后端
-        config.server.copy_dirs.filter((n) => knownDirs.includes(n))
+      ? config.server.copy_dirs.filter((n) => knownDirs.includes(n))
       : null) ??
     clientInstance?.dirs.filter((d) => d.recommended).map((d) => d.name) ??
-    [];
+    []
+  ).filter((name) => knownDirs.includes(name) && !isModsDir(name));
+  const effectiveCopyDirs = requestedCopyDirs.filter((name) =>
+    !(currentWorld?.selected != null && name.toLowerCase() === "saves"));
 
   const effectiveZipAfter = zipAfter ?? config?.server.zip_after ?? false;
   const effectiveVerifyLaunch =
@@ -499,6 +541,13 @@ export function Build() {
     result,
     clientInstance ? modsDirOf(clientInstance.root) : "",
   );
+  const normalizeModsPath = (path: string) => path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const instanceMods = clientInstance ? normalizeModsPath(modsDirOf(clientInstance.root)) : "";
+  const showClassificationResults = Boolean(instanceMods && (
+    scanning
+      ? normalizeModsPath(selectedDir) === instanceMods
+      : result && normalizeModsPath(result.directory) === instanceMods && result.profiles.length > 0
+  ));
 
   // 同一目录重扫也需要重新确认，不能把上一轮对待确认项的同意沿用过来。
   useEffect(() => {
@@ -680,20 +729,24 @@ export function Build() {
     if (!clientInstance || !canBuild) return;
     const output = effectiveOut;
     const source = clientInstance.root;
+    const selectedWorld = currentWorld?.selected ?? null;
     if (!await checkPath(output, "server-output", { scope: "build-output", sourcePath: source }) ||
-        outputRef.current !== output || useApp.getState().clientInstance?.root !== source) return;
+        outputRef.current !== output || useApp.getState().clientInstance?.root !== source ||
+        (worldRef.current?.selected ?? null) !== selectedWorld) return;
     // 记下这次实际用的验证开关：结果区靠它区分「没开启」与「失败」
     builtVerifyRef.current = effectiveVerifyLaunch;
     // 新一轮构建：上一次的诊断页要重新可显示
     setDismissedDiagnosis(false);
     void startBuild({
       clientRoot: clientInstance.root,
+      worldName: selectedWorld,
       outDir: effectiveOut,
       javaPath,
       copyDirs: effectiveCopyDirs,
       verifyLaunch: effectiveVerifyLaunch,
       checkLaunch: effectiveCheckLaunch,
       zipAfter: effectiveZipAfter,
+      zipOnly,
       serverIcon,
       acceptEula,
       acceptJavaRisk: javaTooLow && javaRiskAccepted,
@@ -738,7 +791,7 @@ export function Build() {
             <LaunchDiagnosisPanel
               diagnosis={buildResult.diagnosis}
               onOpenLog={() => {
-                if (buildResult.diagnosis) {
+                if (buildResult.diagnosis?.log_path) {
                   void openPathSafe(buildResult.diagnosis.log_path);
                 }
               }}
@@ -1051,6 +1104,12 @@ export function Build() {
               </div>
             )}
 
+            {currentStep === 2 && showClassificationResults && (
+              <div className="h-[620px] min-h-0">
+                <Results embedded />
+              </div>
+            )}
+
             {result && !scanning && (
               <div className="px-4 py-2.5">
                 <p className="text-meta text-ink">
@@ -1277,10 +1336,11 @@ export function Build() {
 
                 {/* 全。/ 全部不。+ 计数。全部不选是**明确的选择**。                    不能把它当成「还没动过」而回落到推荐项。*/}
                 <div className="flex flex-wrap items-center gap-1.5 px-4 py-2.5">
+                  <div className="button-group-surface flex flex-wrap items-center gap-1.5">
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => setCopyDirs(clientInstance.dirs.map((d) => d.name))}
+                    onClick={() => setCopyDirs(clientInstance.dirs.filter((d) => !isModsDir(d.name)).map((d) => d.name))}
                   >
                     {t("build.dirs.selectAll")}
                   </Button>
@@ -1291,10 +1351,11 @@ export function Build() {
                   >
                     {t("build.dirs.clearAll")}
                   </Button>
+                  </div>
                   <span className="ml-auto font-mono text-micro text-ink-faint tabular-nums">
                     {t("build.dirs.selected", {
                       selected: effectiveCopyDirs.length,
-                      total: clientInstance.dirs.length,
+                      total: clientInstance.dirs.filter((d) => !isModsDir(d.name)).length,
                     })}
                   </span>
                 </div>
@@ -1304,19 +1365,24 @@ export function Build() {
                   <div key={d.name} className="px-4 py-2.5">
                     <Checkbox
                       checked={effectiveCopyDirs.includes(d.name)}
+                      disabled={isModsDir(d.name) || (currentWorld?.selected != null && d.name.toLowerCase() === "saves")}
                       onChange={(v) =>
                         setCopyDirs(
                           v
-                            ? [...effectiveCopyDirs, d.name]
-                            : effectiveCopyDirs.filter((x) => x !== d.name),
+                            ? [...requestedCopyDirs, d.name]
+                            : requestedCopyDirs.filter((x) => x !== d.name),
                         )
                       }
                       label={
                         <span className="flex items-center gap-1.5">
                           <span className="font-mono">{d.name}</span>
-                          {d.recommended && (
+                          {isModsDir(d.name) ? (
+                            <Badge>{t("build.dirs.modsHandled")}</Badge>
+                          ) : CLIENT_DIRS.has(d.name.toLowerCase()) ? (
+                            <Badge>{t("build.dirs.usuallyNotNeeded")}</Badge>
+                          ) : d.recommended ? (
                             <Badge tone="brand">{t("build.recommended")}</Badge>
-                          )}
+                          ) : null}
                         </span>
                       }
                       hint={t("build.dirStat", {
@@ -1348,6 +1414,44 @@ export function Build() {
                 </div>
               </>
             )}
+
+            <div className="space-y-2 px-4 py-2.5">
+              <label htmlFor="build-world" className="block text-meta font-medium text-ink">
+                {t("build.world.label")}
+              </label>
+              <select
+                id="build-world"
+                className="w-full rounded-[var(--radius-control)] border border-line bg-surface px-3 py-2 text-meta text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand disabled:opacity-60"
+                value={currentWorld?.selected === null || !currentWorld ? "" : String(currentWorld.names.indexOf(currentWorld.selected) + 1)}
+                disabled={!currentWorld || currentWorld.status !== "ready" || building}
+                aria-describedby="build-world-hint build-world-status"
+                onChange={(event) => {
+                  const index = Number(event.target.value) - 1;
+                  const selected = event.target.value === "" ? null : currentWorld?.names[index] ?? null;
+                  setWorlds((previous) => previous?.root === clientInstance.root
+                    ? { ...previous, selected }
+                    : previous);
+                }}
+              >
+                <option value="">{t("build.world.none")}</option>
+                {currentWorld?.names.map((name, index) => (
+                  <option value={String(index + 1)} key={`${index}:${name}`}>{name}</option>
+                ))}
+              </select>
+              <p id="build-world-status" role="status" className="text-micro text-ink-muted">
+                {!currentWorld || currentWorld.status === "loading"
+                  ? t("build.world.loading")
+                  : currentWorld.status === "error"
+                    ? t("build.world.error", { detail: currentWorld.error ?? "" })
+                    : currentWorld.names.length === 0 ? t("build.world.empty") : null}
+              </p>
+              <p id="build-world-hint" className="text-micro leading-relaxed text-muted-foreground">
+                {t("build.world.hint")}
+              </p>
+              {currentWorld?.selected != null && (
+                <p className="text-micro text-ink-muted">{t("build.world.savesExcluded")}</p>
+              )}
+            </div>
 
             {/* 输出位置同属选项步骤，不能藏到尚未开始的生成步骤。 */}
             <div className="flex items-center gap-2 px-4 py-2.5">
@@ -1401,6 +1505,7 @@ export function Build() {
                       : t("build.serverIconHint")}
                   </p>
                 </div>
+                <div className={serverIcon ? "button-group-surface flex flex-wrap items-center gap-2" : "flex flex-wrap items-center gap-2"}>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1419,6 +1524,7 @@ export function Build() {
                     {t("common.clear")}
                   </Button>
                 )}
+                </div>
               </div>
             </div>
 
@@ -1426,8 +1532,15 @@ export function Build() {
               <SwitchField
                 label={t("build.zipAfter")}
                 hint={t("build.zipAfterHint")}
-                checked={effectiveZipAfter}
+                checked={effectiveZipAfter || zipOnly}
                 onChange={setZipAfter}
+                disabled={zipOnly}
+              />
+              <SwitchField
+                label={t("build.zipOnly")}
+                hint={t("build.zipOnlyHint")}
+                checked={zipOnly}
+                onChange={setZipOnly}
                 last
               />
             </div>
@@ -1484,6 +1597,9 @@ export function Build() {
             <p className="px-4 py-2.5 text-micro leading-relaxed text-ink-faint">
               {t("build.optionOrderHint")}
             </p>
+            <div className="px-4 py-2.5">
+              <ServerSettings />
+            </div>
           </StepShell>
         )}
 
@@ -1715,7 +1831,8 @@ function DonePanel({
             </div>
           )}
 
-          <div className="flex flex-wrap gap-1 px-4 py-2.5">
+          <div className="px-4 py-2.5">
+            <div className={result.launch_log || result.zip_path ? "button-group-surface flex w-fit max-w-full flex-wrap gap-1" : "flex w-fit max-w-full flex-wrap gap-1"}>
             <Button
               size="sm"
               icon={<FolderOpen size={12} />}
@@ -1743,6 +1860,7 @@ function DonePanel({
                 {t("build.openZip")}
               </Button>
             )}
+            </div>
           </div>
         </div>
       </div>

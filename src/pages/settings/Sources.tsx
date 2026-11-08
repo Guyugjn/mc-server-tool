@@ -1,34 +1,10 @@
-/**
- * 数据源设置。
- *
- * 「可配置性更强」的主要落点：用户能自己决定查哪些站点、按什么顺序。
- *
- * ── 一个来源行只说三件事 ──
- * 叫什么、查询顺序第几、默认是开还是关。其余信息按「会不会改变用户的动作」取舍：
- *
- * 1. 开关本身就是「这次扫不扫它」的答案，所以**不再**写一句
- *    「本次扫描会访问此来源」——它与右侧 Switch 的状态逐字重复。
- * 2. 需要代理 / 可能过验证码这类**例外**才出标记；不需要的时候不写
- *    「通常不需要代理」——否定式说明在四个来源里会出现六次，
- *    却从不改变用户的操作，只把行撑高。
- * 3. 默认开关状态是用户的决策依据（要不要自己动手改），保留，但降为纯文字，
- *    不再占一枚标记的位置。
- *
- * 于是每行是「一行标题 + 一行说明」，高度从 102–125px 收到 56–64px，
- * 四个来源在 680px 高的窗口里一屏放得下。
- *
- * ── 关于那几个标记的取值 ──
- * `SourceView` 只给 id / label / enabled / order / prerequisite，没有
- * 「是否默认启用」「要不要代理」「会不会遇到验证码」这些字段。
- * 这几项**不是判定逻辑，是展示文案**：内容与 `src.note.*` 里已有的说明逐一对应
- * （mcmod 的说明写了验证码、curseforge 的写了代理、minekuai/modrinth 是公开接口）。
- * 所以这里做一张按 source id 映射的静态表，不向后端要数据、也不臆造来源。
- * 将来后端真的给了字段，换掉这张表即可，界面结构不用动。
- */
+/** 数据源开关、查询顺序与并发设置。 */
 
+import { useEffect, useState } from "react";
 import { AlertCircle, Check, Info, Lock, Server, ShieldAlert } from "lucide-react";
 import clsx from "clsx";
-import { Badge, Callout, Section, Switch } from "../../components/ui";
+import { Badge, Callout, Input, Section, Switch } from "../../components/ui";
+import type { SourceView } from "../../lib/types";
 import { useApp } from "../../store/app";
 import { t } from "../../i18n";
 
@@ -75,6 +51,66 @@ const FALLBACK_META: SourceMeta = {
   proxy: false,
   captcha: false,
 };
+
+function SourceConcurrency({ source }: { source: SourceView }) {
+  const configured = useApp((s) => s.config?.sources.find((item) => item.id === source.id)?.concurrency);
+  const patchConfig = useApp((s) => s.patchConfig);
+  const value = configured == null ? source.concurrency : Math.min(12, Math.max(1, configured));
+  const [draft, setDraft] = useState(String(value));
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    setDraft(String(value));
+    setInvalid(false);
+  }, [value]);
+
+  function commit() {
+    if (!/^\d+$/.test(draft) || Number(draft) < 1 || Number(draft) > 12) {
+      setInvalid(true);
+      return;
+    }
+    const next = Number(draft);
+    setInvalid(false);
+    setDraft(String(next));
+    if (next === value) return;
+    void patchConfig((config) => {
+      const entry = config.sources.find((item) => item.id === source.id);
+      if (entry) entry.concurrency = next;
+      else config.sources.push({ id: source.id, enabled: source.enabled, order: source.order, concurrency: next });
+    });
+  }
+
+  const errorId = `source-concurrency-${source.id}-error`;
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <div className="flex items-center gap-1.5">
+        <span className="text-micro text-ink-faint">{t("src.concurrencyShort")}</span>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={12}
+          step={1}
+          dense
+          wrapperClassName="w-16 flex-none"
+          aria-label={t("src.concurrency", { name: source.label })}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
+          value={draft}
+          onChange={(event) => { setDraft(event.target.value); setInvalid(false); }}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+          }}
+        />
+      </div>
+      {invalid && <span id={errorId} role="alert" className="text-micro text-unsure">{t("src.concurrencyInvalid")}</span>}
+    </div>
+  );
+}
 
 export function SourcesSettings() {
   const sources = useApp((s) => s.sources);
@@ -181,17 +217,22 @@ export function SourcesSettings() {
                     </p>
                   </button>
 
-                  <Switch
-                    checked={s.enabled}
-                    onChange={(v) => void toggleSource(s.id, v)}
-                    label={t("src.enableLabel", { name: s.label })}
-                  />
+                  <div className="flex flex-wrap items-center justify-end gap-3">
+                    <SourceConcurrency source={s} />
+                    <Switch
+                      checked={s.enabled}
+                      onChange={(v) => void toggleSource(s.id, v)}
+                      label={t("src.enableLabel", { name: s.label })}
+                    />
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
       </Section>
+
+      <p className="text-micro leading-relaxed text-ink-faint">{t("src.concurrencyHint")}</p>
 
       {enabled.length === 0 && (
         <Callout tone="warning">{t("src.noneEnabled")}</Callout>

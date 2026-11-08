@@ -41,10 +41,15 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
     // 这里 id 后面还要用（下面 first_non_empty 的兜底），所以只能复制不能移动。
     meta.mod_id.clone_from(&id);
 
+    meta.version = loader_node
+        .map(|n| str_field(n, "version"))
+        .unwrap_or_default();
     if let Some(metadata) = loader_node.and_then(|n| n.get("metadata")) {
         meta.display_name = first_non_empty(&[str_field(metadata, "name"), id.clone()]);
         meta.description = str_field(metadata, "description");
-        meta.version = str_field(metadata, "version");
+        if meta.version.is_empty() {
+            meta.version = str_field(metadata, "version");
+        }
     } else {
         meta.display_name = id;
     }
@@ -128,6 +133,7 @@ mod tests {
         assert_eq!(m.loader, Loader::Quilt);
         assert_eq!(m.mod_id, "example_mod");
         assert_eq!(m.display_name, "Example Mod");
+        assert_eq!(m.version, "1.0.0");
         assert_eq!(m.environment.as_deref(), Some("client"));
         assert_eq!(m.entrypoints, vec!["client"]);
     }

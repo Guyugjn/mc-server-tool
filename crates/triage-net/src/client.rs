@@ -11,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     cache::{Cache, CacheKey},
-    throttle::{InflightLimiter, SiteLimiter},
+    throttle::{InflightLimiter, InflightPermit, Permit, SiteLimiter},
 };
 
 /// 一次取数的结果。
@@ -84,6 +84,10 @@ fn looks_like_block_page(body: &str) -> bool {
     ];
 
     MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_mcmod_soft_limit(site: &str, body: &str) -> bool {
+    site == "mcmod" && (body.contains("搜索太频繁") || body.contains("搜索过于频繁"))
 }
 
 /// HTTP 客户端。
@@ -181,8 +185,43 @@ impl HttpClient {
         &self.inflight
     }
 
+    /// 在下一轮扫描开始前更新空闲来源的并发上限。
+    pub fn set_site_concurrency_if_idle(&self, site: &str, concurrency: usize) -> bool {
+        self.limiter.set_concurrency_if_idle(site, concurrency)
+    }
+
     pub fn cache(&self) -> &Cache {
         &self.cache
+    }
+
+    async fn acquire_request(&self, site: &str) -> Option<(Permit, InflightPermit)> {
+        let ticket = self.inflight.ticket();
+        let site_permit = tokio::select! {
+            biased;
+            () = ticket.cancelled() => return None,
+            permit = self.limiter.acquire_slot(site) => permit,
+        };
+        loop {
+            let inflight = tokio::select! {
+                biased;
+                () = ticket.cancelled() => return None,
+                permit = ticket.acquire() => permit?,
+            };
+            if ticket.is_closed() {
+                return None;
+            }
+            let wait = site_permit.wait_to_start();
+            if wait.is_zero() {
+                return Some((site_permit, inflight));
+            }
+            // 站点间隔等待期间归还全局额度，其他站点可以继续。
+            drop(inflight);
+            tokio::select! {
+                biased;
+                () = ticket.cancelled() => return None,
+                () = tokio::time::sleep(wait) => {},
+            }
+        }
     }
 
     /// 取一个 JSON 并反序列化。
@@ -259,28 +298,15 @@ impl HttpClient {
         version: &str,
     ) -> Result<FetchOutcome<String>, FetchError> {
         let key = CacheKey::with_version(provider, url, version);
-        if let Some(hit) = self.cache.get(&key).await {
+        if let Some(hit) = self.cache.get(&key).await
+            && !is_mcmod_soft_limit(site, &hit)
+        {
             return Ok(FetchOutcome::FromCache(hit));
         }
 
-        // ── 两层限流，顺序不能反 ──
-        //
-        // 先拿**全局**在途额度，再拿**站点**额度。
-        //
-        // 反过来（先站点、后全局）会让一个站点占满全局额度后，其他站点的任务
-        // 卡在全局信号量上——而那些任务已经占着站点额度，导致本站点的新任务
-        // 又进不来。两边互相等，属于死锁的经典形状。
-        //
-        // 先全局后站点则不会：拿到全局额度之后最多在本站点上排队，
-        // 而站点额度的持有者最终都会跑完并归还。
-        //
-        // 取消扫描时全局信号量被 `close()`，这里立刻拿到 `None`，
-        // 请求**不会发出去**——这正是「点了停止就真的停」的实现点。
-        let Some(_inflight) = self.inflight.acquire().await else {
+        let Some((_permit, _inflight)) = self.acquire_request(site).await else {
             return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
         };
-
-        let _permit = self.limiter.acquire(site).await;
 
         // 必须是 `mut`：下面用 `chunk()` 流式读取，它要可变借用
         let mut response = self
@@ -306,6 +332,9 @@ impl HttpClient {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .map(Duration::from_secs)
                 .or(Some(Duration::from_secs(5)));
+            if let Some(delay) = retry_after {
+                self.limiter.defer(site, delay);
+            }
             return Ok(FetchOutcome::RateLimited { retry_after });
         }
 
@@ -359,7 +388,11 @@ impl HttpClient {
         // 用户过完验证码、换网络、开代理都无效，而且界面上只会看到
         // 「遇到安全验证」反复出现——看起来像站点坏了，其实是缓存把
         // 一次临时拦截固化成了七天的结论。
-        if !looks_like_block_page(&body) {
+        let soft_limited = is_mcmod_soft_limit(site, &body);
+        if soft_limited {
+            self.limiter.defer(site, Duration::from_millis(1500));
+        }
+        if !soft_limited && !looks_like_block_page(&body) {
             self.cache.put(key, body.clone()).await;
         }
 
@@ -376,12 +409,9 @@ impl HttpClient {
         url: &str,
         body: &B,
     ) -> Result<FetchOutcome<T>, FetchError> {
-        // 与 `get_text` 同一套两层限流顺序（先全局、后站点），理由见那里的注释。
-        let Some(_inflight) = self.inflight.acquire().await else {
+        let Some((_permit, _inflight)) = self.acquire_request(site).await else {
             return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
         };
-
-        let _permit = self.limiter.acquire(site).await;
 
         let mut response = self
             .inner
@@ -392,8 +422,16 @@ impl HttpClient {
             .map_err(|e| FetchError::Transport(e.to_string()))?;
 
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let delay = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(5));
+            self.limiter.defer(site, delay);
             return Ok(FetchOutcome::RateLimited {
-                retry_after: Some(Duration::from_secs(5)),
+                retry_after: Some(delay),
             });
         }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -449,6 +487,112 @@ fn user_agent() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 百科软限流识别限定站点和文案() {
+        assert!(is_mcmod_soft_limit("mcmod", "搜索太频繁，请稍后再试"));
+        assert!(is_mcmod_soft_limit("mcmod", "搜索过于频繁"));
+        assert!(!is_mcmod_soft_limit("mcmod", "没有找到结果"));
+        assert!(!is_mcmod_soft_limit("minekuai", "搜索太频繁"));
+    }
+
+    fn 测试客户端(concurrency: usize, interval: Duration, inflight: usize) -> HttpClient {
+        let limiter = SiteLimiter::new(crate::throttle::ThrottleConfig {
+            concurrency,
+            min_interval: interval,
+        });
+        HttpClient::new(limiter, Cache::with_default_ttl())
+            .expect("测试客户端应能构造")
+            .with_inflight(InflightLimiter::new(inflight))
+    }
+
+    #[tokio::test]
+    async fn 同站点排队不占全局额度且其他站点可通行() {
+        let client = 测试客户端(1, Duration::ZERO, 1);
+        let held = client.limiter.acquire("慢站").await;
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move { client.acquire_request("慢站").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(client.inflight.available_permits(), 1);
+        let fast = tokio::time::timeout(Duration::from_millis(300), client.acquire_request("快站"))
+            .await
+            .expect("其他站点不应被本站排队阻塞")
+            .expect("未取消");
+        drop(fast);
+        drop(held);
+        drop(waiting.await.expect("等待任务应正常结束"));
+    }
+
+    #[tokio::test]
+    async fn 间隔等待不占全局额度() {
+        let client = 测试客户端(2, Duration::from_millis(350), 1);
+        drop(client.acquire_request("慢站").await.expect("首次许可"));
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move { client.acquire_request("慢站").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(client.inflight.available_permits(), 1);
+        let fast = tokio::time::timeout(Duration::from_millis(200), client.acquire_request("快站"))
+            .await
+            .expect("其他站点不应被间隔等待阻塞")
+            .expect("未取消");
+        drop(fast);
+        drop(waiting.await.expect("等待任务应正常结束"));
+    }
+
+    #[tokio::test]
+    async fn 取消及重建后旧的排队请求不会发出() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听本机端口");
+        listener.set_nonblocking(true).expect("设置非阻塞");
+        let url = format!("http://{}/", listener.local_addr().expect("读取监听地址"));
+        let client = 测试客户端(1, Duration::ZERO, 2);
+        let held = client.limiter.acquire("慢站").await;
+        let get = {
+            let client = client.clone();
+            let url = url.clone();
+            tokio::spawn(async move { client.get_text("慢站", "测试", &url).await })
+        };
+        let post = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .post_json::<_, String>("慢站", &url, &serde_json::json!({}))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !get.is_finished() && !post.is_finished(),
+            "请求应正在等待站点额度"
+        );
+        client.inflight.close();
+        assert!(client.inflight.rebuild_if_closed());
+        for task in [get, post] {
+            let outcome = tokio::time::timeout(Duration::from_millis(300), task)
+                .await
+                .expect("取消应唤醒等待者")
+                .expect("任务正常结束")
+                .expect("不应发生网络错误");
+            assert!(
+                matches!(outcome, FetchOutcome::Failed(_)),
+                "取消后的请求必须失败"
+            );
+        }
+        drop(held);
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "旧请求不得建立连接"
+        );
+        assert!(
+            client.acquire_request("新站").await.is_some(),
+            "重建后新请求可获取许可"
+        );
+    }
 
     #[test]
     fn ua_包含版本号() {

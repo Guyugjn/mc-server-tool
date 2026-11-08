@@ -173,14 +173,16 @@ export function LaunchDiagnosisPanel({
               >
                 {copiedLog ? t("diag.copied") : t("diag.copyLog")}
               </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<FolderOpen size={12} />}
-                onClick={onOpenLog}
-              >
-                {t("diag.openLog")}
-              </Button>
+              {diagnosis.log_path && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<FolderOpen size={12} />}
+                  onClick={onOpenLog}
+                >
+                  {t("diag.openLog")}
+                </Button>
+              )}
               <Button size="sm" variant="ghost" onClick={onDismiss}>
                 {t("diag.dismiss")}
               </Button>

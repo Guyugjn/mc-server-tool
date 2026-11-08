@@ -398,6 +398,7 @@ export interface SourceConfig {
   id: string;
   enabled: boolean;
   order: number;
+  concurrency: number | null;
 }
 
 /** 复筛策略 */
@@ -543,6 +544,7 @@ export interface SourceView {
   enabled: boolean;
   order: number;
   prerequisite: string | null;
+  concurrency: number;
 }
 
 export interface ConfigView {
@@ -664,6 +666,8 @@ export interface BuildProgressPayload {
 /** 构建请求 */
 export interface BuildRequest {
   client_root: string;
+  /** 选择复制的客户端存档名称；不选择时为 null。 */
+  world_name: string | null;
   out_dir: string;
   loader: Loader;
   loader_version: string | null;
@@ -671,6 +675,8 @@ export interface BuildRequest {
   java_path: string;
   /** 勾选要复制的目录名（旧字段，仍可用） */
   copy_dirs: string[];
+  /** 已明确选择复制目录；为真时空数组表示不复制目录。 */
+  copy_dirs_resolved?: boolean;
   /** 复制规格（新）。为空表示沿用 copy_dirs 的等价规格 */
   copy_specs: CopySpec[];
   jvm: JvmConfig;
@@ -679,6 +685,8 @@ export interface BuildRequest {
   /** 开服检测：真的跑一次服务端，失败时把日志与诊断交出来 */
   check_launch: boolean;
   zip_after: boolean;
+  /** 只输出压缩包，不保留生成目录。 */
+  zip_only: boolean;
   /** 服务端图标来源图片路径；为空表示不生成（刻意不内置默认图） */
   server_icon: string | null;
   /** 是否同意 Minecraft EULA。只有勾了才写 eula=true，并允许启动验证 */
@@ -848,7 +856,8 @@ export function needsAttention(p: ModProfile): boolean {
   return (
     !p.readable ||
     p.verdict.requirement === "unresolved" ||
-    p.verdict.dissenting.length > 0
+    p.verdict.dissenting.length > 0 ||
+    (p.verdict.inconclusive?.some((e) => e.provider === "dependency-rescue") ?? false)
   );
 }
 

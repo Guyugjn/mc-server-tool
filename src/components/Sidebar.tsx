@@ -8,13 +8,13 @@
  * 放这里就不用每个页面重复实现。
  *
  * ── 这一版的核心改动：设置模式切换侧栏内容 ──
- * 进入设置模块后，侧栏从「三个模块」换成「七个设置分区 + 返回入口」，
+ * 进入设置模块后，侧栏从「三个模块」换成「设置分区 + 返回入口」，
  * 顶部标签栏因此整条去掉，纵向空间全部留给表单控件。
  *
  * 为什么把分区导航放侧栏而不是继续放顶部：
  * 顶部标签占一整行（36px），而这一行在设置页里**什么也没做**——
  * 它只是把「你在哪一页」再说一遍。侧栏本来就有一整列竖向空间，
- * 把七个分区放进去既不额外占地方，又能一眼看到全部七个分区
+ * 把设置分区放进去既不额外占地方，又能一眼看到各分区
  * （顶部标签在 1100px 以下会挤到换行）。
  *
  * ⚠ 设置模式下**品牌与主题切换保留在底部**，只换中间的导航列表。
@@ -46,7 +46,6 @@ import {
   PenLine,
   ScanLine,
   Search,
-  Server,
   Settings2,
   X,
 } from "lucide-react";
@@ -68,45 +67,16 @@ import { t } from "../i18n";
  * ⚠ 不按「先做①再做②」给序号：用户明确否掉了「①的产物交给②」这个模型。
  * 序号会暗示必须先走①，那是错的——②自己第一步就是选实例。
  */
-const NAV_GROUPS: {
-  key: "flows" | "system";
-  items: { id: Module; label: string; icon: LucideIcon; hint: string }[];
-}[] = [
-  {
-    key: "flows",
-    items: [
-      {
-        id: "classify",
-        label: t("sidebar.nav.classify"),
-        icon: ListFilter,
-        hint: t("sidebar.nav.classifyHint"),
-      },
-      {
-        id: "build",
-        label: t("sidebar.nav.build"),
-        icon: Hammer,
-        hint: t("sidebar.nav.buildHint"),
-      },
-    ],
-  },
-  {
-    key: "system",
-    items: [
-      {
-        id: "settings",
-        label: t("sidebar.nav.settings"),
-        icon: Settings2,
-        hint: t("sidebar.nav.settingsHint"),
-      },
-    ],
-  },
+const NAV_ITEMS: { id: Module; label: string; icon: LucideIcon; hint: string }[] = [
+  { id: "classify", label: t("sidebar.nav.classify"), icon: ListFilter, hint: t("sidebar.nav.classifyHint") },
+  { id: "build", label: t("sidebar.nav.build"), icon: Hammer, hint: t("sidebar.nav.buildHint") },
+  { id: "settings", label: t("sidebar.nav.settings"), icon: Settings2, hint: t("sidebar.nav.settingsHint") },
 ];
 
 /**
  * 设置分区导航项。
  *
- * 顺序与 `SettingsTab` 的类型声明一致，并按「用户任务」分成三组
- * （扫描 / 生成服务端 / 界面），组标题来自 `settings.group.*`。
+ * 顺序与 `SettingsTab` 的类型声明一致。
  *
  * `desc` 是搜索用的长描述：用户记得的是「缓存」「Java」这类词，
  * 不是「扫描行为」这个标签名。搜索同时匹配 label 与 desc。
@@ -116,15 +86,13 @@ const SETTINGS_NAV: {
   label: string;
   desc: string;
   icon: LucideIcon;
-  group: "scan" | "server" | "ui";
 }[] = [
-  { id: "sources", label: t("settings.tab.sources"), desc: t("settings.desc.sources"), icon: Database, group: "scan" },
-  { id: "scan", label: t("settings.tab.scan"), desc: t("settings.desc.scan"), icon: ScanLine, group: "scan" },
-  { id: "overrides", label: t("settings.tab.overrides"), desc: t("settings.desc.overrides"), icon: PenLine, group: "scan" },
-  { id: "rules", label: t("settings.tab.rules"), desc: t("settings.desc.rules"), icon: FileCode2, group: "scan" },
-  { id: "server", label: t("settings.tab.server"), desc: t("settings.desc.server"), icon: Server, group: "server" },
-  { id: "paths", label: t("settings.tab.paths"), desc: t("settings.desc.paths"), icon: FolderCog, group: "server" },
-  { id: "appearance", label: t("settings.tab.appearance"), desc: t("settings.desc.appearance"), icon: Palette, group: "ui" },
+  { id: "sources", label: t("settings.tab.sources"), desc: t("settings.desc.sources"), icon: Database },
+  { id: "scan", label: t("settings.tab.scan"), desc: t("settings.desc.scan"), icon: ScanLine },
+  { id: "overrides", label: t("settings.tab.overrides"), desc: t("settings.desc.overrides"), icon: PenLine },
+  { id: "rules", label: t("settings.tab.rules"), desc: t("settings.desc.rules"), icon: FileCode2 },
+  { id: "paths", label: t("settings.tab.paths"), desc: t("settings.desc.paths"), icon: FolderCog },
+  { id: "appearance", label: t("settings.tab.appearance"), desc: t("settings.desc.appearance"), icon: Palette },
 ];
 
 export function Sidebar() {
@@ -145,7 +113,7 @@ export function Sidebar() {
   /*
    * 主导航的选中竖线：与设置导航同一套「单元素 + 测量」做法。
    *
-   * ⚠ 为什么不用 layoutId：同为五个平级按钮，看似可以，但模块导航与
+   * ⚠ 为什么不用 layoutId：同为平级按钮，看似可以，但模块导航与
    * 设置导航是**二选一渲染**的两套列表。当用户在两者之间切换时，
    * 同一个 layoutId 会在两套完全不同的容器之间做 crossfade，
    * 屏幕上会短暂出现一条乱窜的紫线（甚至两条）。
@@ -219,18 +187,8 @@ export function Sidebar() {
               }
             />
           )}
-          {NAV_GROUPS.map((group, gi) => (
-            <div key={group.key} className={gi === 0 ? undefined : "mt-3"}>
-              {/*
-                组标题：小号、弱化、不可点。
-                ⚠ 用 `<p>` 而不是 `<h*>`：它不是页面标题，进标题层级会
-                让屏幕阅读器的标题导航出现一堆「功能」「准备整合包」。
-              */}
-              <p className="px-2.5 pb-1 text-micro font-medium tracking-wide text-ink-faint">
-                {t(`sidebar.group.${group.key}`)}
-              </p>
-
-              {group.items.map(({ id, label, icon: Icon, hint }) => {
+          <div className="button-group-surface">
+              {NAV_ITEMS.map(({ id, label, icon: Icon, hint }) => {
                 const active = module === id;
                 return (
                   <button
@@ -298,34 +256,11 @@ export function Sidebar() {
                   </button>
                 );
               })}
-            </div>
-          ))}
+          </div>
         </nav>
       )}
 
-      {/*
-        ── ⚠⚠ 弹性占位：**设置模式下必须去掉** ⚠⚠ ──
-
-        这行 `flex-1` 的作用是把底部「主题/状态区」推到侧栏最下方，
-        模块导航只有三项时，中间自然留白——这是对的。
-
-        但**设置模式下它是多余的、而且是害的**：
-        设置导航（`SettingsNav`）自己也是一个 `flex-1` 容器，内部再套一个
-        可滚动的 `nav`。两个 `flex-1` 兄弟平分剩余空间，于是：
-          侧栏可用 702px − 底部外观区 ≈ 44px − 状态区 ≈ 60px
-          → 减去返回键 40px、搜索框 36px
-          → 剩下的约 520px 被**两个 flex-1 各分一半**
-          → 导航列表只拿到 **约 220px**
-        而 7 个分区 + 2 组细分隔线实际需要约 238px —— **差 18px，于是出现滚动条**，
-        「外观」正好是最后一项，被挤到可视区之外。
-
-        实测证据（1024×738 窗口，UIA 坐标）：
-          导航列表容器 y=198 → 418，高 **220px**；
-          「外观」项的 y=416，只露出 2px。
-
-        去掉这个占位之后，`SettingsNav` 独占剩余空间，列表拿到约 480px，
-        7 项一次看完，不再需要滚动。
-      */}
+      {/* 设置导航独占剩余空间，主导航使用弹性占位。 */}
       {!inSettings && <div className="flex-1" />}
 
       {!inSettings && (
@@ -334,6 +269,7 @@ export function Sidebar() {
             {t("settings.group.ui")}
           </p>
           <IconButton
+            className="appearance-shortcut"
             icon={<Palette size={14} />}
             label={t("sidebar.openAppearance")}
             size="sm"
@@ -349,7 +285,7 @@ export function Sidebar() {
         ⚠ 设置模式下**不渲染**这块状态区。
         理由：设置页里「上次扫描 / 待确认」与当前正在做的事无关，
         而它固定占掉约 60px（`py-3` + 两行 micro 文字）——
-        正是「七个分区一屏放下」所缺的那一段。
+        为设置分区留出更多空间。
         退出设置后它会回来，信息一点没丢。
       */}
       {!inSettings && (
@@ -381,22 +317,7 @@ export function Sidebar() {
 
 /* ───────────────────────── 设置分区导航 ───────────────────────── */
 
-/**
- * 设置模块专用的侧栏导航。
- *
- * 三件事必须做对：
- *
- * 1. **返回入口在最上面**，带箭头图标与文字。只有一个箭头图标时，
- *    用户不确定它是「返回上一页」还是「收起侧栏」。
- *
- * 2. **搜索过滤**。七个分区不算多，但「我记得有个开关，忘了在哪一页」
- *    是真实场景。搜索匹配 `label` 与 `desc`（长描述里有关键词），
- *    并且**分组标题在过滤后仍然保留**——去掉分组之后，
- *    七个结果会变成一条没有结构的列表。
- *
- * 3. **分组标题在过滤结果里可能全空**。某个分组一条都不匹配时整组不渲染，
- *    否则会出现「扫描」标题下面空无一物。
- */
+/** 设置导航支持返回、按名称与说明搜索，以及空结果提示。 */
 function SettingsNav({
   current,
   onPick,
@@ -414,18 +335,7 @@ function SettingsNav({
 
   const q = query.trim().toLowerCase();
 
-  /*
-   * 选中竖线的位置（相对于 nav 的 padding box）。
-   *
-   * ⚠ 为什么是「测量」而不是「每个按钮各画一条 + layoutId」：
-   * 这个列表按 group 分了三组，选中项跨组切换时新旧两条线处在**不同的
-   * 父容器**里，motion 的 layoutId 在这种情形下会做「旧淡出 + 新淡入」，
-   * 过渡期间**两条线同时可见**。实测点「判定规则」时「数据源」那条线
-   * 没有立刻消失，截图里能同时看到两条。
-   *
-   * 现在只在 nav 上画**一条**，位置由选中项实测得到。全屏永远只有一条，
-   * 与 TabRow 的下划线同一套做法，两处行为也就一致了。
-   */
+  // 选中竖线的位置相对于可滚动的导航区域。
   const [指示器, set指示器] = useState<{ top: number; height: number } | null>(null);
 
   useLayoutEffect(() => {
@@ -467,10 +377,6 @@ function SettingsNav({
     );
   }, [q]);
 
-  // 按 group 分桶，保持 SETTINGS_NAV 里的原始顺序
-  const groups = (["scan", "server", "ui"] as const)
-    .map((g) => ({ group: g, items: matched.filter((i) => i.group === g) }))
-    .filter((g) => g.items.length > 0);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -495,7 +401,7 @@ function SettingsNav({
       {/* 分区标题与搜索合成一行。
           ⚠ 原来「设置分区」标题独占一行（约 22px），而它下面的搜索框
           已经用 placeholder「搜索设置…」表达了同一件事——两行说的是
-          同一个意思。合并后省下 22px，这是让七个分区在小窗口里
+          同一个意思。合并后省下 22px，这是让设置分区在小窗口里
           一屏放下所需空间的一部分。 */}
       <div className="mt-2 px-2">
         <div className="relative">
@@ -539,27 +445,14 @@ function SettingsNav({
         </div>
       </div>
 
-      {/* 分区列表。可滚动：窄窗口 + 七个分区 + 分组标题会超出一屏 */}
-      {/*
-        ⚠ 这里**不再有分组标题**。
-        七个分区原本分三组、每组一个小标题（「扫描」「生成服务端」「界面」），
-        三个标题各占 20px 共 60px，而每组只有 1–4 项——
-        标题比它统领的内容还占地方。
-
-        分组语义改由**组间的细线**表达：一条 `border-t` 就足以说明
-        「下面这组是另一类」，而且只占 1px + 一点间距（共约 7px）。
-        省下的 50 多像素正是「七个分区在小窗口里一屏放下」所需的空间。
-
-        ⚠ 搜索过滤时同理：过滤后若某组为空，它连分隔线都不渲染——
-        一条分隔线下面什么都没有比没有这条线更让人困惑。
-      */}
+      {/* 设置项列表可独立滚动。 */}
       <nav
         ref={导航}
         className="relative mt-1.5 min-h-0 flex-1 overflow-y-auto px-2 pb-2"
       >
         {/*
           唯一的选中竖线。在列表**之前**渲染，靠绝对定位贴左。
-          ⚠ 必须在 nav 上（而不是每个按钮内），这样跨组切换时也只有一条。
+          ⚠ 必须在 nav 上（而不是每个按钮内），切换时也只有一条。
         */}
         {指示器 && (
           <motion.span
@@ -574,20 +467,13 @@ function SettingsNav({
             }
           />
         )}
-        {groups.length === 0 ? (
+        {matched.length === 0 ? (
           <p className="px-1.5 py-2 text-micro text-ink-faint">
             {t("settings.nav.searchEmpty")}
           </p>
         ) : (
-          groups.map(({ group, items }, gi) => (
-            <div
-              key={group}
-              className={clsx(
-                // 第一组不加分隔线（它紧接搜索框），其余每组顶部一条**发丝线**
-                gi > 0 && "mt-1.5 border-t border-hairline pt-1.5",
-              )}
-            >
-              {items.map(({ id, label, desc, icon: Icon }) => {
+          <div className="button-group-surface">
+              {matched.map(({ id, label, desc, icon: Icon }) => {
                 const active = current === id;
                 return (
                   <button
@@ -612,26 +498,6 @@ function SettingsNav({
                         : "text-ink-muted hover:bg-faint hover:text-ink",
                     )}
                   >
-                {/*
-                  选中竖线由**外层的单一条**统一绘制，这里不再各画一条。
-
-                  ⚠ 这里曾经写的是「每个按钮内部一条 `motion.span` +
-                  `layoutId="settings-nav-indicator"` 共享」，想法是让 motion
-                  在卸载/挂载之间插值，看起来像滑过去。
-
-                  **实测它会翻车**：`layoutId` 的跨元素插值是「旧元素淡出 +
-                  新元素淡入 + 位置插值」的合成。当新旧两条线**不在同一个
-                  父容器里**（这个列表按 group 分了三组，切换跨组时正是如此），
-                  motion 无法把它们当作同一个元素处理，于是**两条线会同时
-                  出现在屏幕上**，直到过渡结束。
-
-                  实测现象：点「判定规则」时，「数据源」旁边那条线没有立刻
-                  消失，两秒的截图里能同时看到两条。这不是想要的效果。
-
-                  现在改为：竖线由外层容器画，位置由 `useLayoutEffect` 测量
-                  当前选中项得到（见 `SettingsNav` 顶部的 `指示器` 状态）。
-                  全屏**永远只有一条**，且不依赖 motion 的跨容器行为。
-                */}
                     <Icon
                       size={12}
                       strokeWidth={2}
@@ -648,8 +514,7 @@ function SettingsNav({
                   </button>
                 );
               })}
-            </div>
-          ))
+          </div>
         )}
       </nav>
     </div>

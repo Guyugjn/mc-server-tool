@@ -5,8 +5,10 @@ vi.mock("../lib/path-check", () => ({ checkPath: vi.fn().mockResolvedValue(true)
 import { Build } from "./Build";
 import { Results } from "./Results";
 
+vi.mock("./settings/Server", () => ({ ServerSettings: () => <div data-testid="服务端配置" /> }));
+
 vi.mock("../components/ResultsTable", () => ({
-  ResultsTable: () => null,
+  ResultsTable: () => <div data-testid="分类结果表" />,
   DetailPanel: () => null,
 }));
 import { useApp } from "../store/app";
@@ -16,10 +18,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { checkPath, wasPathWarningAccepted } from "../lib/path-check";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn().mockResolvedValue(null) }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue([]), isTauri: () => true, convertFileSrc: (s: string) => s }));
+import { listClientWorlds } from "../lib/bridge";
 
 vi.mock("../lib/bridge", async (original) => ({
   ...(await original<typeof import("../lib/bridge")>()),
   IN_TAURI: true,
+  listClientWorlds: vi.fn().mockResolvedValue([]),
 }));
 
 const startBuild = vi.fn().mockResolvedValue(undefined);
@@ -65,6 +70,7 @@ function generateButton() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(listClientWorlds).mockReset().mockResolvedValue([]);
   vi.mocked(checkPath).mockResolvedValue(true);
   vi.mocked(wasPathWarningAccepted).mockReturnValue(false);
   vi.stubGlobal("matchMedia", (query: string) => ({
@@ -115,7 +121,120 @@ describe("结果页扫描完成语义", () => {
   });
 });
 
+describe("客户端存档选择", () => {
+  it("按原样选择中文和特殊字符，切换步骤后继续保留并传给生成", async () => {
+    const name = "我的世界 & #1 🌍";
+    vi.mocked(listClientWorlds).mockResolvedValueOnce([name]);
+    render(<Build />);
+    await waitFor(() => expect(listClientWorlds).toHaveBeenCalledWith("D:/实例"));
+    fireEvent.click(stageButton(t("build.section.options")));
+    const select = await screen.findByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
+    await waitFor(() => expect(within(select).getByRole("option", { name })).toBeTruthy());
+    select.focus();
+    expect(document.activeElement).toBe(select);
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(stageButton(t("build.section.java")));
+    fireEvent.click(stageButton(t("build.section.options")));
+    expect(select.value).toBe("1");
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ worldName: name })));
+  });
+
+  it("切换实例清空选择且丢弃旧请求，即使旧请求最后返回", async () => {
+    let finishOld!: (value: string[]) => void;
+    vi.mocked(listClientWorlds).mockImplementation((clientRoot) => clientRoot === "D:/实例"
+      ? new Promise((resolve) => { finishOld = resolve; })
+      : Promise.resolve(["新世界"]));
+    render(<Build />);
+    const original = useApp.getState().clientInstance!;
+    update({ clientInstance: { ...original, root: "D:/新实例" } });
+    await waitFor(() => expect(listClientWorlds).toHaveBeenCalledWith("D:/新实例"));
+    await act(async () => { finishOld(["旧世界"]); });
+    update({ clientInstance: { ...original, root: "D:/新实例" }, result: scan(0, { directory: "D:/新实例/mods" }), selectedDir: "D:/新实例/mods" });
+    fireEvent.click(stageButton(t("build.section.options")));
+    const select = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect(within(select).getByRole("option", { name: "新世界" })).toBeTruthy();
+    expect(within(select).queryByRole("option", { name: "旧世界" })).toBeNull();
+  });
+
+  it("已选存档在实例切换后清空，即使新实例存在同名存档", async () => {
+    vi.mocked(listClientWorlds).mockResolvedValue(["共同存档"]);
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    const select = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
+    await waitFor(() => expect(within(select).getByRole("option", { name: "共同存档" })).toBeTruthy());
+    fireEvent.change(select, { target: { value: "1" } });
+    const original = useApp.getState().clientInstance!;
+    update({ clientInstance: { ...original, root: "D:/另一个实例" }, result: scan(0, { directory: "D:/另一个实例/mods" }), selectedDir: "D:/另一个实例/mods" });
+    await waitFor(() => expect(listClientWorlds).toHaveBeenCalledWith("D:/另一个实例"));
+    fireEvent.click(stageButton(t("build.section.options")));
+    const newSelect = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
+    await waitFor(() => expect(within(newSelect).getByRole("option", { name: "共同存档" })).toBeTruthy());
+    expect(newSelect.value).toBe("");
+  });
+
+  it("查询失败允许不选存档继续生成", async () => {
+    vi.mocked(listClientWorlds).mockRejectedValueOnce(new Error("读取失败"));
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    expect(await screen.findByText(/读取存档失败/)).toBeTruthy();
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ worldName: null })));
+  });
+
+  it("选择单个存档时排除 saves，取消选择恢复原目录选择", async () => {
+    vi.mocked(listClientWorlds).mockResolvedValueOnce(["生存"]);
+    const instance = useApp.getState().clientInstance!;
+    useApp.setState({ clientInstance: { ...instance, dirs: [{ name: "saves", path: "D:/实例/saves", file_count: 1, bytes: 1, recommended: true }] } });
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    const select = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
+    await waitFor(() => expect(within(select).getByRole("option", { name: "生存" })).toBeTruthy());
+    const saves = screen.getByRole("checkbox", { name: /saves/ }) as HTMLButtonElement;
+    expect(saves.getAttribute("aria-checked")).toBe("true");
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(saves.disabled).toBe(true);
+    expect(saves.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText(t("build.world.savesExcluded"))).toBeTruthy();
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ worldName: "生存", copyDirs: [] })));
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.change(select, { target: { value: "" } });
+    expect(saves.disabled).toBe(false);
+    expect(saves.getAttribute("aria-checked")).toBe("true");
+  });
+});
+
 describe("生成服务端的线性流程", () => {
+  it("生成选项阶段包含服务端配置", () => {
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    expect(within(screen.getByRole("region", { name: t("build.section.options") })).getByTestId("服务端配置")).toBeTruthy();
+  });
+
+  it("分类阶段复用结果视图，切走后卸载表格且不显示重复的生成入口", () => {
+    render(<Build />);
+    expect(screen.queryByTestId("分类结果表")).toBeNull();
+    fireEvent.click(stageButton(t("build.section.classify")));
+    expect(screen.getByTestId("分类结果表")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: t("results.complete.gotoBuild") })).toBeNull();
+    fireEvent.click(stageButton(t("build.section.java")));
+    expect(screen.queryByTestId("分类结果表")).toBeNull();
+  });
+
+  it("扫描实时结果可见，其他实例的历史结果不会混入当前分类", () => {
+    useApp.setState({ result: scan(0, { directory: "D:/其他实例/mods" }) });
+    render(<Build />);
+    expect(screen.queryByTestId("分类结果表")).toBeNull();
+    update({ result: null, scanning: true, scanTask: { ...idleTask(), status: "running" } });
+    expect(screen.getByTestId("分类结果表")).toBeTruthy();
+    update({ selectedDir: "D:/其他实例/mods" });
+    expect(screen.queryByTestId("分类结果表")).toBeNull();
+  });
   it("空实例始终展示五阶段，只允许第一阶段且只有一个实例浏览入口", () => {
     useApp.setState({ clientInstance: null, result: null });
     render(<Build />);
@@ -171,6 +290,47 @@ describe("生成服务端的线性流程", () => {
     expandGenerate();
     fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
     await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ outDir: "D:/保留的草稿", zipAfter: true, copyDirs: [] })));
+  });
+
+  it("只输出 ZIP 时强制打包并向构建请求传递选择", async () => {
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.zipOnly") }));
+    const zip = screen.getByRole("switch", { name: t("build.zipAfter") }) as HTMLButtonElement;
+    expect(zip.getAttribute("aria-checked")).toBe("true");
+    expect(zip.disabled).toBe(true);
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ zipOnly: true })));
+  });
+
+  it("目录列表标注无需上传项，模组目录不能选择且旧配置和全选都不会带入", async () => {
+    const instance = useApp.getState().clientInstance!;
+    useApp.setState({
+      clientInstance: {
+        ...instance,
+        dirs: [
+          { name: "MoDs", path: "D:/实例/MoDs", file_count: 1, bytes: 10, recommended: false },
+          { name: "shaderpacks", path: "D:/实例/shaderpacks", file_count: 1, bytes: 20, recommended: false },
+          { name: "自定义目录", path: "D:/实例/自定义目录", file_count: 1, bytes: 30, recommended: false },
+        ],
+      },
+      config: { paths: { last_build_dir: "D:/输出" }, server: { copy_dirs: ["MoDs", "自定义目录"] } } as unknown as Config,
+    });
+    render(<Build />);
+    fireEvent.click(stageButton(t("build.section.options")));
+    const mods = screen.getByRole("checkbox", { name: /MoDs/ }) as HTMLButtonElement;
+    expect(mods.disabled).toBe(true);
+    expect(mods.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText(t("build.dirs.modsHandled"))).toBeTruthy();
+    expect(screen.getByText(t("build.dirs.usuallyNotNeeded"))).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: /自定义目录/ }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: t("build.dirs.selectAll") }));
+    expect(mods.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("checkbox", { name: /shaderpacks/ }).getAttribute("aria-checked")).toBe("true");
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copyDirs: ["shaderpacks", "自定义目录"] })));
   });
 
   it("低版本Java风险未确认时锁定后续阶段，明确接受后仍传递风险标志", async () => {

@@ -51,7 +51,7 @@ pub const DEFAULT_CONCURRENCY: usize = 3;
 /// 所有来源统一的最小请求间隔。
 ///
 /// 0.5 秒：用户明确要求（原值 API 类 80ms、网页类 1200ms）。
-/// 与 [`DEFAULT_CONCURRENCY`] 配合，单站点理论吞吐上限约 6 请求/秒。
+/// 相邻请求至少间隔 0.5 秒，单站点理论启动速率上限约为每秒 2 次。
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 impl Default for ThrottleConfig {
@@ -104,8 +104,14 @@ struct SiteGate {
     ///
     /// 用 `Option` 表达「没有上一次」是唯一不会踩到这个坑的写法：
     /// 不需要伪造一个过去的时间点。
+    timing: std::sync::Mutex<SiteTiming>,
+    config: std::sync::Mutex<ThrottleConfig>,
+}
+
+#[derive(Default)]
+struct SiteTiming {
     last_request: Option<Instant>,
-    config: ThrottleConfig,
+    deferred_until: Option<Instant>,
 }
 
 /// 所有站点的限流器集合。
@@ -118,7 +124,7 @@ struct SiteGate {
 /// 只在取站点信息时短暂加锁；实际等待发生在信号量上，不会长时间占着 map 锁。
 #[derive(Clone)]
 pub struct SiteLimiter {
-    gates: Arc<std::sync::Mutex<HashMap<String, SiteGate>>>,
+    gates: Arc<std::sync::Mutex<HashMap<String, Arc<SiteGate>>>>,
     default_config: ThrottleConfig,
 }
 
@@ -147,13 +153,88 @@ impl SiteLimiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         gates.insert(
             site.to_string(),
-            SiteGate {
+            Arc::new(SiteGate {
                 semaphore: Arc::new(Semaphore::new(config.concurrency)),
-                // `None` 表示「还没请求过」，第一次请求不必等
-                last_request: None,
-                config,
-            },
+                timing: std::sync::Mutex::new(SiteTiming::default()),
+                config: std::sync::Mutex::new(config),
+            }),
         );
+    }
+
+    /// 仅在没有正在使用或等待该站点许可的请求时调整并发。
+    /// 保留信号量和退避时间，避免不同代际同时放行。
+    pub fn set_concurrency_if_idle(&self, site: &str, concurrency: usize) -> bool {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gate = gates.entry(site.to_string()).or_insert_with(|| {
+            Arc::new(SiteGate {
+                semaphore: Arc::new(Semaphore::new(self.default_config.concurrency)),
+                timing: std::sync::Mutex::new(SiteTiming::default()),
+                config: std::sync::Mutex::new(self.default_config.clone()),
+            })
+        });
+        if Arc::strong_count(gate) != 1 {
+            return false;
+        }
+        let mut config = gate
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wanted = concurrency.max(1);
+        if wanted > config.concurrency {
+            gate.semaphore.add_permits(wanted - config.concurrency);
+        } else {
+            let removed = gate.semaphore.forget_permits(config.concurrency - wanted);
+            if removed != config.concurrency - wanted {
+                return false;
+            }
+        }
+        config.concurrency = wanted;
+        true
+    }
+
+    /// 延后该站点的新请求，不影响其他站点或已经在途的请求。
+    ///
+    /// 多个响应并发报告限流时只延长等待，不会缩短已有退避。
+    pub fn defer(&self, site: &str, duration: Duration) {
+        let gate = self.gate(site);
+        let now = Instant::now();
+        let Some(until) = now.checked_add(duration) else {
+            tracing::warn!(site, "站点退避时长超出时钟范围，采用一天的保护期");
+            if let Some(fallback) = now.checked_add(Duration::from_secs(86_400)) {
+                let mut timing = gate
+                    .timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                timing.deferred_until = Some(
+                    timing
+                        .deferred_until
+                        .map_or(fallback, |old| old.max(fallback)),
+                );
+            }
+            return;
+        };
+        let mut timing = gate
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        timing.deferred_until = Some(timing.deferred_until.map_or(until, |old| old.max(until)));
+    }
+
+    fn gate(&self, site: &str) -> Arc<SiteGate> {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(gates.entry(site.to_string()).or_insert_with(|| {
+            Arc::new(SiteGate {
+                semaphore: Arc::new(Semaphore::new(self.default_config.concurrency)),
+                timing: std::sync::Mutex::new(SiteTiming::default()),
+                config: std::sync::Mutex::new(self.default_config.clone()),
+            })
+        }))
     }
 
     /// 取得一个访问许可。
@@ -161,32 +242,19 @@ impl SiteLimiter {
     /// 返回的 guard 持有信号量许可，drop 时自动释放。调用方只需要
     /// 在请求期间持有它，不需要显式释放。
     pub async fn acquire(&self, site: &str) -> Permit {
-        let (semaphore, wait) = {
-            let mut gates = self
-                .gates
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let gate = gates.entry(site.to_string()).or_insert_with(|| SiteGate {
-                semaphore: Arc::new(Semaphore::new(self.default_config.concurrency)),
-                last_request: None,
-                config: self.default_config.clone(),
-            });
-
-            // 计算需要等待多久才能满足最小间隔。
-            // 从未请求过时不必等——这正是用 `Option` 而不是伪造过去时间戳的收益。
-            let wait = match gate.last_request {
-                None => Duration::ZERO,
-                Some(prev) => gate.config.min_interval.saturating_sub(prev.elapsed()),
-            };
-            gate.last_request = Some(Instant::now());
-
-            (Arc::clone(&gate.semaphore), wait)
-        };
-
-        // 间隔等待放在拿锁之外，避免串行化所有站点
-        if !wait.is_zero() {
+        let permit = self.acquire_slot(site).await;
+        loop {
+            let wait = permit.wait_to_start();
+            if wait.is_zero() {
+                return permit;
+            }
             tokio::time::sleep(wait).await;
         }
+    }
+
+    pub(crate) async fn acquire_slot(&self, site: &str) -> Permit {
+        let gate = self.gate(site);
+        let semaphore = Arc::clone(&gate.semaphore);
 
         // 只有信号量被 close 时才会拿不到许可。
         //
@@ -197,16 +265,50 @@ impl SiteLimiter {
         let permit = semaphore.clone().acquire_owned().await.ok();
 
         Permit {
-            _permit: permit,
+            _guard: permit,
             _semaphore: semaphore,
+            gate,
         }
     }
 }
 
 /// 访问许可。持有期间表示「正在访问该站点」。
 pub struct Permit {
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _guard: Option<tokio::sync::OwnedSemaphorePermit>,
     _semaphore: Arc<Semaphore>,
+    gate: Arc<SiteGate>,
+}
+
+impl Permit {
+    /// 可立即发送时记录启动时刻，否则返回仍需等待的时长。
+    pub(crate) fn wait_to_start(&self) -> Duration {
+        let mut timing = self
+            .gate
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let min_interval = self
+            .gate
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .min_interval;
+        let interval_wait = timing
+            .last_request
+            .map(|prev| min_interval.saturating_sub(now.duration_since(prev)))
+            .unwrap_or(Duration::ZERO);
+        let backoff_wait = timing
+            .deferred_until
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        let wait = interval_wait.max(backoff_wait);
+        if wait.is_zero() {
+            timing.last_request = Some(now);
+            timing.deferred_until = None;
+        }
+        wait
+    }
 }
 
 /* ───────────────────────── 数据源级：全局在途上限 ───────────────────────── */
@@ -250,9 +352,9 @@ pub const DEFAULT_MAX_INFLIGHT: usize = 12;
 /// 换一个新的信号量，否则第二次扫描会表现为「一个请求都不发」或者
 /// 「永久卡住」——两种都极难归因，因为日志里只会显示「扫描开始」。
 ///
-/// 这里的做法是：内部持有 `Arc<Semaphore>`，[`Self::rebuild_if_closed`]
-/// 在发现已关闭时换一个新的。`acquire` 内部**也**会做同样的检查，
-/// 这样即便调用方忘了在扫描开始时重建，也不会退化成「永久失败」。
+/// 内部按扫描代际持有信号量和取消通知，[`Self::rebuild_if_closed`]
+/// 在发现已关闭时换一个新的代际。旧代际的等待者仍能观察到取消，
+/// 不会因为下一次扫描重建了信号量而继续执行。
 #[derive(Clone)]
 pub struct InflightLimiter {
     /// 容量。重建时用同一个值，避免「取消一次之后上限变松/变紧」。
@@ -262,7 +364,50 @@ pub struct InflightLimiter {
     /// 用 `std::sync::Mutex` 而不是 `tokio::sync::Mutex`：临界区只有
     /// 「读一个 Arc / 换一个 Arc」，不含任何 await。用异步锁会逼调用方
     /// 在 async 上下文里再 await 一次，纯属自找麻烦。
-    current: Arc<std::sync::Mutex<Arc<Semaphore>>>,
+    current: Arc<std::sync::Mutex<Arc<InflightGeneration>>>,
+}
+
+struct InflightGeneration {
+    semaphore: Arc<Semaphore>,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
+impl InflightGeneration {
+    fn new(capacity: usize) -> Self {
+        let (cancelled, _) = tokio::sync::watch::channel(false);
+        Self {
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            cancelled,
+        }
+    }
+}
+
+pub(crate) struct InflightTicket(Arc<InflightGeneration>);
+
+impl InflightTicket {
+    pub(crate) async fn cancelled(&self) {
+        let mut receiver = self.0.cancelled.subscribe();
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        let _ = receiver.changed().await;
+    }
+
+    pub(crate) async fn acquire(&self) -> Option<InflightPermit> {
+        self.0
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .ok()
+            .map(|permit| InflightPermit {
+                _permit: Some(permit),
+            })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.semaphore.is_closed()
+    }
 }
 
 impl InflightLimiter {
@@ -274,7 +419,9 @@ impl InflightLimiter {
         let capacity = capacity.max(1);
         Self {
             capacity,
-            current: Arc::new(std::sync::Mutex::new(Arc::new(Semaphore::new(capacity)))),
+            current: Arc::new(std::sync::Mutex::new(Arc::new(InflightGeneration::new(
+                capacity,
+            )))),
         }
     }
 
@@ -290,16 +437,16 @@ impl InflightLimiter {
     /// 当前还剩多少额度。只用于测试与诊断，不参与判定。
     pub fn available_permits(&self) -> usize {
         let sem = self.snapshot();
-        sem.available_permits()
+        sem.semaphore.available_permits()
     }
 
     /// 当前信号量是否已被关闭。只用于测试与诊断。
     pub fn is_closed(&self) -> bool {
-        self.snapshot().is_closed()
+        self.snapshot().semaphore.is_closed()
     }
 
     /// 取当前信号量的一份引用。
-    fn snapshot(&self) -> Arc<Semaphore> {
+    fn snapshot(&self) -> Arc<InflightGeneration> {
         Arc::clone(
             &self
                 .current
@@ -333,20 +480,11 @@ impl InflightLimiter {
     /// 被写成 async 逼出过 `block_on`，那次在已进入 runtime 的线程上
     /// 直接 panic，配上 `panic = "abort"` 就是「点一下扫描、进程消失」。
     pub async fn acquire(&self) -> Option<InflightPermit> {
-        let sem = self.snapshot();
+        self.ticket().acquire().await
+    }
 
-        // 已经关了：说明本轮扫描已被取消。立刻返回，不要在这里重建。
-        if sem.is_closed() {
-            return None;
-        }
-
-        match sem.acquire_owned().await {
-            Ok(permit) => Some(InflightPermit {
-                _permit: Some(permit),
-            }),
-            // 等待期间被 close：说明用户点了取消。正常放弃这次请求。
-            Err(_) => None,
-        }
+    pub(crate) fn ticket(&self) -> InflightTicket {
+        InflightTicket(self.snapshot())
     }
 
     /// 关闭当前信号量，唤醒所有等待者。
@@ -358,7 +496,8 @@ impl InflightLimiter {
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.close();
+        guard.semaphore.close();
+        guard.cancelled.send_replace(true);
         tracing::info!("已关闭在途信号量，等待中的请求将被唤醒");
     }
 
@@ -372,10 +511,10 @@ impl InflightLimiter {
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.is_closed() {
+        if !guard.semaphore.is_closed() {
             return false;
         }
-        *guard = Arc::new(Semaphore::new(self.capacity));
+        *guard = Arc::new(InflightGeneration::new(self.capacity));
         tracing::info!(
             capacity = self.capacity,
             "已重建在途信号量，本次扫描可正常发请求"
@@ -392,6 +531,78 @@ pub struct InflightPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 不同来源使用独立并发限制() {
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 1,
+            min_interval: Duration::ZERO,
+        });
+        assert!(limiter.set_concurrency_if_idle("mcmod", 1));
+        assert!(limiter.set_concurrency_if_idle("modrinth", 4));
+        let mcmod = limiter.acquire("mcmod").await;
+        let mut modrinth = Vec::new();
+        for _ in 0..4 {
+            modrinth.push(limiter.acquire("modrinth").await);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("modrinth"))
+                .await
+                .is_err()
+        );
+        drop((mcmod, modrinth));
+        assert!(limiter.set_concurrency_if_idle("mcmod", 2));
+        let a = limiter.acquire("mcmod").await;
+        let b = limiter.acquire("mcmod").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn 站点并发只能空闲时调整且保留退避() {
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 1,
+            min_interval: Duration::ZERO,
+        });
+        let held = limiter.acquire("mcmod").await;
+        assert!(!limiter.set_concurrency_if_idle("mcmod", 3));
+        drop(held);
+        limiter.defer("mcmod", Duration::from_millis(150));
+        assert!(limiter.set_concurrency_if_idle("mcmod", 3));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let first = limiter.acquire("mcmod").await;
+        let second = limiter.acquire("mcmod").await;
+        let third = limiter.acquire("mcmod").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        assert!(!limiter.set_concurrency_if_idle("mcmod", 1));
+        drop((first, second, third));
+        assert!(limiter.set_concurrency_if_idle("mcmod", 1));
+        let held = limiter.acquire("mcmod").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        drop(held);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -411,27 +622,88 @@ mod tests {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
 
+        let barrier = Arc::new(tokio::sync::Barrier::new(9));
         let mut handles = Vec::new();
         for _ in 0..8 {
-            let limiter_ref = &limiter;
+            let limiter = limiter.clone();
             let in_flight = Arc::clone(&in_flight);
             let peak = Arc::clone(&peak);
-            handles.push(async move {
-                let _permit = limiter_ref.acquire("t").await;
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let _permit = limiter.acquire("t").await;
                 let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 in_flight.fetch_sub(1, Ordering::SeqCst);
-            });
+            }));
         }
-        // 用 tokio 自带的 join 而不是 futures::future::join_all：
-        // 只为这一处测试引入整个 futures 依赖不划算。
-        // 8 个 future 类型相同，可以直接放进一个数组逐个 poll。
-        for fut in handles {
-            fut.await;
+        barrier.wait().await;
+        for handle in handles {
+            handle.await.expect("任务不得异常退出");
         }
 
-        assert!(peak.load(Ordering::SeqCst) <= 2, "并发峰值超过了上限");
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "应真实并发且不超过上限");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 并发请求和额度积压后仍保持最小间隔() {
+        let interval = Duration::from_millis(100);
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 2,
+            min_interval: interval,
+        });
+        let first = limiter.acquire("t").await;
+        let second = limiter.acquire("t").await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let limiter = limiter.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let _permit = limiter.acquire("t").await;
+                Instant::now()
+            }));
+        }
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        drop((first, second));
+
+        let mut times = Vec::new();
+        for handle in handles {
+            times.push(handle.await.expect("请求任务不得异常退出"));
+        }
+        times.sort_unstable();
+        for pair in times.windows(2) {
+            assert!(
+                pair[1].duration_since(pair[0]) >= Duration::from_millis(85),
+                "相邻许可时间过近：{:?}",
+                pair[1].duration_since(pair[0])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 取消等待不会占用未来时刻或遗失配额() {
+        let interval = Duration::from_millis(200);
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 1,
+            min_interval: interval,
+        });
+        drop(limiter.acquire("t").await);
+        let cancelled = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move { limiter.acquire("t").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancelled.abort();
+        assert!(matches!(cancelled.await, Err(err) if err.is_cancelled()));
+        tokio::time::sleep(interval).await;
+        let permit = tokio::time::timeout(Duration::from_millis(100), limiter.acquire("t"))
+            .await
+            .expect("取消后不应保留额度或预定时间");
+        drop(permit);
     }
 
     #[tokio::test]
@@ -454,6 +726,52 @@ mod tests {
         let _ = (a, b);
         // 同站点串行才会累加；不同站点应该远小于 400ms
         assert!(start.elapsed() < Duration::from_millis(380));
+    }
+
+    #[tokio::test]
+    async fn 站点退避被克隆和已排队请求共享且不影响其他站点() {
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 3,
+            min_interval: Duration::ZERO,
+        });
+        let waiting_slot = limiter.acquire_slot("mcmod").await;
+        let clone = limiter.clone();
+        clone.defer("mcmod", Duration::from_millis(300));
+        assert!(waiting_slot.wait_to_start() > Duration::from_millis(200));
+        let other = tokio::time::timeout(Duration::from_millis(100), limiter.acquire("other"))
+            .await
+            .expect("其他站点不应受退避影响");
+        drop(other);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), limiter.acquire("mcmod"))
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(waiting_slot.wait_to_start().is_zero());
+    }
+
+    #[tokio::test]
+    async fn 后来的较短退避不会缩短已有保护期() {
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 3,
+            min_interval: Duration::ZERO,
+        });
+        limiter.defer("mcmod", Duration::from_secs(3));
+        limiter.clone().defer("mcmod", Duration::from_millis(1));
+        let slot = limiter.acquire_slot("mcmod").await;
+        assert!(slot.wait_to_start() > Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn 极大退避不会造成时钟溢出() {
+        let limiter = SiteLimiter::new(ThrottleConfig {
+            concurrency: 1,
+            min_interval: Duration::ZERO,
+        });
+        limiter.defer("mcmod", Duration::MAX);
+        let slot = limiter.acquire_slot("mcmod").await;
+        assert!(slot.wait_to_start() > Duration::ZERO);
     }
 
     /* ── 数据源级在途上限 ── */

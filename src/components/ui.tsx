@@ -81,31 +81,11 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        /*
-         * 主按钮：微圆角、无描边、悬浮提亮一档。
-         * 底色是 `--color-brand-solid`（白字 6.20:1），不是更亮的 brand。
-         */
-        primary:
-          "bg-primary text-primary-foreground hover:bg-brand-hover active:scale-[0.98] shadow-[0_1px_2px_rgb(0_0_0/0.25)]",
-        /*
-         * 次要按钮：**去掉 1px 描边**，只留一层极淡底色，悬浮再亮一档。
-         * 原来它带 `border border-border` + 实色底，与卡片叠在一起时
-         * 每条按钮都自带一圈方框，工具栏里并排四个就是四个小方块。
-         */
-        secondary:
-          "bg-faint text-ink hover:bg-faint-strong active:scale-[0.98]",
-        soft: "bg-brand-soft text-primary hover:bg-primary/20 active:scale-[0.98]",
-        /*
-         * Ghost：无底无框，悬浮才出现极淡底色。
-         * 用于「取消」「更多」这类不该抢注意力的动作。
-         */
-        ghost: "text-muted-foreground hover:text-ink hover:bg-faint",
-        /*
-         * 危险按钮同样去描边：危险感由**文字色 + 低透明底色**表达，
-         * 不需要再加一圈红框——红框在深色底上像报错标签，而不像一个按钮。
-         */
-        danger:
-          "bg-destructive/12 text-destructive hover:bg-destructive/20 active:scale-[0.98]",
+        primary: "text-ink active:scale-[0.98]",
+        secondary: "text-ink active:scale-[0.98]",
+        soft: "text-ink active:scale-[0.98]",
+        ghost: "text-ink active:scale-[0.98]",
+        danger: "text-destructive active:scale-[0.98]",
       },
       size: {
         sm: "h-7 px-2.5 text-meta gap-1.5",

@@ -198,6 +198,47 @@ describe("结果表：键盘可展开", () => {
   });
 });
 
+describe("冲突待确认的说明", () => {
+  it("依赖提示进入关注筛选并在表格显示", async () => {
+    const profile = makeProfile({
+      id: "依赖模组",
+      verdict: {
+        requirement: "display-only",
+        supporting: [],
+        dissenting: [],
+        inconclusive: [{ provider: "dependency-rescue", provider_label: "依赖提示", supports: null, confidence: "hint", rationale: "依赖关系需要核对", elapsed_ms: 0 }],
+      },
+    });
+    act(() => useApp.setState({ live: [profile], result: { ...RESULT, profiles: [profile] } }));
+    render(<ResultsTable attentionOnly />);
+    expect(await screen.findByLabelText("依赖关系需要核对")).toBeTruthy();
+  });
+
+  it("表格和详情都提示来源冲突，而不是说没有结论", async () => {
+    const profile = makeProfile({
+      id: "conflict",
+      verdict: {
+        requirement: "unresolved",
+        supporting: [],
+        dissenting: [
+          { provider: "甲", provider_label: "来源甲", supports: "both-sides", confidence: "probable", rationale: "服务端需要", elapsed_ms: 0 },
+          { provider: "乙", provider_label: "来源乙", supports: "display-only", confidence: "probable", rationale: "服务端不支持", elapsed_ms: 0 },
+        ],
+        inconclusive: [],
+      },
+    });
+    act(() => useApp.setState({ live: [profile], result: { ...RESULT, profiles: [profile] } }));
+    const { unmount } = render(<ResultsTable />);
+    expect(await screen.findByText("来源之间存在分歧")).toBeTruthy();
+    expect(screen.queryByText("所有来源都没有给出结论")).toBeNull();
+    unmount();
+    render(<DetailPanel profile={profile} onClose={() => {}} />);
+    expect(screen.getByText("互相冲突的依据")).toBeTruthy();
+    expect(screen.getByText("服务端需要")).toBeTruthy();
+    expect(screen.getByText("服务端不支持")).toBeTruthy();
+  });
+});
+
 describe("详情面板：关闭与焦点回收", () => {
   it("role=dialog + aria-modal 且 aria-labelledby 指向标题", async () => {
     render(<DetailPanel profile={ONE} onClose={() => {}} />);

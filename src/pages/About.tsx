@@ -133,12 +133,6 @@ export function About() {
             </div>
             <div className="px-4 py-2.5">
               <KV
-                label={t("about.config.concurrency")}
-                value={config ? t("about.config.concurrencyValue", { count: config.scan.concurrency }) : t("common.dash")}
-              />
-            </div>
-            <div className="px-4 py-2.5">
-              <KV
                 label={t("about.config.retries")}
                 value={config ? t("about.config.retriesValue", { count: config.scan.retries }) : t("common.dash")}
               />

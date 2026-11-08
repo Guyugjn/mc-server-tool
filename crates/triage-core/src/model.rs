@@ -96,8 +96,8 @@ impl SideRequirement {
 
 /// 证据来源的可信度等级。
 ///
-/// 用于在多个来源给出矛盾证据时裁决。等级高的一方胜出，
-/// 同等时后到者不覆盖先到者（先到者通常是更权威的结构化接口）。
+/// 裁决时先取最高有效可信度档位，同档按独立来源多数决定；
+/// 平票或同源冲突导致没有多数时保持待确认。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confidence {
@@ -237,19 +237,18 @@ impl Evidence {
     }
 }
 
-/// 裁决结果：最终分类 + 支撑它的证据 + 反对它的证据。
+/// 裁决结果：最终分类以及支撑、冲突、无结论证据。
 ///
-/// 保留反证是刻意的。用户需要看到「有来源说客户端就行，但另一个说服务端也要」，
-/// 这比只给一个干净的结论有用。
+/// 存在无法裁决的冲突时，结论为待确认，冲突双方的有效证据保留在冲突列表。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verdict {
     /// 最终分类结论
     pub requirement: SideRequirement,
     /// 直接支撑最终结论的证据
     pub supporting: Vec<Evidence>,
-    /// 与最终结论相冲突的证据；矛盾时会体现在这里
+    /// 已定论时为反对结论的证据；待确认且存在冲突时保留双方有效证据
     pub dissenting: Vec<Evidence>,
-    /// 查过但没有结论的来源，用于解释「为什么还是待确认」
+    /// 不指向具体分类或仅供提示的证据
     pub inconclusive: Vec<Evidence>,
 }
 

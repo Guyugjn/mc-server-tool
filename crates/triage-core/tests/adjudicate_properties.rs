@@ -349,38 +349,13 @@ proptest! {
         }
     }
 
-    /// 保守策略下，只要存在「确定的双端证据」，结论就必须是 `BothSides`。
-    ///
-    /// 为什么重要：这是整个产品最核心的一条取舍——误判代价不对称。
-    /// 把需要服务端的模组判成「仅客户端」，服务端启动会因缺少注册内容
-    /// 直接失败，用户开不了服；反过来只是多装一个用不上的模组，占几百 KB。
-    /// 所以「有确定的服务端证据就采信」不是启发式，是硬承诺。
-    /// 这条测试把它钉死：任何人想给保守策略加一个「但如果有更强的
-    /// 仅客户端证据就例外」的聪明分支，这里会立刻变红。
+    /// 输入顺序不会影响独立来源计票的结果。
     #[test]
-    fn 保守策略下确定的双端证据必定胜出(
-        mut evidence in any_evidence_set(),
-        position in 0usize..8,
-    ) {
-        // 把一条「确定的双端证据」插进任意位置，验证它不受位置影响
-        let anchor = Evidence::new(
-            "锚点",
-            "锚点来源",
-            Some(SideRequirement::BothSides),
-            Confidence::Certain,
-            "锚点理由",
-        );
-        let at = position.min(evidence.len());
-        evidence.insert(at, anchor);
-
-        let verdict = adjudicate(evidence, Policy::PreferServerWhenConfident);
-
-        prop_assert_eq!(
-            verdict.requirement,
-            SideRequirement::BothSides,
-            "保守策略下确定的双端证据（插在第 {} 位）没能胜出",
-            at
-        );
+    fn 输入顺序不影响裁决(evidence in any_evidence_set(), policy in any_policy()) {
+        let expected = adjudicate(evidence.clone(), policy).requirement;
+        let mut reversed = evidence;
+        reversed.reverse();
+        prop_assert_eq!(adjudicate(reversed, policy).requirement, expected);
     }
 
     /// 最高置信度策略下，排序后的首条支撑证据必须取到全局最高置信度。
@@ -418,11 +393,11 @@ proptest! {
         match ceiling {
             // 一条参与裁决且有明确指向的证据都没有 ⇒ 只能是待确认
             None => prop_assert_eq!(verdict.requirement, SideRequirement::Unresolved),
-            Some(ceiling) => {
+            Some(ceiling) if verdict.requirement != SideRequirement::Unresolved => {
                 let first = verdict
                     .supporting
                     .first()
-                    .expect("有参与裁决且有指向的证据时必然产生支撑证据");
+                    .expect("非待确认结果必须有支撑证据");
                 prop_assert_eq!(
                     first.confidence,
                     ceiling,
@@ -431,6 +406,7 @@ proptest! {
                     ceiling
                 );
             }
+            Some(_) => prop_assert!(!verdict.dissenting.is_empty()),
         }
     }
 

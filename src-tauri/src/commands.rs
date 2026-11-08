@@ -284,6 +284,7 @@ pub struct SourceView {
     pub label: String,
     pub enabled: bool,
     pub order: u32,
+    pub concurrency: usize,
     pub prerequisite: Option<String>,
 }
 
@@ -330,6 +331,10 @@ pub fn load_config(state: State<'_, AppState>) -> ConfigView {
                 label: label.to_string(),
                 enabled: entry.is_some_and(|s| s.enabled),
                 order: entry.map_or(99, |s| s.order),
+                concurrency: entry.map_or_else(
+                    || triage_config::default_source_concurrency(id),
+                    triage_config::SourceConfig::effective_concurrency,
+                ),
                 prerequisite: prereq.map(std::string::ToString::to_string),
             }
         })
@@ -426,6 +431,21 @@ pub struct ScanRow {
 ///
 /// 这是唯一耗时较长的命令。用 `async` 让 Tauri 把它放到自己的运行时里，
 /// 不阻塞 UI 线程；进度通过事件推送，前端监听 `scan-progress` 与 `scan-row`。
+fn scan_task_concurrency(config: &triage_config::Config, source_ids: &[String]) -> usize {
+    source_ids
+        .iter()
+        .map(|id| {
+            config.sources.iter().find(|s| &s.id == id).map_or_else(
+                || triage_config::default_source_concurrency(id),
+                |s| s.effective_concurrency(),
+            )
+        })
+        .max()
+        .unwrap_or(1)
+        .max(config.effective_concurrency())
+        .clamp(1, 12)
+}
+
 #[tauri::command]
 pub async fn start_scan(
     app: tauri::AppHandle,
@@ -435,13 +455,10 @@ pub async fn start_scan(
     let config = state.config();
     let run_id = RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
 
-    // 清掉上一次的取消标志
+    let Some(_scan_running) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
+        return Err("上一次扫描还没有结束，请等待完成或取消后重试。".into());
+    };
     state.scan_cancel().store(false, Ordering::SeqCst);
-
-    // 标记「扫描进行中」，直到本函数退出（含所有提前返回与 panic）。
-    // 缓存管理命令靠它拒绝清理——用 RAII 是因为这里有四五条提前返回的路径，
-    // 任何一条漏了复位都会让清缓存永久失败。
-    let _scan_running = crate::ScanRunningGuard::acquire(state.scan_running());
 
     let source_ids = params
         .source_ids
@@ -516,6 +533,8 @@ pub async fn start_scan(
         None
     };
 
+    let task_concurrency = scan_task_concurrency(&config, &source_ids);
+
     let request = ScanRequest {
         directory: PathBuf::from(&params.directory),
         source_ids,
@@ -524,7 +543,7 @@ pub async fn start_scan(
         recheck,
         only_files,
         policy: triage_core::Policy::PreferServerWhenConfident,
-        concurrency: config.effective_concurrency(),
+        concurrency: task_concurrency,
         retries: config.scan.retries,
         overrides,
     };
@@ -541,6 +560,15 @@ pub async fn start_scan(
     // 取不到时如实返回错误，不能 expect：release 是 panic = "abort"，
     // 一旦触发就是进程直接消失、没有任何提示。
     let http = state.http()?;
+    for id in &request.source_ids {
+        let concurrency = config.sources.iter().find(|s| &s.id == id).map_or_else(
+            || triage_config::default_source_concurrency(id),
+            |s| s.effective_concurrency(),
+        );
+        if !http.set_site_concurrency_if_idle(id, concurrency) {
+            return Err(format!("来源 {id} 仍有请求未结束，请稍后重新扫描。"));
+        }
+    }
 
     // ── 在途信号量：上一次扫描被取消时它已被 close，这里必须重建 ──
     //
@@ -578,8 +606,28 @@ pub async fn start_scan(
     let cancel: crate::scanner::CancelFn =
         std::sync::Arc::new(move || cancel_flag.load(Ordering::SeqCst));
 
+    // ── 分类过程日志 ──
+    //
+    // 每轮扫描清空重来：这份日志回答的是「这一轮为什么这么判」，
+    // 混入上一轮的内容会让用户对着一份跨越两次扫描的记录排查。
+    //
+    // 日志通过 Tauri 事件实时推给界面，同时留在 AppState 里供导出。
+    // 事件推送失败（窗口已关）不影响扫描，故忽略返回值。
+    state.classify_log().reset();
+    let log_sink = state.classify_log().clone();
+    let app_log = app.clone();
+    let on_log: crate::scanner::LogFn =
+        std::sync::Arc::new(move |level, category, mod_id, file_name, source, message| {
+            // push 返回的就是落库的那一条，直接推出去，
+            // 保证界面看到的与导出文件里的逐字一致。
+            if let Some(entry) = log_sink.push(level, category, mod_id, file_name, source, message)
+            {
+                let _ = app_log.emit("classify-log", entry);
+            }
+        });
+
     let outcome = scanner
-        .run(request, progress, on_row, cancel)
+        .run(request, progress, on_row, cancel, on_log)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -914,6 +962,23 @@ pub fn reset_client_list(state: State<'_, AppState>) -> Result<(), String> {
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
+fn remember_output_paths(
+    paths: &mut triage_config::PathConfig,
+    original: &triage_config::PathConfig,
+    plan: &OutputPlan,
+) {
+    if paths.output_mode == original.output_mode
+        && paths.server_out_dir == original.server_out_dir
+        && paths.client_out_dir == original.client_out_dir
+        && paths.pending_out_dir == original.pending_out_dir
+    {
+        paths.output_mode = plan.mode;
+        paths.server_out_dir = Some(plan.server_dir.clone());
+        paths.client_out_dir = Some(plan.client_dir.clone());
+        paths.pending_out_dir = Some(plan.pending_dir.clone());
+    }
+}
+
 #[tauri::command]
 pub fn preview_output(
     plan: OutputPlan,
@@ -967,6 +1032,7 @@ pub async fn apply_output(
         crate::validate::openable_path(dir).map_err(|e| format!("{label}：{}", e.message()))?;
     }
 
+    let original_paths = state.config().paths;
     state.apply_cancel().store(false, Ordering::SeqCst);
     let cancel_flag = std::sync::Arc::clone(state.apply_cancel());
 
@@ -982,15 +1048,69 @@ pub async fn apply_output(
     .await
     .map_err(|e| format!("复制过程出错：{e}"))?;
 
-    // 记住落地位置
-    state.mutate_config(|c| {
-        c.paths.output_mode = plan.mode;
-        c.paths.server_out_dir = Some(plan.server_dir.clone());
-        c.paths.client_out_dir = Some(plan.client_dir.clone());
-        c.paths.pending_out_dir = Some(plan.pending_dir.clone());
-    });
+    state.mutate_config(|c| remember_output_paths(&mut c.paths, &original_paths, &plan));
 
     Ok(report)
+}
+
+/* ───────────────────────── 分类过程日志 ───────────────────────── */
+
+/// 读取分类过程日志。
+///
+/// `after` 是已有记录的最后一个序号；传 0 取全部。
+/// 前端首屏拉全量、之后每次只拉增量，避免几百条日志反复全量传输。
+#[tauri::command]
+pub fn read_classify_log(
+    state: State<'_, AppState>,
+    after: Option<u64>,
+) -> crate::classify_log::LogSnapshot {
+    let log = state.classify_log();
+    match after {
+        Some(seq) if seq > 0 => {
+            let entries = log.since(seq);
+            crate::classify_log::LogSnapshot {
+                total: entries.len() as u64,
+                entries,
+                dropped: 0,
+            }
+        }
+        _ => log.snapshot(),
+    }
+}
+
+/// 导出分类过程日志到指定目录，返回写出的文件路径。
+///
+/// 同时产出人读的 `.txt` 与机器可读的 `.jsonl`：
+/// 前者直接发给别人或贴进工单，后者便于脚本按模组、来源统计。
+/// 目标目录沿用与报告导出同一套形状校验。
+#[tauri::command]
+pub fn export_classify_log(
+    state: State<'_, AppState>,
+    directory: String,
+) -> Result<Vec<String>, String> {
+    crate::validate::openable_path(&directory).map_err(|e| format!("导出目录：{}", e.message()))?;
+
+    let snapshot = state.classify_log().snapshot();
+    if snapshot.entries.is_empty() {
+        return Err("这一轮还没有分类日志。下一步：先运行一次分类，再导出。".to_string());
+    }
+
+    let dir = PathBuf::from(&directory);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建导出目录：{e}"))?;
+
+    let stamp = crate::report::timestamp_for_filename();
+    let text_path = dir.join(format!("分类日志_{stamp}.txt"));
+    let jsonl_path = dir.join(format!("分类日志_{stamp}.jsonl"));
+
+    std::fs::write(&text_path, snapshot.to_text())
+        .map_err(|e| format!("写入分类日志失败（{}）：{e}", text_path.display()))?;
+    std::fs::write(&jsonl_path, snapshot.to_jsonl())
+        .map_err(|e| format!("写入分类日志 JSONL 失败（{}）：{e}", jsonl_path.display()))?;
+
+    Ok(vec![
+        text_path.display().to_string(),
+        jsonl_path.display().to_string(),
+    ])
 }
 
 /* ───────────────────────── 报告导出 ───────────────────────── */
@@ -1164,12 +1284,23 @@ pub async fn pick_java_for(game_version: String) -> Result<Option<JavaRuntime>, 
     Ok(crate::java::pick_for(required, &runtimes).cloned())
 }
 
+#[tauri::command]
+pub async fn list_client_worlds(client_root: String) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::builder::list_worlds(std::path::Path::new(&client_root))
+    })
+    .await
+    .map_err(|e| format!("读取存档列表失败：{e}"))?
+}
+
 /* ───────────────────────── 构建 ───────────────────────── */
 
 #[derive(Deserialize)]
 pub struct BuildRequest {
     pub client_root: String,
     pub out_dir: String,
+    #[serde(default)]
+    pub world_name: Option<String>,
     pub loader: triage_core::Loader,
     #[serde(default)]
     pub loader_version: Option<String>,
@@ -1178,6 +1309,9 @@ pub struct BuildRequest {
     pub java_path: String,
     #[serde(default)]
     pub copy_dirs: Vec<String>,
+    /// 已明确选择复制目录；为真时空列表表示不复制任何目录。
+    #[serde(default)]
+    pub copy_dirs_resolved: bool,
     /// 复制规格（新）。为空表示沿用 `copy_dirs` 的等价规格
     #[serde(default)]
     pub copy_specs: Vec<triage_config::CopySpec>,
@@ -1195,6 +1329,9 @@ pub struct BuildRequest {
     pub check_launch: bool,
     #[serde(default)]
     pub zip_after: bool,
+    /// 仅输出压缩包，构建目录使用独立临时目录。
+    #[serde(default)]
+    pub zip_only: bool,
     /// 服务端图标（`server-icon.png`）的来源图片路径。
     ///
     /// 为空表示不生成——刻意不内置默认图：作者没选图标说明他不在乎，
@@ -1224,6 +1361,100 @@ pub struct BuildRequest {
     /// 命令层在解析扫描结果时累积的警告（不从前端传，不序列化）。
     #[serde(skip)]
     pub scan_warnings: Vec<String>,
+}
+
+fn validate_world_copy_specs(
+    specs: &[triage_config::CopySpec],
+    client: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    let saves_real = crate::path_probe::resolve_path(&client.join("saves"))?;
+    let world_real = crate::path_probe::resolve_path(&output.join("World"))?;
+    for spec in specs {
+        let source = spec.source.replace('\\', "/");
+        let target = spec.target().replace('\\', "/");
+        let source_first = source
+            .split('/')
+            .find(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("");
+        let target_first = target
+            .split('/')
+            .find(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("");
+        let source_real = crate::path_probe::resolve_path(&client.join(&source))?;
+        let target_real = crate::path_probe::resolve_path(&output.join(&target))?;
+        if source_first.is_empty()
+            || source_first.eq_ignore_ascii_case("saves")
+            || crate::path_probe::contains_path(&saves_real, &source_real)
+        {
+            return Err(
+                "选择存档时不能同时复制 saves 或整个客户端目录，请取消对应复制目录选择。".into(),
+            );
+        }
+        if target_first.is_empty()
+            || target_first.eq_ignore_ascii_case("World")
+            || crate::path_probe::contains_path(&world_real, &target_real)
+            || crate::path_probe::contains_path(&target_real, &world_real)
+        {
+            return Err("复制规格不能写入输出根目录或 World，请修改目标路径。".into());
+        }
+    }
+    Ok(())
+}
+
+fn preflight_world(
+    client: &std::path::Path,
+    world_name: Option<&str>,
+    specs: &[triage_config::CopySpec],
+    output: &std::path::Path,
+    cancel: &dyn Fn() -> bool,
+    scan_tree: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(name) = world_name else {
+        return Ok(None);
+    };
+    crate::builder::reject_world_link_ancestors(output)?;
+    triage_config::copyspec::validate_all(specs)?;
+    validate_world_copy_specs(specs, client, output)?;
+    let source = crate::builder::validate_world(client, name, cancel, scan_tree)?;
+    let src_real = crate::path_probe::resolve_path(&source)?;
+    let out_real = crate::path_probe::resolve_path(output)?;
+    if crate::path_probe::contains_path(&src_real, &out_real)
+        || crate::path_probe::contains_path(&out_real, &src_real)
+    {
+        return Err("输出路径与原存档重叠，请选择独立目录。".into());
+    }
+    match std::fs::symlink_metadata(output) {
+        Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
+            return Err("输出路径不是安全的普通目录。".into());
+        }
+        Ok(_) => {
+            for item in std::fs::read_dir(output).map_err(|e| format!("无法检查输出目录：{e}"))?
+            {
+                let item = item.map_err(|e| format!("无法检查输出目录：{e}"))?;
+                if item
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("World")
+                {
+                    return Err("输出目录已存在 World（含大小写变体或链接），为保护数据已停止，请选择其他输出目录。".into());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("无法检查输出目录：{e}")),
+    }
+    Ok(Some(source))
+}
+
+fn build_copy_specs(req: &BuildRequest) -> Vec<triage_config::CopySpec> {
+    if !req.copy_specs.is_empty() {
+        return req.copy_specs.clone();
+    }
+    if !req.copy_dirs.is_empty() || req.copy_dirs_resolved {
+        return triage_config::copyspec::from_dir_names(&req.copy_dirs);
+    }
+    triage_config::copyspec::defaults()
 }
 
 /// 缺省空名单才允许兼容回退，明确空名单不能被解释成「复制全部」。
@@ -1444,6 +1675,7 @@ pub async fn start_build(
 
     // 构建里既有阻塞文件操作，又有异步下载和子进程；整体放进 async 流程，
     // 阻塞部分各自用 spawn_blocking 包起来，避免占住运行时线程。
+    let requested_out_dir = req.out_dir.clone();
     let result = build_server(req, emit, app.clone(), run_id, cancel).await?;
 
     let mut out = result;
@@ -1451,7 +1683,7 @@ pub async fn start_build(
 
     // 记住输出目录；客户端根目录单独记，别覆盖成输出目录
     state.mutate_config(|c| {
-        c.paths.last_build_dir = Some(out.out_dir.clone());
+        c.paths.last_build_dir = Some(requested_out_dir);
     });
 
     Ok(out)
@@ -1576,12 +1808,100 @@ fn stage_fail(emit: &impl Fn(BuildStage), stage_label: &str, message: String) ->
     message
 }
 
+fn create_zip_staging(base: &std::path::Path, run_id: u64) -> Result<PathBuf, String> {
+    for attempt in 0..1000 {
+        let path = base.join(format!(
+            "modtriage-build-{}-{run_id}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("创建临时目录失败：{e}")),
+        }
+    }
+    Err("临时目录重名过多，请检查系统临时目录。".into())
+}
+
+fn cleanup_zip_staging(
+    staging: &std::path::Path,
+    zip_path: Option<&str>,
+) -> Result<Option<String>, String> {
+    if zip_path.is_none() {
+        return Err(format!(
+            "未能生成压缩包；临时文件保留在：{}",
+            staging.display()
+        ));
+    }
+    Ok(std::fs::remove_dir_all(staging).err().map(|e| {
+        format!(
+            "压缩包已生成，但未能清理临时目录 {}：{e}",
+            staging.display()
+        )
+    }))
+}
+
 async fn build_server(
+    mut req: BuildRequest,
+    emit: impl Fn(BuildStage) + Send + Sync,
+    app_for_progress: tauri::AppHandle,
+    run_id: u64,
+    cancel: crate::scanner::CancelFn,
+) -> Result<BuildResult, String> {
+    if !req.zip_only {
+        return build_server_inner(req, &emit, app_for_progress, run_id, cancel, None).await;
+    }
+    let output = PathBuf::from(&req.out_dir);
+    let client = PathBuf::from(&req.client_root);
+    if let Some(msg) = out_dir_overlaps_client(&output, &client) {
+        return Err(stage_fail(&emit, "预检查", msg));
+    }
+    validate_build_real_paths(&output, &client).map_err(|e| stage_fail(&emit, "预检查", e))?;
+    let staging = create_zip_staging(&std::env::temp_dir(), run_id)
+        .map_err(|e| stage_fail(&emit, "准备目录", e))?;
+    req.out_dir = staging.display().to_string();
+    req.zip_after = true;
+    let result =
+        build_server_inner(req, &emit, app_for_progress, run_id, cancel, Some(&output)).await;
+    match result {
+        Err(e) => Err(stage_fail(
+            &emit,
+            "生成服务端",
+            format!("{e}；临时文件保留在：{}", staging.display()),
+        )),
+        Ok(mut result) => {
+            let cleanup_warning = cleanup_zip_staging(&staging, result.zip_path.as_deref())
+                .map_err(|e| {
+                    stage_fail(
+                        &emit,
+                        "打包",
+                        format!("{e}。{}", result.warnings.join("；")),
+                    )
+                })?;
+            if let Some(warning) = cleanup_warning {
+                result.warnings.push(warning);
+            }
+            result.out_dir = output.parent().unwrap_or(&output).display().to_string();
+            result.launch_log = None;
+            if let Some(diagnosis) = &mut result.diagnosis {
+                diagnosis.log_path.clear();
+            }
+            emit(BuildStage::Done {
+                out_dir: result.out_dir.clone(),
+                zip: result.zip_path.clone(),
+            });
+            Ok(result)
+        }
+    }
+}
+
+async fn build_server_inner(
     req: BuildRequest,
     emit: impl Fn(BuildStage) + Send + Sync,
     app_for_progress: tauri::AppHandle,
     run_id: u64,
     cancel: crate::scanner::CancelFn,
+    zip_output: Option<&std::path::Path>,
 ) -> Result<BuildResult, String> {
     use crate::builder::server_paths;
 
@@ -1663,6 +1983,27 @@ async fn build_server(
         return Err(stage_fail(&emit, "预检查", msg));
     }
     validate_build_real_paths(&out_dir, &client).map_err(|e| stage_fail(&emit, "预检查", e))?;
+    let selected_world = if let Some(name) = req.world_name.clone() {
+        let check_client = client.clone();
+        let check_output = out_dir.clone();
+        let check_specs = build_copy_specs(&req);
+        let check_cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            preflight_world(
+                &check_client,
+                Some(&name),
+                &check_specs,
+                &check_output,
+                check_cancel.as_ref(),
+                true,
+            )
+        })
+        .await
+        .map_err(|e| stage_fail(&emit, "预检查", format!("存档预检查任务失败：{e}")))?
+        .map_err(|e| stage_fail(&emit, "预检查", e))?
+    } else {
+        None
+    };
 
     if out_dir.exists() {
         // 输出目录已有内容：警告但不阻止。用户可能想覆盖重建
@@ -1690,6 +2031,37 @@ async fn build_server(
     .await
     .map_err(|e| stage_fail(&emit, "准备目录", format!("准备目录时出错：{e}")))??;
     validate_build_real_paths(&out_dir, &client).map_err(|e| stage_fail(&emit, "准备目录", e))?;
+    if let Some(world) = selected_world {
+        let target = out_dir.join("World");
+        let copy_cancel = cancel.clone();
+        let check_client = client.clone();
+        let check_output = out_dir.clone();
+        let check_specs = build_copy_specs(&req);
+        let name = req.world_name.clone();
+        tokio::task::spawn_blocking(move || {
+            preflight_world(
+                &check_client,
+                name.as_deref(),
+                &check_specs,
+                &check_output,
+                copy_cancel.as_ref(),
+                false,
+            )?;
+            crate::builder::copy_world(&world, &target, copy_cancel.as_ref())
+        })
+        .await
+        .map_err(|e| stage_fail(&emit, "复制存档", format!("复制存档任务失败：{e}")))?
+        .map_err(|e| {
+            stage_fail(
+                &emit,
+                "复制存档",
+                format!("{e}。若已生成部分 World，请重新选择输出目录或手动检查；原存档未修改。"),
+            )
+        })?;
+        warnings.push(
+            "已复制存档并跳过 session.lock；请在复制前关闭游戏，避免存档处于写入状态。".into(),
+        );
+    }
 
     // ── 安装加载器本体 ──
     // 服务端能开起来的前提是加载器先装好。以前这一步被跳过，
@@ -1888,16 +2260,7 @@ async fn build_server(
     //
     // 规格带来的三件旧表达力做不到的事：换落点、按模式裁剪、全局过滤。
     let mut copied_configs = 0usize;
-    let specs = if req.copy_specs.is_empty() {
-        let dirs = if req.copy_dirs.is_empty() {
-            vec!["config".to_string(), "defaultconfigs".to_string()]
-        } else {
-            req.copy_dirs.clone()
-        };
-        triage_config::copyspec::from_dir_names(&dirs)
-    } else {
-        req.copy_specs.clone()
-    };
+    let specs = build_copy_specs(&req);
 
     // 先整体校验：一条规格越界就整体拒绝，不要「复制了一半才报错」
     if let Err(e) = triage_config::copyspec::validate_all(&specs) {
@@ -1996,11 +2359,24 @@ async fn build_server(
     // server.properties：存在就按设置合并（只改用户暴露的那几项，其余保留），
     // 不存在才整份写默认值。之前是每次整份覆盖，把服务端生成的上百项清空。
     if paths.properties.is_file() {
-        if let Err(e) = merge_properties(&paths.properties, &req.properties) {
+        if let Err(e) =
+            merge_properties(&paths.properties, &req.properties, req.world_name.is_some())
+        {
+            if req.world_name.is_some() {
+                return Err(stage_fail(
+                    &emit,
+                    "写启动文件",
+                    format!("更新 server.properties 失败：{e}"),
+                ));
+            }
             warnings.push(format!("更新 server.properties 失败：{e}"));
         }
     } else {
-        std::fs::write(&paths.properties, req.properties.render()).map_err(|e| {
+        let mut rendered = req.properties.render();
+        if req.world_name.is_some() {
+            rendered.push_str("\nlevel-name=World\n");
+        }
+        std::fs::write(&paths.properties, rendered).map_err(|e| {
             stage_fail(
                 &emit,
                 "写启动文件",
@@ -2126,13 +2502,14 @@ async fn build_server(
 
             // 首次启动会自己写一份 server.properties；用用户的设置覆盖回去，
             // 但保留文件里我们没暴露的那些键。
-            merge_properties(&paths.properties, &req.properties).map_err(|e| {
-                stage_fail(
-                    &emit,
-                    "首次启动",
-                    format!("合并 server.properties 失败：{e}"),
-                )
-            })?;
+            merge_properties(&paths.properties, &req.properties, req.world_name.is_some())
+                .map_err(|e| {
+                    stage_fail(
+                        &emit,
+                        "首次启动",
+                        format!("合并 server.properties 失败：{e}"),
+                    )
+                })?;
 
             emit(BuildStage::VerifyLaunch {
                 message: "第二次启动：等待服务端就绪".into(),
@@ -2200,45 +2577,6 @@ async fn build_server(
         ));
     }
 
-    // ── 打包 ──
-    //
-    // ⚠ 取消检查放在**开始打包之前**，而不是打包过程中。
-    //
-    // `pack_zip` 是单次阻塞调用（遍历 out_dir → 写一个 zip），
-    // 内部没有分块，加取消要么改成流式写、要么塞一个回调参数——
-    // 前者改动面比收益大，后者会把一个纯打包函数绑上取消语义。
-    //
-    // 而「用户点了停止之后还花几十秒打一个他不要的 zip」是这条缺陷里
-    // 最实际的浪费。所以在入口挡住：已经取消就不打包，并如实说一句。
-    // 打包开始后仍然会跑完——这一点写进警告，不假装能中断。
-    let zip_path = if req.zip_after {
-        if cancel() {
-            warnings.push(
-                "构建已取消，跳过打包。目录里的文件仍然可用，需要 zip 可以重新构建一次。".into(),
-            );
-            None
-        } else {
-            emit(BuildStage::Packaging {
-                message: "打包 zip".into(),
-            });
-            let out_for_zip = out_dir.clone();
-            match tokio::task::spawn_blocking(move || crate::builder::pack_zip(&out_for_zip)).await
-            {
-                Ok(Ok(p)) => Some(p.display().to_string()),
-                Ok(Err(e)) => {
-                    warnings.push(format!("打包失败：{e}"));
-                    None
-                }
-                Err(e) => {
-                    warnings.push(format!("打包失败：{e}"));
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
-
     // ── 账本与版本变更 ──
     //
     // 顺序是刻意的：**先读旧账本，再写新账本**。
@@ -2303,11 +2641,64 @@ async fn build_server(
         }
     }
 
+    // ── 打包 ──
+    //
+    // ⚠ 取消检查放在**开始打包之前**，而不是打包过程中。
+    //
+    // `pack_zip` 是单次阻塞调用（遍历 out_dir → 写一个 zip），
+    // 内部没有分块，加取消要么改成流式写、要么塞一个回调参数——
+    // 前者改动面比收益大，后者会把一个纯打包函数绑上取消语义。
+    //
+    // 而「用户点了停止之后还花几十秒打一个他不要的 zip」是这条缺陷里
+    // 最实际的浪费。所以在入口挡住：已经取消就不打包，并如实说一句。
+    // 打包开始后仍然会跑完——这一点写进警告，不假装能中断。
+    let zip_path = if req.zip_after {
+        if cancel() {
+            warnings.push(
+                "构建已取消，跳过打包。目录里的文件仍然可用，需要 zip 可以重新构建一次。".into(),
+            );
+            None
+        } else {
+            emit(BuildStage::Packaging {
+                message: "打包 zip".into(),
+            });
+            let out_for_zip = out_dir.clone();
+            let zip_output = zip_output.map(std::path::Path::to_path_buf);
+            match tokio::task::spawn_blocking(move || {
+                if let Some(output) = zip_output {
+                    if let Some(parent) = output.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建输出目录失败：{e}"))?;
+                    }
+                    crate::builder::pack_zip_named(&out_for_zip, &output)
+                } else {
+                    crate::builder::pack_zip(&out_for_zip)
+                }
+            })
+            .await
+            {
+                Ok(Ok(p)) => Some(p.display().to_string()),
+                Ok(Err(e)) => {
+                    warnings.push(format!("打包失败：{e}"));
+                    None
+                }
+                Err(e) => {
+                    warnings.push(format!("打包失败：{e}"));
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     let out_str = out_dir.display().to_string();
-    emit(BuildStage::Done {
-        out_dir: out_str.clone(),
-        zip: zip_path.clone(),
-    });
+    if zip_output.is_none() {
+        emit(BuildStage::Done {
+            out_dir: out_str.clone(),
+            zip: zip_path.clone(),
+        });
+    }
 
     Ok(BuildResult {
         run_id: 0,
@@ -2878,6 +3269,7 @@ fn copy_spec_tree(
 fn merge_properties(
     path: &std::path::Path,
     want: &triage_config::ServerPropertiesDefaults,
+    use_world: bool,
 ) -> std::io::Result<()> {
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -2885,7 +3277,7 @@ fn merge_properties(
         Err(e) => return Err(e),
     };
 
-    let desired: Vec<(&str, String)> = vec![
+    let mut desired: Vec<(&str, String)> = vec![
         ("server-port", want.port.to_string()),
         ("max-players", want.max_players.to_string()),
         ("view-distance", want.view_distance.to_string()),
@@ -2898,12 +3290,19 @@ fn merge_properties(
             want.motd.replace('\\', "\\\\").replace(['\n', '\r'], " "),
         ),
     ];
+    if use_world {
+        desired.push(("level-name", "World".into()));
+    }
 
     let mut lines: Vec<String> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
 
     for line in existing.lines() {
-        let key = line.split('=').next().unwrap_or("").trim();
+        let key = line
+            .trim_start()
+            .split(['=', ':', ' ', '\t'])
+            .next()
+            .unwrap_or("");
         match desired.iter().find(|(k, _)| *k == key) {
             Some((k, v)) => {
                 lines.push(format!("{k}={v}"));
@@ -3754,6 +4153,52 @@ pub fn cancel_apply(state: State<'_, AppState>) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn 扫描任务容量覆盖启用来源设定() {
+        let mut config = triage_config::Config::default();
+        config.scan.concurrency = 2;
+        let ids = vec!["mcmod".to_string(), "modrinth".to_string()];
+        assert_eq!(scan_task_concurrency(&config, &ids), 4);
+        config
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "modrinth")
+            .unwrap()
+            .concurrency = Some(10);
+        assert_eq!(scan_task_concurrency(&config, &ids), 10);
+        config
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "modrinth")
+            .unwrap()
+            .concurrency = Some(99);
+        assert_eq!(scan_task_concurrency(&config, &ids), 12);
+        assert_eq!(scan_task_concurrency(&config, &["mcmod".to_string()]), 2);
+    }
+
+    #[test]
+    fn 复制完成时保留期间修改的输出路径() {
+        let original = triage_config::PathConfig::default();
+        let mut paths = original.clone();
+        let plan = OutputPlan {
+            mods_dir: "mods".into(),
+            mode: triage_config::OutputMode::Subdir,
+            server_dir: "旧服务端".into(),
+            client_dir: "旧客户端".into(),
+            pending_dir: "旧待确认".into(),
+            overwrite: false,
+            dry_run: false,
+        };
+        paths.server_out_dir = Some("新目标".into());
+        remember_output_paths(&mut paths, &original, &plan);
+        assert_eq!(paths.server_out_dir.as_deref(), Some("新目标"));
+        assert_eq!(paths.client_out_dir, None);
+
+        let mut unchanged = original.clone();
+        remember_output_paths(&mut unchanged, &original, &plan);
+        assert_eq!(unchanged.server_out_dir.as_deref(), Some("旧服务端"));
+    }
+
     fn 临时目录(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("modtriage_cmd_{}_{}", tag, std::process::id()));
@@ -3771,6 +4216,169 @@ mod tests {
             "jvm": triage_config::JvmConfig::default(),
             "properties": triage_config::ServerPropertiesDefaults::default(),
         })
+    }
+
+    #[test]
+    fn 存档预检拒绝目标冲突并兼容旧请求() {
+        let root = 临时目录("world_preflight");
+        let client = root.join("客户端");
+        let source = client.join("saves").join("世界");
+        let output = root.join("服务端");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(output.join("wOrLd")).unwrap();
+        std::fs::write(source.join("level.dat"), b"level").unwrap();
+        let mut json = 构建请求_json();
+        let old: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.world_name.is_none());
+        json["client_root"] = client.to_string_lossy().to_string().into();
+        json["out_dir"] = output.to_string_lossy().to_string().into();
+        json["world_name"] = "世界".into();
+        json["copy_dirs_resolved"] = true.into();
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(
+            preflight_world(
+                &client,
+                req.world_name.as_deref(),
+                &build_copy_specs(&req),
+                &output,
+                &|| false,
+                true
+            )
+            .is_err()
+        );
+        std::fs::remove_dir(output.join("wOrLd")).unwrap();
+        assert!(
+            preflight_world(
+                &client,
+                req.world_name.as_deref(),
+                &build_copy_specs(&req),
+                &output,
+                &|| false,
+                true
+            )
+            .is_ok()
+        );
+        json["copy_dirs"] = serde_json::json!(["saves"]);
+        let req: BuildRequest = serde_json::from_value(json).unwrap();
+        assert!(
+            preflight_world(
+                &client,
+                req.world_name.as_deref(),
+                &build_copy_specs(&req),
+                &output,
+                &|| false,
+                true
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 合并属性时指定世界且保留其他配置() {
+        let root = 临时目录("world_properties");
+        let path = root.join("server.properties");
+        std::fs::write(
+            &path,
+            "level-name=旧世界\nlevel-name: 旧世界二\nlevel-name 旧世界三\ncustom-setting=保留\n",
+        )
+        .unwrap();
+        merge_properties(
+            &path,
+            &triage_config::ServerPropertiesDefaults::default(),
+            true,
+        )
+        .unwrap();
+        let result = std::fs::read_to_string(&path).unwrap();
+        assert!(result.contains("level-name=World\n"));
+        assert!(result.contains("custom-setting=保留\n"));
+        assert_eq!(result.matches("level-name=World").count(), 3);
+        assert!(!result.contains("旧世界"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 复制目录明确选择与旧请求兼容() {
+        let mut json = 构建请求_json();
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(!req.copy_dirs_resolved);
+        assert_eq!(build_copy_specs(&req), triage_config::copyspec::defaults());
+        json["copy_dirs"] = serde_json::json!([]);
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(build_copy_specs(&req), triage_config::copyspec::defaults());
+        json["copy_dirs_resolved"] = serde_json::json!(true);
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(build_copy_specs(&req).is_empty());
+        json["copy_dirs"] = serde_json::json!(["自定义"]);
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            build_copy_specs(&req),
+            triage_config::copyspec::from_dir_names(&["自定义".into()])
+        );
+        json["copy_specs"] = serde_json::json!([{ "source": "脚本" }]);
+        let req: BuildRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            build_copy_specs(&req),
+            triage_config::copyspec::from_dir_names(&["脚本".into()])
+        );
+    }
+
+    #[test]
+    fn 明确不复制目录不会生成配置文件() {
+        let root = 临时目录("empty_copy_dirs");
+        let client = root.join("客户端");
+        let output = root.join("服务端");
+        for name in ["config", "defaultconfigs"] {
+            std::fs::create_dir_all(client.join(name)).unwrap();
+            std::fs::write(client.join(name).join("配置.txt"), "数据").unwrap();
+        }
+        std::fs::create_dir_all(&output).unwrap();
+        let mut json = 构建请求_json();
+        json["copy_dirs_resolved"] = serde_json::json!(true);
+        let req: BuildRequest = serde_json::from_value(json).unwrap();
+        for spec in build_copy_specs(&req) {
+            copy_spec_tree(
+                &client.join(&spec.source),
+                &output.join(spec.target()),
+                &spec,
+                &|| false,
+                &client,
+            )
+            .unwrap();
+        }
+        assert!(!output.join("config").exists());
+        assert!(!output.join("defaultconfigs").exists());
+        assert!(client.join("config").join("配置.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 仅压缩包临时目录碰撞和清理() {
+        let root = 临时目录("zip_only");
+        let first = create_zip_staging(&root, 17).unwrap();
+        std::fs::write(first.join("文件"), b"data").unwrap();
+        let second = create_zip_staging(&root, 17).unwrap();
+        assert_ne!(first, second);
+        let error = cleanup_zip_staging(&first, None).unwrap_err();
+        assert!(error.contains("临时文件保留"));
+        assert!(first.join("文件").exists());
+        assert_eq!(
+            cleanup_zip_staging(&second, Some("完成.zip")).unwrap(),
+            None
+        );
+        assert!(!second.exists());
+        assert!(first.join("文件").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 仅压缩包请求兼容旧字段() {
+        let mut input = 构建请求_json();
+        let old: BuildRequest = serde_json::from_value(input.clone()).unwrap();
+        assert!(!old.zip_only);
+        input["zip_only"] = true.into();
+        let selected: BuildRequest = serde_json::from_value(input).unwrap();
+        assert!(selected.zip_only);
     }
 
     #[test]

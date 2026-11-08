@@ -1,22 +1,8 @@
-/**
- * 服务端默认值设置。
- *
- * 这些值会预填到生成服务端的表单里，用户每次不必重输。
- * JVM 参数是重点：给一套验证过的 G1GC 配置，用户不用自己查资料，
- * 但也允许完全关掉或追加自己的参数。
- *
- * ── 这一版的统一口径 ──
- * 一节只放一张卡。要么 `Section panel` 且内容不再写 `card-module`，
- * 要么 `Section panel={false}` 且内容自己就是那张卡——两者不能同时出现，
- * 否则就是「卡片里再画一张卡片」，两层同色、双重圆角、双重内边距。
- * 行式内容统一 `divide-y divide-hairline` + 行内 `px-4 py-2.5`。
- */
+/** 服务端生成时的 JVM 与服务器属性配置。 */
 
-import { Info, MemoryStick } from "lucide-react";
+import { MemoryStick } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
-  Callout,
-  Checkbox,
   Input,
   Section,
   SwitchField,
@@ -237,66 +223,6 @@ export function ServerSettings() {
         </div>
       </Section>
 
-      {/* 默认复制目录 */}
-      <Section title={t("srv.dirs.title")} description={t("srv.dirs.desc")} panel>
-        {/*
-          ⚠ `Checkbox` 自身没有横向内边距（只有 `mt-0.5`），
-          必须靠行内的 `px-4` 让它与卡片标题左对齐。
-        */}
-        <div className="divide-y divide-hairline">
-          {["config", "defaultconfigs", "kubejs", "scripts", "datapacks"].map(
-            (name) => {
-              const checked = server.copy_dirs.includes(name);
-              return (
-                <div key={name} className="px-4 py-2.5">
-                  <Checkbox
-                    checked={checked}
-                    onChange={(v) =>
-                      void patchConfig((c) => {
-                        const list = c.server.copy_dirs;
-                        if (v && !list.includes(name)) list.push(name);
-                        if (!v) c.server.copy_dirs = list.filter((x) => x !== name);
-                      })
-                    }
-                    label={<span className="font-mono">{name}</span>}
-                  />
-                </div>
-              );
-            },
-          )}
-        </div>
-      </Section>
-
-      {/* 启动验证 / 压缩 —— 两个同类开关，合并进一张卡里 */}
-      <Section title={t("srv.verify.title")} panel={false}>
-        <div className="card-module divide-y divide-hairline px-4">
-          <SwitchField
-            label={t("srv.verify.label")}
-            hint={t("srv.verify.hint")}
-            checked={server.verify_launch}
-            onChange={(v) =>
-              void patchConfig((c) => {
-                c.server.verify_launch = v;
-              })
-            }
-          />
-          <SwitchField
-            label={t("srv.zip.label")}
-            hint={t("srv.zip.hint")}
-            checked={server.zip_after}
-            onChange={(v) =>
-              void patchConfig((c) => {
-                c.server.zip_after = v;
-              })
-            }
-            last
-          />
-        </div>
-      </Section>
-
-      <Callout tone="info" icon={<Info size={12} />}>
-        {t("srv.defaultsNotice")}
-      </Callout>
     </div>
   );
 }

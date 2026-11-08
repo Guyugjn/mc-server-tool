@@ -80,6 +80,25 @@ pub type RowFn = Arc<dyn Fn(usize, usize, ModProfile) + Send + Sync>;
 /// 取消检查回调。返回 true 表示应当尽快停止。
 pub type CancelFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// 分类过程日志回调：把「这一步为什么这么判」交给上层记录。
+///
+/// 参数依次是：级别、分类、模组 ID、文件名、数据源、说明。
+///
+/// 用回调而不是让扫描器直接持有日志对象，是为了让扫描器不关心日志存在哪、
+/// 是否开启、怎么导出；它只负责在关键时刻说一句。测试也能注入一个只记账的
+/// 假回调，不必真的建日志文件。
+pub type LogFn = Arc<
+    dyn Fn(
+            crate::classify_log::LogLevel,
+            crate::classify_log::LogCategory,
+            &str,
+            &str,
+            &str,
+            String,
+        ) + Send
+        + Sync,
+>;
+
 /// 扫描结果。
 pub struct ScanOutcome {
     pub profiles: Vec<ModProfile>,
@@ -133,6 +152,10 @@ pub struct RecheckRequest<'a> {
     pub retries: u32,
     /// 裁决策略，与首轮一致
     pub policy: Policy,
+    /// 在途并发上限，与首轮同一个值
+    pub concurrency: usize,
+    /// 分类过程日志
+    pub log: &'a LogFn,
 }
 
 impl Scanner {
@@ -200,6 +223,7 @@ impl Scanner {
         progress: ProgressFn,
         on_row: RowFn,
         cancel: CancelFn,
+        log: LogFn,
     ) -> Result<ScanOutcome, ScanError> {
         let started = Instant::now();
 
@@ -213,6 +237,18 @@ impl Scanner {
         let all_jars = enumerate_jars(&req.directory)?;
         let jars = filter_jars(all_jars, req.only_files.as_deref());
         progress(ScanStage::Enumerating { found: jars.len() });
+        log(
+            crate::classify_log::LogLevel::Info,
+            crate::classify_log::LogCategory::Scan,
+            "",
+            "",
+            "",
+            if req.only_files.is_some() {
+                format!("开始局部重扫：本轮只处理 {} 个 jar", jars.len())
+            } else {
+                format!("开始扫描：目录共 {} 个 jar", jars.len())
+            },
+        );
 
         let total = jars.len();
         let mut profiles: Vec<ModProfile> = Vec::with_capacity(total);
@@ -287,6 +323,71 @@ impl Scanner {
                 // 即使并行读，推送也保持「读到一个推一个」的节奏：一批读完立刻
                 // 把这一批按序推完，界面看到的是连续填充而不是最后一次性刷出。
                 on_row(idx, total, profile.clone());
+
+                // 读取结果是排查的第一现场：读不出来、或读到了但没描述符，
+                // 后续所有来源都只能靠文件名猜，必须让人一眼看到。
+                if !profile.readable {
+                    log(
+                        crate::classify_log::LogLevel::Error,
+                        crate::classify_log::LogCategory::Read,
+                        &profile.mod_id,
+                        &profile.file_name,
+                        "",
+                        profile
+                            .read_error
+                            .clone()
+                            .unwrap_or_else(|| "jar 无法读取".to_string()),
+                    );
+                } else if !profile.descriptor_read {
+                    log(
+                        crate::classify_log::LogLevel::Warn,
+                        crate::classify_log::LogCategory::Read,
+                        &profile.mod_id,
+                        &profile.file_name,
+                        "",
+                        "没有读到可解析的描述符，名称只能由文件名推断".to_string(),
+                    );
+                } else {
+                    log(
+                        crate::classify_log::LogLevel::Info,
+                        crate::classify_log::LogCategory::Read,
+                        &profile.mod_id,
+                        &profile.file_name,
+                        "",
+                        format!(
+                            "读取到描述符 {}，加载器 {}",
+                            profile.metadata_origin.as_deref().unwrap_or("未知"),
+                            profile.loader.label()
+                        ),
+                    );
+                }
+
+                // 本地判定与查询词一起记：查询词是「搜不到」的第一嫌疑，
+                // 数量为 0 说明这条根本不会被发出去问。
+                let queries = triage_core::text::query_candidates(
+                    &profile.display_name,
+                    &profile.mod_id,
+                    &profile.file_name,
+                    &[],
+                );
+                log(
+                    crate::classify_log::LogLevel::Info,
+                    crate::classify_log::LogCategory::Local,
+                    &profile.mod_id,
+                    &profile.file_name,
+                    "",
+                    format!(
+                        "本地判定为「{}」；准备发送的查询词 {} 个：{}",
+                        profile.verdict.requirement.label(),
+                        queries.len(),
+                        if queries.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            queries.join(" / ")
+                        }
+                    ),
+                );
+
                 profiles.push(profile);
             }
 
@@ -305,8 +406,16 @@ impl Scanner {
         if !cancel() {
             let sources = self.sources_for(&req.source_ids);
             if !sources.is_empty() {
-                self.query_pending(&mut profiles, &sources, &req, &progress, &on_row, &cancel)
-                    .await;
+                self.query_pending(
+                    &mut profiles,
+                    &sources,
+                    &req,
+                    &progress,
+                    &on_row,
+                    &cancel,
+                    &log,
+                )
+                .await;
             }
         }
 
@@ -347,6 +456,8 @@ impl Scanner {
                         cancel: &cancel,
                         retries: req.retries,
                         policy: req.policy,
+                        concurrency: req.concurrency,
+                        log: &log,
                     })
                     .await;
                 }
@@ -562,6 +673,7 @@ impl Scanner {
         progress: &ProgressFn,
         on_row: &RowFn,
         cancel: &CancelFn,
+        log: &LogFn,
     ) {
         let targets: Vec<usize> = profiles
             .iter()
@@ -606,6 +718,7 @@ impl Scanner {
                 let cancel_cb = Arc::clone(cancel);
                 let blocked = Arc::clone(&blocked);
                 let done_now = Arc::clone(&done);
+                let log_cb = Arc::clone(log);
 
                 let handle = tokio::spawn(async move {
                     let mut evidence_all: Vec<Evidence> = Vec::new();
@@ -661,6 +774,24 @@ impl Scanner {
                             b.insert(source.id());
                         }
 
+                        // 每条来源结论都留痕。「手动搜得到、软件搜不到」的排查
+                        // 全靠这一行：它原样记下来源给出的查询词、结论与失败原因，
+                        // 用户可以直接拿日志去和浏览器里搜到的结果对照。
+                        for item in &evidence {
+                            log_cb(
+                                if item.kind == triage_core::EvidenceKind::Data {
+                                    crate::classify_log::LogLevel::Info
+                                } else {
+                                    crate::classify_log::LogLevel::Warn
+                                },
+                                crate::classify_log::LogCategory::Query,
+                                &snapshot.mod_id,
+                                &snapshot.file_name,
+                                source.id(),
+                                item.rationale.clone(),
+                            );
+                        }
+
                         if evidence.is_empty() {
                             continue;
                         }
@@ -698,7 +829,7 @@ impl Scanner {
                 // 并入已有证据后重新裁决
                 let mut all = collect_evidence(&profiles[idx].verdict);
                 all.extend(new_evidence);
-                profiles[idx].verdict = adjudicate(all, req.policy);
+                profiles[idx].verdict = adjudicate_scanned(all, req.policy);
 
                 // 逐条推送：界面这一瞬间就能看到更新
                 on_row(idx, total_all, profiles[idx].clone());
@@ -726,56 +857,159 @@ impl Scanner {
             cancel,
             retries,
             policy,
+            concurrency,
+            log,
         } = req;
         let total = targets.len();
         let total_all = profiles.len();
+        // 在途任务数上限。与首轮用同一个 `concurrency`，但这里不能原地借用
+        // `profiles`：并发任务无法同时持有 `&mut` 分片，所以改成「任务只读快照、
+        // 主循环统一写回」。
+        let concurrency = concurrency.clamp(1, 32);
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        for (done, idx) in targets.iter().enumerate() {
+        // 复用 `profiles` 的可变借用变成不可变快照：任务期间不再写 profiles。
+        let snapshots: Vec<ModProfile> = profiles.to_vec();
+        let mut pending = targets.iter().copied();
+        let mut tasks: tokio::task::JoinSet<(usize, Vec<Evidence>)> = tokio::task::JoinSet::new();
+
+        loop {
             if cancel() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
                 break;
             }
 
-            progress(ScanStage::Rechecking { done, total });
-            let snapshot = profiles[*idx].clone();
+            // 补满在途任务
+            while tasks.len() < concurrency {
+                let Some(idx) = pending.next() else { break };
+                let snapshot = snapshots[idx].clone();
+                let source_list: Vec<Arc<dyn RemoteSource>> = sources.to_vec();
+                let http = self.http.clone();
+                let progress_cb = Arc::clone(progress);
+                let cancel_cb = Arc::clone(cancel);
+                let log_cb = Arc::clone(log);
+                let done_now = Arc::clone(&done);
 
-            for source in sources {
-                if cancel() {
-                    break;
-                }
+                tasks.spawn(async move {
+                    let mut evidence_all: Vec<Evidence> = Vec::new();
+                    for source in &source_list {
+                        if cancel_cb() {
+                            break;
+                        }
+                        progress_cb(ScanStage::Rechecking {
+                            done: done_now.load(std::sync::atomic::Ordering::Relaxed),
+                            total,
+                        });
 
-                let mut attempt = 0;
-                let evidence = loop {
-                    let (ev, _ms) = timed(source.as_ref(), || async {
-                        source.probe(&snapshot, &self.http).await
-                    })
-                    .await;
+                        let mut attempt = 0;
+                        let evidence = loop {
+                            let (ev, _ms) = timed(source.as_ref(), || async {
+                                source.probe(&snapshot, &http).await
+                            })
+                            .await;
 
-                    let retryable = ev.iter().any(|e| e.kind.is_retryable());
-                    if !retryable || attempt >= retries {
-                        break ev;
+                            let retryable = ev.iter().any(|e| e.kind.is_retryable());
+                            if !retryable || attempt >= retries {
+                                break ev;
+                            }
+
+                            attempt += 1;
+                            progress_cb(ScanStage::Retrying {
+                                attempt,
+                                max: retries,
+                                current: snapshot.display_name.clone(),
+                            });
+                            let wait = if attempt == 1 { 1 } else { 3 };
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
+                        };
+
+                        for item in &evidence {
+                            log_cb(
+                                if item.kind == triage_core::EvidenceKind::Data {
+                                    crate::classify_log::LogLevel::Info
+                                } else {
+                                    crate::classify_log::LogLevel::Warn
+                                },
+                                crate::classify_log::LogCategory::Query,
+                                &snapshot.mod_id,
+                                &snapshot.file_name,
+                                source.id(),
+                                format!("复筛：{}", item.rationale),
+                            );
+                        }
+
+                        if !evidence.is_empty() {
+                            evidence_all.extend(evidence);
+                        }
                     }
-
-                    attempt += 1;
-                    progress(ScanStage::Retrying {
-                        attempt,
-                        max: retries,
-                        current: snapshot.display_name.clone(),
-                    });
-                    let wait = if attempt == 1 { 1 } else { 3 };
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
-                };
-
-                if evidence.is_empty() {
-                    continue;
-                }
-
-                let mut all = collect_evidence(&profiles[*idx].verdict);
-                all.extend(evidence);
-                // 复筛同样让所有来源都跑完再裁决，避免先到的弱证据挡住后面的强证据
-                profiles[*idx].verdict = adjudicate(all, policy);
-                on_row(*idx, total_all, profiles[*idx].clone());
+                    (idx, evidence_all)
+                });
             }
+
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            let Ok((idx, evidence)) = joined else {
+                // 任务被中止或 panic：不补结果，继续处理其它任务
+                continue;
+            };
+            let completed = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            progress(ScanStage::Rechecking {
+                done: completed.min(total),
+                total,
+            });
+
+            if evidence.is_empty() {
+                continue;
+            }
+
+            let mut all = collect_evidence(&profiles[idx].verdict);
+            all.extend(evidence);
+            // 复筛同样让所有来源都跑完再裁决，避免先到的弱证据挡住后面的强证据
+            profiles[idx].verdict = adjudicate_scanned(all, policy);
+            on_row(idx, total_all, profiles[idx].clone());
         }
+    }
+}
+
+/// 扫描期的裁决：在通用裁决之上加一层「多模组归档」保护。
+///
+/// 有些 jar 内部打包了多个模组（`META-INF/jars/` 或多份描述符）。这类文件的
+/// 元数据只描述**其中一个**模组，于是「那个模组是仅客户端」会被当成整个文件的
+/// 结论——而文件里可能还有一个必须在服务端跑的模组。
+///
+/// 因此：只要读取阶段标记了 `multipleMods`，且通用裁决给出「仅客户端」，
+/// 就降级为**待确认**，并把支撑「仅客户端」的证据移进「查过但没有结论」。
+///
+/// 为什么只降 `DisplayOnly` 而不动 `BothSides`：多模组归档里只要有一个模组
+/// 需要服务端，整体就该留着。而判成「仅客户端」才是会导致漏装的那个方向，
+/// 正是铁律「宁可多留，不可漏装」要挡住的情形。
+fn adjudicate_scanned(evidence: Vec<Evidence>, policy: Policy) -> Verdict {
+    let multi = evidence
+        .iter()
+        .any(|e| e.provider == "multi-mod-archive" && e.supports.is_none());
+    let verdict = adjudicate(evidence, policy);
+
+    if !multi || verdict.requirement != SideRequirement::DisplayOnly {
+        return verdict;
+    }
+
+    // 降级：结论改为待确认，把原先支撑「仅客户端」的证据改记为「无结论」。
+    let mut inconclusive = verdict.inconclusive;
+    inconclusive.extend(verdict.supporting.into_iter().map(|mut e| {
+        // 保留原有可信度说明，但明确它不足以定死整个归档
+        e.rationale = format!("（多模组文件，不足以定论）{}", e.rationale);
+        e.supports = None;
+        e
+    }));
+    inconclusive.extend(verdict.dissenting);
+
+    Verdict {
+        requirement: SideRequirement::Unresolved,
+        supporting: Vec::new(),
+        dissenting: Vec::new(),
+        inconclusive,
     }
 }
 
@@ -869,6 +1103,19 @@ fn read_one_with(
                     None,
                     Confidence::Hint,
                     hit.rationale,
+                ));
+            }
+
+            // 多模组归档：这个 jar 里打包了多个模组，而描述符只描述其中一个。
+            // 记一条提示证据，用来在裁决阶段阻止「按单个模组判成仅客户端」。
+            if meta.flags.iter().any(|f| f == "multipleMods") {
+                inconclusive.push(Evidence::new(
+                    "multi-mod-archive",
+                    "多模组文件",
+                    None,
+                    Confidence::Hint,
+                    "这个 jar 内打包了多个模组，描述符只描述了其中一个；\
+                     单个模组的客户端声明不足以判定整个文件",
                 ));
             }
 
@@ -1128,6 +1375,93 @@ mod tests {
         }
     }
 
+    /// 带固定延迟、并记录「同时在途峰值」的来源。
+    ///
+    /// 用来验证复筛确实是**有界并发**在跑：串行实现的峰值恒为 1，
+    /// 而不设上限的实现会一口气把全部目标同时发出去。
+    struct 延迟来源 {
+        延迟: Duration,
+        在途: Arc<AtomicUsize>,
+        峰值: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RemoteSource for 延迟来源 {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+
+        fn label(&self) -> &'static str {
+            "延迟来源"
+        }
+
+        async fn probe(&self, _profile: &ModProfile, _http: &HttpClient) -> Vec<Evidence> {
+            let now = self.在途.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            self.峰值
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.延迟).await;
+            self.在途.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            vec![inconclusive("fake", "延迟来源", "测试用：没有结论")]
+        }
+    }
+
+    /// 复筛必须有界并发，且结果一条不丢。
+    ///
+    /// 串行版在这里的耗时是 `12 × 40ms ≈ 480ms`，并发版应接近
+    /// `12 / 4 × 40ms ≈ 160ms`。断言只看**峰值在界内**与**结果齐全**，
+    /// 不写死时间——时间断言在 CI 上必然不稳。
+    #[tokio::test]
+    async fn 复筛有界并发且结果齐全() {
+        let 在途 = Arc::new(AtomicUsize::new(0));
+        let 峰值 = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(延迟来源 {
+            延迟: Duration::from_millis(40),
+            在途: Arc::clone(&在途),
+            峰值: Arc::clone(&峰值),
+        });
+
+        let scanner = Scanner::new(make_http()).with_sources(vec![source]);
+        let mut profiles: Vec<ModProfile> = (0..12)
+            .map(|i| fake_profile(&format!("m{i}"), SideRequirement::Unresolved))
+            .collect();
+        let targets: Vec<usize> = (0..profiles.len()).collect();
+
+        let progress: ProgressFn = Arc::new(|_| {});
+        let on_row: RowFn = Arc::new(|_, _, _| {});
+        let cancel: CancelFn = Arc::new(|| false);
+
+        scanner
+            .recheck(RecheckRequest {
+                profiles: &mut profiles,
+                targets: &targets,
+                sources: &[Arc::new(延迟来源 {
+                    延迟: Duration::from_millis(40),
+                    在途: Arc::clone(&在途),
+                    峰值: Arc::clone(&峰值),
+                }) as Arc<dyn RemoteSource>],
+                progress: &progress,
+                on_row: &on_row,
+                cancel: &cancel,
+                retries: 0,
+                policy: Policy::default(),
+                concurrency: 4,
+                log: &空日志(),
+            })
+            .await;
+
+        let peak = 峰值.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak <= 4, "在途峰值不得超过配置的并发上限 4，实际 {peak}");
+        assert!(peak > 1, "复筛应当是并发的，实际峰值为 {peak}（等于串行）");
+
+        // 每一条都拿到了证据：并发不能以丢结果为代价
+        assert!(
+            profiles
+                .iter()
+                .all(|p| p.verdict.inconclusive.iter().any(|e| e.provider == "fake")),
+            "并发执行后每一条都应有一份来源证据"
+        );
+    }
+
     /// 造一个**可读但本地无法定论**的 fabric 模组 jar。
     ///
     /// 关键在于「可读」：内容不是合法 zip 时 `read_jar` 会失败，档案被打上
@@ -1242,7 +1576,7 @@ mod tests {
         let cancel: CancelFn = Arc::new(|| false);
 
         let outcome = scanner
-            .run(扫描请求(&dir, true), progress, on_row, cancel)
+            .run(扫描请求(&dir, true), progress, on_row, cancel, 空日志())
             .await
             .unwrap();
 
@@ -1270,6 +1604,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 测试用：不记录任何内容的日志回调。
+    ///
+    /// 绝大多数扫描测试只关心「结果对不对」，日志是辅助功能；
+    /// 需要断言日志内容的测试自己收集。
+    fn 空日志() -> LogFn {
+        Arc::new(|_, _, _, _, _, _| {})
     }
 
     fn 扫描请求(dir: &Path, recheck: bool) -> ScanRequest {
@@ -1314,7 +1656,7 @@ mod tests {
         };
 
         let outcome = scanner
-            .run(扫描请求(&dir, true), progress, on_row, cancel_cb)
+            .run(扫描请求(&dir, true), progress, on_row, cancel_cb, 空日志())
             .await
             .unwrap();
 
@@ -1354,7 +1696,7 @@ mod tests {
         let cancel: CancelFn = Arc::new(|| false);
 
         scanner
-            .run(扫描请求(&dir, true), progress, on_row, cancel)
+            .run(扫描请求(&dir, true), progress, on_row, cancel, 空日志())
             .await
             .unwrap();
 
@@ -1388,7 +1730,7 @@ mod tests {
         let cancel: CancelFn = Arc::new(|| false);
 
         scanner
-            .run(扫描请求(&dir, false), progress, on_row, cancel)
+            .run(扫描请求(&dir, false), progress, on_row, cancel, 空日志())
             .await
             .unwrap();
 
@@ -1528,7 +1870,7 @@ mod tests {
         assert_eq!(id_for_path(Path::new("C:/mods/a.jar")).len(), 16);
     }
 
-    /// 测试内自算一份参考实现，与生产实现的输入输出必须一致。
+    /// 测试内重算一遍 FNV-1a，用来校验生产实现的哈希值没有漂移。
     fn fnv1a_hex(s: &str) -> String {
         const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1798,6 +2140,80 @@ mod tests {
         assert_eq!(all.len(), 3);
     }
 
+    /// 多模组归档不能被单个模组的「仅客户端」结论拖下水。
+    ///
+    /// 这是「宁可多留，不可漏装」在扫描层的落点：一个 jar 里打包了多个模组，
+    /// 描述符只描述其中一个；若那个恰好声明为仅客户端，整个文件就会被剔除，
+    /// 而文件里真正需要在服务端跑的那个就漏装了。
+    #[test]
+    fn 多模组文件不因单个模组结论被判仅客户端() {
+        let evidence = |supports: Option<SideRequirement>, provider: &str| {
+            Evidence::new(
+                provider,
+                provider,
+                supports,
+                Confidence::Certain,
+                "测试证据",
+            )
+        };
+
+        // 没有多模组标记时，仅客户端的结论照常成立
+        let plain = adjudicate_scanned(
+            vec![evidence(Some(SideRequirement::DisplayOnly), "mcmod")],
+            Policy::default(),
+        );
+        assert_eq!(plain.requirement, SideRequirement::DisplayOnly);
+
+        // 有多模组标记时，降级为待确认，并且不再有任何「支撑仅客户端」的证据
+        let multi = adjudicate_scanned(
+            vec![
+                evidence(Some(SideRequirement::DisplayOnly), "mcmod"),
+                evidence(None, "multi-mod-archive"),
+            ],
+            Policy::default(),
+        );
+        assert_eq!(
+            multi.requirement,
+            SideRequirement::Unresolved,
+            "多模组文件不该仅凭一个模组的声明就判成仅客户端"
+        );
+        assert!(
+            multi.supporting.is_empty(),
+            "降级后不应残留指向仅客户端的支撑证据"
+        );
+        // 原证据不能丢：用户要能看到为什么会这么判
+        assert!(
+            multi
+                .inconclusive
+                .iter()
+                .any(|e| e.rationale.contains("多模组文件")),
+            "降级原因必须留在证据里，实际：{:?}",
+            multi.inconclusive
+        );
+    }
+
+    /// 多模组标记不得把「两端都需要」也降级——那个方向不会导致漏装。
+    #[test]
+    fn 多模组文件不降级两端都需要() {
+        let evidence = |supports: Option<SideRequirement>, provider: &str| {
+            Evidence::new(
+                provider,
+                provider,
+                supports,
+                Confidence::Certain,
+                "测试证据",
+            )
+        };
+        let verdict = adjudicate_scanned(
+            vec![
+                evidence(Some(SideRequirement::BothSides), "mcmod"),
+                evidence(None, "multi-mod-archive"),
+            ],
+            Policy::default(),
+        );
+        assert_eq!(verdict.requirement, SideRequirement::BothSides);
+    }
+
     fn fake_profile(mod_id: &str, req: SideRequirement) -> ModProfile {
         ModProfile {
             id: "x".into(),
@@ -1881,7 +2297,7 @@ mod tests {
         let on_row: RowFn = Arc::new(|_, _, _| {});
         let cancel: CancelFn = Arc::new(|| false);
 
-        let result = scanner.run(req, progress, on_row, cancel).await;
+        let result = scanner.run(req, progress, on_row, cancel, 空日志()).await;
         assert!(matches!(result, Err(ScanError::NotADirectory(_))));
     }
 
@@ -1908,7 +2324,10 @@ mod tests {
         let on_row: RowFn = Arc::new(|_, _, _| {});
         let cancel: CancelFn = Arc::new(|| false);
 
-        let outcome = scanner.run(req, progress, on_row, cancel).await.unwrap();
+        let outcome = scanner
+            .run(req, progress, on_row, cancel, 空日志())
+            .await
+            .unwrap();
         assert_eq!(outcome.summary.total, 0);
         assert!(!outcome.cancelled);
 
@@ -1940,7 +2359,10 @@ mod tests {
         // 一开始就要求取消
         let cancel: CancelFn = Arc::new(|| true);
 
-        let outcome = scanner.run(req, progress, on_row, cancel).await.unwrap();
+        let outcome = scanner
+            .run(req, progress, on_row, cancel, 空日志())
+            .await
+            .unwrap();
         assert!(outcome.cancelled);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1987,7 +2409,10 @@ mod tests {
         });
         let cancel: CancelFn = Arc::new(|| false);
 
-        let outcome = scanner.run(req, progress, on_row, cancel).await.unwrap();
+        let outcome = scanner
+            .run(req, progress, on_row, cancel, 空日志())
+            .await
+            .unwrap();
 
         let indices = seen.lock().unwrap().clone();
         assert_eq!(indices.len(), 80, "每个 jar 都应推送一次");
@@ -2053,7 +2478,10 @@ mod tests {
         });
         let cancel: CancelFn = Arc::new(|| false);
 
-        let outcome = scanner.run(req, progress, on_row, cancel).await.unwrap();
+        let outcome = scanner
+            .run(req, progress, on_row, cancel, 空日志())
+            .await
+            .unwrap();
         assert_eq!(outcome.summary.total, 2);
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),

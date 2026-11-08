@@ -33,6 +33,7 @@ use triage_core::Loader;
 /// 单个文件下载上限。加载器安装包都在几十 MB 量级，
 /// 512 MB 之上几乎只可能是下错了东西（比如错误页面被当成文件）。
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
 /// 安装日志上限。日志是用来看「最后出了什么事」的，留全量没有意义。
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -524,6 +525,32 @@ async fn verify_zip_magic(path: &Path) -> Result<(), String> {
     }
 }
 
+/// 检查归档目录是否完整且包含文件，不替代来源认证或文件摘要校验。
+async fn verify_jar_structure(path: &Path) -> Result<(), String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|e| format!("无法读取安装包：{e}"))?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("归档目录无效：{e}"))?;
+        if archive.is_empty() {
+            return Err("安装包不含文件".to_string());
+        }
+        for index in 0..archive.len() {
+            archive
+                .by_index(index)
+                .map_err(|e| format!("归档条目无效：{e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("检查安装包失败：{e}"))?
+}
+
+async fn wait_for_cancel(cancel: CancelFn<'_>) {
+    while !cancel() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// 取一段文本响应（版本清单之类的小文件）。
 async fn get_text(
     client: &reqwest::Client,
@@ -537,11 +564,12 @@ async fn get_text(
         ));
     }
 
-    let resp = client.get(url).send().await.map_err(|e| {
-        format!(
-            "获取{label}失败：请求没有成功（{e}）。地址：{url}。下一步：检查网络、代理与系统时间后重试。"
-        )
-    })?;
+    let mut resp = tokio::select! {
+        result = client.get(url).send() => result.map_err(|e| {
+            format!("获取{label}失败：请求没有成功（{e}）。地址：{url}。下一步：检查网络、代理与系统时间后重试。")
+        })?,
+        () = wait_for_cancel(cancel) => return Err(format!("已取消获取{label}。")),
+    };
 
     let status = resp.status();
     if !status.is_success() {
@@ -551,11 +579,37 @@ async fn get_text(
         ));
     }
 
-    resp.text().await.map_err(|e| {
-        format!(
-            "读取{label}的响应内容失败：{e}。地址：{url}。下一步：重试；若反复失败，可能是网络中间设备截断了响应。"
-        )
-    })
+    if resp
+        .content_length()
+        .is_some_and(|length| length > MAX_METADATA_BYTES as u64)
+    {
+        return Err(format!("{label}响应超过大小上限。地址：{url}。"));
+    }
+    let mut body = Vec::new();
+    loop {
+        if cancel() {
+            return Err(format!("已取消获取{label}。"));
+        }
+        let chunk = tokio::select! {
+            result = resp.chunk() => result.map_err(|e| format!("读取{label}的响应内容失败：{e}。地址：{url}。"))?,
+            () = wait_for_cancel(cancel) => return Err(format!("已取消获取{label}。")),
+        };
+        let Some(chunk) = chunk else { break };
+        append_metadata_chunk(&mut body, &chunk)
+            .map_err(|()| format!("{label}响应超过大小上限。地址：{url}。"))?;
+    }
+    if cancel() {
+        return Err(format!("已取消获取{label}。"));
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn append_metadata_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ()> {
+    if chunk.len() > MAX_METADATA_BYTES.saturating_sub(body.len()) {
+        return Err(());
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// 一次下载要用到的上下文。
@@ -591,12 +645,12 @@ async fn download_to(
         ));
     }
 
-    let mut resp = client.get(dl.url).send().await.map_err(|e| {
-        format!(
-            "{}下载失败：请求没有发出去或没有收到响应（{e}）。地址：{}。下一步：检查网络与代理设置后重试。",
-            dl.label, dl.url
-        )
-    })?;
+    let mut resp = tokio::select! {
+        result = client.get(dl.url).send() => result.map_err(|e| {
+            format!("{}下载失败：请求没有发出去或没有收到响应（{e}）。地址：{}。下一步：检查网络与代理设置后重试。", dl.label, dl.url)
+        })?,
+        () = wait_for_cancel(dl.cancel) => return Err(format!("已取消{}下载。", dl.label)),
+    };
 
     let status = resp.status();
     if !status.is_success() {
@@ -649,17 +703,6 @@ async fn download_to(
         ));
     }
 
-    // 再验一下文件头。jar 与 zip 都以 `PK\x03\x04` 开头；
-    // 代理返回的 HTML 错误页不会有这个魔数。
-    if let Err(e) = verify_zip_magic(&part).await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{}下载到的不是有效的 jar 包：{e}。地址：{}。下一步：确认下载地址没有被网络中间设备替换成提示页，然后重试。",
-            dl.label, dl.url
-        ));
-    }
-
     if let Err(e) = file.flush().await {
         drop(file);
         let _ = tokio::fs::remove_file(&part).await;
@@ -669,6 +712,23 @@ async fn download_to(
         ));
     }
     drop(file);
+
+    let validation = match verify_zip_magic(&part).await {
+        Ok(()) => verify_jar_structure(&part).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = validation {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!(
+            "{}下载到的不是有效的 jar 包：{e}。地址：{}。下一步：确认下载地址没有被网络中间设备替换成提示页，然后重试。",
+            dl.label, dl.url
+        ));
+    }
+
+    if (dl.cancel)() {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("已取消{}下载。", dl.label));
+    }
 
     if let Err(e) = tokio::fs::rename(&part, dest).await {
         let _ = tokio::fs::remove_file(&part).await;
@@ -708,12 +768,12 @@ async fn pump_body(
             ));
         }
 
-        let chunk = resp.chunk().await.map_err(|e| {
-            format!(
-                "{}下载中断：{e}。地址：{}。下一步：检查网络稳定性后重试（已经下载的部分会被丢弃）。",
-                dl.label, dl.url
-            )
-        })?;
+        let chunk = tokio::select! {
+            result = resp.chunk() => result.map_err(|e| {
+                format!("{}下载中断：{e}。地址：{}。下一步：检查网络稳定性后重试（已经下载的部分会被丢弃）。", dl.label, dl.url)
+            })?,
+            () = wait_for_cancel(dl.cancel) => return Err(format!("已取消{}下载。", dl.label)),
+        };
 
         let Some(chunk) = chunk else { break };
 
@@ -754,6 +814,9 @@ async fn pump_body(
     // 收尾时补一次，保证进度条能走到 100%——
     // 最后一段不足 PROGRESS_STEP_BYTES 时上面那个分支不会触发
     (dl.on_bytes)(written, total.max(written));
+    if (dl.cancel)() {
+        return Err(format!("已取消{}下载。", dl.label));
+    }
 
     Ok(written)
 }
@@ -772,6 +835,9 @@ async fn run_installer(
     cancel: CancelFn<'_>,
     progress: ProgressFn<'_>,
 ) -> Result<(), String> {
+    if cancel() {
+        return Err("已取消加载器安装。".to_string());
+    }
     let log_path = out_dir.join(INSTALL_LOG_NAME);
     let log_file = tokio::fs::File::create(&log_path).await.map_err(|e| {
         format!(
@@ -797,6 +863,9 @@ async fn run_installer(
         .stderr(Stdio::piped());
 
     progress("正在启动 Java 安装器（首次安装要下载依赖，可能需要几分钟）…");
+    if cancel() {
+        return Err("已取消加载器安装。".to_string());
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
@@ -1417,6 +1486,123 @@ fn with_part_suffix(dest: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn 等待版本清单响应时可以取消() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for send_headers in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let _ = socket.read(&mut request);
+                if send_headers {
+                    let _ = socket.write_all(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n");
+                    let _ = socket.flush();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            });
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let toggle = Arc::clone(&cancelled);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                toggle.store(true, Ordering::SeqCst);
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let cancel = || cancelled.load(Ordering::SeqCst);
+            let result = tokio::time::timeout(
+                Duration::from_millis(400),
+                get_text(
+                    &client,
+                    &format!("http://{address}/metadata"),
+                    &cancel,
+                    "版本清单",
+                ),
+            )
+            .await;
+            assert!(
+                result
+                    .expect("取消应及时响应")
+                    .unwrap_err()
+                    .contains("取消")
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn 版本清单无长度响应仍限制实际大小() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(&vec![b'x'; MAX_METADATA_BYTES + 1]);
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = get_text(
+            &client,
+            &format!("http://{address}/metadata"),
+            &|| false,
+            "版本清单",
+        )
+        .await;
+        server.join().unwrap();
+        assert!(result.unwrap_err().contains("超过大小上限"));
+    }
+
+    #[tokio::test]
+    async fn 最终进度回调取消后不发布安装包() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nPK\x03\x04")
+                .unwrap();
+        });
+        let dir =
+            std::env::temp_dir().join(format!("modtriage_cancel_last_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("installer.jar");
+        let cancelled = AtomicBool::new(false);
+        let cancel = || cancelled.load(Ordering::SeqCst);
+        let on_bytes = |_: u64, _: u64| cancelled.store(true, Ordering::SeqCst);
+        let progress = |_: &str| {};
+        let url = format!("http://{address}/installer");
+        let dl = Download {
+            url: &url,
+            label: "安装包",
+            cancel: &cancel,
+            progress: &progress,
+            on_bytes: &on_bytes,
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = download_to(&client, &dl, &dest).await;
+        server.join().unwrap();
+        assert!(result.unwrap_err().contains("取消"));
+        assert!(!dest.exists());
+        assert!(!with_part_suffix(&dest).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn 版本清单大小限制按实际读取字节检查() {
+        let mut body = vec![b'a'; MAX_METADATA_BYTES - 1];
+        assert!(append_metadata_chunk(&mut body, b"b").is_ok());
+        assert_eq!(body.len(), MAX_METADATA_BYTES);
+        assert!(append_metadata_chunk(&mut body, b"c").is_err());
+        assert_eq!(body.len(), MAX_METADATA_BYTES);
+    }
+
     /* 下载完整性校验 */
 
     /// 真 zip/jar 的文件头必须通过校验。
@@ -1460,6 +1646,39 @@ mod tests {
         std::fs::write(&tiny, b"PK").unwrap();
         assert!(verify_zip_magic(&tiny).await.is_err(), "过短的文件不该通过");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn 安装包结构校验拒绝伪造与空归档() {
+        use std::io::Write;
+
+        let dir =
+            std::env::temp_dir().join(format!("modtriage_jar_structure_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("valid.jar");
+        let file = std::fs::File::create(&valid).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"Manifest-Version: 1.0\n").unwrap();
+        writer.finish().unwrap();
+        assert!(verify_jar_structure(&valid).await.is_ok());
+
+        let fake = dir.join("fake.jar");
+        std::fs::write(&fake, b"PK\x03\x04\0\0\0\0").unwrap();
+        assert!(verify_zip_magic(&fake).await.is_ok());
+        assert!(verify_jar_structure(&fake).await.is_err());
+
+        let empty = dir.join("empty.jar");
+        zip::ZipWriter::new(std::fs::File::create(&empty).unwrap())
+            .finish()
+            .unwrap();
+        assert!(verify_jar_structure(&empty).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

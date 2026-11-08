@@ -256,7 +256,7 @@ function ClassifyBar() {
           与旁边的按钮、下面的统计卡一起，构成「满屏小方框」的观感。
           现在它像一条「可点击的路径行」，悬浮才亮一档。
         */}
-        <div className="flex items-center gap-2">
+        <div className={clsx("flex items-center gap-2", result && !scanning && "button-group-surface")}>
           <button
             type="button"
             onClick={() => void pickDirectory()}
@@ -377,7 +377,6 @@ function SettingsBar() {
    */
   const hint = (() => {
     switch (tab) {
-      case "server":
       case "paths":
         return t("settings.groupHint.server");
       case "appearance":
@@ -496,6 +495,7 @@ function TabRow<T extends string>({
        */
       className="page-pad-x relative flex items-center gap-1 border-b border-hairline"
     >
+      <div className="button-group-surface flex items-center gap-1">
       {tabs.map((item) => {
         const active = value === item.id;
         return (
@@ -518,6 +518,7 @@ function TabRow<T extends string>({
           </button>
         );
       })}
+      </div>
 
       {/*
         下划线：**整行一条**，不是每个标签各一条。

@@ -42,6 +42,7 @@
 mod adaptive_text;
 mod background;
 mod builder;
+mod classify_log;
 mod clientlist;
 mod commands;
 mod data_dir;
@@ -131,6 +132,12 @@ pub struct AppState {
     apply_cancel: Arc<AtomicBool>,
     /// **落地复制是否正在进行**（理由同 `build_running`）
     apply_running: Arc<AtomicBool>,
+
+    /// 分类过程日志：每个模组的查询词、各来源结论与最终裁决。
+    ///
+    /// 与 `tracing` 的运行日志分开：后者记录「发生了一件事」，
+    /// 这份记录「为什么判成这个结论」，是给用户看的。
+    classify_log: classify_log::ClassifyLog,
 
     /// **全局唯一的 HTTP 客户端**。
     ///
@@ -394,6 +401,11 @@ impl AppState {
             })
     }
 
+    /// 分类过程日志。
+    pub fn classify_log(&self) -> &classify_log::ClassifyLog {
+        &self.classify_log
+    }
+
     /// 重建共享客户端（TTL 变更时调用）。
     ///
     /// 失败**不清空**已有客户端：换 TTL 失败不该让当前可用的网络直接不可用。
@@ -466,9 +478,10 @@ pub struct ScanRunningGuard(Arc<AtomicBool>);
 
 impl ScanRunningGuard {
     /// 进入「扫描进行中」状态。
-    pub fn acquire(flag: &Arc<AtomicBool>) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self(Arc::clone(flag))
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
     }
 }
 
@@ -766,6 +779,7 @@ pub fn run() {
                 build_running: Arc::new(AtomicBool::new(false)),
                 apply_cancel: Arc::new(AtomicBool::new(false)),
                 apply_running: Arc::new(AtomicBool::new(false)),
+                classify_log: classify_log::ClassifyLog::new(),
                 http: Mutex::new(http),
                 init_error: Mutex::new(None),
                 palette_cache: Mutex::new(None),
@@ -894,7 +908,10 @@ pub fn run() {
             commands::preview_output,
             commands::apply_output,
             commands::export_report,
+            commands::read_classify_log,
+            commands::export_classify_log,
             commands::probe_client_instance,
+            commands::list_client_worlds,
             path_probe::probe_path,
             commands::find_java_runtimes,
             commands::inspect_java,
@@ -935,9 +952,8 @@ pub fn run() {
 /// 缓存带磁盘持久化：几百个模组的整合包全量查一次要几分钟，
 /// 用户调个并发数或换个输出目录不该导致这几分钟白跑。
 ///
-/// **限流必须按站点分别配置**：公开 API（麦块、Modrinth）可以并发，
-/// 而网页抓取的站点（MC百科、CurseForge）几个请求就会要求人机验证。
-/// 全部用同一套宽松参数打网页站，等于主动把自己送进反爬。
+/// 各站点独立限流：麦块使用单独的启动间隔，其他站点沿用默认值；
+/// 网页站的限流响应还会触发站点级退避。
 ///
 /// 返回 `Result` 而不是 `expect`：release 构建是 `panic = "abort"`，
 /// `expect` 一旦触发就是进程直接消失、连日志都来不及写。
@@ -954,9 +970,7 @@ pub fn make_http_client(data_dir: &Path, ttl_secs: u64) -> Result<triage_net::Ht
         data_dir.join("cache"),
     );
 
-    // 在途上限取默认值（8）。它比「单站点并发 × 站点数」小，
-    // 所以四个来源全开时全局会成为瓶颈——这正是设计意图：
-    // 本机同时开 16 条 TLS 连接没有收益，8 条已经能吃满对方吞吐。
+    // 全局在途上限使用网络模块的默认配置，与各站点限制分别生效。
     HttpClient::new(limiter, cache)
         .map(|c| c.with_inflight(InflightLimiter::with_default()))
         .map_err(|e| {
@@ -966,24 +980,23 @@ pub fn make_http_client(data_dir: &Path, ttl_secs: u64) -> Result<triage_net::Ht
         })
 }
 
-/// 给需要保守限流的站点单独配置参数。
-///
-/// 这张表就是「哪个站点是网页抓取」的唯一事实来源：它必须与
-/// `scanner::build_sources` 里的来源 id 保持一致。漏配的后果是
-/// 该站点以 API 的并发被打，触发反爬后条目全部落进待确认。
-///
-/// 一致性由 `scanner` 里的 `每个来源都在限流配置表里有归属` 测试守着。
+/// 配置各站点的请求节奏。站点限制与全局在途限制相互独立。
 pub(crate) fn configure_site_throttles(limiter: &triage_net::SiteLimiter) {
+    use std::time::Duration;
     use triage_net::ThrottleConfig;
 
     for site in scrape_sites() {
-        // configure 是同步的：它只做一次 HashMap 插入，没有 await 点。
-        // 曾经它被写成 async，逼得这里在 async 上下文里用 block_on 调用，
-        // 而 tokio 的 block_on 在已进入 runtime 的线程上会直接 panic
-        // （"Cannot start a runtime from within a runtime"），
-        // 配上 release 的 panic = "abort" 就是点一下扫描、进程消失。
         limiter.configure(site, ThrottleConfig::scrape());
     }
+    // 麦块公布的上限为每分钟 600 次；预留一半余量，且不提高在途并发。
+    // 该间隔只约束本进程，不能约束共享配额的其他客户端。
+    limiter.configure(
+        "minekuai",
+        ThrottleConfig {
+            concurrency: ThrottleConfig::api().concurrency,
+            min_interval: Duration::from_millis(200),
+        },
+    );
 }
 
 /// 需要保守限流的站点（网页抓取类）。
@@ -1014,6 +1027,15 @@ pub(crate) static FRONTEND_READY_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 扫描守卫拒绝重入并在退出后释放() {
+        let running = Arc::new(AtomicBool::new(false));
+        let guard = ScanRunningGuard::try_acquire(&running).unwrap();
+        assert!(ScanRunningGuard::try_acquire(&running).is_none());
+        drop(guard);
+        assert!(ScanRunningGuard::try_acquire(&running).is_some());
+    }
 
     #[test]
     fn 严格持久化失败时不更改缓存() {
@@ -1074,6 +1096,7 @@ mod tests {
                                 id: format!("并发{i}"),
                                 enabled: true,
                                 order: i,
+                                concurrency: None,
                             });
                         },
                         |cfg| disk.save(cfg),
@@ -1122,6 +1145,7 @@ mod tests {
                 id: format!("src-{i}"),
                 enabled: false,
                 order: i as u32,
+                concurrency: None,
             });
         }
         let cache = Arc::new(Mutex::new(base));

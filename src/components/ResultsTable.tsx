@@ -306,7 +306,7 @@ export function ResultsTable({
         可见计数改成 `text-micro` 的弱化文字，它只是核对用的次要信息。
       */}
       <div className="toolbar-row shrink-0 border-b border-hairline px-4 py-2">
-        <div role="tablist" className="flex shrink-0 gap-0.5">
+        <div role="tablist" className="button-group-surface flex shrink-0 gap-0.5">
           {FILTERS.map((f) => {
             const active = filter === f.id;
             return (
@@ -817,7 +817,7 @@ function NoMatchState({
       description={description}
       compact
       action={
-        <div className="mt-1 flex items-center gap-2">
+        <div className={`mt-1 flex items-center gap-2 ${query.length > 0 ? "button-group-surface" : ""}`}>
           {query.length > 0 && (
             <Button size="sm" variant="secondary" onClick={onClearSearch}>
               {t("common.clearSearch")}
@@ -880,13 +880,14 @@ const Row = memo(function Row({
   const meta = SIDE_META[profile.verdict.requirement];
   const evidence = primaryEvidence(profile);
   const contested = profile.verdict.dissenting.length > 0;
+  const dependencyWarning = profile.verdict.inconclusive?.some((e) => e.provider === "dependency-rescue") ?? false;
   const damaged = !profile.readable;
   const tone = toneOf(profile.verdict.requirement);
 
   // 判定依据默认单行截断，完整内容挂 title——悬停可读，且不改变行高
   const reason = damaged
     ? (profile.read_error ?? t("table.unreadable"))
-    : (evidence?.rationale ?? t("table.noConclusion"));
+    : (evidence?.rationale ?? (contested ? t("table.contestedTitle") : t("table.noConclusion")));
 
   return (
     <tr
@@ -967,6 +968,13 @@ const Row = memo(function Row({
               size={12}
               className="shrink-0 text-unsure"
               aria-label={t("table.contestedTitle")}
+            />
+          )}
+          {dependencyWarning && (
+            <AlertTriangle
+              size={12}
+              className="shrink-0 text-unsure"
+              aria-label={t("table.dependencyWarning")}
             />
           )}
           {profile.overridden && (
@@ -1297,7 +1305,7 @@ export function DetailPanel({
         {/* ── 2. 改判（含备注） ── */}
         {profile.mod_id && (
           <PanelSection icon={<Settings2 size={12} />} title={t("detail.override")}>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="button-group-surface flex w-fit max-w-full flex-wrap gap-1.5">
               {(
                 ["both-sides", "display-only", "unresolved"] as SideRequirement[]
               ).map((req) => {
@@ -1362,7 +1370,7 @@ export function DetailPanel({
         {/* ── 3. 快捷操作 ── */}
         {IN_TAURI && (
           <PanelSection icon={<Hammer size={12} />} title={t("detail.section.actions")}>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="button-group-surface grid grid-cols-2 gap-1.5">
               <Button
                 size="sm"
                 variant="secondary"
@@ -1409,7 +1417,9 @@ export function DetailPanel({
             {profile.verdict.dissenting.length > 0 && (
               <PanelSection
                 icon={<AlertTriangle size={12} />}
-                title={t("detail.section.dissenting")}
+                title={profile.verdict.requirement === "unresolved"
+                  ? t("detail.section.conflicting")
+                  : t("detail.section.dissenting")}
               >
                 {profile.verdict.dissenting.map((e, i) => (
                   <EvidenceItem key={i} evidence={e} tone="dissent" />

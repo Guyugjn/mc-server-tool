@@ -37,6 +37,7 @@ import type {
   PaletteTokens,
 } from "../lib/types";
 import { idleTask } from "../lib/types";
+import type { ClassifyLogEntry } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { formatUserError } from "../lib/bridge";
 import { modsDirOf } from "../lib/paths";
@@ -118,6 +119,13 @@ const NOTICE_LIMIT = 3;
  * 后端 run_id」的那段窗口期，光靠 `run_id` 过滤不住。
  */
 let scanToken = 0;
+
+let outputPreviewSeq = 0;
+type OutputSnapshot = { plan: api.OutputPlan; profiles: ModProfile[] };
+let outputSnapshot: OutputSnapshot | null = null;
+
+/** 分类日志的实时订阅句柄。重新订阅前必须先解绑旧的，否则会重复追加。 */
+let unlistenClassifyLog: (() => void) | null = null;
 
 /** 成功通知的自动消失时长。错误通知**不会**自动消失 */
 const NOTICE_SUCCESS_MS = 3000;
@@ -328,7 +336,6 @@ export type SettingsTab =
   | "scan"
   | "overrides"
   | "rules"
-  | "server"
   | "paths"
   | "appearance";
 
@@ -390,7 +397,7 @@ interface AppState {
    * 结果就是「复制成功了，打开目录按钮却全是灰的」——用户刚做完最想做的
    * 那件事，恰好做不了。
    *
-   * 所以在预览算出来那一刻就留一份，成功/失败都留着。
+   * 在预览算出来那一刻留一份，复制结束后仍可打开目标目录。
    */
   lastApplyTargets: OutputPreview["targets"] | null;
 
@@ -490,7 +497,6 @@ interface AppState {
 
   toggleSource: (id: string, enabled: boolean) => Promise<void>;
   setRecheck: (enabled: boolean) => Promise<void>;
-  setConcurrency: (n: number) => Promise<void>;
   /** 改一处配置并落盘，返回的 Promise 在写盘完成后才 resolve */
   patchConfig: (fn: (c: Config) => void) => Promise<void>;
   /** 立刻把排队中的配置写盘。关闭窗口前与「保存」按钮用 */
@@ -511,9 +517,26 @@ interface AppState {
   clearAllOverrides: () => Promise<void>;
 
   previewOutput: (overwrite: boolean) => Promise<void>;
+  invalidateOutputPreview: () => void;
   /** 返回是否真的复制成功：调用方据此决定要不要点亮「已复制」 */
   applyOutput: (overwrite: boolean) => Promise<boolean>;
   cancelApply: () => Promise<void>;
+
+  /**
+   * 分类过程日志。
+   *
+   * 只保留最近若干条：它是排查现场，不是审计记录。界面按需筛选，
+   * 不在这里做过滤——过滤属于视图，属于状态只会让两份列表不同步。
+   */
+  classifyLog: ClassifyLogEntry[];
+  /** 因超出上限被丢弃的条数 */
+  classifyLogDropped: number;
+  /** 开始记录分类日志（新一轮扫描前调用） */
+  resetClassifyLog: () => Promise<void>;
+  /** 补拉一次全量日志，用于扫描结束后校准 */
+  refreshClassifyLog: () => Promise<void>;
+  /** 导出分类日志到目录，返回写出的文件路径 */
+  exportClassifyLog: (directory: string) => Promise<string[]>;
 
   probeClient: (root: string, allowUnrecognized?: boolean) => Promise<void>;
   findJava: (force?: boolean) => Promise<void>;
@@ -533,6 +556,7 @@ interface AppState {
   inspectJava: (path: string) => Promise<boolean>;
   startBuild: (params: {
     clientRoot: string;
+    worldName?: string | null;
     outDir: string;
     javaPath: string;
     copyDirs: string[];
@@ -540,6 +564,7 @@ interface AppState {
     /** 开服检测：真的跑一次服务端，失败时把日志与诊断交出来 */
     checkLaunch: boolean;
     zipAfter: boolean;
+    zipOnly?: boolean;
     /** 服务端图标来源图片路径；为空表示不生成 */
     serverIcon: string | null;
     acceptEula: boolean;
@@ -1081,6 +1106,9 @@ export const useApp = create<AppState>((set, get) => ({
   outputPreview: null,
   outputReport: null,
   lastApplyTargets: null,
+
+  classifyLog: [],
+  classifyLogDropped: 0,
 
 
   clientInstance: null,
@@ -1645,20 +1673,13 @@ export const useApp = create<AppState>((set, get) => ({
     await get().patchConfig((c) => {
       const entry = c.sources.find((x) => x.id === id);
       if (entry) entry.enabled = enabled;
-      else c.sources.push({ id, enabled, order: 99 });
+      else c.sources.push({ id, enabled, order: 99, concurrency: null });
     });
   },
 
   async setRecheck(enabled) {
     await get().patchConfig((c) => {
       c.recheck.enabled = enabled;
-    });
-  },
-
-  async setConcurrency(n) {
-    await get().patchConfig((c) => {
-      c.scan.concurrency = n;
-      c.worker_limit = n;
     });
   },
 
@@ -1681,6 +1702,14 @@ export const useApp = create<AppState>((set, get) => ({
     if (!selectedDir || !config) return;
 
     const myToken = ++scanToken;
+
+    // 日志先本地清空（同步），订阅与补拉放到后台。
+    //
+    // 不能 await 在扫描之前：日志是辅助功能，它的网络/事件订阅延迟
+    // 不该推迟扫描启动，否则「点了开始要等一下才动」。
+    // 补拉一次全量兜住「事件在订阅完成前就发出」的窗口。
+    set({ classifyLog: [], classifyLogDropped: 0 });
+    void get().resetClassifyLog();
 
     set({
       scanning: true,
@@ -1748,14 +1777,10 @@ export const useApp = create<AppState>((set, get) => ({
       unlistenRow = await api.onScanRow((p) => {
         if (!isCurrent(p.run_id)) return;
         set((s) => {
-          // 按下标插进对应位置。后端保证 index 唯一且递增，
-          // 尚未到达的下标留成空位，由 `filter(Boolean)` 在渲染层过滤掉。
+          // 行更新可能乱序，也可能重复更新；进度由独立阶段事件提供。
           const next = s.live.slice();
           next[p.index] = p.profile;
-          return {
-            live: next,
-            scanTask: { ...s.scanTask, done: p.index + 1, total: p.total },
-          };
+          return { live: next };
         });
       });
 
@@ -1790,6 +1815,10 @@ export const useApp = create<AppState>((set, get) => ({
               t("classify.done", { count: summary.total }),
             ),
       });
+
+      // 事件可能丢包（窗口切走、推送失败）。结束前补拉一次全量，
+      // 让用户导出到的内容与内存里的一致。
+      await get().refreshClassifyLog();
     } catch (e) {
       if (myToken !== scanToken) return;
 
@@ -1868,17 +1897,15 @@ export const useApp = create<AppState>((set, get) => ({
             status: s.scanTask.status === "cancelling" ? "cancelling" : "running",
             stage: api.describeStage(p.stage),
             percent: api.stagePercent(p.stage),
+            done: stageDone(p.stage),
+            total: stageTotal(p.stage),
           },
         }));
       });
 
+      // 局部重扫结果完成后再合并；行事件可能乱序或重复，不用于计数。
       unlistenRow = await api.onScanRow((p) => {
         if (!isCurrent(p.run_id)) return;
-        // 局部重扫时 live 只装这一批，不能拿它替换完整列表——
-        // 完整列表在结果落地时按 mod_id / file_name 合并。
-        set((s) => ({
-          scanTask: { ...s.scanTask, done: p.index + 1, total: p.total },
-        }));
       });
 
       const fresh = await api.startScan({
@@ -2188,35 +2215,63 @@ export const useApp = create<AppState>((set, get) => ({
     get().notify.success(t("notice.overrideCleared"));
   },
 
-  async previewOutput(overwrite) {
-    const { config, selectedDir, live } = get();
-    if (!config) return;
+  invalidateOutputPreview() {
+    outputPreviewSeq += 1;
+    outputSnapshot = null;
+    set({ outputPreview: null });
+  },
 
-    const plan = buildPlan(config, selectedDir, overwrite, true);
+  /**
+   * 清空本地日志并订阅实时推送。
+   *
+   * 在后端 `reset()` 之后才订阅会漏掉最早几条（枚举阶段的那两句），
+   * 所以顺序是：先订阅 → 再清空本地 → 拉一次全量兜底。
+   * 拉全量同时解决「扫描很快时事件还没到、界面已经渲染」的空窗。
+   */
+  async resetClassifyLog() {
+    set({ classifyLog: [], classifyLogDropped: 0 });
+    const unlisten = await api.onClassifyLog((entry) => {
+      set((s) => {
+        // 事件可能乱序或重复：按 seq 去重，并保持有序
+        if (s.classifyLog.some((e) => e.seq === entry.seq)) return s;
+        const next = [...s.classifyLog, entry];
+        next.sort((a, b) => a.seq - b.seq);
+        return { classifyLog: next };
+      });
+    });
+    unlistenClassifyLog?.();
+    unlistenClassifyLog = unlisten;
+    await get().refreshClassifyLog();
+  },
+
+  async refreshClassifyLog() {
     try {
-      const preview = await api.previewOutput(plan, live.filter(Boolean));
-      set((s) => ({
-        outputPreview: preview,
-        outputReport: null,
-        // 目标目录在这里就留一份：复制成功后预览会被清空，
-        // 而「打开目录」按钮依赖它（见 `lastApplyTargets` 的注释）
-        lastApplyTargets: preview.targets,
-        // 预览也会让后端落盘一次目录（与落地同一条口径），
-        // 不同步的话下一次 patchConfig 会把它整份盖回去
-        config: s.config
-          ? {
-              ...s.config,
-              paths: {
-                ...s.config.paths,
-                output_mode: plan.mode,
-                server_out_dir: plan.server_dir,
-                client_out_dir: plan.client_dir,
-                pending_out_dir: plan.pending_dir,
-              },
-            }
-          : null,
-      }));
+      const snap = await api.readClassifyLog();
+      set({ classifyLog: snap.entries, classifyLogDropped: snap.dropped });
+    } catch {
+      // 日志是辅助功能：读不到不该打断扫描，也不该弹错误
+    }
+  },
+
+  async exportClassifyLog(directory) {
+    return api.exportClassifyLog(directory);
+  },
+
+  async previewOutput(overwrite) {
+    get().invalidateOutputPreview();
+    const { config, selectedDir, live, result, applyTask } = get();
+    if (!config || applyTask.status === "running" || applyTask.status === "cancelling") return;
+
+    const seq = outputPreviewSeq;
+    const plan = buildPlan(config, selectedDir, overwrite, true);
+    const profiles = structuredClone((result?.profiles ?? live).filter(Boolean));
+    try {
+      const preview = await api.previewOutput(plan, profiles);
+      if (seq !== outputPreviewSeq) return;
+      outputSnapshot = { plan, profiles };
+      set({ outputPreview: preview, outputReport: null, lastApplyTargets: preview.targets });
     } catch (e) {
+      if (seq !== outputPreviewSeq) return;
       /*
        * ⚠ 预览失败只发通知，**不写 `scanError`**。
        *
@@ -2231,8 +2286,9 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async applyOutput(overwrite) {
-    const { config, selectedDir, live } = get();
-    if (!config) return false;
+    const { config, outputPreview } = get();
+    const snapshot = outputSnapshot;
+    if (!config || !outputPreview || !snapshot || snapshot.plan.overwrite !== overwrite) return false;
 
     // 上一轮正在跑就不许再发一次：重复点击会并发复制同一批文件，
     // 而 copy + rename 的临时文件名不带序号，两个任务会互相覆盖。
@@ -2240,10 +2296,13 @@ export const useApp = create<AppState>((set, get) => ({
       return false;
     }
 
-    const plan = buildPlan(config, selectedDir, overwrite, false);
-    const profiles = live.filter(Boolean);
+    const plan = { ...snapshot.plan, dry_run: false };
+    const profiles = snapshot.profiles;
+    outputPreviewSeq += 1;
+    outputSnapshot = null;
 
     set({
+      outputPreview: null,
       applyTask: {
         status: "running",
         stage: t("task.applyTitle"),
@@ -2264,7 +2323,13 @@ export const useApp = create<AppState>((set, get) => ({
         outputReport: report,
         applyTask: report.cancelled
           ? taskCancelled(report.copied.length, profiles.length, t("output.interrupted"))
-          : taskSuccess(report.copied.length, profiles.length, t("output.copied", { count: report.copied.length })),
+          : report.failed.length > 0
+            ? taskFailed(t("task.applyTitle"), t("output.failed", { count: report.failed.length }), {
+                retryable: false,
+                done: report.copied.length,
+                total: profiles.length,
+              })
+            : taskSuccess(report.copied.length, profiles.length, t("output.copied", { count: report.copied.length })),
         outputPreview: null,
         /*
          * ⚠ **把后端刚写进配置的三个目录同步回前端。**
@@ -2281,7 +2346,11 @@ export const useApp = create<AppState>((set, get) => ({
          * 这与 `setOverride` 已经修过的「不同步就把后端刚写的抹掉」
          * 是同一个模式——那条修了，这条之前漏了。
          */
-        config: s.config
+        config: s.config &&
+          s.config.paths.output_mode === config.paths.output_mode &&
+          s.config.paths.server_out_dir === config.paths.server_out_dir &&
+          s.config.paths.client_out_dir === config.paths.client_out_dir &&
+          s.config.paths.pending_out_dir === config.paths.pending_out_dir
           ? {
               ...s.config,
               paths: {
@@ -2292,7 +2361,7 @@ export const useApp = create<AppState>((set, get) => ({
                 pending_out_dir: plan.pending_dir,
               },
             }
-          : null,
+          : s.config,
       }));
 
       // 部分失败要主动说，不能只靠用户往下滚动看徽章
@@ -2310,7 +2379,7 @@ export const useApp = create<AppState>((set, get) => ({
        * 而代码注释里明明写着「失败时按钮不该假装成功」。
        * 空成功（0 个文件）也不算成功：用户没得到任何东西。
        */
-      return report.failed.length === 0 && report.copied.length > 0;
+      return !report.cancelled && report.failed.length === 0 && report.copied.length > 0;
     } catch (e) {
       const detail = formatUserError(e);
       /*
@@ -2590,20 +2659,22 @@ export const useApp = create<AppState>((set, get) => ({
 
       const result = await api.startBuild({
         client_root: params.clientRoot,
+        world_name: params.worldName ?? null,
         out_dir: params.outDir,
         loader: clientInstance.loader,
         loader_version: clientInstance.loader_version,
         game_version: clientInstance.game_version,
         java_path: params.javaPath,
         copy_dirs: params.copyDirs,
-        // 复制规格：暂时由 copy_dirs 转成等价规格（后端也做同样的回退，
-        // 这里显式传空数组让后端走回退路径，行为与旧版逐字一致）
+        copy_dirs_resolved: true,
+        // 由后端把目录名转成等价规格；空选择保持为空。
         copy_specs: [],
         jvm: config.server.jvm,
         properties: config.server.properties,
         verify_launch: params.verifyLaunch,
         check_launch: params.checkLaunch,
         zip_after: params.zipAfter,
+        zip_only: params.zipOnly ?? false,
         server_icon: params.serverIcon,
         accept_eula: params.acceptEula,
         accept_java_risk: params.acceptJavaRisk,
@@ -2784,6 +2855,23 @@ export const useApp = create<AppState>((set, get) => ({
   },
 }));
 
+// 预览依赖目录、分类和目标路径；任一变化都使已完成及在途预览失效。
+useApp.subscribe((state, previous) => {
+  const paths = state.config?.paths;
+  const oldPaths = previous.config?.paths;
+  if (
+    state.selectedDir !== previous.selectedDir ||
+    state.live !== previous.live ||
+    state.result !== previous.result ||
+    state.scanning !== previous.scanning ||
+    paths?.output_mode !== oldPaths?.output_mode ||
+    paths?.server_out_dir !== oldPaths?.server_out_dir ||
+    paths?.client_out_dir !== oldPaths?.client_out_dir ||
+    paths?.pending_out_dir !== oldPaths?.pending_out_dir
+  ) {
+    state.invalidateOutputPreview();
+  }
+});
 
 /** 把一侧需求转成显示名。通知文案要用，不给参数就退化成原值 */
 function sideLabel(req: SideRequirement): string {

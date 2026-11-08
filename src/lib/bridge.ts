@@ -321,6 +321,64 @@ export function exportReport(params: ExportParams): Promise<string[]> {
   return call<string[]>("export_report", { params });
 }
 
+/* ───────────────────────── 分类过程日志 ───────────────────────── */
+
+/** 日志级别 */
+export type ClassifyLogLevel = "info" | "warn" | "error";
+
+/** 日志分类，用于界面筛选 */
+export type ClassifyLogCategory =
+  | "scan"
+  | "read"
+  | "local"
+  | "query"
+  | "verdict"
+  | "dependency"
+  | "export";
+
+/** 一条分类日志 */
+export interface ClassifyLogEntry {
+  seq: number;
+  /** 相对扫描开始的毫秒数 */
+  elapsed_ms: number;
+  level: ClassifyLogLevel;
+  category: ClassifyLogCategory;
+  mod_id: string;
+  file_name: string;
+  source: string;
+  message: string;
+}
+
+/** 日志快照 */
+export interface ClassifyLogSnapshot {
+  entries: ClassifyLogEntry[];
+  /** 因超出上限被丢弃的条数 */
+  dropped: number;
+  total: number;
+}
+
+/**
+ * 读取分类过程日志。
+ *
+ * `after` 传已有记录的最后序号即可拿增量；不传则取全部。
+ */
+export function readClassifyLog(after?: number): Promise<ClassifyLogSnapshot> {
+  return call<ClassifyLogSnapshot>("read_classify_log", { after: after ?? null });
+}
+
+/** 导出分类日志到目录，返回写出的文件路径（.txt 与 .jsonl） */
+export function exportClassifyLog(directory: string): Promise<string[]> {
+  return call<string[]>("export_classify_log", { directory });
+}
+
+/** 订阅实时分类日志 */
+export async function onClassifyLog(
+  handler: (entry: ClassifyLogEntry) => void,
+): Promise<UnlistenFn> {
+  if (!IN_TAURI) return () => {};
+  return listen<ClassifyLogEntry>("classify-log", (e) => handler(e.payload));
+}
+
 /* ───────────────────────── 外观：背景图 ───────────────────────── */
 
 /** 原子恢复外观；写盘失败时后端不更改配置。 */
@@ -466,6 +524,11 @@ export async function paletteFromAccent(
 /** 探测客户端实例：识别加载器、版本、可复制目录 */
 export function probeClientInstance(root: string, allowUnrecognized = false): Promise<ClientInstance> {
   return call<ClientInstance>("probe_client_instance", { root, allowUnrecognized });
+}
+
+/** 列出客户端实例中的可用存档。 */
+export function listClientWorlds(clientRoot: string): Promise<string[]> {
+  return call<string[]>("list_client_worlds", { clientRoot });
 }
 
 /**

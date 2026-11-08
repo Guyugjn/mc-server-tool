@@ -28,7 +28,6 @@ import { SourcesSettings } from "./settings/Sources";
 import { ScanSettings } from "./settings/Scan";
 import { OverridesSettings } from "./settings/Overrides";
 import { RulesSettings } from "./settings/Rules";
-import { ServerSettings } from "./settings/Server";
 import { PathsSettings } from "./settings/Paths";
 import { AppearanceSettings } from "./settings/Appearance";
 
@@ -37,7 +36,6 @@ const PANELS: Record<SettingsTab, () => React.ReactElement> = {
   scan: ScanSettings,
   overrides: OverridesSettings,
   rules: RulesSettings,
-  server: ServerSettings,
   paths: PathsSettings,
   appearance: AppearanceSettings,
 };

@@ -258,6 +258,7 @@ export const zhCN = {
 
   "table.badge.manual": "手动",
   "table.contestedTitle": "来源之间存在分歧",
+  "table.dependencyWarning": "依赖关系需要核对",
   "table.unreadable": "文件无法读取",
   "table.noConclusion": "所有来源都没有给出结论",
 
@@ -270,6 +271,7 @@ export const zhCN = {
   "detail.section.meta": "元数据",
   "detail.section.supporting": "支撑依据",
   "detail.section.dissenting": "相反依据",
+  "detail.section.conflicting": "互相冲突的依据",
   "detail.section.inconclusive": "查过但没有结论",
   "detail.section.path": "文件位置",
   "detail.section.actions": "快捷操作",
@@ -390,8 +392,6 @@ export const zhCN = {
 
   "about.config.title": "当前生效的判定条件",
   "about.config.sources": "数据源",
-  "about.config.concurrency": "并发上限",
-  "about.config.concurrencyValue": "{count} 路",
   "about.config.retries": "失败重试",
   "about.config.retriesValue": "{count} 次",
   "about.config.recheck": "复筛",
@@ -565,6 +565,8 @@ export const zhCN = {
   "build.dirStat": "{count} 个文件 · {size}",
   "build.modsNotNeeded":
     "mods 目录无需勾选。程序会依据分类结果，只复制判定为「两端都需要」的模组。",
+  "build.dirs.modsHandled": "由模组分类处理",
+  "build.dirs.usuallyNotNeeded": "通常无需上传，请按需选择",
   "build.dirs.selectAll": "全选",
   "build.dirs.clearAll": "全部不选",
   "build.dirs.total": "当前预计复制 {count} 个文件 · {size}",
@@ -575,6 +577,8 @@ export const zhCN = {
   "build.outPlaceholder": "选择或输入输出目录",
   "build.zipAfter": "同时生成 zip",
   "build.zipAfterHint": "额外输出一份压缩包，便于分发",
+  "build.zipOnly": "只输出 ZIP",
+  "build.zipOnlyHint": "在临时目录生成并打包，成功后清理临时目录，不修改已有服务端目录。",
   "build.serverIcon": "服务端图标（可选）",
   "build.serverIconHint":
     "选择后会自动缩为 64×64 的 server-icon.png，玩家在多人游戏列表中可见。不选则不生成。",
@@ -645,7 +649,6 @@ export const zhCN = {
   "settings.tab.scan": "扫描行为",
   "settings.tab.overrides": "改判记录",
   "settings.tab.rules": "判定规则",
-  "settings.tab.server": "服务端默认值",
   "settings.tab.paths": "路径",
   "settings.tab.appearance": "外观",
 
@@ -668,10 +671,9 @@ export const zhCN = {
      这句要长（能覆盖用户记得的关键词）。
      搜索同时匹配两者，所以「缓存」「规则」「Java」这类词都能命中。 */
   "settings.desc.sources": "麦块、Modrinth、MC百科、CurseForge 的启停与查询顺序",
-  "settings.desc.scan": "并发数、重试次数、缓存有效期、复筛待确认项",
+  "settings.desc.scan": "重试次数、缓存有效期、复筛待确认项",
   "settings.desc.overrides": "手工改判记录与备注，可逐条撤销",
   "settings.desc.rules": "本地判定规则表（只读，顺序即语义）",
-  "settings.desc.server": "内存、启动参数、server.properties、eula",
   "settings.desc.paths": "上次扫描目录、三个落地目录、导出位置",
   "settings.desc.appearance": "主题、视觉风格、背景图、信息密度",
 
@@ -695,6 +697,10 @@ export const zhCN = {
   "src.disabled": "已关闭",
   "src.noNotes": "无补充说明",
   "src.enableLabel": "启用 {name}",
+  "src.concurrency": "{name} 并发数",
+  "src.concurrencyShort": "并发",
+  "src.concurrencyInvalid": "请输入 1 至 12 的整数。",
+  "src.concurrencyHint": "每个来源的同时请求上限。实际请求还受最小请求间隔和全局在途上限影响，修改通常在下次扫描生效。",
   "src.defaultOn": "默认启用",
   "src.defaultOff": "默认关闭",
   "src.needProxy": "可能需要代理",
@@ -712,27 +718,27 @@ export const zhCN = {
   "src.safetyNotice":
     "默认启用三个来源。MC百科虽然可能要求人工通过验证码，但其「运行环境」字段是判断服务端需求的唯一直接依据，因此默认开启；依赖代理的 CurseForge 默认关闭。",
 
+  /* ── 分类过程日志 ── */
+
+  "log.title": "分类日志",
+  "log.desc": "这次分类里每个模组发生了什么：读到什么、发过哪些查询词、各来源怎么回答。搜不到时看这里。",
+  "log.filter.problems": "只看问题（{count}）",
+  "log.filter.all": "全部（{count}）",
+  "log.searchPlaceholder": "按模组名或内容搜索",
+  "log.export": "导出",
+  "log.pickDir": "选择日志导出目录",
+  "log.exported": "已导出 {count} 个文件",
+  "log.exportedTo": "导出位置：{path}",
+  "log.empty": "还没有日志。运行一次分类后，这里会记录每个模组的判定过程。",
+  "log.noMatch": "没有匹配的日志。",
+  "log.truncated": "仅显示最近 {shown} 条（共 {total} 条），导出可拿到全部。",
+  "log.keepHint": "日志只记录本次分类的过程，重新扫描会清空。",
+  "log.droppedHint": "更早的 {count} 条因超出上限已被丢弃；导出只包含当前保留的部分。",
+  "log.level.info": "信息",
+  "log.level.warn": "警告",
+  "log.level.error": "错误",
+
   /* ── 设置：扫描行为 ── */
-
-  "scan.concurrency.title": "并发上限",
-  "scan.concurrency.desc":
-    "同时处理的模组数量。与站点限流（单站点 3 路）相乘生效，调高不一定更快。",
-  "scan.concurrency.lanes": "{count} 路",
-  "scan.concurrency.scale1": "1（最慢但最稳定）",
-  "scan.concurrency.scale2": "3（默认）",
-  "scan.concurrency.scale3": "16（最快，但可能被限流拖慢）",
-  "scan.concurrency.warn":
-    "并发越高，单个请求越慢，且更容易触发数据源的访问防护。判断依据是总耗时，而不是并发数值。",
-
-  "scan.measured.title": "实测参考",
-  "scan.measured.serial": "串行单次查询",
-  "scan.measured.serialValue": "0.1 – 0.9 秒",
-  "scan.measured.conc16": "高并发时每个请求",
-  "scan.measured.conc16Value": "显著变慢",
-  "scan.measured.detail": "详情接口",
-  "scan.measured.detailValue": "约 115 毫秒",
-  "scan.measured.conclusion":
-    "数据源存在总吞吐限制，并发超过一定值后总耗时不再下降。默认值即为实测的平衡点。",
 
   "scan.retries.title": "失败重试",
   "scan.retries.desc": "单个模组查询失败后的重试次数。间隔为 1 秒、3 秒。",
@@ -853,7 +859,7 @@ export const zhCN = {
 
   "srv.jvm.title": "JVM 内存",
   "srv.jvm.desc":
-    "生成服务端时预填到启动脚本中。实际取值取决于你的整合包与机器内存。",
+    "这些值会写入启动脚本。实际取值取决于你的整合包与机器内存。",
   "srv.jvm.xms": "初始堆（Xms）",
   "srv.jvm.xmx": "最大堆（Xmx）",
   "srv.jvm.hint":
@@ -869,7 +875,7 @@ export const zhCN = {
   "srv.extra.title": "追加 JVM 参数",
   "srv.extra.desc": "每行一个，会加在预设参数之后。",
 
-  "srv.props.title": "server.properties 默认值",
+  "srv.props.title": "server.properties 配置",
   "srv.props.desc": "仅列出会被修改的几项。其余项可在生成后直接编辑。",
   "srv.props.port": "端口",
   "srv.props.maxPlayers": "最大玩家数",
@@ -880,26 +886,19 @@ export const zhCN = {
   "srv.props.onlineMode": "开启正版验证（online-mode）",
   "srv.props.onlineModeHint": "关闭后未验证的客户端也可进入，但服务器安全性下降。",
 
-  "srv.dirs.title": "默认复制的目录",
-  "srv.dirs.desc":
-    "生成服务端时预勾选这些目录。实际执行时仍会按目录是否存在动态列出。",
-
-  "srv.verify.title": "启动验证",
-  "srv.verify.label": "生成后执行两次启动验证",
-  "srv.verify.hint":
-    "第一次启动让服务端自行生成 eula、配置与世界骨架，写入你的设置后再启动一次，直到出现「Done」标志才算成功。可提前暴露配置错误，但会多花一两分钟。",
-
-  "srv.zip.label": "生成完成后打包为 zip",
-  "srv.zip.hint":
-    "压缩包中是完整的可开服目录，可直接分发。同名 zip 已存在时会自动追加序号，不会覆盖。",
-
-  "srv.defaultsNotice": "以上仅为默认值。生成服务端时表单会预填这些值，可随时修改。",
 
   /* ── 设置：路径 ── */
 
   "paths.remembered.title": "已记住的目录",
   "paths.remembered.desc": "这些是上次使用过的位置，打开软件时会自动填入。",
   "paths.modsDir": "mods 目录",
+  "build.world.label": "客户端存档（可选）",
+  "build.world.none": "不复制存档",
+  "build.world.savesExcluded": "已选择单个存档，不会复制整个 saves 目录；取消存档选择后可恢复。",
+  "build.world.loading": "正在读取客户端存档…",
+  "build.world.empty": "未发现可用存档，可不选择并继续。",
+  "build.world.error": "读取存档失败：{detail}。可不选择并继续。",
+  "build.world.hint": "只复制所选存档，不会移动或修改客户端原存档。请先关闭游戏，避免复制期间存档变化；若输出目录中已存在 World，将停止生成以避免覆盖。",
   "paths.clientRoot": "客户端实例",
   "paths.exportDir": "导出报告",
   "paths.buildDir": "服务端输出",

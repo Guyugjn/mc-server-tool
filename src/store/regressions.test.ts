@@ -173,6 +173,36 @@ const idleTask = {
   total: 0,
 };
 
+describe("扫描行更新与进度", () => {
+  it("乱序和重复行更新不应改变阶段进度", async () => {
+    let onRow: ((event: never) => void) | undefined;
+    let onProgress: ((event: never) => void) | undefined;
+    vi.mocked(api.onScanRow).mockImplementationOnce(async (callback) => {
+      onRow = callback;
+      return () => {};
+    });
+    vi.mocked(api.onScanProgress).mockImplementationOnce(async (callback) => {
+      onProgress = callback;
+      return () => {};
+    });
+    let finish!: (result: never) => void;
+    vi.mocked(api.startScan).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    useApp.setState({ config: baseConfig() as never, selectedDir: "D:/mods" });
+    const scan = useApp.getState().runScan();
+    await vi.waitFor(() => expect(onRow).toBeDefined());
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    onProgress?.({ run_id: 1, stage: { kind: "querying-source", provider_label: "测试", done: 1, total: 3 } } as never);
+    onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
+    onRow?.({ run_id: 1, index: 0, total: 3, profile: makeProfile("a") } as never);
+    onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
+    expect(useApp.getState().scanTask.done).toBe(1);
+    expect(useApp.getState().scanTask.total).toBe(3);
+    expect(useApp.getState().live[2]?.id).toBe("c");
+    finish({ run_id: 1, profiles: [], summary: { total: 0 }, cancelled: false } as never);
+    await scan;
+  });
+});
+
 describe("setSelectedDir：换目录必须清掉旧结果", () => {
   beforeEach(() => {
     useApp.setState({
@@ -255,8 +285,74 @@ describe("落地：目标目录与成败判定", () => {
       lastApplyTargets: null,
       applyTask: idleTask,
     });
-    vi.mocked(api.previewOutput).mockReset();
+    vi.mocked(api.previewOutput).mockReset().mockResolvedValue({
+      items: [], total_bytes: 0, conflicts: 0, targets,
+    } as never);
     vi.mocked(api.applyOutput).mockReset();
+  });
+
+  it("预览参数与执行参数只允许试运行标志不同", async () => {
+    await useApp.getState().previewOutput(false);
+    expect(await useApp.getState().applyOutput(true)).toBe(false);
+    expect(api.applyOutput).not.toHaveBeenCalled();
+    await useApp.getState().applyOutput(false);
+    const [previewPlan, previewProfiles] = vi.mocked(api.previewOutput).mock.calls[0]!;
+    const [applyPlan, applyProfiles] = vi.mocked(api.applyOutput).mock.calls[0]!;
+    expect(applyPlan).toEqual({ ...previewPlan, dry_run: false });
+    expect(applyProfiles).toEqual(previewProfiles);
+  });
+
+  it("修改路径或分类后旧预览失效，不能执行", async () => {
+    await useApp.getState().previewOutput(false);
+    const config = structuredClone(useApp.getState().config!);
+    config.paths.server_out_dir = "D:/新目标";
+    useApp.setState({ config });
+    expect(useApp.getState().outputPreview).toBeNull();
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+    await useApp.getState().previewOutput(false);
+    useApp.setState({ live: [makeProfile("b")] as never });
+    expect(useApp.getState().outputPreview).toBeNull();
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+    expect(api.applyOutput).not.toHaveBeenCalled();
+  });
+
+  it("在途预览期间修改目录会丢弃响应", async () => {
+    let finish!: (value: never) => void;
+    vi.mocked(api.previewOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const pending = useApp.getState().previewOutput(false);
+    useApp.getState().setSelectedDir("D:/新实例/mods");
+    finish({ items: [], total_bytes: 1, conflicts: 0, targets } as never);
+    await pending;
+    expect(useApp.getState().outputPreview).toBeNull();
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+    expect(api.applyOutput).not.toHaveBeenCalled();
+  });
+
+  it("在途预览过期或乱序返回时不会恢复旧预览", async () => {
+    let finish!: (value: never) => void;
+    vi.mocked(api.previewOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const old = useApp.getState().previewOutput(false);
+    useApp.getState().invalidateOutputPreview();
+    await useApp.getState().previewOutput(true);
+    const latest = useApp.getState().outputPreview;
+    finish({ items: [], total_bytes: 9, conflicts: 9, targets } as never);
+    await old;
+    expect(useApp.getState().outputPreview).toBe(latest);
+    expect(useApp.getState().outputPreview?.total_bytes).toBe(0);
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+  });
+
+  it("复制期间修改路径时旧结果不会覆盖新路径", async () => {
+    await useApp.getState().previewOutput(false);
+    let finish!: (value: never) => void;
+    vi.mocked(api.applyOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const applying = useApp.getState().applyOutput(false);
+    const config = structuredClone(useApp.getState().config!);
+    config.paths.server_out_dir = "D:/新目标";
+    useApp.setState({ config });
+    finish({ copied: [], skipped: [], failed: [], total_bytes: 0, cancelled: false } as never);
+    await applying;
+    expect(useApp.getState().config?.paths.server_out_dir).toBe("D:/新目标");
   });
 
   it("预览算出来后目标目录被留住——复制成功后仍然可用", async () => {
@@ -295,11 +391,23 @@ describe("落地：目标目录与成败判定", () => {
       cancelled: false,
     } as never);
 
+    await useApp.getState().previewOutput(false);
     const ok = await useApp.getState().applyOutput(false);
 
     // 原来这里是 Promise<void>，调用方 await 之后无条件点亮「已复制」，
     // 于是界面上同时出现「红色失败条」与「已复制 0」
     expect(ok).toBe(false);
+    expect(useApp.getState().applyTask.status).toBe("failed");
+  });
+
+  it("取消后即使已经复制部分文件也不显示成功", async () => {
+    vi.mocked(api.applyOutput).mockResolvedValue({
+      copied: [{ file_name: "a.jar", file_size: 1, from: "x", to: "y", requirement: "both-sides" }],
+      skipped: [], failed: [], total_bytes: 1, cancelled: true,
+    } as never);
+    await useApp.getState().previewOutput(false);
+    expect(await useApp.getState().applyOutput(false)).toBe(false);
+    expect(useApp.getState().applyTask.status).toBe("cancelled");
   });
 
   it("一个文件都没复制（空成功）也不算成功", async () => {
@@ -311,12 +419,14 @@ describe("落地：目标目录与成败判定", () => {
       cancelled: false,
     } as never);
 
+    await useApp.getState().previewOutput(false);
     expect(await useApp.getState().applyOutput(false)).toBe(false);
   });
 
   it("抛异常时返回 false，而不是让异常冒出去", async () => {
     vi.mocked(api.applyOutput).mockRejectedValue(new Error("目标目录不可写"));
 
+    await useApp.getState().previewOutput(false);
     expect(await useApp.getState().applyOutput(false)).toBe(false);
     // 失败原因要落到任务状态里，页面才有的可显示
     expect(useApp.getState().applyTask.status).toBe("failed");
@@ -340,6 +450,7 @@ describe("落地：目标目录与成败判定", () => {
       cancelled: false,
     } as never);
 
+    await useApp.getState().previewOutput(false);
     await useApp.getState().applyOutput(false);
 
     const paths = useApp.getState().config?.paths;
@@ -359,6 +470,7 @@ describe("落地：目标目录与成败判定", () => {
   it("落地失败只写任务状态，不污染全局 scanError", async () => {
     vi.mocked(api.applyOutput).mockRejectedValue(new Error("磁盘已满"));
 
+    await useApp.getState().previewOutput(false);
     await useApp.getState().applyOutput(false);
 
     expect(useApp.getState().scanError).toBeNull();
@@ -514,6 +626,27 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
     if (kind === "生成中") useApp.setState({ building: true });
     await useApp.getState().startBuild(params);
     expect(api.startBuild).not.toHaveBeenCalled();
+  });
+
+  it("空目录选择作为明确选择传给后端", async () => {
+    await useApp.getState().startBuild(params);
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
+      copy_dirs: [], copy_dirs_resolved: true, copy_specs: [],
+    }));
+  });
+
+  it("向后端原样传递存档名称，旧调用默认为 null", async () => {
+    await useApp.getState().startBuild(params);
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({ world_name: null }));
+    useApp.setState({ building: false });
+    const worldName = "中文 & # 🌍";
+    await useApp.getState().startBuild({ ...params, worldName });
+    expect(api.startBuild).toHaveBeenLastCalledWith(expect.objectContaining({ world_name: worldName }));
+  });
+
+  it("将仅输出 ZIP 选项传给后端", async () => {
+    await useApp.getState().startBuild({ ...params, zipOnly: true });
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({ zip_only: true }));
   });
 
   it("待确认项必须显式接受后才能传给生成命令", async () => {

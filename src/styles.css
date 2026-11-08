@@ -700,7 +700,7 @@ html.panel-glass:not(.has-bg) {
    所以这里不需要也不应该出现 `solid` 分支。 */
 html[data-material="frosted"],
 .material-preview[data-material="frosted"] {
-  --glass-base-blur: 18px;
+  --glass-base-blur: 6px;
   --glass-edge: rgb(255 255 255 / 0.13);
   --glass-inner-edge: rgb(255 255 255 / 0.04);
   --glass-saturate: 1;
@@ -712,11 +712,11 @@ html[data-material="frosted"],
    模糊略小是为了「看得见背景轮廓」——全糊掉就没有液态感了。 */
 html[data-material="liquid"],
 .material-preview[data-material="liquid"] {
-  --glass-base-blur: 10px;
+  --glass-base-blur: 1.5px;
   --glass-edge: rgb(255 255 255 / 0.34);
   --glass-inner-edge: rgb(255 255 255 / 0.12);
-  --glass-saturate: 1.45;
-  --glass-brightness: 1.06;
+  --glass-saturate: 1.12;
+  --glass-brightness: 1.02;
   --glass-sheen: rgb(255 255 255 / 0.14);
 }
 
@@ -1677,6 +1677,16 @@ html[data-skin="lavender"] {
   html.panel-glass .app-shell {
     background: var(--surface-tint);
     backdrop-filter: blur(var(--surface-blur));
+  }
+
+  /* 无壁纸时让每套皮肤的弥散光进入界面，实色与自定义壁纸保持原有行为。 */
+  html.panel-glass:not(.has-bg) .app-shell {
+    background: var(--app-glow, none), var(--bg-solid);
+  }
+
+  html.panel-glass:not(.has-bg) .surface-chrome,
+  html.panel-glass:not(.has-bg) .titlebar-brand {
+    background: transparent;
   }
 }
 
@@ -3104,12 +3114,14 @@ html.light:not([data-skin]) {
   }
 
   .build-step-item[data-active="true"],
-  .build-step-item[aria-current="step"] {
+  .build-step-item[aria-current="step"],
+  html.panel-glass.has-bg .build-step-item[aria-current="step"] {
     color: var(--color-ink);
     background: var(--color-brand-soft);
   }
 
-  .build-step-item:not(:disabled):hover {
+  .build-step-item:not(:disabled):hover,
+  html.panel-glass.has-bg .build-step-item:not(:disabled):hover {
     background: var(--color-faint-strong);
   }
 
@@ -3137,6 +3149,11 @@ html.light:not([data-skin]) {
     border-radius: var(--radius-card);
     background: var(--card-tint);
     box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  }
+
+  html.panel-glass.has-bg .build-workspace-main {
+    background: transparent;
+    box-shadow: none;
   }
 
   .build-workspace-scroll {
@@ -3242,14 +3259,17 @@ html.light:not([data-skin]) {
   html:not(.panel-glass) .card-module,
   html:not(.panel-glass) .surface-data,
   html:not(.panel-glass) .build-workspace-main {
-    background: color-mix(in srgb, var(--bg-card-solid) 95%, var(--color-ink) 5%);
+    background: color-mix(in srgb, var(--bg-card-solid) 98%, var(--color-ink) 2%);
   }
 
   html.panel-glass.has-bg .card-module,
   html.panel-glass.has-bg .surface-data {
+    backdrop-filter: blur(var(--glass-base-blur))
+      saturate(var(--glass-saturate)) brightness(var(--glass-brightness));
     box-shadow: inset 0 0 0 1px var(--color-hairline-strong),
       inset 0 1px 0 var(--glass-edge),
-      inset 0 -1px 0 var(--glass-inner-edge);
+      inset 0 -1px 0 var(--glass-inner-edge),
+      inset 0 8px 16px -16px var(--glass-sheen);
   }
 
   html.panel-glass:not(.has-bg) .app-shell {
@@ -3549,6 +3569,99 @@ html.light:not([data-skin]) {
     .material-option input:checked + .material-option-body { outline: 2px solid Highlight; }
     .material-option-check { color: Highlight; }
   }
+}
+
+.app-navigation nav button:has(> span.text-unsure) {
+  gap: 4px;
+  padding-inline: 6px;
+}
+
+.app-navigation nav button:has(> span.text-unsure) > span.flex-1 {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.app-navigation nav button > span.text-unsure {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+
+/* 控件默认采用轻柔卡片色，特殊状态由组件自身样式决定。 */
+@layer components {
+  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"])) {
+    background-color: color-mix(in srgb, var(--card-tint) 97%, black 3%);
+  }
+
+  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):hover) {
+    background-color: color-mix(in srgb, var(--card-tint) 94%, black 6%);
+  }
+
+  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):active) {
+    background-color: color-mix(in srgb, var(--card-tint) 90%, black 10%);
+  }
+
+  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"])) {
+    background-color: color-mix(in srgb, var(--card-tint) 32%, transparent);
+  }
+
+  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):hover) {
+    background-color: color-mix(in srgb, var(--card-tint) 50%, transparent);
+  }
+
+  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):active) {
+    background-color: color-mix(in srgb, var(--card-tint) 65%, transparent);
+  }
+}
+
+.build-step-item .build-step-number {
+  background-color: color-mix(in srgb, var(--card-tint) 90%, black 10%);
+}
+
+html.panel-glass.has-bg .build-step-item .build-step-number {
+  background-color: color-mix(in srgb, var(--card-tint) 35%, transparent);
+}
+
+/* 相邻操作共用表面，按钮仍各自处理焦点、选中和悬停。 */
+.button-group-surface {
+  background-color: color-mix(in srgb, var(--card-tint) 97%, black 3%);
+  border-radius: var(--radius-control);
+}
+
+html.panel-glass.has-bg .button-group-surface {
+  background-color: color-mix(in srgb, var(--card-tint) 32%, transparent);
+}
+
+.button-group-surface > button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]),
+.button-group-surface > li > button {
+  background-color: transparent;
+}
+
+.button-group-surface > button:not(:disabled):hover,
+.button-group-surface > li > button:not(:disabled):hover {
+  background-color: var(--color-faint-strong);
+}
+
+.button-group-surface > button:is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]),
+.button-group-surface > li > button:is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]) {
+  background-color: var(--color-brand-soft);
+}
+
+.stats-grid.button-group-surface > button {
+  box-shadow: none;
+}
+
+.build-step-group {
+  padding: 2px;
+}
+
+.appearance-shortcut {
+  background-color: transparent;
+}
+
+.appearance-shortcut:not(:disabled):hover {
+  background-color: var(--color-faint-strong);
 }
 
 html { --global-text-ink: #fff; }

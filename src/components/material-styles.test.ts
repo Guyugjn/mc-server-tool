@@ -136,6 +136,14 @@ describe("两档材质", () => {
     expect(取数值(液, "--glass-saturate")).toBeGreaterThan(取数值(毛, "--glass-saturate"));
   });
 
+  it("有壁纸时两种材质的模糊和光泽用于真实内容卡片", () => {
+    const 实际卡片 = /html\.panel-glass\.has-bg \.card-module,\s*html\.panel-glass\.has-bg \.surface-data\s*\{([^}]+)\}/.exec(样式)?.[1] ?? "";
+    expect(实际卡片).toContain("blur(var(--glass-base-blur))");
+    expect(实际卡片).toContain("saturate(var(--glass-saturate))");
+    expect(实际卡片).toContain("brightness(var(--glass-brightness))");
+    expect(实际卡片).toContain("var(--glass-sheen)");
+  });
+
   it("材质不再有 solid 分支", () => {
     // 纯色现在是独立开关，不是第三种材质。
     // ⚠ 只在**选择器**里查，注释里出现这个词是允许的（本文件有说明文字）。
@@ -150,6 +158,12 @@ describe("玻璃开关与弥散光", () => {
     const 块 = 取块("html.panel-glass .bg-layer");
     expect(块, "开玻璃时背景层必须可见，否则弥散光被 opacity:0 抹掉").toBeTruthy();
     expect(块).toContain("opacity: 1");
+  });
+
+  it("无壁纸且开启玻璃时，皮肤弥散光进入主界面", () => {
+    const 块 = 取块("html.panel-glass:not(.has-bg) .app-shell");
+    expect(块).toContain("background: var(--app-glow, none), var(--bg-solid)");
+    expect(样式).toContain("html.panel-glass:not(.has-bg) .surface-chrome");
   });
 
   it("有壁纸时不透明度跟用户滑块走", () => {
@@ -187,14 +201,26 @@ describe("内容卡片层次", () => {
   it("纯色界面使用与背景不同的卡片底色，壁纸模式仍使用用户透明度", () => {
     expect(样式).toContain("html:not(.has-bg) .card-module");
     expect(样式).toContain("html:not(.panel-glass) .card-module");
-    expect(样式).toContain("color-mix(in srgb, var(--bg-card-solid) 95%, var(--color-ink) 5%)");
+    expect(样式).toContain("color-mix(in srgb, var(--bg-card-solid) 98%, var(--color-ink) 2%)");
     expect(样式).toContain("--card-tint: rgb(var(--surface-rgb) / var(--app-card-opacity, 0.62))");
   });
 
-  it("生成工作台有与其他内容卡片一致的底色和边界", () => {
+  it("纯色工作台保留卡片边界，壁纸玻璃模式不铺大块蒙层", () => {
     const 块 = 取块(".build-workspace-main");
     expect(块).toContain("background: var(--card-tint)");
     expect(块).toContain("var(--color-hairline-strong)");
+    const 壁纸块 = 取块("html.panel-glass.has-bg .build-workspace-main");
+    expect(壁纸块).toContain("background: transparent");
+    expect(壁纸块).toContain("box-shadow: none");
+  });
+
+  it("壁纸下的步骤背景更轻且仍保留选中与悬停样式", () => {
+    expect(取块("html.panel-glass.has-bg .button-group-surface"))
+      .toContain("color-mix(in srgb, var(--card-tint) 32%, transparent)");
+    expect(样式).toContain('html.panel-glass.has-bg .build-step-item[aria-current="step"]');
+    expect(样式).toContain("html.panel-glass.has-bg .build-step-item:not(:disabled):hover");
+    expect(取块("html.panel-glass.has-bg .build-step-item .build-step-number"))
+      .toContain("color-mix(in srgb, var(--card-tint) 35%, transparent)");
   });
 });
 
