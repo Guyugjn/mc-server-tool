@@ -1362,7 +1362,7 @@ mod tests {
         for s in &mut cfg.sources {
             s.enabled = false;
         }
-        assert!(cfg.enabled_sources().is_empty());
+        assert_eq!(cfg.enabled_sources(), [] as [String; 0]);
     }
 
     #[test]
@@ -1739,7 +1739,7 @@ mod tests {
     #[test]
     fn 覆写表增删查() {
         let mut table = OverrideTable::default();
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0, "空表不该含任何条目");
 
         table.insert(OverrideEntry {
             mod_id: "jei".into(),
@@ -1752,11 +1752,11 @@ mod tests {
 
         let got = table.get("jei").unwrap();
         assert_eq!(got.requirement, SideRequirement::BothSides);
-        assert!(!got.created_at.is_empty(), "空时间戳应被自动填充");
+        assert_ne!(got.created_at, "", "空时间戳应被自动填充");
 
         assert!(table.remove("jei"));
         assert!(!table.remove("jei"));
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0, "空表不该含任何条目");
     }
 
     #[test]

@@ -156,7 +156,7 @@ mod tests {
             from("乙", SideRequirement::DisplayOnly, Confidence::Certain),
         ]);
         assert_eq!(verdict.requirement, SideRequirement::Unresolved);
-        assert!(verdict.supporting.is_empty());
+        assert_eq!(verdict.supporting.len(), 0, "证据列表应为空");
         assert_eq!(verdict.dissenting.len(), 2);
         assert!(verdict.is_contested());
     }
@@ -189,7 +189,7 @@ mod tests {
     fn 无证据时结果为待确认() {
         let v = adjudicate(vec![]);
         assert_eq!(v.requirement, SideRequirement::Unresolved);
-        assert!(v.supporting.is_empty());
+        assert_eq!(v.supporting.len(), 0, "证据列表应为空");
     }
 
     #[test]
@@ -265,7 +265,7 @@ mod tests {
             SideRequirement::Unresolved,
             "单条 Hint 不能把模组判成仅客户端"
         );
-        assert!(v.supporting.is_empty());
+        assert_eq!(v.supporting.len(), 0, "证据列表应为空");
         assert_eq!(v.inconclusive.len(), 1, "Hint 应当落进 inconclusive");
     }
 

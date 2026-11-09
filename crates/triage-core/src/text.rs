@@ -821,7 +821,7 @@ mod tests {
     fn 提取方括号内容() {
         assert_eq!(bracket_contents("[机械动力] Create"), vec!["机械动力"]);
         assert_eq!(bracket_contents("【JEI】物品管理器"), vec!["JEI"]);
-        assert!(bracket_contents("Create").is_empty());
+        assert_eq!(bracket_contents("Create"), [] as [&str; 0]);
     }
 
     #[test]
@@ -1160,6 +1160,6 @@ mod tests {
         let c = acronym_candidates("Applied Energistics 2");
         assert!(c.contains(&"ae2".to_string()));
         // 单词不产生缩写
-        assert!(acronym_candidates("Create").is_empty());
+        assert_eq!(acronym_candidates("Create"), [] as [String; 0]);
     }
 }

@@ -2510,8 +2510,12 @@ mod tests {
 
     #[test]
     fn 提取_xml_遇到残缺标签不panic() {
-        assert!(extract_xml_versions("<version>21.1.0").is_empty());
-        assert!(extract_xml_versions("").is_empty());
+        assert_eq!(
+            extract_xml_versions("<version>21.1.0").len(),
+            0,
+            "未闭合标签不该抽出条目"
+        );
+        assert_eq!(extract_xml_versions("").len(), 0, "空文档不该抽出条目");
     }
 
     #[test]

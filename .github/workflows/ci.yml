@@ -61,12 +61,20 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
 
-      # 安装器代码固定到已核验的提交；toolchain 输入仍沿用滚动 stable。
-      # 源码固定不等于编译器版本固定，当前工作区 MSRV 为 1.93。
+      # 工具链固定到具体版本，而不是滚动 stable。
+      #
+      # 为什么固定：stable 一升级就会带进新的 clippy 规则与弃用项，
+      # 同样的代码昨天绿、今天红，门禁变成跟着上游日历抖动的东西。
+      # 固定后「本地能过 = CI 能过」，升级变成一次显式的、可评审的动作。
+      #
+      # 升级流程：改这里的版本号 → 本地装同一版本
+      # （rustup toolchain install <版本>）→ 跑一遍 clippy 修掉新增项 → 再提交。
+      # 当前工作区 MSRV 是 1.93，固定版本高于它是刻意的：
+      # MSRV 约束的是「我们的代码最低能编译到哪」，不是「CI 用哪个编译器」。
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable；已核验上游分支
         with:
-          toolchain: stable
+          toolchain: "1.99.0"
           components: rustfmt, clippy
 
       - name: 缓存 cargo 构建产物

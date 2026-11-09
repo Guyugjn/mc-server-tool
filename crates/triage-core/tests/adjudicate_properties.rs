@@ -35,9 +35,9 @@ fn any_evidence_set() -> impl Strategy<Value = Vec<Evidence>> {
 fn 空证据集保持待确认() {
     let verdict = adjudicate(Vec::new());
     assert_eq!(verdict.requirement, SideRequirement::Unresolved);
-    assert!(verdict.supporting.is_empty());
-    assert!(verdict.dissenting.is_empty());
-    assert!(verdict.inconclusive.is_empty());
+    assert_eq!(verdict.supporting.len(), 0);
+    assert_eq!(verdict.dissenting.len(), 0);
+    assert_eq!(verdict.inconclusive.len(), 0);
 }
 
 proptest! {
@@ -45,7 +45,7 @@ proptest! {
     fn 非待确认的结论必定有同向证据支撑(evidence in any_evidence_set()) {
         let verdict = adjudicate(evidence);
         if verdict.requirement != SideRequirement::Unresolved {
-            prop_assert!(!verdict.supporting.is_empty());
+            prop_assert!(!verdict.supporting.is_empty(), "非待确认结论必须有同向证据支撑");
             for item in &verdict.supporting {
                 prop_assert_eq!(item.supports, Some(verdict.requirement));
             }
@@ -117,7 +117,7 @@ proptest! {
         if verdict.requirement != SideRequirement::Unresolved {
             prop_assert_eq!(verdict.supporting.first().map(|item| item.confidence), ceiling);
         } else if ceiling.is_some() {
-            prop_assert!(!verdict.dissenting.is_empty());
+            prop_assert!(!verdict.dissenting.is_empty(), "存在分歧时必须有反对证据");
         }
     }
 }

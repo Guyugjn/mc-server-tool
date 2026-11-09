@@ -237,7 +237,7 @@ mod tests {
         let kept = vec!["a".to_string()];
         let candidates = vec![cand("a", &[], &[]), cand("lone", &[], &[])];
         let out = rescue_by_primary(&kept, &candidates);
-        assert!(out.rescued.is_empty());
+        assert_eq!(out.rescued, [] as [String; 0]);
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         let kept = vec!["a".to_string(), "b".to_string()];
         let candidates = vec![cand("a", &[], &["b"]), cand("b", &[], &[])];
         let out = rescue_by_primary(&kept, &candidates);
-        assert!(out.rescued.is_empty());
+        assert_eq!(out.rescued, [] as [String; 0]);
     }
 
     #[test]
@@ -402,7 +402,7 @@ mod tests {
             cand("extra", &[], &[]),
         ];
         let out = rescue_by_primary(&["host".into()], &candidates);
-        assert!(out.rescued.is_empty());
+        assert_eq!(out.rescued, [] as [String; 0]);
     }
 
     #[test]
@@ -413,7 +413,7 @@ mod tests {
             cand("extra", &[], &[]),
         ];
         let out = rescue_by_primary(&["host".into()], &candidates);
-        assert!(out.rescued.is_empty());
+        assert_eq!(out.rescued, [] as [String; 0]);
     }
 
     #[test]
@@ -444,7 +444,7 @@ mod tests {
                 candidates.swap(0, 1);
             }
             let out = rescue_dependents(&[kept_index], &candidates);
-            assert!(out.rescued.is_empty(), "实际保留下标：{kept_index}");
+            assert_eq!(out.rescued, [] as [usize; 0], "实际保留下标：{kept_index}");
         }
     }
 
@@ -519,7 +519,7 @@ mod tests {
             cand("extra", &[], &[]),
         ];
         let out = rescue_dependents(&[0], &candidates);
-        assert!(out.rescued.is_empty());
+        assert_eq!(out.rescued, [] as [usize; 0]);
     }
 
     #[test]

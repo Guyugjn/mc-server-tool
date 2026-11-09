@@ -536,7 +536,7 @@ mod tests {
     fn 降级路径仍能产出查询词() {
         let m = RawMetadata::from_filename_only("Create-1.20.1.jar");
         let q = m.query_candidates("Create-1.20.1.jar");
-        assert!(!q.is_empty());
+        assert_ne!(q, [] as [String; 0]);
         assert!(q.iter().any(|s| s.to_lowercase() == "create"));
     }
 }

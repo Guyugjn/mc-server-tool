@@ -455,7 +455,7 @@ mod tests {
 
         let report = probe(&data, &root);
         assert!(!report.data_dir_existed, "不存在时应报首次运行");
-        assert!(report.known.is_empty());
+        assert_eq!(report.known.len(), 0, "目录为空时不该报告已知条目");
         assert_eq!(report.total_bytes, 0);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -514,7 +514,7 @@ mod tests {
         // 这条防的是「把 * 之类的东西塞进清单」，那等于没筛。
         for k in KNOWN_ENTRIES {
             assert!(!k.contains('*'), "已知条目清单不该有通配符：{k}");
-            assert!(!k.is_empty(), "已知条目清单不该有空串");
+            assert_ne!(*k, "", "已知条目清单不该有空串");
         }
     }
 }

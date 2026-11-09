@@ -769,7 +769,11 @@ mod tests {
 
     #[test]
     fn 没有结果时返回空() {
-        assert!(find_class_candidates("<div>无结果</div>", 5).is_empty());
+        assert_eq!(
+            find_class_candidates("<div>无结果</div>", 5).len(),
+            0,
+            "无结果页不该给出候选"
+        );
     }
 
     #[test]
@@ -821,7 +825,11 @@ mod tests {
     #[test]
     fn 限流页解析出的候选为零() {
         let html = r#"<p class="warning">搜索太频繁，请稍后再试。</p>"#;
-        assert!(find_class_candidates(html, MAX_CANDIDATES).is_empty());
+        assert_eq!(
+            find_class_candidates(html, MAX_CANDIDATES).len(),
+            0,
+            "无结果页不该给出候选"
+        );
     }
 
     /// 重试参数是契约：多试一次就是多一次请求，改之前要重测命中率。
@@ -1143,7 +1151,7 @@ mod tests {
             title: "Create".into(),
         }];
         let ranked = rank_candidates(&candidates, &["Create".into()], "其他模组", "unrelated");
-        assert!(ranked.is_empty());
+        assert_eq!(ranked.len(), 0, "生成的搜索词不该被当成身份命中");
     }
 
     #[test]

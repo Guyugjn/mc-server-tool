@@ -416,9 +416,9 @@ mod tests {
             "message": "开始扫描"
         }))
         .unwrap();
-        assert!(entry.mod_id.is_empty());
-        assert!(entry.file_name.is_empty());
-        assert!(entry.source.is_empty());
+        assert_eq!(entry.mod_id, "");
+        assert_eq!(entry.file_name, "");
+        assert_eq!(entry.source, "");
     }
 
     #[test]

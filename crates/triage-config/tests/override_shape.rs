@@ -92,7 +92,7 @@ fn 整个配置往返不丢覆写() {
 #[test]
 fn 空数组也能读回() {
     let table: triage_config::OverrideTable = Vec::<OverrideEntry>::new().into();
-    assert!(table.is_empty());
+    assert_eq!(table.len(), 0, "空表不该含任何条目");
 }
 
 #[test]
@@ -107,5 +107,5 @@ fn 旧的空对象格式仍然能读() {
 
     let cfg: Config = serde_json::from_str(old).unwrap();
     // 关键：不 panic，且覆写表可用
-    assert!(cfg.overrides.is_empty());
+    assert_eq!(cfg.overrides.len(), 0, "默认配置不该带覆写");
 }

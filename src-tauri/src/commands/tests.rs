@@ -231,7 +231,11 @@ fn 复制目录明确选择与旧请求兼容() {
     assert_eq!(build_copy_specs(&req), triage_config::copyspec::defaults());
     json["copy_dirs_resolved"] = serde_json::json!(true);
     let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
-    assert!(build_copy_specs(&req).is_empty());
+    assert_eq!(
+        build_copy_specs(&req).len(),
+        0,
+        "没有可复制目录时不该生成规格"
+    );
     json["copy_dirs"] = serde_json::json!(["自定义"]);
     let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(
@@ -308,7 +312,7 @@ fn 仅压缩包请求兼容旧字段() {
 fn 旧构建请求缺省名单标记时保留兼容回退() {
     let req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
     assert!(!req.server_mods_resolved);
-    assert!(req.server_mods.is_empty());
+    assert_eq!(req.server_mods, [] as [String; 0]);
     assert!(server_mods_need_fallback(
         &req.server_mods,
         req.server_mods_resolved
@@ -336,14 +340,16 @@ fn 已保存结果推导为空仍是明确空名单() {
     };
     resolve_saved_build_mods(&mut req, &saved);
     assert!(req.server_mods_resolved);
-    assert!(req.server_mods.is_empty());
-    assert!(
+    assert_eq!(req.server_mods, [] as [String; 0]);
+    assert_eq!(
         select_build_mods(
             vec![PathBuf::from("仅客户端.jar")],
             &req.server_mods,
             req.server_mods_resolved
         )
-        .is_empty()
+        .len(),
+        0,
+        "仅客户端模组不该进入服务端包"
     );
 }
 
@@ -362,7 +368,11 @@ fn 明确空名单不读旧结果也不复制全部模组() {
         PathBuf::from("客户端.jar"),
         PathBuf::from("另一个客户端.jar"),
     ];
-    assert!(select_build_mods(jars, &req.server_mods, req.server_mods_resolved).is_empty());
+    assert_eq!(
+        select_build_mods(jars, &req.server_mods, req.server_mods_resolved).len(),
+        0,
+        "仅客户端模组不该进入服务端包"
+    );
 }
 
 #[test]
@@ -577,7 +587,7 @@ fn 跳过的用户模组不领所有权而新复制的模组仍可清理() {
     let keep = [user_mod.clone(), copied_mod.clone()];
     let result = prune_stale_mods(&dir, &keep, std::slice::from_ref(&copied_mod));
     assert_eq!(result.removed, 0);
-    assert!(result.warnings.is_empty());
+    assert_eq!(result.warnings.len(), 0, "正常流程不应产生警告");
     let current: Vec<String> =
         serde_json::from_slice(&std::fs::read(dir.join(MODS_MANIFEST)).unwrap()).unwrap();
     assert_eq!(current, ["程序复制.jar"], "跳过的同名文件不属于程序");
@@ -606,7 +616,7 @@ fn 目录和目录外的文件不能领为模组() {
     assert_eq!(result.removed, 0);
     let current: Vec<String> =
         serde_json::from_slice(&std::fs::read(mods.join(MODS_MANIFEST)).unwrap()).unwrap();
-    assert!(current.is_empty());
+    assert_eq!(current.len(), 0, "清空后清单应为空");
     assert!(outside.is_file());
     assert!(mods.join("目录.jar").is_dir());
     std::fs::remove_dir_all(root).unwrap();
@@ -619,7 +629,7 @@ fn 清单被目录占用时警告且不清理模组() {
     std::fs::write(dir.join("old.jar"), "旧模组").unwrap();
     let result = prune_stale_mods(&dir, &[dir.join("keep.jar")], &[]);
     assert_eq!(result.removed, 0);
-    assert!(!result.warnings.is_empty());
+    assert!(!result.warnings.is_empty(), "该场景必须给出可见警告");
     assert!(dir.join("old.jar").is_file());
     assert!(dir.join(MODS_MANIFEST).is_dir());
     std::fs::remove_dir_all(dir).unwrap();
@@ -677,7 +687,7 @@ fn 符号链接不领所有权也不跟随链接清单() {
     std::os::unix::fs::symlink(&external_manifest, mods.join(MODS_MANIFEST)).unwrap();
     let result = prune_stale_mods(&mods, &[mods.join("其他.jar")], &[]);
     assert_eq!(result.removed, 0);
-    assert!(!result.warnings.is_empty());
+    assert!(!result.warnings.is_empty(), "该场景必须给出可见警告");
     assert_eq!(
         std::fs::read(&external_manifest).unwrap(),
         "[\"外部.jar\"]".as_bytes()

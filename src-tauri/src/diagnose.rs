@@ -386,7 +386,7 @@ mod tests {
         let d = diagnose(log, false).unwrap();
         assert_eq!(d.kind, FailureKind::MissingDependency);
         assert!(d.highlights.iter().any(|h| h.contains("flywheel")));
-        assert!(!d.summary.is_empty());
+        assert_ne!(d.summary, "");
     }
 
     #[test]
@@ -480,7 +480,7 @@ mod tests {
         let log = "[12:00:00] [main/INFO]: Loading mods\n[12:00:30] [main/INFO]: Still loading";
         let d = diagnose(log, false).unwrap();
         assert_eq!(d.kind, FailureKind::Unknown);
-        assert!(d.highlights.is_empty());
+        assert_eq!(d.highlights, [] as [String; 0]);
     }
 
     #[test]
@@ -492,8 +492,8 @@ mod tests {
             FailureKind::OutOfMemory,
             FailureKind::Unknown,
         ] {
-            assert!(!kind.advice().is_empty());
-            assert!(!kind.title().is_empty());
+            assert!(!kind.advice().is_empty(), "{kind:?} 必须给出可执行建议");
+            assert!(!kind.title().is_empty(), "{kind:?} 必须有标题");
         }
     }
 }

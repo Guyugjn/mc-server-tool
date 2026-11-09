@@ -521,7 +521,7 @@ mod tests {
     fn 文件不存在时返回空名单而不报错() {
         let dir = temp_dir("missing");
         let list = ClientModList::load(&dir);
-        assert!(list.entries.is_empty());
+        assert_eq!(list.entries.len(), 0, "缺失文件时应返回空名单");
         assert!(list.enabled, "默认应当是启用的，否则用户永远看不到这份提示");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -536,7 +536,7 @@ mod tests {
             let path = dir.join(LIST_FILE_NAME);
             std::fs::write(&path, bytes).unwrap();
             let list = ClientModList::load(&dir);
-            assert!(list.entries.is_empty());
+            assert_eq!(list.entries.len(), 0, "缺失文件时应返回空名单");
             assert!(list.enabled);
             assert!(!path.exists());
             let files: Vec<_> = std::fs::read_dir(&dir)

@@ -1909,7 +1909,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let jars = enumerate_jars(&dir).unwrap();
-        assert!(jars.is_empty());
+        assert_eq!(jars, [] as [String; 0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

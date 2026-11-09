@@ -262,7 +262,7 @@ fn 覆写表为空时结果原样返回() {
     let cfg = Config::default();
 
     // 没有覆写 → 结论不该被改动
-    assert!(cfg.overrides.is_empty());
+    assert_eq!(cfg.overrides.len(), 0, "恢复出厂后覆写表应为空");
     assert_eq!(
         profiles[0].verdict.requirement,
         SideRequirement::DisplayOnly
