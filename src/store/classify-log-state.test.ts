@@ -23,7 +23,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.clearAllMocks();
   handlers = [];
-  vi.mocked(api.onClassifyLog).mockImplementation(async (handler) => { handlers.push(handler); return vi.fn(); });
+  vi.mocked(api.onClassifyLog).mockImplementation(async (handler) => { handlers.push(handler); return vi.fn<() => void>(); });
   vi.mocked(api.readClassifyLog).mockResolvedValue(snapshot());
   await useApp.getState().resetClassifyLog();
 });

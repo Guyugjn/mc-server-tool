@@ -646,7 +646,7 @@ fn side_token(text_value: &str, who: &str) -> Option<SideTag> {
     // 截到分隔符为止，避免「服务端可选」把后面的内容也吃进来。
     let cut = rest
         .find([',', '，', ';', '；'])
-        .map_or(rest.len().min(6), |i| i);
+        .unwrap_or(rest.len().min(6));
     let seg = rest[..cut].trim();
 
     if seg.starts_with("需装") || seg.starts_with("必须") || seg.starts_with("需要") {
