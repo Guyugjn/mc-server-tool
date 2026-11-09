@@ -17,6 +17,7 @@ import type {
   BuildRequest,
   BuildResult,
   CacheInfo,
+  CacheClearReport,
   ClientInstance,
   Config,
   ConfigView,
@@ -127,7 +128,7 @@ export function retryInit(): Promise<boolean> {
 }
 
 /**
- * 恢复出厂设置：清空所有用户数据（设置 / 上次结果 / 背景图 / 缓存 / 窗口位置）。
+ * 恢复出厂设置：清空设置、上次结果、学习名单与例外、背景图、缓存及窗口位置；保留运行日志。
  *
  * ⚠⚠ **不可撤销。** 调用前必须让用户二次确认。
  * ⚠ 不会删 `logs/`：日志是排查问题的唯一线索，且不含用户设置。
@@ -616,9 +617,9 @@ export function cacheInfo(): Promise<CacheInfo> {
   return call<CacheInfo>("cache_info");
 }
 
-/** 清空缓存目录内容。返回删除的文件数。扫描进行中时后端会拒绝 */
-export function clearQueryCache(): Promise<number> {
-  return call<number>("clear_query_cache");
+/** 清空内存与磁盘查询缓存，分别返回条目和文件统计；扫描进行中会拒绝。 */
+export function clearQueryCache(): Promise<CacheClearReport> {
+  return call<CacheClearReport>("clear_query_cache");
 }
 
 /** 改缓存保留天数。返回落盘后的实际秒数 */

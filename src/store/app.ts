@@ -39,7 +39,8 @@ import { idleTask } from "../lib/types";
 import type { ClassifyLogEntry } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { formatUserError } from "../lib/bridge";
-import { modsDirOf } from "../lib/paths";
+import { modsDirOf, normalizeDirPath } from "../lib/paths";
+import { ClassifyLogBuffer } from "./classify-log";
 import { isCompleteScanFor } from "../lib/flow";
 import { t } from "../i18n";
 
@@ -127,6 +128,10 @@ let outputSnapshot: OutputSnapshot | null = null;
 
 /** 分类日志的实时订阅句柄。重新订阅前必须先解绑旧的，否则会重复追加。 */
 let unlistenClassifyLog: (() => void) | null = null;
+let classifyLogGeneration = 0;
+let classifyLogBuffer = new ClassifyLogBuffer();
+let classifyLogTimer: ReturnType<typeof setTimeout> | null = null;
+const CLASSIFY_LOG_BATCH_MS = 50;
 
 /** 成功通知的自动消失时长。错误通知**不会**自动消失 */
 const NOTICE_SUCCESS_MS = 3000;
@@ -382,8 +387,8 @@ interface AppState {
    *
    * 撤销改判时要靠它把自动结论还回去。不能拿 `result.profiles` 当基线，
    * 因为那份里已经有一条被换成手工结论了。
-   * 扫描刚结束时它等于 `result.profiles`；从磁盘恢复时是
-   * `applyOverrides` **之前**的那份。
+   * 只保存扫描或快照中未含人工裁决的档案；被覆盖且没有旧自动值的项不入基线。
+   * 局部重扫更新对应档案，全量回退仅沿用同目录、同文件属性的已知自动结论。
    */
   baselineProfiles: ModProfile[];
 
@@ -532,6 +537,8 @@ interface AppState {
   classifyLog: ClassifyLogEntry[];
   /** 因超出上限被丢弃的条数 */
   classifyLogDropped: number;
+  /** 区间计数预算耗尽时仅提供已知下界，等待后端快照校准。 */
+  classifyLogDroppedAtLeast: boolean;
   /** 开始记录分类日志（新一轮扫描前调用） */
   resetClassifyLog: () => Promise<void>;
   /** 补拉一次全量日志，用于扫描结束后校准 */
@@ -640,9 +647,7 @@ function pushNotice(
  * 于是「换了目录却不清旧结果」，正是这个函数要防的问题。
  * 也不做 `..` 解析：那需要文件系统，前端没有。
  */
-function normalizeDir(dir: string): string {
-  return dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
+const normalizeDir = normalizeDirPath;
 
 /** 把任务状态推进到「成功」并带上最终计数 */
 function taskSuccess(done: number, total: number, stage: string): TaskState {  return {
@@ -1110,6 +1115,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   classifyLog: [],
   classifyLogDropped: 0,
+  classifyLogDroppedAtLeast: false,
 
 
   clientInstance: null,
@@ -1163,7 +1169,15 @@ export const useApp = create<AppState>((set, get) => ({
         // 只在首次初始化恢复磁盘结果；重试不能覆盖已经开始的新扫描与改判。
         const restore = before.config === null && token === scanToken &&
           get().selectedDir === before.selectedDir && !get().scanning;
-        const patched = restore && last ? applyOverrides(last.profiles, view.config.overrides) : [];
+        const baseline = restore && last ? automaticBaselines(last.profiles) : [];
+        const activeOverrides = new Set(view.config.overrides.map((entry) => entry.mod_id));
+        const removedOverrides = restore && last
+          ? last.profiles.filter((profile) => profile.mod_id && hasManualVerdict(profile) && !activeOverrides.has(profile.mod_id)).map((profile) => profile.mod_id)
+          : [];
+        const restoredSnapshot = restore && last
+          ? restoreAutoVerdicts(last.profiles, baseline, removedOverrides)
+          : [];
+        const patched = restore && last ? applyOverrides(restoredSnapshot, view.config.overrides) : [];
         set({
           appInfo: info,
           config: view.config,
@@ -1172,24 +1186,22 @@ export const useApp = create<AppState>((set, get) => ({
             selectedDir: view.config.paths.last_mods_dir ?? "",
             result: last ? { ...last, profiles: patched, summary: recountAll(patched, last.summary) } : null,
             live: patched,
-            // 撤销改判仍必须还原到磁盘快照里未经覆写的自动结论。
-            baselineProfiles: last?.profiles ?? [],
+            // 人工裁决不构成自动基线；历史快照中未被覆盖的档案才可用于还原。
+            baselineProfiles: baseline,
             restored: last !== null,
           } : {}),
           showWizard: !view.config.ui.first_run_done,
         });
-
-        // 配置先可读，再准备背景和字色；首屏不显示默认皮肤后的第二次换色。
-        // 可选背景最多等 1200ms，故障时仍放行可操作的界面，慢响应保留原序号保护。
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            get().refreshBackground().catch(() => {}),
-            new Promise<void>((resolve) => { timer = setTimeout(resolve, 1200); }),
-          ]);
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
+        const unavailable = restore && last ? unavailableAutoCount(last.profiles, baseline, removedOverrides) : 0;
+        if (unavailable > 0) {
+          get().notify.warning(t("notice.overrideAutoUnavailable", { count: unavailable }));
         }
+
+        // 静态皮肤已应用，先释放可操作首屏；可选壁纸、取色与文字色不阻塞窗口显示。
+        // 延后到本轮同步收尾之后启动，refreshBackground 仍使用 bgSeq 隔离旧请求。
+        void Promise.resolve().then(() => get().refreshBackground()).catch((error: unknown) => {
+          console.warn("[init] 准备可选背景失败：", error);
+        });
       } catch (error) {
         set({ configError: error instanceof Error ? error.message : String(error) });
       } finally {
@@ -1701,10 +1713,9 @@ export const useApp = create<AppState>((set, get) => ({
     // 不能 await 在扫描之前：日志是辅助功能，它的网络/事件订阅延迟
     // 不该推迟扫描启动，否则「点了开始要等一下才动」。
     // 补拉一次全量兜住「事件在订阅完成前就发出」的窗口。
-    set({ classifyLog: [], classifyLogDropped: 0 });
     void get().resetClassifyLog().catch((error: unknown) => {
+      if (myToken !== scanToken) return;
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
-      void get().refreshClassifyLog();
     });
 
     set({
@@ -1796,8 +1807,8 @@ export const useApp = create<AppState>((set, get) => ({
       set({
         result,
         live: result.profiles,
-        // 扫描结果就是「未经改判污染」的基线
-        baselineProfiles: result.profiles,
+        // 扫描返回值可能已套用手动改判，只有真实自动裁决可作为还原基线。
+        baselineProfiles: automaticBaselines(result.profiles),
         scanning: false,
         progressPercent: 100,
         progressText: result.cancelled
@@ -1811,6 +1822,8 @@ export const useApp = create<AppState>((set, get) => ({
               t("classify.done", { count: summary.total }),
             ),
       });
+
+      for (const warning of result.warnings ?? []) get().notify.warning(warning);
 
       // 事件可能丢包（窗口切走、推送失败）。结束前补拉一次全量，
       // 让用户导出到的内容与内存里的一致。
@@ -1854,6 +1867,10 @@ export const useApp = create<AppState>((set, get) => ({
     }
 
     const myToken = ++scanToken;
+    void get().resetClassifyLog().catch((error: unknown) => {
+      if (myToken !== scanToken) return;
+      get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
+    });
 
     set({
       scanning: true,
@@ -1916,39 +1933,50 @@ export const useApp = create<AppState>((set, get) => ({
       // 合并：把新结论按 id 覆盖回原列表，保留不在本批里的条目。
       // 直接替换会把「已确定的 116 条」弄丢，界面上只剩 12 条。
       set((s) => {
+        const fullScan = fresh.partial === false;
         const byId = new Map(fresh.profiles.map((p) => [p.id, p]));
-        const merged = s.live.map((p) => byId.get(p.id) ?? p);
-        const mergedResult = s.result
-          ? {
-              ...s.result,
-              profiles: s.result.profiles.map((p) => byId.get(p.id) ?? p),
-            }
-          : null;
+        const merged = fullScan ? fresh.profiles : s.live.map((p) => byId.get(p.id) ?? p);
+        // 取消没有保存新结果，不能抹掉之前尚未成功保存的警告。
+        const warnings = fresh.cancelled
+          ? [...new Set([...(s.result?.warnings ?? []), ...(fresh.warnings ?? [])])]
+          : fresh.warnings ?? [];
+        const mergedResult = fullScan
+          ? { ...fresh, warnings }
+          : s.result
+            ? { ...s.result, warnings, profiles: s.result.profiles.map((p) => byId.get(p.id) ?? p) }
+            : null;
         const profilesForSummary = mergedResult?.profiles ?? merged;
+        const progressText = fresh.cancelled
+          ? t("classify.stopped", { count: fresh.profiles.length })
+          : t("classify.done", { count: profilesForSummary.length });
 
         return {
           live: merged,
+          baselineProfiles: updateAutomaticBaselines(
+            fresh.profiles,
+            s.baselineProfiles,
+            normalizeDir(s.result?.directory ?? "") === normalizeDir(fresh.directory),
+            fullScan,
+          ),
           result: mergedResult
             ? {
                 ...mergedResult,
-                // 重新汇总，否则指标卡还停在重扫前的数字
-                summary: recountAll(profilesForSummary, s.result?.summary ?? emptySummary()),
+                summary: fullScan ? fresh.summary : recountAll(profilesForSummary, s.result?.summary ?? emptySummary()),
               }
             : null,
           scanning: false,
           progressPercent: 100,
-          progressText: t("classify.done", { count: profilesForSummary.length }),
-          scanTask: taskSuccess(
-            fresh.profiles.length,
-            fresh.profiles.length,
-            t("classify.done", { count: profilesForSummary.length }),
-          ),
-          // 重扫改了结论，旧预览作废（理由同 setOverride）
+          progressText,
+          scanTask: fresh.cancelled
+            ? taskCancelled(fresh.profiles.length, pendingCount, progressText)
+            : taskSuccess(fresh.profiles.length, fresh.profiles.length, progressText),
           outputPreview: null,
         };
       });
 
-      get().notify.success(t("classify.done", { count: fresh.profiles.length }));
+      for (const warning of fresh.warnings ?? []) get().notify.warning(warning);
+      if (!fresh.cancelled) get().notify.success(t("classify.done", { count: fresh.profiles.length }));
+      await get().refreshClassifyLog();
     } catch (e) {
       if (myToken !== scanToken) return;
       const detail = formatUserError(e);
@@ -2139,9 +2167,11 @@ export const useApp = create<AppState>((set, get) => ({
     //
     // 还原的**基线必须是 `baselineProfiles`**（未经改判覆盖的那份）。
     // 传 `result.profiles` 是不行的：那份里这一条已经被换成手工结论，
-    // `restoreAutoVerdicts` 会认出「基线自己也是改判过的」而只清标记。
+    // 基线缺失或仍被人工覆盖时必须转待确认，并明确提示重新扫描。
+    let unavailable = 0;
     set((s) => {
       const base = s.baselineProfiles;
+      unavailable = unavailableAutoCount([...s.live, ...(s.result?.profiles ?? [])], base, [modId]);
       const restoredLive = restoreAutoVerdicts(s.live, base, [modId]);
       const restoredProfiles = s.result
         ? restoreAutoVerdicts(s.result.profiles, base, [modId])
@@ -2168,7 +2198,8 @@ export const useApp = create<AppState>((set, get) => ({
       };
     });
 
-    get().notify.success(t("notice.overrideCleared"));
+    if (unavailable > 0) get().notify.warning(t("notice.overrideAutoUnavailable", { count: unavailable }));
+    else get().notify.success(t("notice.overrideCleared"));
   },
 
   async clearAllOverrides() {
@@ -2181,11 +2212,16 @@ export const useApp = create<AppState>((set, get) => ({
       return;
     }
 
+    let unavailable = 0;
     set((s) => {
-      // 要还原的 id 取自**改动前**的覆写表；先算出来再清空
-      const ids = (s.config?.overrides ?? []).map((o) => o.mod_id);
-      // 基线必须是未经覆盖的那份，理由见 clearOverride
+      // 配置记录与当前人工档案共同决定清除范围；历史快照可能仍有已删除记录的痕迹。
+      const profiles = [...s.live, ...(s.result?.profiles ?? [])];
+      const ids = [...new Set([
+        ...(s.config?.overrides ?? []).map((o) => o.mod_id),
+        ...profiles.filter(hasManualVerdict).map((p) => p.mod_id),
+      ])];
       const base = s.baselineProfiles;
+      unavailable = unavailableAutoCount(profiles, base, ids);
 
       const restoredLive = restoreAutoVerdicts(s.live, base, ids);
       const restoredProfiles = s.result
@@ -2208,7 +2244,8 @@ export const useApp = create<AppState>((set, get) => ({
       };
     });
 
-    get().notify.success(t("notice.overrideCleared"));
+    if (unavailable > 0) get().notify.warning(t("notice.overrideAutoUnavailable", { count: unavailable }));
+    else get().notify.success(t("notice.overrideCleared"));
   },
 
   invalidateOutputPreview() {
@@ -2217,33 +2254,41 @@ export const useApp = create<AppState>((set, get) => ({
     set({ outputPreview: null });
   },
 
-  /**
-   * 清空本地日志并订阅实时推送。
-   *
-   * 在后端 `reset()` 之后才订阅会漏掉最早几条（枚举阶段的那两句），
-   * 所以顺序是：先订阅 → 再清空本地 → 拉一次全量兜底。
-   * 拉全量同时解决「扫描很快时事件还没到、界面已经渲染」的空窗。
-   */
+  /** 清空旧代日志并按短批次发布；完成扫描后再补拉，避免读到后端重置前的旧快照。 */
   async resetClassifyLog() {
-    set({ classifyLog: [], classifyLogDropped: 0 });
-    const unlisten = await api.onClassifyLog((entry) => {
-      set((s) => {
-        // 事件可能乱序或重复：按 seq 去重，并保持有序
-        if (s.classifyLog.some((e) => e.seq === entry.seq)) return s;
-        const next = [...s.classifyLog, entry];
-        next.sort((a, b) => a.seq - b.seq);
-        return { classifyLog: next };
-      });
-    });
+    const generation = ++classifyLogGeneration;
     unlistenClassifyLog?.();
+    unlistenClassifyLog = null;
+    if (classifyLogTimer !== null) clearTimeout(classifyLogTimer);
+    classifyLogTimer = null;
+    classifyLogBuffer = new ClassifyLogBuffer();
+    set({ classifyLog: [], classifyLogDropped: 0, classifyLogDroppedAtLeast: false });
+    const unlisten = await api.onClassifyLog((entry) => {
+      if (generation !== classifyLogGeneration || !classifyLogBuffer.add(entry)) return;
+      if (classifyLogTimer !== null) return;
+      classifyLogTimer = setTimeout(() => {
+        if (generation !== classifyLogGeneration) return;
+        classifyLogTimer = null;
+        set(classifyLogBuffer.snapshot());
+      }, CLASSIFY_LOG_BATCH_MS);
+    });
+    if (generation !== classifyLogGeneration) {
+      unlisten();
+      return;
+    }
     unlistenClassifyLog = unlisten;
-    await get().refreshClassifyLog();
   },
 
   async refreshClassifyLog() {
+    const generation = classifyLogGeneration;
     try {
       const snap = await api.readClassifyLog();
-      set({ classifyLog: snap.entries, classifyLogDropped: snap.dropped });
+      if (generation !== classifyLogGeneration) return;
+      // 合并而不是替换：快照在途时到达的事件、较新快照都不能被旧快照抹掉。
+      classifyLogBuffer.merge(snap.entries, snap.dropped);
+      if (classifyLogTimer !== null) clearTimeout(classifyLogTimer);
+      classifyLogTimer = null;
+      set(classifyLogBuffer.snapshot());
     } catch {
       // 日志是辅助功能：读不到不该打断扫描，也不该弹错误
     }
@@ -2888,6 +2933,54 @@ function sideLabel(req: SideRequirement): string {
   }
 }
 
+/** 人工标记与人工依据任一存在，都不能冒充自动裁决。 */
+function hasManualVerdict(profile: ModProfile): boolean {
+  return profile.overridden || [
+    ...profile.verdict.supporting,
+    ...profile.verdict.dissenting,
+    ...profile.verdict.inconclusive,
+  ].some((evidence) => evidence.provider === "manual");
+}
+
+function automaticBaselines(profiles: ModProfile[]): ModProfile[] {
+  return profiles.filter((profile) => !hasManualVerdict(profile));
+}
+
+/** 路径标识不是内容指纹；至少确认同一文件位置、体积、版本及加载器。 */
+function sameProfileSnapshot(left: ModProfile, right: ModProfile): boolean {
+  return left.id === right.id && left.mod_id === right.mod_id &&
+    normalizeDir(left.file_path) === normalizeDir(right.file_path) &&
+    left.file_size === right.file_size && left.version === right.version && left.loader === right.loader;
+}
+
+/** 新自动结果优先；仅同目录的同一档案可沿用此前已知的自动结论。 */
+function updateAutomaticBaselines(
+  fresh: ModProfile[], previous: ModProfile[], sameDirectory: boolean, replace: boolean,
+): ModProfile[] {
+  const old = new Map((sameDirectory ? automaticBaselines(previous) : []).map((profile) => [profile.id, profile]));
+  const next = replace ? new Map<string, ModProfile>() : new Map(old);
+  for (const profile of fresh) {
+    if (!hasManualVerdict(profile)) {
+      next.set(profile.id, profile);
+      continue;
+    }
+    const automatic = old.get(profile.id);
+    if (automatic && sameProfileSnapshot(profile, automatic)) next.set(profile.id, automatic);
+    else next.delete(profile.id);
+  }
+  return [...next.values()];
+}
+
+function unavailableAutoCount(list: ModProfile[], baseline: ModProfile[], modIds: string[]): number {
+  const byId = new Map(automaticBaselines(baseline).map((profile) => [profile.id, profile]));
+  const wanted = new Set(modIds);
+  return new Set(list.filter((profile) => {
+    if (!wanted.has(profile.mod_id) || !hasManualVerdict(profile)) return false;
+    const automatic = byId.get(profile.id);
+    return !automatic || !sameProfileSnapshot(profile, automatic);
+  }).map((profile) => profile.id)).size;
+}
+
 /**
  * 把指定模组的结论还原成「扫描时的自动判定」。
  *
@@ -2896,10 +2989,9 @@ function sideLabel(req: SideRequirement): string {
  * 的错乱状态，而且与重启后从快照读到的值不一致。
  *
  * 自动判定从哪里来：`baseline` 是**未经改判污染**的那份列表。
- * 扫描刚结束时它就是 `result.profiles`；恢复上次结果时，
- * `applyOverrides` 之前的那份快照也要留一份（见 `sourceVerdicts`）。
- * 找不到基线时保守处理：保留手工结论，只清掉标记，
- * 至少不会凭空编一个结论出来。
+ * 扫描与恢复时均排除已被人工覆盖的档案，避免把手工结果冒充自动基线。
+ * 找不到可信且匹配的基线时转成待确认，给出重新扫描的依据与警告，
+ * 不保留失效的手工裁决，也不凭空编造自动分类。
  */
 function restoreAutoVerdicts(
   list: ModProfile[],
@@ -2912,12 +3004,27 @@ function restoreAutoVerdicts(
   const wanted = new Set(modIds);
 
   return list.map((p) => {
-    if (!p.mod_id || !wanted.has(p.mod_id)) return p;
+    if (!p.mod_id || !wanted.has(p.mod_id) || !hasManualVerdict(p)) return p;
 
     const auto = byId.get(p.id);
-    // 基线里这一条自己也是被改判过的，说明没有可用的自动结论
-    if (!auto || auto.overridden) {
-      return { ...p, overridden: false };
+    if (!auto || hasManualVerdict(auto) || !sameProfileSnapshot(p, auto)) {
+      return {
+        ...p,
+        overridden: false,
+        verdict: {
+          requirement: "unresolved",
+          supporting: [],
+          dissenting: [],
+          inconclusive: [{
+            provider: "auto-unavailable",
+            provider_label: t("side.unresolved"),
+            supports: null,
+            confidence: "hint",
+            rationale: t("detail.autoVerdictUnavailable"),
+            elapsed_ms: 0,
+          }],
+        },
+      };
     }
 
     return { ...p, overridden: false, verdict: auto.verdict };

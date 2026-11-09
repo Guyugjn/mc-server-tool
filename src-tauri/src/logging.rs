@@ -45,15 +45,13 @@ pub struct FileWriter(Mutex<std::fs::File>);
 impl FileWriter {
     /// 打开（或创建）一个追加写的日志文件。
     ///
-    /// 返回 `None` 表示打不开——此时调用方应当只保留控制台层，
-    /// 而不是让整个程序起不来：日志写不进去不该妨碍用户用软件。
-    pub fn open(path: &Path) -> Option<Self> {
+    /// 返回原始 I/O 错误供调用方记录；日志写不进去不该妨碍用户用软件。
+    pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
-            .ok()?;
-        Some(Self(Mutex::new(file)))
+            .open(path)?;
+        Ok(Self(Mutex::new(file)))
     }
 }
 
@@ -100,6 +98,57 @@ pub struct LogGuard {
     pub human_ok: bool,
     /// JSONL 日志是否成功打开
     pub jsonl_ok: bool,
+    /// 成功写出的备用故障说明文件；写出失败时为空。
+    pub fallback_note_path: Option<PathBuf>,
+    /// 本次日志故障原因与可用的备用说明位置，供界面展示。
+    pub failure_message: Option<String>,
+}
+
+fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<FileWriter>) {
+    let log_dir = data_dir.join("logs");
+    let directory_error = std::fs::create_dir_all(&log_dir).err();
+    let human_path = log_dir.join(HUMAN_LOG);
+    let jsonl_path = log_dir.join(JSONL_LOG);
+    let human = FileWriter::open(&human_path);
+    let jsonl = FileWriter::open(&jsonl_path);
+    let human_error = human.as_ref().err().map(ToString::to_string);
+    let jsonl_error = jsonl.as_ref().err().map(ToString::to_string);
+    let mut guard = LogGuard {
+        dir: log_dir,
+        human_ok: human.is_ok(),
+        jsonl_ok: jsonl.is_ok(),
+        fallback_note_path: None,
+        failure_message: None,
+    };
+    if !guard.human_ok || !guard.jsonl_ok {
+        let note = format!(
+            "本次运行日志写入失败，排障记录可能不完整。\n日志目录：{}\n目录错误：{}\n人类可读日志：{}\n打开成功：{}\n错误：{}\nJSONL 日志：{}\n打开成功：{}\n错误：{}\n",
+            guard.dir.display(),
+            directory_error
+                .as_ref()
+                .map_or_else(|| "无".into(), ToString::to_string),
+            human_path.display(),
+            guard.human_ok,
+            human_error.as_deref().unwrap_or("无"),
+            jsonl_path.display(),
+            guard.jsonl_ok,
+            jsonl_error.as_deref().unwrap_or("无")
+        );
+        let note_path = data_dir.join("logs-unavailable.txt");
+        let mut failure = note;
+        match std::fs::write(&note_path, &failure) {
+            Ok(()) => guard.fallback_note_path = Some(note_path),
+            Err(error) => failure.push_str(&format!(
+                "备用说明写入失败：{}（{error}）\n",
+                note_path.display()
+            )),
+        }
+        if let Some(path) = &guard.fallback_note_path {
+            failure.push_str(&format!("故障详情已保存：{}", path.display()));
+        }
+        guard.failure_message = Some(failure);
+    }
+    (guard, human.ok(), jsonl.ok())
 }
 
 /// 初始化日志：控制台 + 人类可读文件 + JSONL 文件。
@@ -110,18 +159,7 @@ pub struct LogGuard {
 /// 重复调用是安全的：`try_init` 失败会被忽略（说明已经初始化过），
 /// 但文件仍会打开——测试里多次调用 `run()` 的场景不该 panic。
 pub fn init(data_dir: &Path) -> LogGuard {
-    let log_dir = data_dir.join("logs");
-    let dir_ok = std::fs::create_dir_all(&log_dir).is_ok();
-
-    let human_writer = dir_ok
-        .then(|| FileWriter::open(&log_dir.join(HUMAN_LOG)))
-        .flatten();
-    let jsonl_writer = dir_ok
-        .then(|| FileWriter::open(&log_dir.join(JSONL_LOG)))
-        .flatten();
-
-    let human_ok = human_writer.is_some();
-    let jsonl_ok = jsonl_writer.is_some();
+    let (guard, human_writer, jsonl_writer) = prepare_log_files(data_dir);
 
     // 默认只输出 info 以上，避免把依赖库的噪音刷满控制台。
     // 需要排障时设环境变量 `MODTRIAGE_LOG=debug`。
@@ -169,11 +207,7 @@ pub fn init(data_dir: &Path) -> LogGuard {
     // 失败（已经初始化过）不是错误，忽略即可。
     let _ = registry.try_init();
 
-    LogGuard {
-        dir: log_dir,
-        human_ok,
-        jsonl_ok,
-    }
+    guard
 }
 
 /// 安装自定义 panic hook：把崩溃现场写进日志并**立刻 flush**。
@@ -329,18 +363,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 目录不存在时返回 `None` 而不是 panic。
-    ///
-    /// 日志写不进去不该让程序起不来——但必须能被调用方看见（返回 Option）。
+    /// 目录不存在时返回原始错误而不是 panic。
     #[test]
-    fn 打不开文件时返回_none() {
+    fn 打不开文件时返回原始错误() {
         // 用一个必然无法当作目录的路径（把文件当目录用）
         let dir = temp_dir("blocked");
         let blocker = dir.join("file");
         std::fs::write(&blocker, b"x").unwrap();
 
         assert!(
-            FileWriter::open(&blocker.join("a.log")).is_none(),
+            FileWriter::open(&blocker.join("a.log")).is_err(),
             "父路径是文件时应当打不开，而不是 panic"
         );
 
@@ -369,6 +401,56 @@ mod tests {
             "应当建出 {JSONL_LOG}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 日志目录是文件时写出备用说明并公开定位路径() {
+        let dir = temp_dir("directory_blocked");
+        std::fs::write(dir.join("logs"), b"blocked").unwrap();
+        let (guard, human, jsonl) = prepare_log_files(&dir);
+        assert!(!guard.human_ok && !guard.jsonl_ok);
+        assert!(human.is_none() && jsonl.is_none());
+        let path = guard.fallback_note_path.as_ref().expect("应有备用说明");
+        assert_eq!(path, &dir.join("logs-unavailable.txt"));
+        let note = std::fs::read_to_string(path).unwrap();
+        assert!(note.contains("打开成功：false"));
+        assert!(note.contains(&dir.join("logs").join(HUMAN_LOG).display().to_string()));
+        assert!(note.contains(&dir.join("logs").join(JSONL_LOG).display().to_string()));
+        assert!(!note.contains("目录错误：无"));
+        assert!(
+            guard
+                .failure_message
+                .as_ref()
+                .unwrap()
+                .contains(&path.display().to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 单个日志打不开仍保留另一个并报告故障() {
+        let dir = temp_dir("one_blocked");
+        std::fs::create_dir_all(dir.join("logs").join(HUMAN_LOG)).unwrap();
+        let (guard, human, jsonl) = prepare_log_files(&dir);
+        assert!(!guard.human_ok && guard.jsonl_ok);
+        assert!(human.is_none() && jsonl.is_some());
+        assert!(guard.fallback_note_path.is_some());
+        assert!(guard.failure_message.is_some());
+        drop(jsonl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 备用说明写入失败仍向界面公开原因() {
+        let dir = temp_dir("fallback_blocked");
+        std::fs::write(dir.join("logs"), b"blocked").unwrap();
+        std::fs::create_dir_all(dir.join("logs-unavailable.txt")).unwrap();
+        let (guard, _, _) = prepare_log_files(&dir);
+        assert!(guard.fallback_note_path.is_none());
+        let message = guard.failure_message.unwrap();
+        assert!(message.contains("备用说明写入失败"));
+        assert!(message.contains("logs-unavailable.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

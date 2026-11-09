@@ -37,7 +37,7 @@ use crate::AppState;
 /// 32 MB 足够放一张 8K 壁纸或未压缩的高质量 PNG。
 /// 这个上限的作用是挡住「误拖一个几百 MB 的原始图/视频」，
 /// 而不是省空间——背景图只读一次、走协议直传，不再有编码开销。
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = crate::image_decode::MAX_ENCODED_BYTES;
 
 /// 背景图自定义协议的名字。前端用它拼 `bg://localhost/<文件名>`。
 pub const PROTOCOL: &str = "bg";
@@ -92,7 +92,9 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
 
     // 按内容哈希命名：同一张图重复选择只会产生一个副本，
     // 也避免用文件名当路径带来中文/特殊字符问题
-    let bytes = std::fs::read(source).map_err(|e| format!("读取图片失败：{e}"))?;
+    let bytes = crate::image_decode::read_bounded(source).map_err(|e| e.to_string())?;
+    crate::image_decode::validate(&bytes)
+        .map_err(|e| format!("该图片无法使用：{e}。下一步：缩小图片尺寸后重试。"))?;
     let hash = content_hash(&bytes);
 
     let dir = background_dir(data_dir);
@@ -100,8 +102,16 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
 
     let dest = dir.join(format!("{hash}.{ext}"));
     if dest.is_file() {
-        // 已有同样内容的副本，直接复用
+        if crate::image_decode::read_bounded(&dest).ok().as_deref() != Some(bytes.as_slice()) {
+            return Err(
+                "已有背景副本与所选图片内容不同。下一步：检查背景目录中的同名文件。".into(),
+            );
+        }
         return Ok(dest.display().to_string());
+    }
+    // 旧版无前缀副本继续按内容复用，不生成升级后的重复文件，也不改动旧配置。
+    if let Some(legacy) = find_legacy_copy(&dir, ext, &bytes) {
+        return Ok(legacy.display().to_string());
     }
 
     // 先写临时文件再改名：中途失败不会留下半个图片被当成可用背景
@@ -113,6 +123,25 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
     })?;
 
     Ok(dest.display().to_string())
+}
+
+/// 兼容旧版十六进制文件名；这里只读取候选文件，绝不迁移、清理或删除副本。
+fn find_legacy_copy(dir: &Path, ext: &str, bytes: &[u8]) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            let path = entry.path();
+            let stem = path.file_stem()?.to_str()?;
+            if stem.len() != 16
+                || !stem.bytes().all(|b| b.is_ascii_hexdigit())
+                || path.extension()?.to_str()? != ext
+                || entry.metadata().ok()?.len() != bytes.len() as u64
+            {
+                return None;
+            }
+            (crate::image_decode::read_bounded(&path).ok()?.as_slice() == bytes).then_some(path)
+        })
 }
 
 /// 删掉不再使用的背景副本。
@@ -152,18 +181,11 @@ fn detect_image_ext(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// 内容哈希。
-///
-/// 用标准库的 `DefaultHasher` 而不是引 sha2：这里只需要「同一张图得到
-/// 同一个文件名」，不需要抗碰撞——用户不会故意构造哈希碰撞来攻击
-/// 自己的背景图目录。
+/// 带版本的稳定文件指纹；算法不随编译器或平台变化。
+/// 旧副本仍可按原配置与协议读取，不批量改名或删除已有壁纸。
 fn content_hash(bytes: &[u8]) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let value = triage_core::fingerprint::fingerprint(bytes);
+    format!("v2-fnv1a64-{value:016x}")
 }
 
 /* ───────────────────────── 命令 ───────────────────────── */
@@ -333,8 +355,8 @@ pub async fn get_adaptive_palette(
     // 取色本身是同步的重活，挪进 blocking 线程池。
     let task_path = path.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&task_path).ok()?;
-        crate::palette::extract_palette(&bytes)
+        let image = crate::image_decode::wallpaper(&task_path)?;
+        crate::palette::palette_from_image(&image)
     })
     .await;
 
@@ -452,8 +474,8 @@ pub async fn get_titlebar_tone(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).ok()?;
-        crate::palette::titlebar_tone_with_context(&bytes, ctx)
+        let image = crate::image_decode::wallpaper(&path)?;
+        Some(crate::palette::tone_from_image_with_context(&image, ctx))
     })
     .await;
 
@@ -532,7 +554,8 @@ pub fn serve_protocol(data_dir: &Path, request_path: &str) -> Result<(Vec<u8>, &
         return Err(());
     }
 
-    let bytes = std::fs::read(&path).map_err(|_| ())?;
+    let bytes = crate::image_decode::read_bounded(&path).map_err(|_| ())?;
+    crate::image_decode::validate(&bytes).map_err(|_| ())?;
     Ok((bytes, mime_for(&path)))
 }
 
@@ -584,11 +607,12 @@ mod tests {
         );
     }
 
-    /// 最小的合法 PNG 头 + 一点填充，够文件头识别用。
+    /// 小尺寸有效 PNG，同时覆盖文件头识别与尺寸校验。
     fn fake_png() -> Vec<u8> {
-        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        v.extend_from_slice(&[0u8; 64]);
-        v
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
     }
 
     #[test]
@@ -628,6 +652,49 @@ mod tests {
         assert_eq!(count, 1);
 
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn 背景指纹具有固定向量和版本前缀() {
+        assert_eq!(content_hash(b""), "v2-fnv1a64-cbf29ce484222325");
+        assert_eq!(content_hash(b"hello"), "v2-fnv1a64-a430d84680aabd0b");
+    }
+
+    #[test]
+    fn 升级后复用旧版副本且原协议仍然可读() {
+        let work = temp_dir("legacy");
+        let source = work.join("新选择.png");
+        let bytes = fake_png();
+        std::fs::write(&source, &bytes).unwrap();
+        let data = work.join("data");
+        let dir = background_dir(&data);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("0123456789abcdef.png");
+        std::fs::write(&legacy, &bytes).unwrap();
+        let chosen = install(&source, &data).unwrap();
+        assert_eq!(Path::new(&chosen), legacy);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            serve_protocol(&data, "/0123456789abcdef.png").unwrap().0,
+            bytes
+        );
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn 同名不同内容不被当作相同副本() {
+        let work = temp_dir("collision");
+        let source = work.join("选择.png");
+        let bytes = fake_png();
+        std::fs::write(&source, &bytes).unwrap();
+        let data = work.join("data");
+        let dir = background_dir(&data);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(format!("{}.png", content_hash(&bytes)));
+        std::fs::write(&dest, "不同内容".as_bytes()).unwrap();
+        assert!(install(&source, &data).unwrap_err().contains("内容不同"));
+        assert_eq!(std::fs::read(dest).unwrap(), "不同内容".as_bytes());
+        let _ = std::fs::remove_dir_all(work);
     }
 
     #[test]

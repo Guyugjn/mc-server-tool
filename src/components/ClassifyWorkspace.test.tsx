@@ -1,6 +1,6 @@
 /** 分类结果与日志标签的空间、状态和隐藏交互隔离。 */
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { ClassifyWorkspace } from "./ClassifyWorkspace";
 import { TopBar } from "./TopBar";
@@ -64,6 +64,27 @@ it("结果和日志为同级标签，各自独占内容区并保留输入及滚�
   expect(日志输入.value).toBe("中文");
   expect(日志滚动.scrollTop).toBe(250);
 });
+
+it("懒加载判定说明和复制页后，返回结果仍保持原草稿节点", async () => {
+  const { rerender } = render(<ClassifyWorkspace tab="results"><结果草稿 /></ClassifyWorkspace>);
+  const 输入 = screen.getByRole("textbox", { name: "结果筛选草稿" }) as HTMLInputElement;
+  fireEvent.change(输入, { target: { value: "懒加载切换仍保留" } });
+  // 等待真实动态模块及 Suspense 重试，不把测试库默认的 1 秒当作模块加载预算。
+  await act(async () => {
+    rerender(<ClassifyWorkspace tab="about"><结果草稿 /></ClassifyWorkspace>);
+    await import("../pages/About");
+  });
+  expect(await screen.findByText(t("about.description"), {}, { timeout: 5_000 })).toBeTruthy();
+  await act(async () => {
+    rerender(<ClassifyWorkspace tab="output"><结果草稿 /></ClassifyWorkspace>);
+    await import("../pages/Output");
+  });
+  await waitFor(() => expect(document.querySelector(".lucide-copy")).not.toBeNull(), { timeout: 5_000 });
+  expect(screen.getByText(t("common.loading"))).toBeTruthy();
+  rerender(<ClassifyWorkspace tab="results"><结果草稿 /></ClassifyWorkspace>);
+  expect(screen.getByRole("textbox", { name: "结果筛选草稿" })).toBe(输入);
+  expect(输入.value).toBe("懒加载切换仍保留");
+}, 20_000);
 
 it("无分类结果或扫描失败时，日志标签仍可查看并持续接收日志", () => {
   useApp.setState({ classifyTab: "logs", scanTask: { ...idleTask(), status: "failed", error: "扫描失败" } });

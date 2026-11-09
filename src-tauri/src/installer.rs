@@ -2,18 +2,19 @@
 //!
 //! 三种加载器走三条不同的路：
 //!
-//! - **Fabric**：官方不提供安装器，只提供现成的「启动 jar」。解析出 loader 与
-//!   installer 两个版本号后，直接从 meta 接口下载 jar 落地即可。
+//! - **Fabric**：从官方元数据取得安装器地址与 SHA-256，校验后运行服务端安装。
 //! - **Forge / NeoForge**：必须运行官方 Java 安装器。安装器自己去 maven 拉依赖、
 //!   生成 `libraries/` 与 `run.bat`，所以这一步既慢又完全依赖网络。
 //!
-//! 三条共同的底线：
+//! 共同的底线：
 //!
 //! 1. **版本串先校验再拼 URL**。版本号来自用户输入，也可能来自远端 JSON，
 //!    两者都不可信；拼进 URL 或路径之前必须是白名单里的字符。
 //! 2. **下载流式落盘**。先写 `<目标>.part`，成功才改名；中途取消、失败、
 //!    超限都会删掉半成品，目录里不会出现「看起来像成品」的残缺 jar。
-//! 3. **装完要验**。安装器退出码为 0 不等于装好了，必须看到它承诺产出的文件。
+//! 3. **摘要匹配才运行**。官方摘要缺失、格式无效或不匹配时拒绝发布安装器。
+//!    同站点摘要用于校验工件一致性，不替代数字签名，也不验证安装器内部下载的依赖。
+//! 4. **装完要验**。安装器退出码为 0 不等于装好了，必须看到它承诺产出的文件。
 //!
 //! 这一层只负责「把加载器装进某个目录」，不碰模组、不写启动脚本、
 //! 不改 `eula.txt`——那些属于上层流水线。
@@ -24,6 +25,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use triage_core::Loader;
@@ -94,7 +96,7 @@ pub struct InstallRequest<'a> {
     pub game_version: &'a str,
     /// 加载器版本；`None` 表示让各加载器自己的发布渠道去解析
     pub loader_version: Option<&'a str>,
-    /// 用来跑安装器的 Java 可执行文件。只有 Forge/NeoForge 会用到
+    /// 用来运行官方安装器的 Java 可执行文件
     pub java: &'a Path,
     /// 服务端目录。不存在会被创建
     pub out_dir: &'a Path,
@@ -139,9 +141,8 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
 
     ensure_out_dir(out_dir)?;
 
-    // Java 只有 Forge/NeoForge 用得上——它们要靠官方安装器去拉依赖。
-    // Fabric 只是下一个现成的 jar，没有 Java 也不该卡在这一步。
-    if matches!(loader, Loader::Forge | Loader::NeoForge) {
+    // 所有支持的加载器都运行经过官方摘要校验的 Java 安装器。
+    if matches!(loader, Loader::Fabric | Loader::Forge | Loader::NeoForge) {
         check_java(java)?;
     }
 
@@ -155,6 +156,7 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
             install_fabric(
                 game_version,
                 loader_version,
+                java,
                 out_dir,
                 cancel,
                 progress,
@@ -208,10 +210,11 @@ fn unsupported_loader_error(loader: Loader) -> Option<&'static str> {
 
 /* ───────────────────────── Fabric ───────────────────────── */
 
-/// Fabric：解析 loader 与 installer 版本，直接下现成的启动 jar。
+/// Fabric：解析 loader 与可信安装器，校验摘要后安装服务端。
 async fn install_fabric(
     game_version: &str,
     loader_version: Option<&str>,
+    java: &Path,
     out_dir: &Path,
     cancel: CancelFn<'_>,
     progress: ProgressFn<'_>,
@@ -229,19 +232,18 @@ async fn install_fabric(
     };
 
     progress("正在查询 Fabric 安装器版本…");
-    let installer_version = resolve_fabric_installer(&client, cancel).await?;
+    let artifact = resolve_fabric_installer(&client, cancel).await?;
+    let url = artifact.url;
+    let dest = out_dir.join(format!("fabric-installer-{}.jar", artifact.version));
 
-    let url = fabric_server_jar_url(game_version, &loader, &installer_version);
-    let dest = out_dir.join("fabric-server-launch.jar");
-
-    progress(&format!(
-        "正在下载 Fabric 服务端启动 jar（加载器 {loader}，安装器 {installer_version}）…"
-    ));
+    progress(&format!("正在下载 Fabric 官方安装器（加载器 {loader}）…"));
     let bytes = download_to(
         &client,
         &Download {
             url: &url,
-            label: "Fabric 服务端 jar",
+            expected: &artifact.digest,
+            max_bytes: MAX_DOWNLOAD_BYTES,
+            label: "Fabric 官方安装器",
             cancel,
             progress,
             on_bytes,
@@ -254,10 +256,22 @@ async fn install_fabric(
         url = %url,
         bytes,
         jar = %dest.display(),
-        "Fabric 服务端 jar 下载完成"
+        "Fabric 官方安装器下载完成"
     );
 
+    let args = fabric_install_args(game_version, &loader, out_dir);
+    run_installer_args(
+        java,
+        &dest,
+        out_dir,
+        Loader::Fabric,
+        cancel,
+        progress,
+        &args,
+    )
+    .await?;
     verify_installed(out_dir, Loader::Fabric)?;
+    drop_installer(&dest).await;
     progress("Fabric 加载器安装完成");
     Ok(())
 }
@@ -291,7 +305,7 @@ async fn resolve_fabric_loader(
 async fn resolve_fabric_installer(
     client: &reqwest::Client,
     cancel: CancelFn<'_>,
-) -> Result<String, String> {
+) -> Result<FabricArtifact, String> {
     let url = fabric_installer_list_url();
     let text = get_text(client, &url, cancel, "Fabric 安装器版本列表").await?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -300,14 +314,13 @@ async fn resolve_fabric_installer(
         )
     })?;
 
-    let picked = pick_fabric_installer(&json).ok_or_else(|| {
-        format!(
-            "Fabric 的安装器列表里没有稳定版。地址：{url}。下一步：稍后重试；若一直这样，说明上游接口异常，可以手动指定加载器版本或改用其它加载器。"
-        )
-    })?;
-
-    validate_version(&picked, "Fabric 安装器版本")?;
-    Ok(picked)
+    let (version, url, checksum) = parse_fabric_location(&json)?;
+    let digest = resolve_fabric_digest(client, &url, checksum, cancel).await?;
+    Ok(FabricArtifact {
+        version,
+        url,
+        digest,
+    })
 }
 
 /* ───────────────────────── Forge ───────────────────────── */
@@ -338,11 +351,14 @@ async fn install_forge(
     let url = forge_installer_url(game_version, &loader);
     let installer = out_dir.join(format!("forge-{game_version}-{loader}-installer.jar"));
 
+    let digest = resolve_maven_digest(&client, &url, cancel).await?;
     progress(&format!("正在下载 Forge {loader} 安装器…"));
     let bytes = download_to(
         &client,
         &Download {
             url: &url,
+            expected: &digest,
+            max_bytes: MAX_DOWNLOAD_BYTES,
             label: "Forge 安装器",
             cancel,
             progress,
@@ -423,11 +439,14 @@ async fn install_neoforge(
     let url = neoforge_installer_url(&loader);
     let installer = out_dir.join(format!("neoforge-{loader}-installer.jar"));
 
+    let digest = resolve_maven_digest(&client, &url, cancel).await?;
     progress(&format!("正在下载 NeoForge {loader} 安装器…"));
     let bytes = download_to(
         &client,
         &Download {
             url: &url,
+            expected: &digest,
+            max_bytes: MAX_DOWNLOAD_BYTES,
             label: "NeoForge 安装器",
             cancel,
             progress,
@@ -481,6 +500,191 @@ async fn resolve_neoforge_version(
     Ok(picked)
 }
 
+struct FabricArtifact {
+    version: String,
+    url: String,
+    digest: ExpectedDigest,
+}
+
+enum ExpectedDigest {
+    Sha256(String),
+    Sha1(String),
+}
+
+impl ExpectedDigest {
+    fn parse(text: &str, sha256: bool) -> Result<Self, String> {
+        let value = text.trim();
+        let length = if sha256 { 64 } else { 40 };
+        if value.len() != length || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("官方文件摘要缺失或格式无效，已拒绝安装。".to_string());
+        }
+        let value = value.to_ascii_lowercase();
+        Ok(if sha256 {
+            Self::Sha256(value)
+        } else {
+            Self::Sha1(value)
+        })
+    }
+}
+
+fn parse_fabric_location(
+    json: &serde_json::Value,
+) -> Result<(String, String, Option<&str>), String> {
+    let item = json
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("stable").and_then(serde_json::Value::as_bool) == Some(true))
+        })
+        .ok_or_else(|| "Fabric 官方没有可用的稳定安装器。".to_string())?;
+    let version = item
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    validate_version(version, "Fabric 安装器版本")?;
+    let url = item
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let expected_url = format!(
+        "https://maven.fabricmc.net/net/fabricmc/fabric-installer/{version}/fabric-installer-{version}.jar"
+    );
+    if url != expected_url {
+        return Err("Fabric 安装器地址不是预期的官方 Maven 构件，已拒绝安装。".to_string());
+    }
+    let checksum = match item.get("sha256") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "Fabric 官方摘要格式无效。".to_string())?,
+        ),
+    };
+    Ok((version.to_string(), url.to_string(), checksum))
+}
+
+async fn resolve_fabric_digest(
+    client: &reqwest::Client,
+    url: &str,
+    checksum: Option<&str>,
+    cancel: CancelFn<'_>,
+) -> Result<ExpectedDigest, String> {
+    if let Some(value) = checksum {
+        return ExpectedDigest::parse(value, true);
+    }
+    let text = get_text(
+        client,
+        &format!("{url}.sha256"),
+        cancel,
+        "Fabric 官方 SHA-256",
+    )
+    .await?;
+    ExpectedDigest::parse(&text, true)
+}
+
+async fn resolve_maven_digest(
+    client: &reqwest::Client,
+    url: &str,
+    cancel: CancelFn<'_>,
+) -> Result<ExpectedDigest, String> {
+    for sha256 in [true, false] {
+        let suffix = if sha256 { "sha256" } else { "sha1" };
+        let checksum_url = format!("{url}.{suffix}");
+        let response = tokio::select! {
+            result = client.get(&checksum_url).send() => result.map_err(|e| format!("获取官方文件摘要失败：{e}"))?,
+            () = wait_for_cancel(cancel) => return Err("已取消获取官方文件摘要。".to_string()),
+        };
+        if sha256 && response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!(
+                "官方文件摘要不可用（HTTP {}），已拒绝安装。",
+                response.status()
+            ));
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = tokio::select! {
+            result = response.chunk() => result.map_err(|e| format!("读取官方文件摘要失败：{e}"))?,
+            () = wait_for_cancel(cancel) => return Err("已取消获取官方文件摘要。".to_string()),
+        } {
+            if chunk.len() > 256usize.saturating_sub(bytes.len()) {
+                return Err("官方文件摘要响应超限，已拒绝安装。".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| "官方文件摘要编码无效。".to_string())?;
+        return ExpectedDigest::parse(text, sha256);
+    }
+    Err("官方文件摘要缺失，已拒绝安装。".to_string())
+}
+
+async fn verify_digest(
+    path: &Path,
+    expected: &ExpectedDigest,
+    cancel: CancelFn<'_>,
+) -> Result<(), String> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("读取摘要待校验文件失败：{e}"))?;
+    let mut sha256 = sha2::Sha256::new();
+    let mut sha1 = sha1::Sha1::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        if cancel() {
+            return Err("已取消安装器摘要校验。".to_string());
+        }
+        let size = file
+            .read(&mut buffer)
+            .await
+            .map_err(|e| format!("读取摘要待校验文件失败：{e}"))?;
+        if size == 0 {
+            break;
+        }
+        match expected {
+            ExpectedDigest::Sha256(_) => sha256.update(&buffer[..size]),
+            ExpectedDigest::Sha1(_) => sha1.update(&buffer[..size]),
+        }
+    }
+    let (actual, expected) = match expected {
+        ExpectedDigest::Sha256(value) => (digest_hex(&sha256.finalize()), value),
+        ExpectedDigest::Sha1(value) => (digest_hex(&sha1.finalize()), value),
+    };
+    if &actual != expected {
+        return Err("安装器与官方文件摘要不一致，已拒绝安装。".to_string());
+    }
+    Ok(())
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn fabric_install_args(
+    game_version: &str,
+    loader: &str,
+    out_dir: &Path,
+) -> Vec<std::ffi::OsString> {
+    [
+        std::ffi::OsString::from("server"),
+        "-dir".into(),
+        out_dir.as_os_str().to_owned(),
+        "-mcversion".into(),
+        game_version.into(),
+        "-loader".into(),
+        loader.into(),
+        "-downloadMinecraft".into(),
+    ]
+    .into()
+}
+
 /* ───────────────────────── HTTP ───────────────────────── */
 
 /// 构造 HTTP 客户端。
@@ -491,6 +695,7 @@ fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("modtriage/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| {
@@ -530,7 +735,8 @@ async fn verify_jar_structure(path: &Path) -> Result<(), String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&path).map_err(|e| format!("无法读取安装包：{e}"))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("归档目录无效：{e}"))?;
+        let mut archive =
+            triage_archive::open_limited_archive(file).map_err(|e| format!("归档目录无效：{e}"))?;
         if archive.is_empty() {
             return Err("安装包不含文件".to_string());
         }
@@ -618,6 +824,8 @@ fn append_metadata_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ()> {
 /// 分开传很容易写反，而写反的后果是错误信息里带着一个误导人的地址。
 struct Download<'a> {
     url: &'a str,
+    expected: &'a ExpectedDigest,
+    max_bytes: u64,
     label: &'a str,
     cancel: CancelFn<'a>,
     progress: ProgressFn<'a>,
@@ -663,6 +871,9 @@ async fn download_to(
     }
 
     let total = resp.content_length().unwrap_or(0);
+    if total > dl.max_bytes {
+        return Err(format!("{}超过下载大小上限，已中止。", dl.label));
+    }
     let part = with_part_suffix(dest);
 
     // 上一次留下的半成品不该参与这次校验
@@ -713,10 +924,12 @@ async fn download_to(
     }
     drop(file);
 
-    let validation = match verify_zip_magic(&part).await {
-        Ok(()) => verify_jar_structure(&part).await,
-        Err(e) => Err(e),
-    };
+    let validation = async {
+        verify_digest(&part, dl.expected, dl.cancel).await?;
+        verify_zip_magic(&part).await?;
+        verify_jar_structure(&part).await
+    }
+    .await;
     if let Err(e) = validation {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(format!(
@@ -777,9 +990,9 @@ async fn pump_body(
 
         let Some(chunk) = chunk else { break };
 
-        if written.saturating_add(chunk.len() as u64) > MAX_DOWNLOAD_BYTES {
+        if written.saturating_add(chunk.len() as u64) > dl.max_bytes {
             return Err(format!(
-                "{}超过 512 MB 上限，已中止。地址：{}。下一步：确认下载地址指向的确实是安装包；这通常意味着服务器返回了错误页面或者选错了版本。",
+                "{}超过下载大小上限，已中止。地址：{}。下一步：确认下载地址指向的确实是安装包；这通常意味着服务器返回了错误页面或者选错了版本。",
                 dl.label, dl.url
             ));
         }
@@ -835,6 +1048,22 @@ async fn run_installer(
     cancel: CancelFn<'_>,
     progress: ProgressFn<'_>,
 ) -> Result<(), String> {
+    let args = vec![
+        std::ffi::OsString::from("--installServer"),
+        out_dir.as_os_str().to_owned(),
+    ];
+    run_installer_args(java, installer, out_dir, loader, cancel, progress, &args).await
+}
+
+async fn run_installer_args(
+    java: &Path,
+    installer: &Path,
+    out_dir: &Path,
+    loader: Loader,
+    cancel: CancelFn<'_>,
+    progress: ProgressFn<'_>,
+    args: &[std::ffi::OsString],
+) -> Result<(), String> {
     if cancel() {
         return Err("已取消加载器安装。".to_string());
     }
@@ -855,8 +1084,7 @@ async fn run_installer(
     let mut cmd = crate::proc::hidden_tokio(java);
     cmd.arg("-jar")
         .arg(installer)
-        .arg("--installServer")
-        .arg(out_dir)
+        .args(args)
         .current_dir(out_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1262,10 +1490,6 @@ fn fabric_installer_list_url() -> String {
     format!("{FABRIC_META}/installer")
 }
 
-fn fabric_server_jar_url(game_version: &str, loader: &str, installer: &str) -> String {
-    format!("{FABRIC_META}/loader/{game_version}/{loader}/{installer}/server/jar")
-}
-
 fn forge_installer_url(game_version: &str, loader: &str) -> String {
     format!("{FORGE_MAVEN}/{game_version}-{loader}/forge-{game_version}-{loader}-installer.jar")
 }
@@ -1313,21 +1537,6 @@ fn pick_fabric_loader(json: &serde_json::Value) -> Option<String> {
         .and_then(read_version)
         // 没有任何一项标 stable：退回第一项，别让整条路断掉
         .or_else(|| arr.first().and_then(read_version))
-}
-
-/// 从 Fabric 的 installer 列表里取第一个稳定项。
-fn pick_fabric_installer(json: &serde_json::Value) -> Option<String> {
-    let arr = json.as_array()?;
-    arr.iter()
-        .find(|item| {
-            item.get("stable")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        })?
-        .get("version")?
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// 从 Forge 的 promotions 清单里挑版本：推荐优先，没有再退到最新。
@@ -1486,6 +1695,272 @@ fn with_part_suffix(dest: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "modtriage_installer_sim_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn simulate_http(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/artifact.jar", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            for response in responses {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "模拟HTTP服务等待请求超时"
+                            );
+                            std::thread::park_timeout(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("模拟HTTP服务接收请求失败：{error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request);
+                let _ = socket.write_all(&response);
+            }
+        });
+        (url, server)
+    }
+
+    fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.0 {status}\r\nConnection: close\r\n\r\n").into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn simulated_jar() -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(
+            "META-INF/MANIFEST.MF",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn fabric_官方地址与元数据摘要严格校验() {
+        let good = serde_json::json!([{"stable":true,"version":"1.1.2","url":"https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.1.2/fabric-installer-1.1.2.jar"}]);
+        let (version, url, digest) = parse_fabric_location(&good).unwrap();
+        assert_eq!(version, "1.1.2");
+        assert!(url.starts_with("https://maven.fabricmc.net/net/fabricmc/fabric-installer/"));
+        assert!(
+            digest.is_none(),
+            "官方无内联摘要时必须再取sidecar，不代表允许无校验安装"
+        );
+        for bad in [
+            "http://maven.fabricmc.net/net/fabricmc/fabric-installer/1.1.2/fabric-installer-1.1.2.jar",
+            "https://maven.fabricmc.net.evil.test/a.jar",
+            "https://maven.fabricmc.net/other/a.jar",
+            "https://user@maven.fabricmc.net/net/fabricmc/fabric-installer/1.1.2/fabric-installer-1.1.2.jar",
+        ] {
+            let mut json = good.clone();
+            json[0]["url"] = bad.into();
+            assert!(
+                parse_fabric_location(&json)
+                    .unwrap_err()
+                    .contains("不是预期的官方")
+            );
+        }
+        for malformed in ["", "ab", "g", "00 00"] {
+            assert!(
+                ExpectedDigest::parse(malformed, true)
+                    .err()
+                    .unwrap()
+                    .contains("缺失或格式无效")
+            );
+        }
+    }
+
+    #[test]
+    fn fabric_安装参数保留版本与中文空格路径() {
+        let args = fabric_install_args("1.21.1", "0.16.9", Path::new("D:/中文 服务端"));
+        assert_eq!(
+            args,
+            [
+                "server",
+                "-dir",
+                "D:/中文 服务端",
+                "-mcversion",
+                "1.21.1",
+                "-loader",
+                "0.16.9",
+                "-downloadMinecraft"
+            ]
+            .map(std::ffi::OsString::from)
+        );
+    }
+
+    #[tokio::test]
+    async fn fabric_无内联摘要必须取得有效官方sidecar() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status, body, accepted) in [
+            ("200 OK", "a".repeat(64), true),
+            ("200 OK", String::new(), false),
+            ("200 OK", "malformed".to_string(), false),
+            ("404 Not Found", String::new(), false),
+        ] {
+            let (url, server) = simulate_http(vec![http_response(status, body.as_bytes())]);
+            let result = resolve_fabric_digest(&client, &url, None, &|| false).await;
+            server.join().unwrap();
+            if accepted {
+                assert!(
+                    matches!(result.unwrap(), ExpectedDigest::Sha256(value) if value == "a".repeat(64))
+                );
+            } else {
+                let error = result.err().unwrap();
+                assert!(error.contains("失败") || error.contains("无效"), "{error}");
+            }
+        }
+        let error =
+            resolve_fabric_digest(&client, "http://127.0.0.1:1", Some("invalid"), &|| false)
+                .await
+                .err()
+                .unwrap();
+        assert!(error.contains("格式无效"), "内联摘要无效不允许回退或跳过");
+    }
+
+    #[tokio::test]
+    async fn sha1_兼容摘要仍校验实际工件且支持取消() {
+        let dir = TestDirectory::new();
+        let path = dir.0.join("artifact.jar");
+        let bytes = simulated_jar();
+        std::fs::write(&path, &bytes).unwrap();
+        let correct = ExpectedDigest::Sha1(digest_hex(&sha1::Sha1::digest(&bytes)));
+        verify_digest(&path, &correct, &|| false).await.unwrap();
+        let incorrect = ExpectedDigest::Sha1("0".repeat(40));
+        assert!(
+            verify_digest(&path, &incorrect, &|| false)
+                .await
+                .unwrap_err()
+                .contains("摘要不一致")
+        );
+        assert!(
+            verify_digest(&path, &correct, &|| true)
+                .await
+                .unwrap_err()
+                .contains("取消")
+        );
+    }
+
+    #[tokio::test]
+    async fn 官方摘要缺失与畸形均失败且仅404兼容sha1() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (responses, expected) in [
+            (
+                vec![
+                    http_response("404 Not Found", b""),
+                    http_response("404 Not Found", b""),
+                ],
+                "不可用",
+            ),
+            (vec![http_response("200 OK", b"not-a-checksum")], "格式无效"),
+            (vec![http_response("503 Unavailable", b"")], "不可用"),
+        ] {
+            let (url, server) = simulate_http(responses);
+            let error = resolve_maven_digest(&client, &url, &|| false)
+                .await
+                .err()
+                .unwrap();
+            server.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+        let (url, server) = simulate_http(vec![
+            http_response("404 Not Found", b""),
+            http_response("200 OK", "a".repeat(40).as_bytes()),
+        ]);
+        assert!(
+            matches!(resolve_maven_digest(&client, &url, &|| false).await.unwrap(), ExpectedDigest::Sha1(value) if value == "a".repeat(40))
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn 无长度下载成功与摘要错误超限均不遗留半成品() {
+        let body = simulated_jar();
+        let correct = ExpectedDigest::Sha256(digest_hex(&sha2::Sha256::digest(&body)));
+        let wrong = ExpectedDigest::Sha256("0".repeat(64));
+        for (digest, limit, expected) in [
+            (&correct, body.len() as u64, None),
+            (&wrong, body.len() as u64, Some("摘要不一致")),
+            (&correct, body.len() as u64 - 1, Some("超过下载大小上限")),
+        ] {
+            let dir = TestDirectory::new();
+            let dest = dir.0.join("installer.jar");
+            if expected.is_some() {
+                std::fs::write(&dest, b"previous-file").unwrap();
+            }
+            let (url, server) = simulate_http(vec![http_response("200 OK", &body)]);
+            let dl = Download {
+                url: &url,
+                expected: digest,
+                max_bytes: limit,
+                label: "测试安装器",
+                cancel: &|| false,
+                progress: &|_| {},
+                on_bytes: &|_, _| {},
+            };
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let result = download_to(&client, &dl, &dest).await;
+            server.join().unwrap();
+            match expected {
+                None => {
+                    assert_eq!(result.unwrap(), body.len() as u64);
+                    assert_eq!(std::fs::read(&dest).unwrap(), body);
+                }
+                Some(text) => {
+                    assert!(result.unwrap_err().contains(text));
+                    assert_eq!(std::fs::read(&dest).unwrap(), b"previous-file");
+                }
+            }
+            assert!(!with_part_suffix(&dest).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn 安装下载客户端不跟随非官方重定向() {
+        let (url, server) = simulate_http(vec![b"HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:1/not-official\r\nConnection: close\r\n\r\n".to_vec()]);
+        let response = build_client().unwrap().get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.join().unwrap();
+    }
+
     #[tokio::test]
     async fn 等待版本清单响应时可以取消() {
         use std::io::{Read, Write};
@@ -1578,8 +2053,11 @@ mod tests {
         let on_bytes = |_: u64, _: u64| cancelled.store(true, Ordering::SeqCst);
         let progress = |_: &str| {};
         let url = format!("http://{address}/installer");
+        let digest = ExpectedDigest::parse(&"0".repeat(64), true).unwrap();
         let dl = Download {
             url: &url,
+            expected: &digest,
+            max_bytes: MAX_DOWNLOAD_BYTES,
             label: "安装包",
             cancel: &cancel,
             progress: &progress,
@@ -1682,6 +2160,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn 安装包结构校验兼容尾随换行与二进制注释() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "modtriage_jar_compat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(
+            "META-INF/MANIFEST.MF",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let end = bytes.len() - 22;
+        let mut comment = b"PK\x05\x06".to_vec();
+        comment.resize(22, 0);
+        comment[10..12].copy_from_slice(&32_769_u16.to_le_bytes());
+        bytes[end + 20..end + 22].copy_from_slice(&22_u16.to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        bytes.extend_from_slice(b"\r\n");
+        let path = dir.join("compat.jar");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(verify_jar_structure(&path).await.is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /* 版本白名单 */
 
     #[test]
@@ -1768,14 +2279,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fabric_服务端_jar_地址拼接() {
-        assert_eq!(
-            fabric_server_jar_url("1.21.1", "0.16.9", "1.0.1"),
-            "https://meta.fabricmc.net/v2/versions/loader/1.21.1/0.16.9/1.0.1/server/jar"
-        );
-    }
-
     /// 加载器列表的解析：版本号在 `loader.version`，不在顶层。
     ///
     /// 这条测试喂的是**真实响应形状**（顶层只有 loader / intermediary /
@@ -1826,22 +2329,17 @@ mod tests {
 
     #[test]
     fn fabric_取第一个稳定安装器() {
-        let json: serde_json::Value = serde_json::from_str(
-            r#"[{"version":"2.0.0","stable":false},{"version":"1.0.1","stable":true},{"version":"1.0.0","stable":true}]"#,
-        )
-        .expect("测试用 JSON 应当能解析");
-        assert_eq!(
-            pick_fabric_installer(&json).as_deref(),
-            Some("1.0.1"),
-            "应当跳过非稳定项"
-        );
-
-        let no_stable: serde_json::Value =
-            serde_json::from_str(r#"[{"version":"2.0.0","stable":false}]"#)
-                .expect("测试用 JSON 应当能解析");
+        let json = serde_json::json!([
+            {"version":"2.0.0","stable":false},
+            {"version":"1.0.1","stable":true,"url":"https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.0.1/fabric-installer-1.0.1.jar"},
+            {"version":"1.0.0","stable":true}
+        ]);
+        assert_eq!(parse_fabric_location(&json).unwrap().0, "1.0.1");
+        let no_stable = serde_json::json!([{"version":"2.0.0","stable":false}]);
         assert!(
-            pick_fabric_installer(&no_stable).is_none(),
-            "没有稳定项时不应硬挑一个"
+            parse_fabric_location(&no_stable)
+                .unwrap_err()
+                .contains("没有可用的稳定安装器")
         );
     }
 

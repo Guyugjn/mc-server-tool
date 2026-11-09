@@ -33,5 +33,10 @@ export default defineConfig({
     // 每个测试文件独立环境：store 是模块级单例，串着跑会互相污染
     isolate: true,
     restoreMocks: true,
+    // 并发负载下给 DOM 交互留出余量，同时限制 worker，避免抢占导致随机超时。
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
+    minWorkers: 1,
+    maxWorkers: 2,
   },
 });

@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn 模糊匹配的运行环境只作提示不参与裁决() {
-        use triage_core::adjudicate::{Policy, adjudicate};
+        use triage_core::adjudicate::adjudicate;
         let evidence = extract_environment_evidence(
             "<li>运行环境: 客户端需装, 服务端无效</li>",
             "u",
@@ -1188,7 +1188,7 @@ mod tests {
         );
         assert_eq!(evidence.confidence, Confidence::Hint);
         assert_eq!(
-            adjudicate(vec![evidence], Policy::PreferServerWhenConfident).requirement,
+            adjudicate(vec![evidence]).requirement,
             SideRequirement::Unresolved
         );
     }

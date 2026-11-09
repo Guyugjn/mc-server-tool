@@ -1,0 +1,102 @@
+//! 实例与Java环境探测。
+
+use crate::{builder::ClientInstance, java::JavaRuntime};
+
+/* ───────────────────────── 搭服务端 ───────────────────────── */
+
+#[tauri::command]
+pub fn probe_client_instance(
+    root: String,
+    allow_unrecognized: Option<bool>,
+) -> Result<ClientInstance, String> {
+    // 必须是已存在的目录：`probe` 会去读它下面的目录结构，
+    // 传一个不存在的路径只会得到一堆空字段，看起来像「没装加载器」。
+    let path = crate::validate::existing_dir(&root)?;
+    let mut instance = if allow_unrecognized.unwrap_or(false) {
+        crate::builder::probe_with_confirmation(&path, true)?
+    } else {
+        crate::builder::probe(&path)?
+    };
+
+    // 目录结构判断不出加载器时，读几个 jar
+    if instance.loader == triage_core::Loader::Unknown {
+        let mods = path.join("mods");
+        if mods.is_dir() {
+            instance.loader = crate::builder::detect_loader_from_jars(&mods);
+        }
+    }
+
+    Ok(instance)
+}
+
+#[tauri::command]
+pub async fn find_java_runtimes(force: Option<bool>) -> Result<Vec<JavaRuntime>, String> {
+    // 扫注册表、遍历目录要几百毫秒，还要跑十几次 java -version，
+    // 放阻塞线程池里，别占运行时。
+    //
+    // `force` 为真时绕过进程内缓存：用户刚装完 Java、点「重新扫描」时用得上。
+    let force = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        if force {
+            crate::java::discover_fresh()
+        } else {
+            crate::java::discover()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn inspect_java(path: String) -> Result<JavaRuntime, String> {
+    // 必须是已存在的文件：`inspect` 会去跑 `java -version`，
+    // 传一个不存在的路径时子进程启动失败，错误信息是系统级的
+    // 「系统找不到指定的文件」，用户看不懂那是路径错了。
+    let path = crate::validate::existing_file(&path)?;
+    crate::java::inspect(&path, "manual")
+        .ok_or_else(|| format!("这个文件不是可用的 Java：{}", path.display()))
+}
+
+/// 按游戏版本从已发现的 Java 里挑一个最合适的。
+///
+/// 前端用它做「自动选择」：用户选了客户端实例之后，不必自己在列表里
+/// 判断哪个版本对得上。挑法见 `java::pick_for`——优先精确匹配，
+/// 其次是最小的够用版本，绝不给更低的版本。
+///
+/// 返回 `None` 表示没有够用的版本（本机 Java 全低于要求），
+/// 这时前端应当提示用户装一个新的，而不是替他选一个跑不起来的。
+///
+/// `game_version` 会先做范围校验：它不是自由文本，而是从版本列表里选的。
+/// 传一个明显异常的长串（比如整段 HTML）进去只会在 `required_java_for`
+/// 里做无意义的解析，提前拒掉更清楚。
+#[tauri::command]
+pub async fn pick_java_for(game_version: String) -> Result<Option<JavaRuntime>, String> {
+    // 长度上限：真实的版本号最长也就 `1.20.4-pre2` 这个量级，
+    // 32 字符已经很宽松。超长输入只可能来自异常调用。
+    if game_version.len() > 32 {
+        return Err(format!(
+            "游戏版本号过长（{} 个字符）。下一步：从版本列表里选择，不要手工输入。",
+            game_version.len()
+        ));
+    }
+
+    let Some(required) = crate::builder::required_java_for(&game_version) else {
+        // 版本号解析不出来就不猜，交回给用户手动选
+        return Ok(None);
+    };
+
+    let runtimes = tokio::task::spawn_blocking(crate::java::discover)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(crate::java::pick_for(required, &runtimes).cloned())
+}
+
+#[tauri::command]
+pub async fn list_client_worlds(client_root: String) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::builder::list_worlds(std::path::Path::new(&client_root))
+    })
+    .await
+    .map_err(|e| format!("读取存档列表失败：{e}"))?
+}

@@ -33,13 +33,8 @@ import { IN_TAURI } from "../lib/bridge";
 import { useApp } from "../store/app";
 import { t } from "../i18n";
 
-/** 字节数 → 人读的大小。与 Download 页的格式化保持一致。 */
-function formatBytes(n: number): string {
-  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${n} B`;
-}
+import { formatSize } from "../lib/units";
+import { 时长, 缓动 } from "../lib/motion";
 
 export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {}) {
   const openPathSafe = useApp((s) => s.openPathSafe);
@@ -119,7 +114,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 0.18, ease: [0.2, 0, 0, 1] }}
+      transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
     >
       <motion.div
         className="surface-card flex max-h-full w-full max-w-[620px] flex-col overflow-hidden rounded-[var(--radius-card)] border border-line"
@@ -135,7 +130,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
         initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
         animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
         exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-        transition={{ duration: reduce ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+        transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
       >
         {/* 标题栏 */}
         <div className="flex shrink-0 items-center gap-2 border-b border-hairline px-4 py-3">
@@ -175,7 +170,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
               <span className="text-micro text-ink-faint">
                 {report.dataDirExisted
                   ? t("dataLoc.sizeExisting", {
-                      n: formatBytes(report.totalBytes),
+                      n: formatSize(report.totalBytes),
                     })
                   : t("dataLoc.firstRun")}
               </span>
@@ -193,7 +188,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                     className="rounded bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
                   >
                     {e.name}
-                    {!e.isDir && e.size > 0 ? ` · ${formatBytes(e.size)}` : ""}
+                    {!e.isDir && e.size > 0 ? ` · ${formatSize(e.size)}` : ""}
                   </span>
                 ))}
               </div>
@@ -232,7 +227,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                   <span
                     key={e.name}
                     className="rounded bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
-                    title={e.isDir ? t("dataLoc.isDir") : formatBytes(e.size)}
+                    title={e.isDir ? t("dataLoc.isDir") : formatSize(e.size)}
                   >
                     {e.name}
                     {e.isDir ? "/" : ""}

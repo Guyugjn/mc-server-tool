@@ -55,7 +55,7 @@ import { loaderLabel, type BuildResult } from "../lib/types";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 import { JAVA_TABLE, requiredJavaFor } from "../lib/java";
-import { modsDirOf } from "../lib/paths";
+import { modsDirOf, normalizeDirPath } from "../lib/paths";
 import { checkPath, invalidatePathCheck, wasPathWarningAccepted } from "../lib/path-check";
 import {
   FLOWS,
@@ -561,15 +561,14 @@ export function Build() {
     ? `${clientInstance?.root}:${result.directory}:${result.run_id}:${result.finished_at}:${result.summary.unresolved}`
     : null;
   const acceptUnresolved = !scanning && scanKey !== null && acceptedScan === scanKey;
-  const normalizeModsPath = (path: string) => path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  const instanceMods = clientInstance ? normalizeModsPath(modsDirOf(clientInstance.root)) : "";
-  const selectedInstanceMods = Boolean(instanceMods && normalizeModsPath(selectedDir) === instanceMods);
+  const instanceMods = clientInstance ? normalizeDirPath(modsDirOf(clientInstance.root)) : "";
+  const selectedInstanceMods = Boolean(instanceMods && normalizeDirPath(selectedDir) === instanceMods);
   const hasClassification = selectedInstanceMods && isCompleteScanFor(result, instanceMods);
-  const instanceResult = result && normalizeModsPath(result.directory) === instanceMods ? result : null;
+  const instanceResult = result && normalizeDirPath(result.directory) === instanceMods ? result : null;
   const showClassificationResults = Boolean(instanceMods && (
     scanning
-      ? normalizeModsPath(selectedDir) === instanceMods
-      : result && normalizeModsPath(result.directory) === instanceMods && result.profiles.length > 0
+      ? normalizeDirPath(selectedDir) === instanceMods
+      : result && normalizeDirPath(result.directory) === instanceMods && result.profiles.length > 0
   ));
 
   // 同一目录重扫也需要重新确认，不能把上一轮对待确认项的同意沿用过来。

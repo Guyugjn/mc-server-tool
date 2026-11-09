@@ -30,7 +30,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); useApp.setState({ refreshBackground: 默认刷新 }); });
 
-it("配置和历史结果并行读取，外观准备拿到已加载配置，准备结束前不释放首屏", async () => {
+it("PRF8C3CA：配置和历史结果并行读取，先释放静态皮肤首屏再异步准备背景", async () => {
   let 完成配置!: (value: Awaited<ReturnType<typeof api.loadConfig>>) => void;
   vi.mocked(api.loadConfig).mockReturnValue(new Promise((resolve) => { 完成配置 = resolve; }));
   let 完成背景!: () => void;
@@ -45,10 +45,9 @@ it("配置和历史结果并行读取，外观准备拿到已加载配置，准�
   expect(useApp.getState().config?.ui.skin).toBe("graphite");
   expect(document.documentElement.dataset.skin).toBe("graphite");
   expect(useApp.getState().result?.run_id).toBe(7);
-  expect(useApp.getState().loadingConfig).toBe(true);
-  完成背景();
   await 初始化;
   expect(useApp.getState().loadingConfig).toBe(false);
+  完成背景();
   expect(useApp.getState().restored).toBe(true);
 });
 
@@ -77,14 +76,25 @@ it("同时调用初始化只读取一份配置和历史结果", async () => {
   await Promise.all([第一轮, 第二轮]);
 });
 
-it("可选背景永久不返回时，有界等待后仍释放可用首屏", async () => {
+it("PRF8C3CA：可选背景永久不返回时，不推进计时器也立即释放首屏", async () => {
   vi.useFakeTimers();
   useApp.setState({ refreshBackground: vi.fn(() => new Promise<void>(() => {})) });
-  const 初始化 = useApp.getState().init();
-  await vi.advanceTimersByTimeAsync(1200);
-  await 初始化;
+  await useApp.getState().init();
   expect(useApp.getState().loadingConfig).toBe(false);
   expect(useApp.getState().config?.ui.skin).toBe("graphite");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("PRF8C3CA：异步背景失败独立报告，不把已可用首屏改成配置失败", async () => {
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    useApp.setState({ refreshBackground: vi.fn(async () => { throw new Error("壁纸准备失败"); }) });
+    await useApp.getState().init();
+    await vi.waitFor(() => expect(warning).toHaveBeenCalled());
+    expect(useApp.getState().loadingConfig).toBe(false);
+    expect(useApp.getState().configError).toBeNull();
+    expect(warning).toHaveBeenCalledWith("[init] 准备可选背景失败：", expect.any(Error));
+  } finally { warning.mockRestore(); }
 });
 
 it("配置读取失败也释放首屏，并允许下一次重试", async () => {

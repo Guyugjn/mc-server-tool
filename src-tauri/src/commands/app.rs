@@ -1,0 +1,392 @@
+//! 应用配置与启动状态。
+
+use super::cache::{CACHE_TTL_MAX_DAYS, clear_cache_state};
+use crate::AppState;
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+use tauri::{Manager, State};
+
+/* ───────────────────────── 应用与配置 ───────────────────────── */
+
+/// 恢复出厂设置：删掉所有用户数据，下次启动就是全新状态。
+///
+/// ── 删什么、不删什么 ──
+///
+/// 删（都是「用户做过的事」）：
+/// - `config.json`       —— 所有设置：数据源、扫描参数、外观、服务端默认值、路径、改判记录
+/// - `last-result.json`  —— 上次扫描结果
+/// - `client-mods.json`  —— 学习的客户端名单及反向例外
+/// - `background/`       —— 用户选的背景图副本
+/// - `cache/`            —— 查询缓存
+/// - 窗口位置与大小（在 `%APPDATA%/<identifier>/` 下，**不在** `data\` 里）
+///
+/// **不删** `logs/`：日志是排查问题的唯一线索，而且它不含用户隐私设置。
+/// 清掉它只会让「恢复出厂之后出了问题」变得无法定位。
+///
+/// ⚠ **不删整个数据目录**：那样会把 logs 一起带走，也会在「目录正被本进程
+/// 用于写日志」时引发奇怪的失败。逐个删是可控的。
+///
+/// ⚠ **窗口状态文件不在数据目录里。** `tauri-plugin-window-state` 用的是它
+/// 自己的默认路径 `app_config_dir()`（Windows 上是 `%APPDATA%\<identifier>\`），
+/// 而数据目录是 exe 旁边的 `data\`。曾经这里在 `data\` 下找
+/// `.window-state.json`，`is_file()` 永远为假，于是「恢复出厂」删不掉窗口状态——
+/// 用户点完之后窗口仍停在旧位置，而界面上说「已清空」。
+///
+/// ⚠ **必须在返回前把内存里的配置也复位**，否则前端拿到的还是旧配置：
+/// 用户会看到「提示成功了，但界面纹丝不动」。
+///
+/// ⚠ 这个操作**不可撤销**，调用方必须先让用户确认。
+#[tauri::command]
+pub async fn reset_all_data(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _scan = crate::ScanRunningGuard::try_acquire(state.scan_running())
+        .ok_or("扫描仍在进行，结束后再恢复出厂设置。")?;
+    let _build = crate::BuildRunningGuard::try_acquire(state.build_running())
+        .ok_or("构建仍在进行，结束后再恢复出厂设置。")?;
+    let _apply = crate::ApplyRunningGuard::try_acquire(state.apply_running())
+        .ok_or("复制仍在进行，结束后再恢复出厂设置。")?;
+    clear_cache_state(&state).await?;
+    let dir = state.data_dir().to_path_buf();
+
+    // 1) 数据目录里的配置文件与结果
+    for name in reset_data_files() {
+        let p = dir.join(name);
+        if p.is_file() {
+            std::fs::remove_file(&p).map_err(|e| {
+                format!(
+                    "删除 {} 失败：{e}。下一步：关闭程序后手动删掉这个文件。",
+                    p.display()
+                )
+            })?;
+        }
+    }
+
+    // 2) 背景图副本；查询缓存已清空，保留根目录供同一进程后续写入。
+    for name in reset_data_dirs() {
+        let p = dir.join(name);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).map_err(|e| {
+                format!(
+                    "清空 {} 失败：{e}。下一步：关闭程序后手动删掉这个目录。",
+                    p.display()
+                )
+            })?;
+        }
+    }
+
+    // 3) 窗口状态：在插件的 app_config_dir 下，与数据目录不是同一个地方。
+    //
+    // 用 `app.path().app_config_dir()` 取而不是硬编码 identifier：
+    // 后者一改就要同步两处，而这类「两处各拼一次」正是最容易漏的形态。
+    // 删不掉不算失败——窗口位置只是观感，不该让「恢复出厂」整个失败。
+    if let Ok(cfg_dir) = app.path().app_config_dir() {
+        let p = cfg_dir.join(".window-state.json");
+        if p.is_file() {
+            match std::fs::remove_file(&p) {
+                Ok(()) => tracing::info!(path = %p.display(), "已清空窗口状态"),
+                Err(e) => tracing::warn!(
+                    path = %p.display(),
+                    error = %e,
+                    "窗口状态删除失败，继续清其余数据"
+                ),
+            }
+        }
+    }
+
+    // 3) 内存里的配置复位成默认值。
+    //    用 mutate_config 走同一套落盘路径：它会重新写一份默认 config.json，
+    //    于是「删了文件但内存还是旧的」这种不一致不会发生。
+    state.try_mutate_config(|c| {
+        *c = triage_config::Config::default();
+    })?;
+
+    // 4) 清掉上次结果的内存副本
+    if let Ok(mut guard) = state.palette_cache().lock() {
+        *guard = None;
+    }
+
+    tracing::info!("已恢复出厂设置：用户数据已清空");
+
+    Ok(())
+}
+
+/// 出厂重置的用户文件范围；日志单独保留。
+pub(super) fn reset_data_files() -> [&'static str; 3] {
+    [
+        "config.json",
+        "last-result.json",
+        crate::clientlist::LIST_FILE_NAME,
+    ]
+}
+
+/// 背景副本可删根目录；缓存根目录须保留供原进程继续写入。
+pub(super) fn reset_data_dirs() -> [&'static str; 1] {
+    ["background"]
+}
+
+/// 应用信息。
+#[derive(Serialize)]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub platform: String,
+    /// 数据目录，界面提供「打开配置文件夹」
+    pub data_dir: String,
+    pub logging_warning: Option<String>,
+}
+
+#[tauri::command]
+pub fn app_info(state: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        name: triage_core::PRODUCT_NAME.to_string(),
+        version: triage_core::VERSION.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        data_dir: state.data_dir().display().to_string(),
+        logging_warning: state.logging_warning.clone(),
+    }
+}
+
+/* ───────────────────────── 数据目录探测 ───────────────────────── */
+
+/// 探测 exe 所在目录与数据目录里有什么。
+///
+/// 用途：
+/// 1. 首次启动的提示框（告诉用户「数据就在 exe 旁边的 data 里」，
+///    同时如实报告这个目录周围还有些别的什么东西）；
+/// 2. 设置页的「数据位置」区域，随时可查。
+///
+/// ⚠ 探测失败不返回错误：它是说明性信息，不是运行前提。
+/// 读不到某个子目录就少报一项，比弹一个「探测失败」的错误框有用。
+#[tauri::command]
+pub fn probe_data_dir(state: State<'_, AppState>) -> crate::data_dir::DirReport {
+    let data_dir = state.data_dir().to_path_buf();
+    // exe 目录拿不到时退回数据目录的父级——两者正常情况下就是同一个。
+    let exe_dir = crate::data_dir::exe_dir().unwrap_or_else(|_| {
+        data_dir
+            .parent()
+            .map_or_else(|| data_dir.clone(), std::path::Path::to_path_buf)
+    });
+    crate::data_dir::probe(&data_dir, &exe_dir)
+}
+
+/// 是否已经给用户提示过数据位置。
+///
+/// 前端首次启动时查这个；`false` 才弹提示框，弹完立刻调下面的
+/// `mark_data_location_seen`。
+#[tauri::command]
+pub fn data_location_seen(state: State<'_, AppState>) -> bool {
+    crate::data_dir::has_seen_data_location(state.data_dir())
+}
+
+/// 记下「已经提示过」。写失败不算错误——最多下次再弹一次。
+#[tauri::command]
+pub fn mark_data_location_seen(state: State<'_, AppState>) {
+    crate::data_dir::mark_data_location_seen(state.data_dir());
+}
+
+/* ───────────────────────── 启动链路 ───────────────────────── */
+
+/// 前端上报「界面已挂载完成」。
+///
+/// ## 这个命令存在的唯一理由
+///
+/// 窗口是 `visible: false` 创建的（避免白闪），由前端在 React 首帧渲染完成后
+/// 调本命令并自己 `show()`。于是「用户什么时候真的看到界面」这件事
+/// 只有前端知道，后端必须被告知，否则启动链路四段打点就缺了最后一段。
+///
+/// `ms_since_start` 由前端算（它有自己的计时起点），后端只负责记录。
+/// **不做校验、不返回 `Result`**：这是一个纯打点命令，没有任何失败路径。
+/// 给它套一层 `Result` 只会让前端写一个永远不会进 catch 的 try。
+///
+/// 重复调用是安全的：StrictMode 下 effect 会跑两次，第二次覆盖第一次的序号。
+/// 这里刻意**不拒绝**重复上报——把「多打一条日志」变成「报错」纯属自找麻烦。
+#[tauri::command]
+pub fn report_frontend_ready(state: State<'_, AppState>, ms_since_start: u64) {
+    let seq = crate::FRONTEND_READY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+
+    tracing::info!(
+        ms_since_start,
+        backend_ms_since_start = crate::startup_ms(),
+        seq,
+        data_dir = %state.data_dir().display(),
+        "前端已上报就绪"
+    );
+
+    // 前端已经能跑起来了，说明「界面挂载失败」这类问题不存在。
+    // 但初始化失败仍然有效（比如网络客户端没建起来），所以不清空。
+}
+
+/// 初始化状态。前端用它决定要不要显示「重试」入口。
+#[derive(Serialize)]
+pub struct InitStatus {
+    /// 是否有未处理的失败
+    pub failed: bool,
+    /// 失败环节（中文）
+    pub stage: Option<String>,
+    /// 具体原因
+    pub detail: Option<String>,
+    /// 发生时刻，ISO 8601
+    pub at: Option<String>,
+    /// 网络客户端当前是否可用
+    pub http_ready: bool,
+}
+
+/// 查询后台初始化是否失败。
+///
+/// 为什么需要这个命令：`setup` 里那些非首帧必须的初始化被挪进了
+/// `tauri::async_runtime::spawn`，失败后没有人接住。只写日志的话，
+/// 用户看到的是「功能莫名其妙不工作」，而日志只有开发者会看。
+/// 把原因存进 `AppState` 并开一个查询口，前端就能给出明确提示与重试按钮。
+#[tauri::command]
+pub fn init_status(state: State<'_, AppState>) -> InitStatus {
+    let failure = state.init_failure();
+    let http_ready = state.http().is_ok();
+
+    InitStatus {
+        failed: failure.is_some() || !http_ready,
+        stage: failure.as_ref().map(|f| f.stage.clone()),
+        detail: failure.as_ref().map(|f| f.detail.clone()),
+        at: failure.as_ref().map(|f| f.at.clone()),
+        http_ready,
+    }
+}
+
+/// 重试初始化（目前只覆盖网络客户端）。
+///
+/// 返回 `true` 表示这次成功了。前端据此清掉错误提示。
+///
+/// **不重试缓存目录**：那是一个 `create_dir_all`，失败原因几乎只有权限，
+/// 重试同样是失败，只会让用户反复点。真要修必须先改权限。
+#[tauri::command]
+pub fn retry_init(state: State<'_, AppState>) -> bool {
+    let ttl = state.config().cache_ttl_secs;
+
+    match crate::make_http_client(state.data_dir(), ttl) {
+        Ok(client) => {
+            if let Ok(mut guard) = state.http.lock() {
+                *guard = Some(std::sync::Arc::new(client));
+            }
+            state.clear_init_failure();
+            tracing::info!("手动重试初始化：网络客户端已就绪");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "手动重试初始化失败");
+            // 失败原因也要更新，否则界面上会一直显示旧的原因
+            state.set_init_failure("初始化网络客户端", &e);
+            false
+        }
+    }
+}
+
+/// 配置的前端表示。
+#[derive(Serialize)]
+pub struct ConfigView {
+    pub config: triage_config::Config,
+    pub sources: Vec<SourceView>,
+}
+
+#[derive(Serialize)]
+pub struct SourceView {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub order: u32,
+    pub concurrency: usize,
+    pub prerequisite: Option<String>,
+}
+
+/// 所有已知来源的静态描述。
+pub(super) fn source_catalog() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
+    vec![
+        (
+            "minekuai",
+            "麦块",
+            Some("公开接口，自带中文标题与描述，国内模组识别率较好"),
+        ),
+        ("modrinth", "Modrinth", None),
+        (
+            "mcmod",
+            "MC百科",
+            Some("该站点有反爬保护，可能需要人工完成一次验证"),
+        ),
+        (
+            "curseforge",
+            "CurseForge",
+            Some("该站点在国内通常需要代理，且响应较慢"),
+        ),
+    ]
+}
+
+/// 全部已知来源 id。`source_catalog` 与校验共用同一份事实。
+///
+/// 从 `source_catalog()` 现算而不是再写一遍字面量：两处各写一份，
+/// 新增来源时必然漏一处，而漏掉的表现是「设置页里有这个开关，
+/// 但扫描永远忽略它」——静默的。
+pub(super) fn known_source_ids() -> Vec<&'static str> {
+    source_catalog().into_iter().map(|(id, _, _)| id).collect()
+}
+
+#[tauri::command]
+pub fn load_config(state: State<'_, AppState>) -> ConfigView {
+    let config = state.config();
+    let sources = source_catalog()
+        .into_iter()
+        .map(|(id, label, prereq)| {
+            let entry = config.sources.iter().find(|s| s.id == id);
+            SourceView {
+                id: id.to_string(),
+                label: label.to_string(),
+                enabled: entry.is_some_and(|s| s.enabled),
+                order: entry.map_or(99, |s| s.order),
+                concurrency: entry.map_or_else(
+                    || triage_config::default_source_concurrency(id),
+                    triage_config::SourceConfig::effective_concurrency,
+                ),
+                prerequisite: prereq.map(std::string::ToString::to_string),
+            }
+        })
+        .collect();
+
+    ConfigView { config, sources }
+}
+
+/// 保存整份配置。
+///
+/// ## 为什么要在这里做范围校验
+///
+/// 配置是**可以被手改的文件**，也是前端整份覆盖写进来的东西。两类输入
+/// 都可能带进非法值：
+///
+/// - 手改 `config.json` 写进 `opacity: 2.5`，会让背景全黑；
+///   写进 `NaN` 会让 CSS 变量变成非法值，整条声明被丢弃（界面静默失去背景）。
+/// - 前端滑杆理论上会夹，但那属于「前端校验」，不是边界。
+///
+/// 这里**只夹会直接影响渲染与安全的数值**，不碰判定策略相关的字段——
+/// 后者是用户的判断，不该被程序悄悄改写。
+///
+/// 返回值保持 `()`：这是既有契约，前端 `saveConfig` 声明的是 `Promise<void>`。
+/// 改成 `Result` 会破坏 `ipc_contract` 里已登记的调用形状。
+#[tauri::command]
+pub fn save_config(state: State<'_, AppState>, config: triage_config::Config) {
+    let mut config = config;
+
+    // 背景显示参数：四个都是 0–1 的浮点，越界会直接坏在 CSS 上。
+    let bg = &mut config.ui.background;
+    bg.dim = crate::validate::clamp_f64(bg.dim as f64, 0.0, 1.0) as f32;
+    bg.blur = crate::validate::clamp_f64(bg.blur as f64, 0.0, 1.0) as f32;
+    bg.opacity = crate::validate::clamp_f64(bg.opacity as f64, 0.0, 1.0) as f32;
+    bg.backdrop_blur = crate::validate::clamp_f64(bg.backdrop_blur as f64, 0.0, 1.0) as f32;
+
+    // 缓存 TTL：与 `set_cache_ttl` 同一套区间，否则两条路径会给出不同结果——
+    // 用户从设置页改是 [1,90] 天，从「保存配置」走却是任意值。
+    config.cache_ttl_secs =
+        crate::validate::clamp_u64(config.cache_ttl_secs, 60, CACHE_TTL_MAX_DAYS * 24 * 3600);
+
+    // 并发：0 会让扫描一个模组都查不动，上限与 `effective_concurrency` 保持一致。
+    config.scan.concurrency = config.scan.concurrency.clamp(1, 32);
+
+    state.update_config(config);
+}

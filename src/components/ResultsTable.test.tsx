@@ -123,6 +123,50 @@ afterEach(() => {
   cleanup();
 });
 
+describe("PRF-39A30：扫描期结果排序", () => {
+  it("扫描中保留到达顺序，结束后才按分类与名称排序", () => {
+    const zeta = makeProfile({ id: "zeta", display_name: "斑马" });
+    const alpha = makeProfile({ id: "alpha", display_name: "阿尔法" });
+    const profiles = [zeta, alpha];
+    useApp.setState({ scanning: true, result: null, live: profiles });
+    const { container } = render(<ResultsTable />);
+    const ids = () => Array.from(container.querySelectorAll("[data-expand-for]")).map((button) => button.getAttribute("data-expand-for"));
+    expect(ids()).toEqual(["zeta", "alpha"]);
+    act(() => { useApp.setState({ scanning: false, result: { ...RESULT, profiles } }); });
+    expect(ids()).toEqual(["alpha", "zeta"]);
+  });
+
+  it("扫描期间搜索与分类过滤仍按源顺序，结束后按类别及中文名称排序", () => {
+    const verdict = (requirement: ModProfile["verdict"]["requirement"]) => ({ requirement, supporting: [], dissenting: [], inconclusive: [] });
+    const profiles = [
+      makeProfile({ id: "zeta", display_name: "测试斑马" }),
+      makeProfile({ id: "client", display_name: "测试客户端", verdict: verdict("display-only") }),
+      makeProfile({ id: "alpha", display_name: "测试阿尔法" }),
+      makeProfile({ id: "both", display_name: "测试两端", verdict: verdict("both-sides") }),
+    ];
+    useApp.setState({ scanning: true, result: null, live: profiles, search: "测试", filter: "unresolved" });
+    const { container } = render(<ResultsTable />);
+    const ids = () => Array.from(container.querySelectorAll("[data-expand-for]")).map((button) => button.getAttribute("data-expand-for"));
+    expect(ids()).toEqual(["zeta", "alpha"]);
+    act(() => { useApp.setState({ filter: "all" }); });
+    expect(ids()).toEqual(["zeta", "client", "alpha", "both"]);
+    act(() => { useApp.setState({ scanning: false, result: { ...RESULT, profiles } }); });
+    expect(ids()).toEqual(["alpha", "zeta", "both", "client"]);
+  });
+});
+
+describe("扫描成功警告", () => {
+  it("保存警告在成功结果内持续可见，下一轮扫描不展示旧警告", () => {
+    useApp.setState({ result: { ...RESULT, warnings: ["结果保存失败，请导出备份"] } });
+    render(<ResultsTable />);
+    expect(screen.getByRole("status").textContent).toContain("结果保存失败，请导出备份");
+    act(() => { useApp.setState({ scanning: true, result: null }); });
+    expect(screen.queryByText("结果保存失败，请导出备份")).toBeNull();
+    act(() => { useApp.setState({ scanning: false, result: RESULT }); });
+    expect(screen.queryByText("结果保存失败，请导出备份")).toBeNull();
+  });
+});
+
 describe("结果表：键盘可展开", () => {
   it("首列有独立展开按钮，aria-expanded 随展开状态变化", async () => {
     render(<ResultsTable />);

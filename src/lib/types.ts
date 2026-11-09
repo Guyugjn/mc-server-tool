@@ -211,6 +211,10 @@ export interface ScanResult {
   finished_at: string;
   /** 扫描的目录 */
   directory: string;
+  /** 本次实际是否只扫描子集；历史结果可缺省。 */
+  partial?: boolean;
+  /** 扫描已完成但结果保存等后续步骤失败；旧结果文件可缺省此字段。 */
+  warnings?: string[];
 }
 
 /* ───────────────────────── 缓存 ───────────────────────── */
@@ -221,6 +225,12 @@ export interface ScanResult {
  * 缓存之前完全不可见也不可操作：用户想清一次只能自己去数据目录删文件夹。
  * 这些字段都直接对应界面上的一个可见项。
  */
+export interface CacheClearReport {
+  memory_entries: number;
+  disk_files: number;
+  disk_bytes: number;
+}
+
 export interface CacheInfo {
   /** 缓存目录绝对路径 */
   dir: string;
@@ -228,6 +238,8 @@ export interface CacheInfo {
   bytes: number;
   /** 条目数（cache 目录下的文件数） */
   entries: number;
+  /** 当前进程内存中的缓存条目数。 */
+  memory_entries?: number;
   /** 当前 TTL，秒 */
   ttl_secs: number;
 }
@@ -558,6 +570,8 @@ export interface AppInfo {
   platform: string;
   /** 数据目录，用于「打开配置文件夹」 */
   data_dir: string;
+  /** 日志不可写时的可见说明，正常运行时为空。 */
+  logging_warning?: string | null;
 }
 
 /* ───────────────────────── 分类落地 ───────────────────────── */

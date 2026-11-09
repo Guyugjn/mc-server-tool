@@ -27,15 +27,17 @@ pub fn make_server_icon(source: &Path, out_dir: &Path) -> Result<std::path::Path
         ));
     }
 
-    let img = image::open(source).map_err(|e| {
-        format!(
-            "无法打开该图片（{}）：{e}。下一步：请选择 PNG 或 JPG 格式的图片。",
-            source.file_name().map_or_else(
-                || source.display().to_string(),
-                |n| n.to_string_lossy().to_string()
+    let img = crate::image_decode::read_bounded(source)
+        .and_then(|bytes| crate::image_decode::decode(&bytes))
+        .map_err(|e| {
+            format!(
+                "无法打开该图片（{}）：{e}。下一步：请选择 PNG 或 JPG 格式的图片。",
+                source.file_name().map_or_else(
+                    || source.display().to_string(),
+                    |n| n.to_string_lossy().to_string()
+                )
             )
-        )
-    })?;
+        })?;
 
     // 用 Triangle 而不是 Nearest：64×64 太小，最近邻会出明显锯齿。
     // 也不用 Lanczos——它在锐利边缘会产生振铃，而图标多是扁平色块。
@@ -154,6 +156,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 超大图标文件在读取像素前拒绝() {
+        let dir = temp_dir("bounded");
+        let source = dir.join("过大.png");
+        let file = std::fs::File::create(&source).unwrap();
+        file.set_len(crate::image_decode::MAX_ENCODED_BYTES + 1)
+            .unwrap();
+        drop(file);
+        let error = make_server_icon(&source, &dir).unwrap_err();
+        assert!(error.contains("32 MB 上限"), "{error}");
+        assert!(error.contains("下一步"), "{error}");
+        assert!(!dir.join(ICON_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

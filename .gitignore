@@ -38,8 +38,31 @@ node_modules
 *.AppImage
 *.snap
 
+# ── 发布目录（整个目录都不入库） ──
+# release/ 与源码同级，存放免安装 exe 及其旁边的 data/ 数据目录。
+# ⚠ data/ 里是运行时数据，含用户本机绝对路径与扫描结果：
+#   config.json / last-result.json / client-mods.json / cache / logs / background。
+#   这些内容既是隐私（个人路径），也是每次运行都会变的假 diff，
+#   必须整目录排除，不能只靠上面的 *.exe 规则挡住程序本体。
+/release
+
 # ── 本地测试数据（scripts/make_test_jars.py 的默认输出） ──
 /.tmp-test
+
+# ── 本地工作记录与草稿（仅本地留存，不入库） ──
+/.logistics
+/docs
+
+# ── 测试与构建缓存 ──
+.vite/
+coverage/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ── 仓库备份归档（.git 重写或迁移前留下的 zip，仅本地保留） ──
+/.git-备份-*.zip
+/.git-backup-*.zip
 
 # =============================================================================
 # 本地配置与凭据

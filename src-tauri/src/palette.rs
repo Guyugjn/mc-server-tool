@@ -29,8 +29,8 @@
 //! 这样「取色失败 / 没有背景图」的回落路径不需要任何额外代码——
 //! 天然就是「什么都不注入」。
 //!
-//! ⚠ 本模块**不做 IO**：图片字节由调用方读好后传进来，本模块只做纯计算。
-//! 这样它可以被单元测试直接覆盖，不需要真实文件系统。
+//! 本模块保留字节与像素两层纯计算入口；文件读取、资源限制与共享缓存
+//! 由 `image_decode` 负责，命令层取得缩略像素后再调用这里的算法。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -351,45 +351,10 @@ pub struct DecodedImage {
     pub pixels: Vec<u8>,
 }
 
-/// 解码图片并缩到合适尺寸。
-///
-/// ⚠ **必须缩放**，理由有三条，每条都是实测或明确的性能事实：
-/// 1. okmain 处理「合理尺寸」图片约 100 ms；4K 壁纸是它的十几倍；
-/// 2. 取色的目的是拿「整体色感」，缩到 256 边长后色相分布几乎不变；
-/// 3. 内存：3840×2560 的 RGBA 是 ~39 MB，缩放后不到 0.3 MB。
-///
-/// 用 `thumbnail` 而不是先解码再 `resize`：前者在解码阶段就按目标尺寸采样，
-/// 大图的 CPU 与峰值内存都低一个量级。
+/// 有界完整解码后缩到 256 边长，减少后续取色与区域采样的计算量。
+/// 缩略发生在完整解码之后；峰值内存由共享解码入口的尺寸与分配限制保护。
 fn decode_for_palette(image_bytes: &[u8]) -> Option<DecodedImage> {
-    use image::ImageReader;
-    use std::io::Cursor;
-
-    const TARGET_EDGE: u32 = 256;
-
-    let reader = ImageReader::new(Cursor::new(image_bytes))
-        .with_guessed_format()
-        .ok()?;
-    let img = reader.decode().ok()?;
-    if img.width() == 0 || img.height() == 0 {
-        return None;
-    }
-
-    let small = img.thumbnail(TARGET_EDGE, TARGET_EDGE);
-    // ⚠ okmain 的 `InputImage` 只认 `Rgb<u8>`，不认 `Rgba`。
-    // 背景图几乎都是带 alpha 的 PNG，必须先拍平成 RGB，
-    // 否则编译期就报 trait 不匹配（`TryFrom<&ImageBuffer<Rgba<u8>, _>>` 不存在）。
-    let rgb = small.to_rgb8();
-
-    // 缩到 256 边长后必然落在 u16 内；仍用 try_into 而不是 as，
-    // 免得哪天 TARGET_EDGE 被调大到 65535 以上时静默截断。
-    let width = u16::try_from(rgb.width()).ok()?;
-    let height = u16::try_from(rgb.height()).ok()?;
-
-    Some(DecodedImage {
-        width,
-        height,
-        pixels: rgb.into_raw(),
-    })
+    crate::image_decode::decode_sample(image_bytes)
 }
 
 /* ───────────────────────── 标题栏明暗判定 ───────────────────────── */
@@ -612,20 +577,6 @@ pub fn tone_from_surface(surface: Rgb) -> TitlebarTone {
 pub fn titlebar_tone_with_context(bytes: &[u8], ctx: ToneContext) -> Option<TitlebarTone> {
     let decoded = decode_for_palette(bytes)?;
     Some(tone_from_image_with_context(&decoded, ctx))
-}
-
-/// 解码图片供**分区域**取样使用。
-///
-/// 与 `extract_palette` / `titlebar_tone_with_context` 共用同一条
-/// `decode_for_palette` 链路——缩放尺寸、拍平 RGBA、错误吞掉的口径
-/// 全部一致。`adaptive_text` 模块需要拿到 `DecodedImage` 本体
-/// （而不是某个判定结果），因为要按窗口分区分别算，
-/// 所以这里只做一个可见性转接，不复制任何解码逻辑。
-///
-/// ⚠ 不在这里缓存：调用方（命令层）已经用 `spawn_blocking` 包住，
-/// 且壁纸只在换图/改参数时重算，一次解码约几十毫秒，不值得再加一层缓存。
-pub fn decode_for_adaptive(bytes: &[u8]) -> Option<DecodedImage> {
-    decode_for_palette(bytes)
 }
 
 /// 明暗判定的唯一出口：一个颜色 → 一档。
@@ -851,7 +802,7 @@ pub fn tokens_from_accent(accent: Rgb) -> PaletteTokens {
 
 /// 把 `#RRGGBB` 解析回 `Rgb`。解析失败返回 `None`（不静默兜底成黑色）。
 ///
-/// 公开出去是为了让验收工具（`src/bin/验证取色.rs`）能复核推导结果，
+/// 公开出去是为了让验收工具（`examples/验证取色.rs`）能复核推导结果，
 /// 不必在那边复制一份十六进制解析。
 pub fn parse_hex_for_check(text: &str) -> Option<Rgb> {
     let t = text.trim().trim_start_matches('#');

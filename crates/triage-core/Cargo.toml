@@ -15,8 +15,6 @@ publish = false
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 # 属性测试：用不变量代替逐例枚举，专门覆盖「输入空间太大、手写用例挑不全」

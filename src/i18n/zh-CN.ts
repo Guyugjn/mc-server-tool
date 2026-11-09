@@ -23,22 +23,14 @@ export const zhCN = {
   "pathCheck.continue": "仍使用此路径",
   "pathCheck.javaExecute": "检查 Java 版本会运行你选择的程序。请仅选择你信任的 Java 程序，是否继续？",
   "common.loading": "加载中…",
-  "common.selected": "已选",
   "common.cancel": "取消",
-  "common.confirm": "确认",
-  "common.save": "保存",
   "common.close": "关闭",
-  "common.delete": "删除",
   "common.clear": "清空",
   "common.browse": "浏览…",
   "common.retry": "重试",
-  "common.unknown": "未知",
-  "common.notSet": "（未设置）",
   "common.copyFileName": "复制文件名",
   "common.dash": "—",
-  "common.items": "{count} 个",
   "common.unitCount": "个",
-  "common.seconds": "{value} 秒",
   "common.clearSearch": "清除搜索",
   "common.viewAll": "查看全部分类",
   "common.expand": "展开详情",
@@ -53,7 +45,6 @@ export const zhCN = {
     "当前处于网页预览环境，无法读取本地文件与导出。请使用桌面版。",
   "error.configIo": "配置读写异常：{detail}",
   "error.notInTauri": "当前处于网页预览环境，无法读取本地文件。",
-  "error.browserPreviewDir": "（网页预览环境无法选择目录）",
   "error.withNextStep": "{detail}。请参考下方建议。",
   "error.saveFailed": "保存失败：{detail}",
   "error.loadFailed": "读取失败：{detail}",
@@ -68,27 +59,24 @@ export const zhCN = {
   "notice.copiedFileName": "已复制文件名",
   "notice.copiedText": "已复制到剪贴板",
   "notice.copyFailed": "复制失败：{detail}",
-  "notice.opened": "已打开",
   "notice.openFailed": "打开失败：{detail}",
   "notice.revealed": "已在资源管理器中定位",
   "notice.revealFailed": "定位失败：{detail}",
   "notice.configSaved": "设置已保存",
-  "notice.configSaveFailed": "设置未能保存：{detail}",
   "notice.initRetried": "初始化已完成，联网查询可用",
   "notice.resultCleared": "已清空结果",
   "notice.resultClearFailed": "清空失败：{detail}，界面已保留原结果",
   "notice.summaryCopied": "已复制摘要",
   "notice.overrideSet": "已改判为「{side}」",
   "notice.overrideCleared": "已恢复为自动判定",
+  "notice.overrideAutoUnavailable": "已撤销手动改判，但有 {count} 项缺少可恢复的自动结论，已改为待确认。请重新扫描这些模组。",
   "notice.exported": "已导出 {count} 个文件",
-  "notice.retry": "重试",
 
   /* ═══════════════ 长任务状态 ═══════════════ */
 
   "task.running": "进行中",
   "task.cancelling": "正在停止，等待当前请求结束",
   "task.cancelled": "已停止 · 已处理 {count} 个",
-  "task.cancellingProgress": "正在停止 · 已处理 {done} / {total}",
   "task.failed": "{title}失败",
   "task.retry": "重试",
   "task.viewLog": "查看日志",
@@ -121,8 +109,6 @@ export const zhCN = {
      用户要求「侧边栏分为两个不同的功能」：
        ① 分类模组：只分类，终点是结论
        ② 生成服务端：也分类，但终点是服务端目录 */
-  "sidebar.group.flows": "功能",
-  "sidebar.group.system": "系统",
   "sidebar.openAppearance": "外观设置",
   "sidebar.status.scanned": "上次扫描 {count} 个",
   "sidebar.status.never": "暂无扫描记录",
@@ -146,8 +132,6 @@ export const zhCN = {
   "classify.title": "分类结果",
   "classify.subtitle.idle": "判断每个模组该装在哪边",
   "classify.subtitle.scanning": "正在扫描 {done} / {total}",
-  "classify.subtitle.done": "判断每个模组该装在哪边 · 本次扫描 {count} 个",
-  "classify.subtitle.restored": "判断每个模组该装在哪边 · 上次扫描 {count} 个",
 
   /* ═══════════════ 分类模块：二级标签 ═══════════════ */
 
@@ -168,10 +152,6 @@ export const zhCN = {
   "results.status.cancelled": "已停止 · {total} 个 · {seconds} 秒",
   "results.status.review": "{count} 个需检查",
 
-  "results.stat.total": "总数",
-  "results.stat.elapsed": "耗时 {seconds} 秒",
-  "results.stat.both": "两端都需要",
-  "results.stat.client": "仅客户端",
   "results.stat.unresolved": "待确认",
 
   "results.export": "导出报告",
@@ -191,10 +171,6 @@ export const zhCN = {
   "results.exportNeedDesktop": "导出需要在桌面版中使用。",
   "results.exportNeedFormat": "请至少选择一种报告格式。",
 
-  "results.contested": "{count} 个有分歧",
-  "results.damaged": "{count} 个无法读取",
-  "results.attentionHint":
-    "{count} 个条目需要人工确认（待确认、来源存在分歧，或文件无法读取）。展开行可查看详情并直接改判。",
 
   /* ── 异常汇总条（第 6.1 节：把孤立徽章改成可点击的汇总条） ── */
 
@@ -206,16 +182,8 @@ export const zhCN = {
   "results.check.only": "只看需要检查",
   "results.check.clear": "显示全部",
 
-  /* ── 完成状态（第 6.5 节） ── */
 
-  "results.complete.title": "分类完成",
-  "results.complete.detail":
-    "{total} 个模组 · 用时 {seconds} 秒 · {unresolved} 个需要确认",
-  "results.complete.allClear": "{total} 个模组 · 用时 {seconds} 秒 · 全部有结论",
-  "results.complete.viewUnresolved": "查看待确认",
-  "results.complete.export": "导出报告",
   "results.complete.gotoBuild": "生成服务端",
-  "results.complete.dismiss": "收起完成提示",
 
   /* ── 搜索与可见数量（第 P2 节：搜索提示与叠加关系） ── */
 
@@ -319,6 +287,7 @@ export const zhCN = {
   "detail.manualProvider": "手动判定",
   "detail.manualRationaleList": "已在结果表中指定该分类",
   "detail.manualRationale": "已为这个模组指定分类",
+  "detail.autoVerdictUnavailable": "已撤销手动改判，但本轮没有保留自动结论。请重新扫描后再确认分类。",
 
   /* ═══════════════ 分类模块：落地页 ═══════════════ */
 
@@ -358,7 +327,6 @@ export const zhCN = {
   "output.failed": "失败 {count}",
   "output.totalSize": "共 {size}",
   "output.interrupted": "已中断",
-  "output.failLine": "{name}：{reason}",
   "output.skippedHint":
     "跳过的文件在目标目录中已存在。如需覆盖，请启用上方「允许覆盖」后重新执行。",
 
@@ -439,11 +407,6 @@ export const zhCN = {
   "build.preparing": "准备中…",
   "build.done": "完成",
 
-  "build.step.pick": "选实例",
-  "build.step.classify": "分类模组",
-  "build.step.java": "选 Java",
-  "build.step.options": "配选项",
-  "build.step.generate": "生成",
 
   "build.section.pick": "选择客户端实例",
   "build.section.pickDesc":
@@ -459,9 +422,6 @@ export const zhCN = {
   "build.classify.run": "开始分类",
   "build.classify.rerun": "重新分类",
   "build.classify.dirHint": "将扫描：{dir}",
-  "build.classify.noDir":
-    "还没有确定 mods 目录。请先在上一步选择客户端实例，或直接指定 mods 目录。",
-  "build.classify.pickDir": "指定 mods 目录",
   "build.classify.done": "已分类 {total} 个模组",
   "build.classify.summary":
     "两端都需要 {both} 个 · 仅客户端 {client} 个 · 待确认 {unresolved} 个",
@@ -470,7 +430,6 @@ export const zhCN = {
   "build.classify.acceptUnresolved": "忽略这 {count} 个待确认项，直接生成",
   "build.classify.acceptUnresolvedHint":
     "这些模组所有数据源都没有给出结论。忽略意味着它们不会进入服务端，联机时若确实需要，可能出现缺内容的报错。",
-  "build.classify.needResult": "需要先完成一次分类才能继续。",
   "build.classify.needScan": "请先完成当前实例的模组分类。",
   "build.classify.needReview": "请确认待确认项的处理方式后再生成。",
   "build.classify.empty": "所选目录未发现模组，请检查目录后重新分类。",
@@ -482,10 +441,8 @@ export const zhCN = {
 
   "build.status.done": "已完成",
   "build.status.current": "当前",
-  "build.status.pending": "待开始",
   "build.status.locked": "待开始",
   "build.locked.needJava": "选择 Java 后可继续",
-  "build.locked.needOutDir": "选择输出目录后可继续",
   "build.summary.instance":
     "{loader} · Minecraft {version} · {mods} 个模组",
   "build.summary.java": "Java {major} · {path}",
@@ -541,7 +498,6 @@ export const zhCN = {
   "build.javaTable.colGame": "游戏版本",
   "build.javaTable.colJava": "推荐 Java",
   "build.javaTable.colStatus": "状态",
-  "build.javaTable.yourJava": "你选的 Java {major}",
   "build.javaTable.meets": "满足",
   "build.javaTable.tooLow": "不足",
   "build.javaTable.above": "高于要求",
@@ -560,15 +516,12 @@ export const zhCN = {
     "程序会自动扫描系统中已安装的 Java。未找到时可手动指定 java.exe。",
   "build.rescanJava": "重新扫描",
   "build.noJava": "未找到可用的 Java。",
-  "build.javaVersionLow": "版本不足",
-  "build.javaVersionMatch": "版本匹配",
   "build.javaBits": "{vendor} · {arch} 位",
   "build.pickJavaManually": "手动指定 java.exe",
   "build.javaFilter": "Java 可执行文件",
   "build.javaEmptyFix":
     "下一步：安装 64 位 JDK（Minecraft 1.20.5 及以上需要 21，1.18–1.20.4 需要 17），然后点击「重新扫描」，或直接手动指定 java.exe。",
 
-  "build.section.dirs": "3. 选择要复制的目录",
   "build.section.dirsDesc": "仅列出实际存在的目录。标记为「推荐」的默认勾选。",
   "build.recommended": "推荐",
   "build.dirStat": "{count} 个文件 · {size}",
@@ -581,7 +534,6 @@ export const zhCN = {
   "build.dirs.total": "当前预计复制 {count} 个文件 · {size}",
   "build.dirs.selected": "已选 {selected} / {total} 个目录",
 
-  "build.section.out": "4. 输出位置",
   "build.section.outDesc": "服务端将生成在此处。目录不存在时会自动创建。",
   "build.outPlaceholder": "选择或输入输出目录",
   "build.zipAfter": "同时生成 zip",
@@ -612,7 +564,6 @@ export const zhCN = {
   "diag.kind": "判定原因",
   "diag.summary": "发生了什么",
   "diag.mods": "日志中提及的模组",
-  "diag.advice": "建议的处理方式",
   "diag.highlights": "关键报错行",
   "diag.noHighlights": "日志中未发现明显的报错行，请查看下方完整日志。",
   "diag.fullLog": "完整日志",
@@ -639,7 +590,6 @@ export const zhCN = {
   "build.kv.copiedConfigs": "复制的配置",
   "build.kv.launchVerified": "启动验证",
   "build.launchVerifiedYes": "已通过",
-  "build.launchVerifiedNo": "未验证",
   "build.launchVerifiedSkipped": "没有开启验证",
   "build.launchVerifiedFailed": "验证失败",
   "build.kv.launchLog": "验证日志",
@@ -673,7 +623,6 @@ export const zhCN = {
   "settings.nav.searchEmpty": "没有匹配的分区",
   "settings.nav.back": "返回",
   "settings.nav.backHint": "回到上一次的模块",
-  "settings.nav.current": "当前分区",
 
   /* ── 设置分区的一句话说明（侧栏搜索匹配用）──
      与 `settings.tab.*` 分开：标签名要短（侧栏一行放得下），
@@ -688,8 +637,6 @@ export const zhCN = {
 
   /* ── 设置分组（第 8.1 节：按用户任务分组） ── */
 
-  "settings.group.scan": "扫描",
-  "settings.group.server": "生成服务端",
   "settings.group.ui": "界面",
   "settings.groupHint.scan": "数据源、扫描行为、改判记录与判定规则决定扫描结果怎么来的。",
   "settings.groupHint.server": "服务端默认值与路径决定生成出来的目录长什么样。",
@@ -703,7 +650,6 @@ export const zhCN = {
   "src.reading": "正在读取配置…",
   "src.priority": "查询顺序 {order}",
   "src.enabled": "已启用",
-  "src.disabled": "已关闭",
   "src.noNotes": "无补充说明",
   "src.enableLabel": "启用 {name}",
   "src.concurrency": "{name} 并发数",
@@ -740,9 +686,9 @@ export const zhCN = {
   "log.exportedTo": "导出位置：{path}",
   "log.empty": "还没有日志。运行一次分类后，这里会记录每个模组的判定过程。",
   "log.noMatch": "没有匹配的日志。",
-  "log.truncated": "仅显示最近 {shown} 条（共 {total} 条），导出可拿到全部。",
   "log.keepHint": "日志只记录本次分类的过程，重新扫描会清空。",
   "log.droppedHint": "更早的 {count} 条因超出上限已被丢弃；导出只包含当前保留的部分。",
+  "log.droppedAtLeastHint": "至少 {count} 条较早日志未显示，丢弃计数正在校准；完整日志可导出。",
   "log.level.info": "信息",
   "log.level.warn": "警告",
   "log.level.error": "错误",
@@ -750,7 +696,7 @@ export const zhCN = {
   /* ── 设置：扫描行为 ── */
 
   "scan.retries.title": "失败重试",
-  "scan.retries.desc": "单个模组查询失败后的重试次数。间隔为 1 秒、3 秒。",
+  "scan.retries.desc": "单个模组查询失败后的重试次数。间隔约 1 秒、3 秒，并加入随机抖动。",
   "scan.retries.count": "{count} 次",
   "scan.retries.hint":
     "重试仅针对网络失败。「查不到这个模组」不属于失败，不会重试。",
@@ -762,6 +708,10 @@ export const zhCN = {
   "scan.cache.title": "缓存",
   "scan.cache.desc": "查询结果会保存到本地，同一模组再次扫描时不再联网。",
   "scan.cache.ttl": "保留时长",
+  "scan.cache.custom": "自定义（{seconds} 秒）",
+  "log.windowHint": "仅检索最近 {shown} 条，共 {total} 条；完整日志可导出。",
+  "results.scanWarnings": "扫描已完成，但有以下警告",
+  "error.loggingUnavailable": "日志文件不可用：{detail}",
   "scan.cache.days": "{count} 天",
   "scan.cache.hint":
     "按设定天数保存，到期后重新联网。上限 90 天，避免缓存无限增长。",
@@ -770,7 +720,7 @@ export const zhCN = {
   "scan.cache.location": "缓存位置",
   "scan.cache.clear": "清空缓存",
   "scan.cache.clearing": "正在清空…",
-  "scan.cache.cleared": "已清空 {count} 个缓存文件",
+  "scan.cache.clearedReport": "已清理 {entries} 条内存记录和 {files} 个磁盘缓存文件（{size}）",
   "scan.cache.clearConfirmTitle": "确认清空缓存？",
   "scan.cache.clearConfirmBody":
     "清空后下次扫描将重新联网，模组较多时可能多花几分钟。仅删除 cache 目录中的内容，不会影响配置与上次扫描结果。",
@@ -854,7 +804,6 @@ export const zhCN = {
   "ov.search": "搜索模组 ID 或备注",
   "ov.col.mod": "模组 ID",
   "ov.col.verdict": "改判为",
-  "ov.col.note": "备注",
   "ov.col.created": "记录时间",
   "ov.col.lastUsed": "最近命中",
   "ov.neverUsed": "尚未命中",
@@ -942,11 +891,11 @@ export const zhCN = {
   /* ── 设置：恢复出厂 ── */
   "reset.title": "恢复出厂设置",
   "reset.desc":
-    "清空所有设置、上次扫描结果、背景图、查询缓存与窗口位置，恢复到初始状态。日志会保留，便于排查问题。",
+    "清空所有设置、客户端模组学习名单与例外、上次扫描结果、背景图、查询缓存与窗口位置，恢复到初始状态。日志会保留，便于排查问题。",
   "reset.button": "恢复出厂设置",
   "reset.confirmTitle": "确认清空所有设置？",
   "reset.confirmBody":
-    "将删除：数据源开关、扫描参数、外观与背景图、服务端默认值、路径记录、全部改判记录、上次扫描结果、查询缓存。此操作不可撤销，日志会保留。",
+    "将删除：数据源开关、扫描参数、外观与背景图、服务端默认值、路径记录、全部改判记录、客户端模组学习名单与例外、上次扫描结果、查询缓存与窗口位置。此操作不可撤销，日志会保留。",
   "reset.confirmYes": "确认清空并重启界面",
   "reset.running": "正在清空…",
   "reset.done": "已恢复出厂设置，界面将回到初始状态",
@@ -1044,7 +993,6 @@ export const zhCN = {
   "ap.bg.pickFailed": "选择图片失败：{detail}",
   "ap.bg.picked": "背景已更新",
   "ap.bg.loadFailed": "无法读取背景图（文件可能已被删除）。请重新选择。",
-  "ap.bg.size": "{size}",
 
   "ap.density.title": "信息密度",
   "ap.density.desc": "仅影响表格行高，不改变字号。",
@@ -1093,7 +1041,6 @@ export const zhCN = {
   "drop.title": "松开以选择这个目录",
   "drop.hint": "拖入 mods 目录或整合包根目录",
   "drop.notDir": "拖入的不是文件夹，无法用于扫描",
-  "drop.noMods": "该文件夹中没有找到 mods 目录，也没有 jar 文件",
   "drop.picked": "已选择：{path}",
 
   /* ═══════════════ 关闭窗口前保存（第 P0 节） ═══════════════ */
@@ -1104,7 +1051,6 @@ export const zhCN = {
     "设置保存失败：{detail}。现在关闭会丢失刚才的修改。可以重试，或不保存直接关闭。",
   "close.retry": "重新保存",
   "close.discard": "不保存，直接关闭",
-  "close.saved": "设置已保存",
 
   /* ═══════════════ 进度与阶段 ═══════════════ */
 
@@ -1146,12 +1092,6 @@ export const zhCN = {
 
   /* ═══════════════ 环境自检项（第 P1 节：标题不得写死站点名） ═══════════════ */
 
-  "selfcheck.network.label": "已启用数据源网络可访问性",
-  "selfcheck.network.labelOk": "网络可访问：{names}",
-  "selfcheck.network.advice":
-    "已启用的数据源均无法连接。请检查网络或代理设置；也可以仅依赖本地判定，但待确认项会相应增多。",
-  "selfcheck.network.adviceWithFailures":
-    "以下来源无法连接：{names}。请检查网络或代理设置；也可以关闭它们，仅使用本地判定，但待确认项会相应增多。",
 
   /* ═══════════════ 时间 ═══════════════ */
 
@@ -1161,22 +1101,12 @@ export const zhCN = {
   "time.daysAgo": "{count} 天前",
   "time.unknown": "之前",
 
-  /* ═══════════════ 汇总说明 ═══════════════ */
-
-  "summary.empty": "该目录中没有找到 jar 文件。",
-  "summary.total": "共扫描 {total} 个模组。",
-  "summary.withParts": "共扫描 {total} 个模组，其中 {parts}。",
-  "summary.partBoth": "{count} 个需要复制到服务端",
-  "summary.partClient": "{count} 个为纯客户端",
-  "summary.partUnresolved": "{count} 个仍需人工确认",
-
   /* ═══════════════ 大小单位 ═══════════════ */
 
   "size.bytes": "{value} B",
   "size.kb": "{value} KB",
   "size.mb": "{value} MB",
   "size.gb": "{value} GB",
-  "size.ms": "{value} 毫秒",
 } as const;
 
 /** 中文语言包的键名类型 */

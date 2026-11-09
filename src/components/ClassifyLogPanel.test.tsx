@@ -33,6 +33,7 @@ beforeEach(() => {
   useApp.setState({
     classifyLog: [],
     classifyLogDropped: 0,
+    classifyLogDroppedAtLeast: false,
     exportClassifyLog: vi.fn() as never,
     notify: { success: vi.fn(), error: vi.fn() } as never,
   });
@@ -84,10 +85,43 @@ describe("分类日志面板", () => {
     useApp.setState({ classifyLog: many });
     render(<ClassifyLogPanel />);
 
-    expect(screen.getByText(/仅显示最近 500 条/)).toBeTruthy();
+    expect(screen.getByText(/仅检索最近 500 条/)).toBeTruthy();
     // 最新的一条在，最早的被截断
     expect(screen.getByText(/第 619 条/)).toBeTruthy();
     expect(screen.queryByText(/第 0 条/)).toBeNull();
+  });
+
+  it("PRF-B5118：先截最近500条再筛选，旧问题不混入窗口", () => {
+    useApp.setState({ classifyLog: [entry(0, "warn", "窗口外警告"), ...Array.from({ length: 500 }, (_, i) => entry(i + 1, "info", `正常${i}`))] });
+    render(<ClassifyLogPanel />);
+    expect(screen.queryByText("窗口外警告")).toBeNull();
+    expect(screen.getByText(/仅检索最近 500 条/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("按模组名或内容搜索"), { target: { value: "窗口外" } });
+    expect(screen.queryByText("窗口外警告")).toBeNull();
+    expect(screen.getByText(/仅检索最近 500 条/)).toBeTruthy();
+  });
+
+  it("PRF-B5118：搜索只访问尾部窗口，不读取窗口外消息", () => {
+    const old = entry(0, "warn", "旧消息");
+    Object.defineProperty(old, "message", { get: () => { throw new Error("不应检索窗口外消息"); } });
+    useApp.setState({ classifyLog: [old, ...Array.from({ length: 500 }, (_, i) => entry(i + 1, "warn", `最新${i}`))] });
+    render(<ClassifyLogPanel />);
+    fireEvent.change(screen.getByLabelText("按模组名或内容搜索"), { target: { value: "最新499" } });
+    expect(screen.getByText("最新499")).toBeTruthy();
+  });
+
+  it("兼容真实旧IPC省略空主体字段的scan日志，搜索不崩溃", () => {
+    const payload = { seq: 0, elapsed_ms: 0, level: "warn", category: "scan", message: "开始扫描" } as ClassifyLogEntry;
+    useApp.setState({ classifyLog: [payload] });
+    render(<ClassifyLogPanel />);
+    fireEvent.change(screen.getByLabelText("按模组名或内容搜索"), { target: { value: "扫描" } });
+    expect(screen.getByText("开始扫描")).toBeTruthy();
+  });
+
+  it("计数预算耗尽时明确显示至少数量与正在校准", () => {
+    useApp.setState({ classifyLogDropped: 7, classifyLogDroppedAtLeast: true });
+    render(<ClassifyLogPanel />);
+    expect(screen.getByText(/至少 7 条.*校准/)).toBeTruthy();
   });
 
   it("丢弃过旧日志时如实告知，不假装日志完整", () => {

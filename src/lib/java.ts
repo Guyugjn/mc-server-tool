@@ -8,7 +8,7 @@
  * 实现（那边要给安装器与启动脚本用）。两份必须一致——这里多一份是为了
  * 让界面能在**不调后端**的情况下画出「各版本推荐」对照表。
  *
- * ⚠ 改动任何一侧都要同步另一侧。`java.test.ts` 里有交叉断言。
+ * 两侧测试均读取 `java-requirements.fixture.json`，覆盖版本分界与解析边界。
  */
 
 /** 一条对照记录。 */
@@ -44,13 +44,14 @@ export function parseVersion(v: string): [number, number, number] | null {
   if (parts.length < 2) return null;
 
   const num = (s: string): number => {
-    const m = /^\d+/.exec(s);
-    return m ? Number(m[0]) : Number.NaN;
+    if (!/^\+?\d+$/.test(s)) return Number.NaN;
+    const value = Number(s);
+    return value <= 0xffff_ffff ? value : Number.NaN;
   };
 
   const major = num(parts[0]!);
   const minor = num(parts[1]!);
-  const patch = parts.length > 2 ? num(parts[2]!) : 0;
+  const patch = parts.length > 2 ? num(parts[2]!.split(/[-+_]/)[0]!) : 0;
 
   if (Number.isNaN(major) || Number.isNaN(minor)) return null;
   return [major, minor, Number.isNaN(patch) ? 0 : patch];

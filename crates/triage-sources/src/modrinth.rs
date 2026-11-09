@@ -196,10 +196,11 @@ impl ModrinthSource {
         for query in queries.iter().take(SEARCH_ATTEMPTS) {
             tried.push(query);
             match self.search_once(http, query, profile).await {
-                SearchAttempt::Found(evidence) => return Some(evidence),
-                SearchAttempt::NoHit => continue,
-                // 限流、网络错误、身份不一致：都是「这一轮到此为止」的结论
-                SearchAttempt::Stop(evidence) => return Some(evidence),
+                // 找到结论或遇到来源级失败，都结束本轮换词。
+                SearchAttempt::Found(evidence) | SearchAttempt::Stop(evidence) => {
+                    return Some(evidence);
+                }
+                SearchAttempt::NoHit => {}
             }
         }
         // 一个词都没命中。把试过的词写进证据，用户才知道程序到底发了什么。

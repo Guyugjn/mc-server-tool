@@ -18,6 +18,7 @@
 //! 3. **敏感面最小**。只记模组标识与来源结论，不记本机路径以外的用户数据。
 //!    文件路径对排障必要（要能对上是哪个 jar），因此保留。
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -43,13 +44,13 @@ pub struct ClassifyLogEntry {
     /// 归类，便于前端按类型过滤
     pub category: LogCategory,
     /// 关联的模组（没有则为空）
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub mod_id: String,
     /// 关联的 jar 文件名
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub file_name: String,
     /// 数据源 id（不是来源相关的记录则为空）
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub source: String,
     /// 给用户看的一句话
     pub message: String,
@@ -96,7 +97,7 @@ pub struct ClassifyLog {
 
 #[derive(Default)]
 struct LogState {
-    entries: Vec<ClassifyLogEntry>,
+    entries: VecDeque<ClassifyLogEntry>,
     next_seq: u64,
     /// 因超出上限被丢弃的条数，导出时如实报告
     dropped: u64,
@@ -140,7 +141,7 @@ impl ClassifyLog {
         state.next_seq += 1;
 
         if state.entries.len() >= MAX_ENTRIES {
-            state.entries.remove(0);
+            state.entries.pop_front();
             state.dropped += 1;
         }
 
@@ -154,7 +155,7 @@ impl ClassifyLog {
             source: clip(source),
             message: clip(&message.into()),
         };
-        state.entries.push(entry.clone());
+        state.entries.push_back(entry.clone());
         Some(entry)
     }
 
@@ -166,7 +167,7 @@ impl ClassifyLog {
                 state
                     .entries
                     .iter()
-                    .filter(|e| e.seq >= after)
+                    .filter(|e| e.seq > after)
                     .cloned()
                     .collect()
             },
@@ -178,7 +179,7 @@ impl ClassifyLog {
         self.inner.lock().map_or_else(
             |_| LogSnapshot::default(),
             |state| LogSnapshot {
-                entries: state.entries.clone(),
+                entries: state.entries.iter().cloned().collect(),
                 dropped: state.dropped,
                 total: state.entries.len() as u64,
             },
@@ -283,9 +284,11 @@ mod tests {
             )
             .unwrap();
         assert!(b.seq > a.seq);
-        assert_eq!(log.since(0).len(), 2);
-        assert_eq!(log.since(b.seq).len(), 1);
-        assert_eq!(log.since(b.seq)[0].mod_id, "jei");
+        assert_eq!(log.snapshot().entries.len(), 2);
+        assert_eq!(log.since(a.seq).len(), 1);
+        assert_eq!(log.since(a.seq)[0].mod_id, "jei");
+        assert!(log.since(b.seq).is_empty());
+        assert!(log.since(u64::MAX).is_empty());
         // 推出去的那一条必须含完整文案，不能是空串
         assert_eq!(b.message, "未命中");
         assert_eq!(b.source, "mcmod");
@@ -310,6 +313,33 @@ mod tests {
         assert_eq!(snap.dropped, 5);
         // 保留的应当是最新的那些
         assert!(snap.entries.last().unwrap().message.contains("第 20004 条"));
+        assert_eq!(snap.entries.first().unwrap().seq, 5);
+        assert!(
+            snap.entries
+                .windows(2)
+                .all(|pair| pair[1].seq == pair[0].seq + 1)
+        );
+        assert_eq!(log.since(19_999).len(), 5);
+    }
+
+    #[test]
+    #[ignore = "按需测量满载日志追加成本"]
+    fn 满载后连续追加一万条的耗时() {
+        let log = ClassifyLog::new();
+        log.reset();
+        for _ in 0..MAX_ENTRIES {
+            log.push(LogLevel::Info, LogCategory::Scan, "", "", "", "预填充");
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            log.push(LogLevel::Info, LogCategory::Scan, "", "", "", "新记录");
+        }
+        eprintln!("满载后追加一万条耗时：{:?}", started.elapsed());
+        let snapshot = log.snapshot();
+        assert_eq!(snapshot.total as usize, MAX_ENTRIES);
+        assert_eq!(snapshot.dropped, 10_000);
+        assert_eq!(snapshot.entries.first().unwrap().seq, 10_000);
+        assert_eq!(snapshot.entries.last().unwrap().seq, 29_999);
     }
 
     #[test]
@@ -349,11 +379,46 @@ mod tests {
     fn 超长字段按字符截断不切碎中文() {
         let log = ClassifyLog::new();
         log.reset();
-        let long = "机械".repeat(400);
-        log.push(LogLevel::Info, LogCategory::Read, "", "", "", long);
+        let 长文本 = "机械".repeat(400);
+        log.push(LogLevel::Info, LogCategory::Read, "", "", "", 长文本);
         let msg = &log.snapshot().entries[0].message;
         assert!(msg.chars().count() <= MAX_FIELD_CHARS + 1);
         assert!(msg.ends_with('…'));
+    }
+
+    #[test]
+    fn 空模组日志的事件与快照均保留字符串字段() {
+        let log = ClassifyLog::new();
+        log.reset();
+        let entry = log
+            .push(LogLevel::Info, LogCategory::Scan, "", "", "", "开始扫描")
+            .unwrap();
+        let event = serde_json::to_value(&entry).unwrap();
+        let snapshot = serde_json::to_value(log.snapshot()).unwrap();
+        for payload in [&event, &snapshot["entries"][0]] {
+            for field in ["mod_id", "file_name", "source"] {
+                assert_eq!(
+                    payload.get(field).and_then(serde_json::Value::as_str),
+                    Some(""),
+                    "IPC 必须保留空字符串字段：{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 旧日志缺少可选字段仍可反序列化为空字符串() {
+        let entry: ClassifyLogEntry = serde_json::from_value(serde_json::json!({
+            "seq": 0,
+            "elapsed_ms": 0,
+            "level": "info",
+            "category": "scan",
+            "message": "开始扫描"
+        }))
+        .unwrap();
+        assert!(entry.mod_id.is_empty());
+        assert!(entry.file_name.is_empty());
+        assert!(entry.source.is_empty());
     }
 
     #[test]

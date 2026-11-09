@@ -137,7 +137,7 @@
 │   │   ├── installer.rs          加载器官方安装：版本解析、下载、跑安装器
 │   │   ├── launch.rs             启动服务端并判定是否真的起来了
 │   │   ├── manifest.rs           服务端产出账本与用户数据保护
-│   │   ├── clientlist.rs         已安装客户端实例枚举
+│   │   ├── clientlist.rs         客户端模组学习名单与例外的持久化
 │   │   ├── output.rs             分类结果落地（三目录复制）
 │   │   ├── java.rs               Java 运行时发现与版本校验
 │   │   ├── variables.rs          需要用户填写的变量占位替换
@@ -152,7 +152,8 @@
 │   │   ├── logging.rs            日志初始化（控制台 + 文件）
 │   │   ├── store.rs              扫描结果持久化
 │   │   ├── report.rs             报告导出（CSV / JSON / TXT / HTML / Markdown）
-│   │   └── commands.rs           前端可调用的命令
+│   │   ├── commands.rs           命令领域模块入口
+│   │   └── commands/             应用、扫描、构建、缓存、日志等领域命令
 │   ├── capabilities/             Tauri 权限清单
 │   ├── icons/                    应用图标（多尺寸 + ico）
 │   ├── examples/                 手动验证用示例程序
@@ -329,7 +330,7 @@ MODTRIAGE_LOG=debug npm run app:dev
 ### 恢复出厂设置
 
 设置 → 路径 → 底部「恢复出厂设置」，两步确认后清空：`config.json`、`last-result.json`、
-`background/`、`cache/`。**保留 `logs/`**，便于事后排查。
+`client-mods.json`（学习记录与例外）、`background/`，并清空内存及磁盘查询缓存。**保留 `logs/`**，便于事后排查。
 
 ---
 
@@ -401,7 +402,7 @@ MODTRIAGE_LOG=debug npm run app:dev
 ```
 预检查（目录 / Java / 游戏版本）
   → 解析加载器版本（不填就查各加载器官方的发布渠道）
-  → 下载官方安装器并执行（Fabric 直接下现成的服务端 jar）
+  → 下载官方安装器，校验官方摘要后执行（Fabric 使用官方安装器生成服务端）
   → 校验产物（只认 run.bat / run.sh / 服务端 jar，认半成品 libraries 会误报成功）
   → 只复制分类结果里「两端都需要」的模组
   → 复制勾选的配置目录

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   FLOWS,
-  blockReason,
   canGenerate,
   isCompleteScanFor,
   currentStepIndex,
@@ -10,7 +9,6 @@ import {
   isStepDone,
   nextStep,
   stepStates,
-  suggestedNext,
   type FlowInput,
 } from "./flow";
 
@@ -222,28 +220,13 @@ describe("进度与下一步", () => {
     expect(nextStep("build", done)).toBeNull();
   });
 
-  it("suggestedNext 不跨功能跳转：功能一做完也不会把人推到功能二", () => {
+  it("nextStep 不跨功能跳转：功能一做完也不会把人推到功能二", () => {
     // 用户可能只想分类、导出报告就结束
     const classifyDone = blank({
       selectedDir: "D:/m",
       hasResult: true,
       unresolved: 0,
     });
-    expect(suggestedNext("classify", classifyDone)).toBeNull();
-  });
-});
-
-describe("导航软锁：只在真进不去时给原因", () => {
-  it("设置永远可进", () => {
-    for (const m of ["settings"] as const) {
-      expect(blockReason(m, blank())).toBeNull();
-    }
-  });
-
-  it("两个功能各自独立：没做过分类也能进生成服务端", () => {
-    // 这是「两个功能」的直接体现。若这里返回原因，
-    // 就等于把功能二做成了功能一的下游——用户明确否掉了这个模型。
-    expect(blockReason("build", blank())).toBeNull();
-    expect(blockReason("classify", blank())).toBeNull();
+    expect(nextStep("classify", classifyDone)).toBeNull();
   });
 });

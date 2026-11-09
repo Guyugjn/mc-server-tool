@@ -4,16 +4,7 @@
 //! `server.properties` 全被改过。再次生成到同一目录时，程序必须知道
 //! **哪些是本工具产的、哪些是用户的**，否则一次清理就会删掉存档。
 //!
-//! 三道保守闸门，都是「宁可少删、不可多删」：
-//!
-//! 1. **没有账本就不动**：目录里没有 `manifest.json` 说明不是我们生成的，
-//!    这时任何删除都是猜。
-//! 2. **账本读不出来就不动**：不理解的账本不能拿来当删除依据。
-//! 3. **本轮一个文件都没产出就不动**：那说明这次是坏运行而不是空整合包，
-//!    照着它删会把整个包清空。
-//!
-//! 这一轮**只做「写清单 + 保护」，不做删除**（prune）。删除分两步走：
-//! 先把账本与保护跑稳，再开删除。
+//! 本模块只记录产出、比较版本并识别内容变化，不根据账本自动删除文件。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -149,95 +140,6 @@ pub fn compare_versions(
     }
 }
 
-/// 用户数据保护名单：这些路径**永不删除**，即使它们出现在旧账本里。
-///
-/// 判据是「用户会往里写东西」。世界、日志、被封玩家、白名单、运维名单
-/// 都是开服期间被服务端自己改的文件，删掉等于删用户的数据。
-///
-/// 目录项以 `/` 结尾，表示整个子树。
-///
-/// ⚠ 当前这一轮**还没开删除**（prune），所以这份名单与下面的
-/// `is_protected` / `stale_files` 暂时没有调用点。刻意保留而不是删掉：
-/// 它们是下一轮开删除时的唯一防线，而且已有单测守着。
-/// 真要删除时，**必须先读这几个函数的注释**再动手。
-#[allow(dead_code)]
-const PROTECTED_PREFIXES: &[&str] = &[
-    "world/",
-    "world_nether/",
-    "world_the_end/",
-    "logs/",
-    "crash-reports/",
-    "backups/",
-];
-
-/// 单个文件级别的保护名单。
-#[allow(dead_code)]
-const PROTECTED_FILES: &[&str] = &[
-    "banned-ips.json",
-    "banned-players.json",
-    "ops.json",
-    "whitelist.json",
-    "usercache.json",
-    "server.properties",
-    "eula.txt",
-    "user_jvm_args.txt",
-    "variables.txt",
-    MANIFEST_NAME,
-];
-
-/// 这个相对路径是否受保护（永不自动删除）。
-#[allow(dead_code)]
-pub fn is_protected(rel: &str) -> bool {
-    let normalized = rel.replace('\\', "/");
-    let lower = normalized.to_lowercase();
-
-    if PROTECTED_PREFIXES
-        .iter()
-        .any(|p| lower == p.trim_end_matches('/') || lower.starts_with(p))
-    {
-        return true;
-    }
-
-    // 只比最后一段：服务端根下的 ops.json 与子目录里的同名文件都该保护
-    if let Some(name) = lower.rsplit('/').next()
-        && PROTECTED_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
-    {
-        return true;
-    }
-
-    false
-}
-
-/// 上一版产出、这一版不再需要的文件（候选删除集）。
-///
-/// 三道闸门全部保留，任一条不满足就返回空：
-/// - 没有旧账本 → 空
-/// - 本轮产出为空 → 空
-/// - 受保护的路径 → 不列入
-///
-/// ⚠ 当前轮次**还没开删除**，本函数没有调用点。留着是因为下一轮开 prune
-/// 时它是唯一的候选集来源，且已有单测覆盖「产出为空返回空」这条护栏。
-#[allow(dead_code)]
-pub fn stale_files(previous: &Manifest, current: &BTreeMap<String, String>) -> Vec<String> {
-    if current.is_empty() {
-        // 一个文件都没产出说明这次是坏运行，不是「空整合包」
-        return Vec::new();
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    for rel in previous.files.keys() {
-        if current.contains_key(rel) {
-            continue;
-        }
-        if is_protected(rel) {
-            continue;
-        }
-        out.push(rel.clone());
-    }
-    out.sort();
-    out
-}
-
 /// 用户改过的文件：旧账本记过、内容指纹变了。
 ///
 /// 这不是用来删的，而是用来**告诉用户**「这些文件你动过」——
@@ -323,15 +225,8 @@ const HASH_HEAD_BYTES: usize = 4096;
 /// 现在只传头部切片，必须显式传入真实长度，否则「前 4 KB 相同、
 /// 后面被截断」的两个文件会被判成一致。
 fn hash_bytes(head: &[u8], total_len: u64) -> String {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut hash = FNV_OFFSET;
-    // 只看前 4 KB：jar 与配置文件的差异几乎总在头部（清单、时间戳、属性）
-    for byte in head.iter().take(HASH_HEAD_BYTES) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
+    // 与扫描身份、缓存和壁纸共用稳定算法，保留既有账本格式。
+    let hash = triage_core::fingerprint::fingerprint(&head[..head.len().min(HASH_HEAD_BYTES)]);
     // 混进总长度，避免「前 4 KB 相同但被截断」的文件被判为一致
     format!("{hash:016x}-{total_len}")
 }
@@ -546,60 +441,6 @@ mod tests {
             !change.needs_confirm(),
             "第一次生成不该弹「版本变了」的确认"
         );
-    }
-
-    #[test]
-    fn 世界与运维数据受保护() {
-        for path in [
-            "world/level.dat",
-            "world_nether/DIM-1/region/r.0.0.mca",
-            "logs/latest.log",
-            "crash-reports/crash-1.txt",
-            "ops.json",
-            "server.properties",
-            "whitelist.json",
-            "eula.txt",
-            "user_jvm_args.txt",
-        ] {
-            assert!(is_protected(path), "{path} 必须受保护");
-        }
-    }
-
-    #[test]
-    fn 程序自己放的模组不受保护() {
-        for path in ["mods/create.jar", "config/foo.toml", "libraries/x.jar"] {
-            assert!(!is_protected(path), "{path} 不该受保护");
-        }
-    }
-
-    #[test]
-    fn 本轮产出为空时拒绝列出待删文件() {
-        let prev = Manifest::new("1.20.1", "Forge", None, files(&[("mods/a.jar", "h")]));
-        let stale = stale_files(&prev, &BTreeMap::new());
-        assert!(
-            stale.is_empty(),
-            "一个文件都没产出说明是坏运行，照着旧账本删会清空整个包"
-        );
-    }
-
-    #[test]
-    fn 待删清单排除受保护文件() {
-        let prev = Manifest::new(
-            "1.20.1",
-            "Forge",
-            None,
-            files(&[
-                ("mods/old.jar", "h1"),
-                ("world/level.dat", "h2"),
-                ("ops.json", "h3"),
-            ]),
-        );
-        let current = files(&[("mods/new.jar", "h4")]);
-        let stale = stale_files(&prev, &current);
-
-        assert_eq!(stale, vec!["mods/old.jar".to_string()]);
-        assert!(!stale.iter().any(|p| p.contains("world")));
-        assert!(!stale.iter().any(|p| p == "ops.json"));
     }
 
     #[test]

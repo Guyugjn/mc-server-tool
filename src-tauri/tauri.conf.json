@@ -30,8 +30,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: http://bg.localhost https://cdn.modrinth.com https://media.forgecdn.net https://mediafilez.forgecdn.net; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://api.minekuai.cn https://api.modrinth.com https://www.mcmod.cn https://www.curseforge.com; object-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'",
-      "devCsp": "default-src 'self'; img-src 'self' data: http://bg.localhost https://cdn.modrinth.com https://media.forgecdn.net https://mediafilez.forgecdn.net; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost https://api.minekuai.cn https://api.modrinth.com https://www.mcmod.cn https://www.curseforge.com http://localhost:5273 ws://localhost:5273; object-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'",
+      "csp": "default-src 'self'; img-src 'self' data: http://bg.localhost; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; img-src 'self' data: http://bg.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost http://localhost:5273 ws://localhost:5273; object-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'",
       "freezePrototype": true
     }
   },

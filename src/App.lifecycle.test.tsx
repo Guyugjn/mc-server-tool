@@ -15,7 +15,7 @@ vi.mock("./components/Wizard", () => ({ Wizard: () => null }));
 vi.mock("./components/DataLocationNotice", () => ({ DataLocationNotice: () => null }));
 vi.mock("./components/PathCheckDialog", () => ({ PathCheckDialog: () => null }));
 vi.mock("./components/ClassifyLogPanel", () => ({ ClassifyLogPanel: () => <div>日志页</div> }));
-vi.mock("./pages/Build", () => ({ Build: () => null }));
+vi.mock("./pages/Build", () => ({ Build: () => <input aria-label="生成草稿" defaultValue="" /> }));
 vi.mock("./pages/Settings", () => ({ Settings: () => null }));
 vi.mock("./pages/Output", () => ({ Output: () => null }));
 vi.mock("./pages/About", () => ({ About: () => null }));
@@ -28,7 +28,7 @@ vi.mock("./pages/Results", () => ({ Results: () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, scanError: null, scanning: false, result: null, live: [], showWizard: false, notices: [] });
+  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, appInfo: null, scanError: null, scanning: false, result: null, live: [], showWizard: false, notices: [] });
 });
 afterEach(cleanup);
 
@@ -81,4 +81,23 @@ it("应用外壳首帧不再从透明或偏移状态开始，日志标签保持�
   expect(screen.queryByRole("textbox", { name: "结果草稿" })).toBeNull();
   act(() => useApp.setState({ classifyTab: "results" }));
   expect(screen.getByTestId("结果宿主")).toBe(宿主);
+});
+
+it("后台日志不可写时在App显示完整警告，不依赖控制台", () => {
+  useApp.setState({ appInfo: { logging_warning: "无法写入 D:/隔离目录/logs" } as never });
+  render(<App />);
+  expect(screen.getByText("日志文件不可用：无法写入 D:/隔离目录/logs")).toBeTruthy();
+});
+
+it("生成工作区首次访问才懒加载，切换模块后保留同一份草稿", async () => {
+  render(<App />);
+  expect(screen.queryByRole("textbox", { name: "生成草稿" })).toBeNull();
+  await act(async () => useApp.setState({ module: "build" }));
+  const 输入 = await screen.findByRole("textbox", { name: "生成草稿" }) as HTMLInputElement;
+  输入.value = "保留生成配置";
+  act(() => useApp.setState({ module: "classify" }));
+  expect(screen.queryByRole("textbox", { name: "生成草稿" })).toBeNull();
+  act(() => useApp.setState({ module: "build" }));
+  expect(screen.getByRole("textbox", { name: "生成草稿" })).toBe(输入);
+  expect(输入.value).toBe("保留生成配置");
 });

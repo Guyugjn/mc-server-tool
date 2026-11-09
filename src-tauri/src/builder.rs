@@ -197,7 +197,7 @@ pub fn copy_world(source: &Path, target: &Path, cancel: &dyn Fn() -> bool) -> Re
                     .open(&to)
                     .map_err(|e| format!("创建存档文件失败：{e}"))?;
                 use std::io::{Read, Write};
-                let mut buffer = [0u8; 65536];
+                let mut buffer = vec![0u8; 65_536];
                 loop {
                     if cancel() {
                         return Err(
@@ -273,7 +273,7 @@ const CANDIDATE_DIRS: &[(&str, bool)] = &[
 /// 分界点很关键：1.20.4 与 1.20.5 只差一个小版本，但 Java 要求
 /// 从 17 跳到 21。写错会让用户拿着 17 去开 1.20.6 的服，直接崩在启动阶段。
 pub fn required_java_for(game_version: &str) -> Option<u32> {
-    let mut parts = game_version.split('.');
+    let mut parts = game_version.trim().split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next()?.parse().ok()?;
     let patch: u32 = parts
@@ -1368,6 +1368,27 @@ mod tests {
         assert!(pack_zip_named(&staging, &invalid_parent.join("服务端")).is_err());
         assert_eq!(std::fs::read(staging.join("文件.txt")).unwrap(), b"data");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn java_版本映射与前端共用契约样本() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            version: String,
+            required: Option<u32>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../src/lib/java-requirements.fixture.json"))
+                .unwrap();
+        assert!(cases.len() >= 30);
+        for case in cases {
+            assert_eq!(
+                required_java_for(&case.version),
+                case.required,
+                "版本：{}",
+                case.version
+            );
+        }
     }
 
     #[test]

@@ -58,7 +58,6 @@ impl SourceConfig {
 /// 老配置和尚未设置的来源使用的并发上限。
 pub fn default_source_concurrency(id: &str) -> usize {
     match id {
-        "mcmod" | "curseforge" => 1,
         "minekuai" => 3,
         "modrinth" => 4,
         _ => 1,
@@ -783,10 +782,18 @@ impl ServerBuildConfig {
     /// 转成等价规格。**两者都空时也返回空**——用户明确清空了列表，
     /// 不该替他补默认值。
     pub fn effective_specs(&self) -> Vec<CopySpec> {
-        if !self.copy_specs.is_empty() {
-            return self.copy_specs.clone();
-        }
-        copyspec::from_dir_names(&self.copy_dirs)
+        resolve_copy_specs(&self.copy_specs, &self.copy_dirs, true)
+    }
+}
+
+/// 统一配置与构建请求的复制规则。明确解析的空目录列表保持为空；旧请求缺省时沿用默认目录。
+pub fn resolve_copy_specs(specs: &[CopySpec], dirs: &[String], resolved: bool) -> Vec<CopySpec> {
+    if !specs.is_empty() {
+        specs.to_vec()
+    } else if !dirs.is_empty() || resolved {
+        copyspec::from_dir_names(dirs)
+    } else {
+        copyspec::defaults()
     }
 }
 

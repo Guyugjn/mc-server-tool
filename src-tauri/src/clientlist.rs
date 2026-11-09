@@ -17,6 +17,7 @@
 //!
 //! 名单是**可更新、可关闭的数据文件**，不硬编码进二进制。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -87,20 +88,28 @@ impl ClientModList {
     /// 它读不出来不该阻断扫描。
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(LIST_FILE_NAME);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self {
-                version: default_version(),
-                enabled: true,
-                entries: Vec::new(),
-            };
-        };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, path = %path.display(), "客户端模组名单读不出来，按空名单处理");
-            Self {
-                version: default_version(),
-                enabled: true,
-                entries: Vec::new(),
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, path = %path.display(), "客户端模组名单读取失败，按空名单处理");
+                }
+                return Self::empty();
             }
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let backup = data_dir.join(format!(
+                "{LIST_FILE_NAME}.corrupt-{stamp}-{}",
+                std::process::id()
+            ));
+            match std::fs::rename(&path, &backup) {
+                Ok(()) => tracing::warn!(%error, path = %path.display(), backup = %backup.display(), "客户端模组名单损坏，已保留原文件并按空名单处理"),
+                Err(backup_error) => tracing::warn!(%error, %backup_error, path = %path.display(), "客户端模组名单损坏且备份失败，原文件保留在原处"),
+            }
+            Self::empty()
         })
     }
 
@@ -110,8 +119,26 @@ impl ClientModList {
         let path = data_dir.join(LIST_FILE_NAME);
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&path, text)?;
+        let (temporary_path, mut file) = crate::output::open_unique_temp(&path)?;
+        let result = (|| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary_path, &path)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err(error);
+        }
         Ok(path)
+    }
+
+    fn empty() -> Self {
+        Self {
+            version: default_version(),
+            enabled: true,
+            entries: Vec::new(),
+        }
     }
 
     /// 匹配一个模组。
@@ -500,11 +527,83 @@ mod tests {
     }
 
     #[test]
-    fn 文件损坏时返回空名单而不报错() {
-        let dir = temp_dir("broken");
-        std::fs::write(dir.join(LIST_FILE_NAME), "{ 这不是 json").unwrap();
-        let list = ClientModList::load(&dir);
-        assert!(list.entries.is_empty());
+    fn 文件损坏时保留原始备份并返回空名单() {
+        for (tag, bytes) in [
+            ("broken", b"{ broken json".as_slice()),
+            ("invalid_utf8", b"\xff\xfe".as_slice()),
+        ] {
+            let dir = temp_dir(tag);
+            let path = dir.join(LIST_FILE_NAME);
+            std::fs::write(&path, bytes).unwrap();
+            let list = ClientModList::load(&dir);
+            assert!(list.entries.is_empty());
+            assert!(list.enabled);
+            assert!(!path.exists());
+            let files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1);
+            assert!(
+                files[0]
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("client-mods.json.corrupt-")
+            );
+            assert_eq!(std::fs::read(&files[0]).unwrap(), bytes);
+            ClientModList::builtin().save(&dir).unwrap();
+            assert_eq!(
+                std::fs::read(&files[0]).unwrap(),
+                bytes,
+                "后续保存不能破坏损坏备份"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn 保存替换旧名单且不遗留本次临时文件() {
+        let dir = temp_dir("atomic_replace");
+        let mut list = ClientModList::builtin();
+        list.save(&dir).unwrap();
+        list.learn("new-client", "新的客户端模组");
+        list.save(&dir).unwrap();
+        assert!(
+            ClientModList::load(&dir)
+                .match_mod("new-client", &[], "", "")
+                .is_some()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 临时文件创建失败不截断已有名单() {
+        let dir = temp_dir("atomic_blocked");
+        let list = ClientModList::builtin();
+        let path = list.save(&dir).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for attempt in 0..100 {
+            let suffix = if attempt == 0 {
+                ".copying".into()
+            } else {
+                format!(".copying{attempt}")
+            };
+            std::fs::write(dir.join(format!("{LIST_FILE_NAME}{suffix}")), b"occupied").unwrap();
+        }
+        assert!(ClientModList::empty().save(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 发布失败清理本次临时文件且保留目标() {
+        let dir = temp_dir("rename_blocked");
+        std::fs::create_dir_all(dir.join(LIST_FILE_NAME)).unwrap();
+        assert!(ClientModList::builtin().save(&dir).is_err());
+        assert!(dir.join(LIST_FILE_NAME).is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

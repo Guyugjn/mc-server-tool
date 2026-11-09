@@ -11,7 +11,7 @@ pub mod cache;
 pub mod client;
 pub mod throttle;
 
-pub use cache::{Cache, CacheKey};
+pub use cache::{Cache, CacheClearReport, CacheKey};
 pub use client::{FetchOutcome, HttpClient};
 pub use throttle::{
     DEFAULT_MAX_INFLIGHT, InflightLimiter, InflightPermit, Permit, SiteLimiter, ThrottleConfig,

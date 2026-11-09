@@ -13,13 +13,14 @@
 //! 按原始下标顺序**：并行只压缩「等」的时间，不改变界面上看到的顺序，
 //! 也不改变任何一条结果的内容。详见 [`Scanner::read_all`]。
 //!
-//! **并发受控**。远程查询按 `concurrency` 分批并发，但批与批之间有序。
+//! **并发受控**。远程查询按 `concurrency` 有界滚动调度，完成即补位。
 //! 实测麦块接口在 16 并发时单请求要 2.8 秒，串行只要 0.1–0.9 秒，
 //! 说明服务端有总吞吐上限——并发不是越高越好。
 //!
-//! **失败重试**。单个模组查询失败重试 2 次（间隔 1s、3s），仍失败就
+//! **失败重试**。单个模组查询失败按配置重试，退避带随机抖动，仍失败就
 //! 归入待确认并记录原因，不中断整批扫描。
 
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,8 +28,8 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use triage_archive::{Probe, default_probes, read_jar};
 use triage_core::{
-    Confidence, Evidence, ModProfile, Policy, ScanStage, ScanSummary, SideRequirement, Verdict,
-    adjudicate, evaluate, needs_recheck, rules::RuleSet,
+    Confidence, Evidence, ModProfile, ScanStage, ScanSummary, SideRequirement, Verdict, adjudicate,
+    evaluate, needs_recheck, rules::RuleSet,
 };
 use triage_net::HttpClient;
 use triage_sources::{
@@ -59,8 +60,6 @@ pub struct ScanRequest {
     /// 文件名比对忽略大小写（Windows 习惯），且不在名单里的文件直接跳过。
     pub only_files: Option<Vec<String>>,
 
-    /// 裁决策略
-    pub policy: Policy,
     /// 远程查询并发上限
     pub concurrency: usize,
     /// 单个模组失败重试次数
@@ -79,6 +78,9 @@ pub type RowFn = Arc<dyn Fn(usize, usize, ModProfile) + Send + Sync>;
 
 /// 取消检查回调。返回 true 表示应当尽快停止。
 pub type CancelFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// 整轮扫描共享的不可用来源，首轮与复筛共同维护。
+pub type BlockedSources = Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>;
 
 /// 分类过程日志回调：把「这一步为什么这么判」交给上层记录。
 ///
@@ -129,6 +131,16 @@ pub struct Scanner {
     recheck_entries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// 查询阶段共享的回调与整轮来源状态。
+#[derive(Clone, Copy)]
+struct QueryContext<'a> {
+    blocked: &'a BlockedSources,
+    progress: &'a ProgressFn,
+    on_row: &'a RowFn,
+    cancel: &'a CancelFn,
+    log: &'a LogFn,
+}
+
 /// 一次复筛所需的全部输入。
 ///
 /// 单独成结构体不是为了「少几个参数」，而是因为这个函数有 9 项输入，
@@ -148,10 +160,10 @@ pub struct RecheckRequest<'a> {
     pub on_row: &'a RowFn,
     /// 取消检查
     pub cancel: &'a CancelFn,
+    /// 整轮扫描共享的来源阻断集合
+    pub blocked: BlockedSources,
     /// 单条失败重试次数
     pub retries: u32,
-    /// 裁决策略，与首轮一致
-    pub policy: Policy,
     /// 在途并发上限，与首轮同一个值
     pub concurrency: usize,
     /// 分类过程日志
@@ -396,6 +408,8 @@ impl Scanner {
             }
         }
 
+        let blocked = BlockedSources::default();
+
         // ── 3. 远程查询：只查本地没定论的 ──
         //
         // **这里必须重新读一次取消状态**。曾经在进入首轮查询之前读一次、
@@ -410,10 +424,13 @@ impl Scanner {
                     &mut profiles,
                     &sources,
                     &req,
-                    &progress,
-                    &on_row,
-                    &cancel,
-                    &log,
+                    QueryContext {
+                        blocked: &blocked,
+                        progress: &progress,
+                        on_row: &on_row,
+                        cancel: &cancel,
+                        log: &log,
+                    },
                 )
                 .await;
             }
@@ -436,7 +453,7 @@ impl Scanner {
             let pending: Vec<usize> = profiles
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !p.is_damaged() && needs_recheck(&p.verdict))
+                .filter(|(_, p)| !p.is_damaged() && !p.overridden && needs_recheck(&p.verdict))
                 .map(|(i, _)| i)
                 .collect();
 
@@ -454,8 +471,8 @@ impl Scanner {
                         progress: &progress,
                         on_row: &on_row,
                         cancel: &cancel,
+                        blocked: Arc::clone(&blocked),
                         retries: req.retries,
-                        policy: req.policy,
                         concurrency: req.concurrency,
                         log: &log,
                     })
@@ -548,16 +565,13 @@ impl Scanner {
             return;
         }
 
-        // 「当前留在服务端」的身份：结论是 BothSides 的条目
-        let kept: Vec<String> = profiles
+        // 保留资格属于档案本身；别名和重复主身份都不能把资格转给另一条档案。
+        let kept: Vec<usize> = profiles
             .iter()
-            .filter(|p| p.verdict.requirement == SideRequirement::BothSides)
-            .flat_map(|p| {
-                let mut ids = vec![p.mod_id.clone()];
-                ids.extend(p.provides.iter().cloned());
-                ids
+            .enumerate()
+            .filter_map(|(index, p)| {
+                (p.verdict.requirement == SideRequirement::BothSides).then_some(index)
             })
-            .filter(|id| !id.trim().is_empty())
             .collect();
 
         if kept.is_empty() {
@@ -570,6 +584,10 @@ impl Scanner {
         let candidates: Vec<RescueCandidate> = profiles
             .iter()
             .map(|p| {
+                // 明确的人工排除不参与自动救援，也不能间接传播它自己的依赖。
+                if p.overridden && p.verdict.requirement != SideRequirement::BothSides {
+                    return RescueCandidate::default();
+                }
                 let mut identities = vec![p.mod_id.clone()];
                 identities.extend(p.provides.iter().cloned());
                 identities.retain(|id| !id.trim().is_empty());
@@ -595,22 +613,9 @@ impl Scanner {
             "依赖救援：把被依赖的库模组保留进服务端"
         );
 
-        // 按「被救回的身份」反查档案，逐条改结论 + 追加证据。
-        // 用 identities 匹配而不是只看 mod_id：`provides` 别名也可能被依赖。
-        //
-        // ⚠ **证据必须按身份查表，不能按下标顺序消费。**
-        // `rescued` 的顺序是救援内部的（多轮迭代的产物），而这里遍历的是
-        // `profiles` 的下标顺序，两者毫无关系。曾经写成
-        // `let mut evidence_iter = outcome.evidence.into_iter();` 然后遇到命中就
-        // `evidence_iter.next()`，于是 A→B→C 的链条里，下标靠前的 C 会拿到
-        // 本该属于 B 的证据：界面上显示「B 依赖它」，而真实原因是 A 依赖 B。
-        // 用户沿着这条错的理由去排查，只会走向错误方向——比不给理由更糟。
-        let mut evidence_by_key: std::collections::HashMap<String, Evidence> = outcome
-            .rescued
-            .iter()
-            .zip(outcome.evidence)
-            .map(|(key, ev)| (key.trim().to_lowercase(), ev))
-            .collect();
+        // 核心返回原候选下标与对应证据；按档案查表，重复主身份也不会串用依据。
+        let mut evidence_by_index: std::collections::HashMap<usize, Evidence> =
+            outcome.rescued.into_iter().zip(outcome.evidence).collect();
 
         let total = profiles.len();
         for (idx, profile) in profiles.iter_mut().enumerate() {
@@ -621,29 +626,9 @@ impl Scanner {
             if profile.verdict.requirement == SideRequirement::BothSides {
                 continue;
             }
-            // 找出这个档案对应哪条救援记录（任一身份命中即可）
-            let hit_key = {
-                let mut ids = vec![profile.mod_id.clone()];
-                ids.extend(profile.provides.iter().cloned());
-                ids.iter()
-                    .map(|id| id.trim().to_lowercase())
-                    .find(|id| evidence_by_key.contains_key(id))
-            };
-            let Some(hit_key) = hit_key else {
+            let Some(evidence) = evidence_by_index.remove(&idx) else {
                 continue;
             };
-
-            let evidence = evidence_by_key.remove(&hit_key).unwrap_or_else(|| {
-                // 理论上不会发生（查到才会 remove），但真发生了也要有一条
-                // 能看的依据，不能静默改结论
-                Evidence::new(
-                    "dependency-rescue",
-                    "依赖救援",
-                    Some(SideRequirement::BothSides),
-                    Confidence::Probable,
-                    "有服务端模组依赖它；缺少它会导致对方装载失败。",
-                )
-            });
 
             profile.verdict.requirement = SideRequirement::BothSides;
             profile.verdict.supporting.push(evidence);
@@ -657,197 +642,55 @@ impl Scanner {
         }
     }
 
-    /// 对本地未定论、且本地证据不够确定的条目发起远程查询。
-    ///
-    /// 并发按 `req.concurrency` 分批。批内并发、批间顺序执行：
-    /// 这样既能吃到并发收益，又不会因为一次压太多请求把服务端拖慢。
-    ///
-    /// 所有任务共享**同一个** `HttpClient` 的克隆，因此限流与缓存是全局的。
-    /// 这一点不能让步——如果每个任务新建客户端，限流会失效、缓存不命中，
-    /// 几百个模组会把对方站点压垮。
+    /// 首轮与复筛共用有界滚动调度；单个慢任务不占住其它空闲通道。
     async fn query_pending(
         &self,
         profiles: &mut [ModProfile],
         sources: &[Arc<dyn RemoteSource>],
         req: &ScanRequest,
-        progress: &ProgressFn,
-        on_row: &RowFn,
-        cancel: &CancelFn,
-        log: &LogFn,
+        context: QueryContext<'_>,
     ) {
+        let QueryContext {
+            blocked,
+            progress,
+            on_row,
+            cancel,
+            log,
+        } = context;
         let targets: Vec<usize> = profiles
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                // 读不出来的不查；本地已确定的也不查；手动改判过的不查
-                p.readable && !p.overridden && p.verdict.requirement == SideRequirement::Unresolved
+            .filter(|(_, profile)| {
+                profile.readable
+                    && !profile.overridden
+                    && profile.verdict.requirement == SideRequirement::Unresolved
             })
-            .map(|(i, _)| i)
-            .collect::<Vec<usize>>();
-
-        if targets.is_empty() {
-            return;
-        }
-
-        let total_all = profiles.len();
-        let total_pending = targets.len();
-        let concurrency = req.concurrency.clamp(1, 32);
-        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        // 本轮被判定为「整体不可用」的来源（限流或验证码）。
-        // 一旦某来源落进这里，后续模组就不再向它发请求。
-        let blocked: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-
-        for chunk in targets.chunks(concurrency) {
-            if cancel() {
-                break;
-            }
-
-            // 批内并发：每个任务返回 (下标, 新证据)
-            let mut handles = Vec::with_capacity(chunk.len());
-
-            for &idx in chunk {
-                let snapshot = profiles[idx].clone();
-                let source_list: Vec<Arc<dyn RemoteSource>> = sources.to_vec();
-                // 共享同一份限流器与缓存
-                let http = self.http.clone();
-                let retries = req.retries;
-                let progress_cb = Arc::clone(progress);
-                // 取消标志要克隆成可拥有值再进任务：闭包引用活不到 'static
-                let cancel_cb = Arc::clone(cancel);
-                let blocked = Arc::clone(&blocked);
-                let done_now = Arc::clone(&done);
-                let log_cb = Arc::clone(log);
-
-                let handle = tokio::spawn(async move {
-                    let mut evidence_all: Vec<Evidence> = Vec::new();
-
-                    for source in &source_list {
-                        // 该来源已在本轮被判定为「整体不可用」（限流/验证码），
-                        // 后面的模组不再对它发请求。否则几百个模组会各撞一次，
-                        // 既浪费时间又把来源得罪得更狠。
-                        if blocked.lock().is_ok_and(|b| b.contains(&source.id())) {
-                            continue;
-                        }
-
-                        progress_cb(ScanStage::QueryingSource {
-                            provider_label: source.label().to_string(),
-                            done: done_now
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                .min(total_pending),
-                            total: total_pending,
-                        });
-
-                        let mut attempt = 0;
-                        let evidence = loop {
-                            let (ev, _ms) = timed(source.as_ref(), || async {
-                                source.probe(&snapshot, &http).await
-                            })
-                            .await;
-
-                            // 判断这一轮是否值得重试，读的是证据的**性质**字段，
-                            // 不再去匹配 rationale 里的中文文案——那是靠子串巧合工作，
-                            // 某个来源改一个字文案，重试就整体静默失效。
-                            let retryable = ev.iter().any(|e| e.kind.is_retryable());
-
-                            if !retryable || attempt >= retries {
-                                break ev;
-                            }
-
-                            attempt += 1;
-                            progress_cb(ScanStage::Retrying {
-                                attempt,
-                                max: retries,
-                                current: snapshot.display_name.clone(),
-                            });
-
-                            // 退避：1s、3s
-                            let wait = if attempt == 1 { 1 } else { 3 };
-                            tokio::time::sleep(Duration::from_secs(wait)).await;
-                        };
-
-                        // 撞上限流或验证码：本轮后面不再碰这个来源
-                        if evidence.iter().any(|e| e.kind.is_source_blocking())
-                            && let Ok(mut b) = blocked.lock()
-                        {
-                            b.insert(source.id());
-                        }
-
-                        // 每条来源结论都留痕。「手动搜得到、软件搜不到」的排查
-                        // 全靠这一行：它原样记下来源给出的查询词、结论与失败原因，
-                        // 用户可以直接拿日志去和浏览器里搜到的结果对照。
-                        for item in &evidence {
-                            log_cb(
-                                if item.kind == triage_core::EvidenceKind::Data {
-                                    crate::classify_log::LogLevel::Info
-                                } else {
-                                    crate::classify_log::LogLevel::Warn
-                                },
-                                crate::classify_log::LogCategory::Query,
-                                &snapshot.mod_id,
-                                &snapshot.file_name,
-                                source.id(),
-                                item.rationale.clone(),
-                            );
-                        }
-
-                        if evidence.is_empty() {
-                            continue;
-                        }
-
-                        // 这里刻意**不提前退出**：证据要收集齐再交给 adjudicate 统一裁决。
-                        // 一旦某个来源先给出较弱的「仅客户端」就 break，后面更权威的
-                        // 「两端都需要」永远查不到，界面上的反证也永远是空的。
-                        // 已经确定的条目本来就不会进这个循环（见 query_pending 的筛选）。
-                        evidence_all.extend(evidence);
-
-                        // 取消时尽快停手，不再往后面的来源发请求
-                        if cancel_cb() {
-                            break;
-                        }
-                    }
-
-                    (idx, evidence_all)
-                });
-
-                handles.push(handle);
-            }
-
-            // 收批：按顺序处理结果，保证输出稳定
-            for handle in handles {
-                let Ok((idx, new_evidence)) = handle.await else {
-                    continue;
-                };
-
-                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                if new_evidence.is_empty() {
-                    continue;
-                }
-
-                // 并入已有证据后重新裁决
-                let mut all = collect_evidence(&profiles[idx].verdict);
-                all.extend(new_evidence);
-                profiles[idx].verdict = adjudicate_scanned(all, req.policy);
-
-                // 逐条推送：界面这一瞬间就能看到更新
-                on_row(idx, total_all, profiles[idx].clone());
-            }
-        }
+            .map(|(index, _)| index)
+            .collect();
+        self.query_targets(
+            RecheckRequest {
+                profiles,
+                targets: &targets,
+                sources,
+                progress,
+                on_row,
+                cancel,
+                blocked: Arc::clone(blocked),
+                retries: req.retries,
+                concurrency: req.concurrency,
+                log,
+            },
+            false,
+        )
+        .await;
     }
 
-    /// 复筛：对指定下标重跑同一批已启用的来源。
-    ///
-    /// 与首轮使用**同一套**重试与仲裁规则：复筛的价值主张里明确写着
-    /// 「首轮有些查询是网络抖动失败的」，那恰恰是最需要重试的场景。
-    /// 曾经这里既不重试、又把裁决策略写死，配置项在复筛路径上形同虚设。
-    ///
-    /// 参数走 [`RecheckRequest`]：这里有 9 项输入，其中 `&ProgressFn`、
-    /// `&RowFn`、`&CancelFn` 都是「两个 & 组成的函数指针型别名」，
-    /// 平铺成位置参数时写反顺序编译器照样通过，运行时才会表现为
-    /// 「进度不更新」或「取消无效」。具名字段让调用点自解释。
+    /// 复筛仅使用调用方明确启用的来源，并沿用本轮来源阻断状态。
     async fn recheck(&self, req: RecheckRequest<'_>) {
+        self.query_targets(req, true).await;
+    }
+
+    async fn query_targets(&self, req: RecheckRequest<'_>, rechecking: bool) {
         let RecheckRequest {
             profiles,
             targets,
@@ -855,122 +698,182 @@ impl Scanner {
             progress,
             on_row,
             cancel,
+            blocked,
             retries,
-            policy,
             concurrency,
             log,
         } = req;
         let total = targets.len();
         let total_all = profiles.len();
-        // 在途任务数上限。与首轮用同一个 `concurrency`，但这里不能原地借用
-        // `profiles`：并发任务无法同时持有 `&mut` 分片，所以改成「任务只读快照、
-        // 主循环统一写回」。
         let concurrency = concurrency.clamp(1, 32);
         let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        // 复用 `profiles` 的可变借用变成不可变快照：任务期间不再写 profiles。
-        let snapshots: Vec<ModProfile> = profiles.to_vec();
         let mut pending = targets.iter().copied();
-        let mut tasks: tokio::task::JoinSet<(usize, Vec<Evidence>)> = tokio::task::JoinSet::new();
-
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
             if cancel() {
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 break;
             }
-
-            // 补满在途任务
             while tasks.len() < concurrency {
-                let Some(idx) = pending.next() else { break };
-                let snapshot = snapshots[idx].clone();
-                let source_list: Vec<Arc<dyn RemoteSource>> = sources.to_vec();
-                let http = self.http.clone();
-                let progress_cb = Arc::clone(progress);
-                let cancel_cb = Arc::clone(cancel);
-                let log_cb = Arc::clone(log);
-                let done_now = Arc::clone(&done);
-
-                tasks.spawn(async move {
-                    let mut evidence_all: Vec<Evidence> = Vec::new();
-                    for source in &source_list {
-                        if cancel_cb() {
-                            break;
-                        }
-                        progress_cb(ScanStage::Rechecking {
-                            done: done_now.load(std::sync::atomic::Ordering::Relaxed),
-                            total,
-                        });
-
-                        let mut attempt = 0;
-                        let evidence = loop {
-                            let (ev, _ms) = timed(source.as_ref(), || async {
-                                source.probe(&snapshot, &http).await
-                            })
-                            .await;
-
-                            let retryable = ev.iter().any(|e| e.kind.is_retryable());
-                            if !retryable || attempt >= retries {
-                                break ev;
-                            }
-
-                            attempt += 1;
-                            progress_cb(ScanStage::Retrying {
-                                attempt,
-                                max: retries,
-                                current: snapshot.display_name.clone(),
-                            });
-                            let wait = if attempt == 1 { 1 } else { 3 };
-                            tokio::time::sleep(Duration::from_secs(wait)).await;
-                        };
-
-                        for item in &evidence {
-                            log_cb(
-                                if item.kind == triage_core::EvidenceKind::Data {
-                                    crate::classify_log::LogLevel::Info
-                                } else {
-                                    crate::classify_log::LogLevel::Warn
-                                },
-                                crate::classify_log::LogCategory::Query,
-                                &snapshot.mod_id,
-                                &snapshot.file_name,
-                                source.id(),
-                                format!("复筛：{}", item.rationale),
-                            );
-                        }
-
-                        if !evidence.is_empty() {
-                            evidence_all.extend(evidence);
-                        }
-                    }
-                    (idx, evidence_all)
-                });
+                let Some(index) = pending.next() else { break };
+                if cancel() {
+                    break;
+                }
+                let query = SourceQuery {
+                    profile: profiles[index].clone(),
+                    sources: sources.to_vec(),
+                    http: self.http.clone(),
+                    blocked: Arc::clone(&blocked),
+                    done: Arc::clone(&done),
+                    progress: Arc::clone(progress),
+                    cancel: Arc::clone(cancel),
+                    log: Arc::clone(log),
+                    retries,
+                    total,
+                    rechecking,
+                };
+                tasks.spawn(async move { (index, query.run().await) });
             }
-
-            let Some(joined) = tasks.join_next().await else {
+            if tasks.is_empty() {
                 break;
+            }
+            // CancelFn 没有通知句柄；短定时检查可及时中止正在等待网络或退避的任务。
+            let joined = tokio::select! {
+                joined = tasks.join_next() => joined,
+                () = tokio::time::sleep(Duration::from_millis(25)) => continue,
             };
-            let Ok((idx, evidence)) = joined else {
-                // 任务被中止或 panic：不补结果，继续处理其它任务
+            let Some(joined) = joined else { break };
+            let Ok((index, evidence)) = joined else {
                 continue;
             };
             let completed = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            progress(ScanStage::Rechecking {
-                done: completed.min(total),
-                total,
-            });
-
+            if rechecking {
+                progress(ScanStage::Rechecking {
+                    done: completed.min(total),
+                    total,
+                });
+            }
             if evidence.is_empty() {
                 continue;
             }
-
-            let mut all = collect_evidence(&profiles[idx].verdict);
+            let mut all = collect_evidence(&profiles[index].verdict);
             all.extend(evidence);
-            // 复筛同样让所有来源都跑完再裁决，避免先到的弱证据挡住后面的强证据
-            profiles[idx].verdict = adjudicate_scanned(all, policy);
-            on_row(idx, total_all, profiles[idx].clone());
+            profiles[index].verdict = adjudicate_scanned(all);
+            on_row(index, total_all, profiles[index].clone());
         }
     }
+}
+
+/// 一条档案的来源查询上下文；首轮和复筛共用失败处理。
+struct SourceQuery {
+    profile: ModProfile,
+    sources: Vec<Arc<dyn RemoteSource>>,
+    http: HttpClient,
+    blocked: BlockedSources,
+    done: Arc<std::sync::atomic::AtomicUsize>,
+    progress: ProgressFn,
+    cancel: CancelFn,
+    log: LogFn,
+    retries: u32,
+    total: usize,
+    rechecking: bool,
+}
+
+impl SourceQuery {
+    fn blocked(&self, source: &dyn RemoteSource) -> bool {
+        self.blocked
+            .lock()
+            .is_ok_and(|blocked| blocked.contains(source.id()))
+    }
+
+    async fn run(self) -> Vec<Evidence> {
+        let mut all = Vec::new();
+        for source in &self.sources {
+            if (self.cancel)() {
+                break;
+            }
+            if self.blocked(source.as_ref()) {
+                continue;
+            }
+            let done = self
+                .done
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(self.total);
+            (self.progress)(if self.rechecking {
+                ScanStage::Rechecking {
+                    done,
+                    total: self.total,
+                }
+            } else {
+                ScanStage::QueryingSource {
+                    provider_label: source.label().to_string(),
+                    done,
+                    total: self.total,
+                }
+            });
+            let mut attempt = 0;
+            let evidence = loop {
+                if (self.cancel)() || self.blocked(source.as_ref()) {
+                    break Vec::new();
+                }
+                let (evidence, _) = timed(source.as_ref(), || async {
+                    source.probe(&self.profile, &self.http).await
+                })
+                .await;
+                // 来源级故障先阻断，不能因为同一响应里还有网络错误而再次重试。
+                let source_blocking = evidence.iter().any(|item| item.kind.is_source_blocking());
+                if source_blocking && let Ok(mut blocked) = self.blocked.lock() {
+                    blocked.insert(source.id());
+                }
+                if source_blocking
+                    || !evidence.iter().any(|item| item.kind.is_retryable())
+                    || attempt >= self.retries
+                    || (self.cancel)()
+                {
+                    break evidence;
+                }
+                attempt += 1;
+                (self.progress)(ScanStage::Retrying {
+                    attempt,
+                    max: self.retries,
+                    current: self.profile.display_name.clone(),
+                });
+                let entropy = std::collections::hash_map::RandomState::new().hash_one((
+                    &self.profile.id,
+                    source.id(),
+                    attempt,
+                ));
+                tokio::time::sleep(retry_delay(attempt, entropy)).await;
+            };
+            for item in &evidence {
+                (self.log)(
+                    if item.kind == triage_core::EvidenceKind::Data {
+                        crate::classify_log::LogLevel::Info
+                    } else {
+                        crate::classify_log::LogLevel::Warn
+                    },
+                    crate::classify_log::LogCategory::Query,
+                    &self.profile.mod_id,
+                    &self.profile.file_name,
+                    source.id(),
+                    if self.rechecking {
+                        format!("复筛：{}", item.rationale)
+                    } else {
+                        item.rationale.clone()
+                    },
+                );
+            }
+            all.extend(evidence);
+        }
+        all
+    }
+}
+
+/// 退避中心为 1 秒、3 秒，随机抖动限制在中心值的正负四分之一内。
+fn retry_delay(attempt: u32, entropy: u64) -> Duration {
+    let base = if attempt <= 1 { 1_000 } else { 3_000 };
+    Duration::from_millis(base * 3 / 4 + entropy % (base / 2 + 1))
 }
 
 /// 扫描期的裁决：在通用裁决之上加一层「多模组归档」保护。
@@ -985,11 +888,11 @@ impl Scanner {
 /// 为什么只降 `DisplayOnly` 而不动 `BothSides`：多模组归档里只要有一个模组
 /// 需要服务端，整体就该留着。而判成「仅客户端」才是会导致漏装的那个方向，
 /// 正是铁律「宁可多留，不可漏装」要挡住的情形。
-fn adjudicate_scanned(evidence: Vec<Evidence>, policy: Policy) -> Verdict {
+fn adjudicate_scanned(evidence: Vec<Evidence>) -> Verdict {
     let multi = evidence
         .iter()
         .any(|e| e.provider == "multi-mod-archive" && e.supports.is_none());
-    let verdict = adjudicate(evidence, policy);
+    let verdict = adjudicate(evidence);
 
     if !multi || verdict.requirement != SideRequirement::DisplayOnly {
         return verdict;
@@ -1263,40 +1166,9 @@ fn enumerate_jars(dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
     Ok(jars)
 }
 
-/// 由路径派生稳定 ID。
-///
-/// ── ⚠ 为什么不能用 `DefaultHasher` ──
-///
-/// 原来这里是 `std::collections::hash_map::DefaultHasher`。而标准库**明确
-/// 不承诺**它的算法跨 Rust 版本稳定——它甚至不接受固定种子，随机化种子
-/// 由 `RandomState` 管。
-///
-/// `id` 的语义是「**稳定**标识」（见 `ModProfile::id` 的注释），它被用在
-/// `merge_into_saved`（局部重扫按 id 覆盖回上次结果）与前端按 id 更新列表。
-/// 一旦工具链升级让哈希算法变了，旧 `last-result.json` 里的 id 全部对不上，
-/// 局部重扫会「合并 0 条」，用户看到的是「重扫了 12 个但结果列表没变」。
-///
-/// ── 现在的做法 ──
-///
-/// 自己写 FNV-1a：算法固定、跨版本与跨平台一致、实现十行。
-/// 与 `manifest::hash_bytes` 是同一族算法，项目里只有一种「短指纹」口径。
-///
-/// ⚠ **这条改动会让已存的 `last-result.json` 里的 id 全部失效**（一次性）。
-/// 影响面是可接受的：id 只在「本轮新旧结果之间」匹配（局部重扫合并、
-/// 前端按 id 改列表），没有跨会话的持久引用。旧的 id 对不上时，
-/// 下一次扫描会整份重写结果文件，之后一切正常——不会丢数据。
+/// 由完整路径的 UTF-8 展示字节派生稳定 ID，沿用既有 FNV-1a 编码。
 pub fn id_for_path(path: &Path) -> String {
-    // 用完整路径的简单哈希，避免同名文件在不同子目录里冲突
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut hash = FNV_OFFSET;
-    // 按字节喂：路径在 Windows 上是 WTF-8，`display()` 后统一成 UTF-8 串，
-    // 保证同一路径在任何平台上都得到同一个 id
-    for byte in path.display().to_string().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
+    let hash = triage_core::fingerprint::fingerprint(path.display().to_string().as_bytes());
     format!("{hash:016x}")
 }
 
@@ -1442,8 +1314,8 @@ mod tests {
                 progress: &progress,
                 on_row: &on_row,
                 cancel: &cancel,
+                blocked: BlockedSources::default(),
                 retries: 0,
-                policy: Policy::default(),
                 concurrency: 4,
                 log: &空日志(),
             })
@@ -1459,6 +1331,256 @@ mod tests {
                 .iter()
                 .all(|p| p.verdict.inconclusive.iter().any(|e| e.provider == "fake")),
             "并发执行后每一条都应有一份来源证据"
+        );
+    }
+
+    struct 阻断来源 {
+        calls: Arc<AtomicUsize>,
+        kind: triage_core::EvidenceKind,
+    }
+
+    #[async_trait]
+    impl RemoteSource for 阻断来源 {
+        fn id(&self) -> &'static str {
+            "blocked"
+        }
+        fn label(&self) -> &'static str {
+            "阻断测试源"
+        }
+        async fn probe(&self, _: &ModProfile, _: &HttpClient) -> Vec<Evidence> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![inconclusive(self.id(), self.label(), "来源不可用").with_kind(self.kind)]
+        }
+    }
+
+    #[tokio::test]
+    async fn 首轮阻断沿用到复筛且不重复重试() {
+        for kind in [
+            triage_core::EvidenceKind::RateLimited,
+            triage_core::EvidenceKind::Captcha,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let healthy = Arc::new(AtomicUsize::new(0));
+            let sources: Vec<Arc<dyn RemoteSource>> = vec![
+                Arc::new(阻断来源 {
+                    calls: Arc::clone(&calls),
+                    kind,
+                }),
+                Arc::new(记账来源 {
+                    calls: Arc::clone(&healthy),
+                    cancel_at: None,
+                }),
+            ];
+            let scanner = Scanner::new(make_http());
+            let mut profiles = vec![
+                fake_profile("a", SideRequirement::Unresolved),
+                fake_profile("b", SideRequirement::Unresolved),
+            ];
+            let mut req = 扫描请求(Path::new("."), true);
+            req.concurrency = 1;
+            req.retries = 2;
+            let blocked = BlockedSources::default();
+            let progress: ProgressFn = Arc::new(|_| {});
+            let row: RowFn = Arc::new(|_, _, _| {});
+            let cancel: CancelFn = Arc::new(|| false);
+            scanner
+                .query_pending(
+                    &mut profiles,
+                    &sources,
+                    &req,
+                    QueryContext {
+                        blocked: &blocked,
+                        progress: &progress,
+                        on_row: &row,
+                        cancel: &cancel,
+                        log: &空日志(),
+                    },
+                )
+                .await;
+            scanner
+                .recheck(RecheckRequest {
+                    profiles: &mut profiles,
+                    targets: &[0, 1],
+                    sources: &sources,
+                    progress: &progress,
+                    on_row: &row,
+                    cancel: &cancel,
+                    blocked,
+                    retries: 2,
+                    concurrency: 1,
+                    log: &空日志(),
+                })
+                .await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                healthy.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "阻断一个来源不能阻断其它启用来源"
+            );
+        }
+    }
+
+    #[test]
+    fn 随机退避有界且不会固定同步() {
+        for (attempt, minimum, maximum) in [(1, 750, 1250), (2, 2250, 3750), (99, 2250, 3750)] {
+            let delays: std::collections::BTreeSet<_> = (0..4096)
+                .map(|entropy| retry_delay(attempt, entropy).as_millis())
+                .collect();
+            assert_eq!(delays.first(), Some(&minimum));
+            assert_eq!(delays.last(), Some(&maximum));
+            assert!(delays.len() > 100);
+        }
+    }
+
+    struct 闸门来源 {
+        gate: Arc<tokio::sync::Semaphore>,
+        started: Arc<tokio::sync::Notify>,
+        third: Arc<tokio::sync::Notify>,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    struct 在途守卫(Arc<AtomicUsize>);
+    impl Drop for 在途守卫 {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl RemoteSource for 闸门来源 {
+        fn id(&self) -> &'static str {
+            "gate"
+        }
+        fn label(&self) -> &'static str {
+            "闸门测试源"
+        }
+        async fn probe(&self, profile: &ModProfile, _: &HttpClient) -> Vec<Evidence> {
+            let current = self
+                .active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            let _guard = 在途守卫(Arc::clone(&self.active));
+            if profile.mod_id == "slow" {
+                self.started.notify_one();
+                let _permit = self.gate.acquire().await.unwrap();
+            } else if profile.mod_id == "third" {
+                self.third.notify_one();
+            }
+            vec![inconclusive(self.id(), self.label(), "查询结束")]
+        }
+    }
+
+    #[tokio::test]
+    async fn 首轮慢任务不阻塞补位且有界() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let third = Arc::new(tokio::sync::Notify::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let sources: Vec<Arc<dyn RemoteSource>> = vec![Arc::new(闸门来源 {
+            gate: Arc::clone(&gate),
+            started: Arc::new(tokio::sync::Notify::new()),
+            third: Arc::clone(&third),
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        })];
+        let work = tokio::spawn(async move {
+            let scanner = Scanner::new(make_http());
+            let mut profiles: Vec<_> = ["slow", "fast", "third"]
+                .into_iter()
+                .map(|id| fake_profile(id, SideRequirement::Unresolved))
+                .collect();
+            let mut req = 扫描请求(Path::new("."), false);
+            req.concurrency = 2;
+            let progress: ProgressFn = Arc::new(|_| {});
+            let row: RowFn = Arc::new(|_, _, _| {});
+            let cancel: CancelFn = Arc::new(|| false);
+            scanner
+                .query_pending(
+                    &mut profiles,
+                    &sources,
+                    &req,
+                    QueryContext {
+                        blocked: &BlockedSources::default(),
+                        progress: &progress,
+                        on_row: &row,
+                        cancel: &cancel,
+                        log: &空日志(),
+                    },
+                )
+                .await;
+            profiles
+        });
+        // 只有第二个通道能够立即补位，第三项才能在慢任务释放前开始。
+        let observed = tokio::time::timeout(Duration::from_secs(2), third.notified()).await;
+        gate.add_permits(1);
+        let profiles = work.await.unwrap();
+        assert!(observed.is_ok(), "慢任务未释放时，第三项仍应开始查询");
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            profiles
+                .iter()
+                .all(|profile| profile.verdict.inconclusive.len() == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn 首轮取消会中止在途来源且不再补位() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let third = Arc::new(tokio::sync::Notify::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        let sources: Vec<Arc<dyn RemoteSource>> = vec![Arc::new(闸门来源 {
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            started: Arc::clone(&started),
+            third: Arc::clone(&third),
+            active: Arc::clone(&active),
+            peak: Arc::new(AtomicUsize::new(0)),
+        })];
+        let flag_cb = Arc::clone(&flag);
+        let work = tokio::spawn(async move {
+            let scanner = Scanner::new(make_http());
+            let mut profiles = vec![
+                fake_profile("slow", SideRequirement::Unresolved),
+                fake_profile("third", SideRequirement::Unresolved),
+            ];
+            let mut req = 扫描请求(Path::new("."), false);
+            req.concurrency = 1;
+            let progress: ProgressFn = Arc::new(|_| {});
+            let row: RowFn = Arc::new(|_, _, _| {});
+            let cancel: CancelFn =
+                Arc::new(move || flag_cb.load(std::sync::atomic::Ordering::SeqCst));
+            scanner
+                .query_pending(
+                    &mut profiles,
+                    &sources,
+                    &req,
+                    QueryContext {
+                        blocked: &BlockedSources::default(),
+                        progress: &progress,
+                        on_row: &row,
+                        cancel: &cancel,
+                        log: &空日志(),
+                    },
+                )
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), work)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, third.notified())
+                .await
+                .is_err()
         );
     }
 
@@ -1622,7 +1744,6 @@ mod tests {
             client_list: None,
             recheck,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 0,
             overrides: vec![],
@@ -1899,6 +2020,77 @@ mod tests {
         p
     }
 
+    #[test]
+    fn 共别名未保留档案不能传播依赖() {
+        for swapped in [false, true] {
+            let mut profiles = vec![
+                profile_with_deps("host", SideRequirement::BothSides, &[], &["real"]),
+                profile_with_deps(
+                    "client",
+                    SideRequirement::DisplayOnly,
+                    &["shared"],
+                    &["extra"],
+                ),
+                profile_with_deps("extra", SideRequirement::DisplayOnly, &[], &[]),
+                profile_with_deps("real", SideRequirement::DisplayOnly, &["shared"], &[]),
+            ];
+            if swapped {
+                profiles.swap(1, 3);
+            }
+            let row: RowFn = Arc::new(|_, _, _| {});
+            Scanner::rescue_dependencies(&mut profiles, &row);
+            for profile in &profiles {
+                let expected = if matches!(profile.mod_id.as_str(), "host" | "real") {
+                    SideRequirement::BothSides
+                } else {
+                    SideRequirement::DisplayOnly
+                };
+                assert_eq!(profile.verdict.requirement, expected, "{}", profile.mod_id);
+            }
+        }
+    }
+
+    #[test]
+    fn 保留档案的别名或重名不能授予其他档案传播资格() {
+        for identity in ["shared", "host"] {
+            let mut profiles = vec![
+                profile_with_deps("host", SideRequirement::BothSides, &["shared"], &[]),
+                profile_with_deps(identity, SideRequirement::DisplayOnly, &[], &["extra"]),
+                profile_with_deps("extra", SideRequirement::DisplayOnly, &[], &[]),
+            ];
+            let row: RowFn = Arc::new(|_, _, _| {});
+            Scanner::rescue_dependencies(&mut profiles, &row);
+            assert_eq!(
+                profiles[1].verdict.requirement,
+                SideRequirement::DisplayOnly
+            );
+            assert_eq!(
+                profiles[2].verdict.requirement,
+                SideRequirement::DisplayOnly
+            );
+        }
+    }
+
+    #[test]
+    fn 人工排除的候选不救回也不传播其依赖() {
+        let mut profiles = vec![
+            profile_with_deps("host", SideRequirement::BothSides, &[], &["manual"]),
+            profile_with_deps("manual", SideRequirement::DisplayOnly, &[], &["extra"]),
+            profile_with_deps("extra", SideRequirement::DisplayOnly, &[], &[]),
+        ];
+        profiles[1].overridden = true;
+        let row: RowFn = Arc::new(|_, _, _| {});
+        Scanner::rescue_dependencies(&mut profiles, &row);
+        assert_eq!(
+            profiles[1].verdict.requirement,
+            SideRequirement::DisplayOnly
+        );
+        assert_eq!(
+            profiles[2].verdict.requirement,
+            SideRequirement::DisplayOnly
+        );
+    }
+
     /// 被服务端模组硬依赖的库模组必须被救回。
     ///
     /// 这是「宁可多留，不可漏装」这条红线的守卫：库模组本地元数据看着像
@@ -2158,20 +2350,14 @@ mod tests {
         };
 
         // 没有多模组标记时，仅客户端的结论照常成立
-        let plain = adjudicate_scanned(
-            vec![evidence(Some(SideRequirement::DisplayOnly), "mcmod")],
-            Policy::default(),
-        );
+        let plain = adjudicate_scanned(vec![evidence(Some(SideRequirement::DisplayOnly), "mcmod")]);
         assert_eq!(plain.requirement, SideRequirement::DisplayOnly);
 
         // 有多模组标记时，降级为待确认，并且不再有任何「支撑仅客户端」的证据
-        let multi = adjudicate_scanned(
-            vec![
-                evidence(Some(SideRequirement::DisplayOnly), "mcmod"),
-                evidence(None, "multi-mod-archive"),
-            ],
-            Policy::default(),
-        );
+        let multi = adjudicate_scanned(vec![
+            evidence(Some(SideRequirement::DisplayOnly), "mcmod"),
+            evidence(None, "multi-mod-archive"),
+        ]);
         assert_eq!(
             multi.requirement,
             SideRequirement::Unresolved,
@@ -2204,13 +2390,10 @@ mod tests {
                 "测试证据",
             )
         };
-        let verdict = adjudicate_scanned(
-            vec![
-                evidence(Some(SideRequirement::BothSides), "mcmod"),
-                evidence(None, "multi-mod-archive"),
-            ],
-            Policy::default(),
-        );
+        let verdict = adjudicate_scanned(vec![
+            evidence(Some(SideRequirement::BothSides), "mcmod"),
+            evidence(None, "multi-mod-archive"),
+        ]);
         assert_eq!(verdict.requirement, SideRequirement::BothSides);
     }
 
@@ -2287,7 +2470,6 @@ mod tests {
             client_list: None,
             recheck: false,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 2,
             overrides: vec![],
@@ -2314,7 +2496,6 @@ mod tests {
             client_list: None,
             recheck: false,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 2,
             overrides: vec![],
@@ -2348,7 +2529,6 @@ mod tests {
             client_list: None,
             recheck: false,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 0,
             overrides: vec![],
@@ -2395,7 +2575,6 @@ mod tests {
             client_list: None,
             recheck: false,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 0,
             overrides: vec![],
@@ -2463,7 +2642,6 @@ mod tests {
             client_list: None,
             recheck: false,
             only_files: None,
-            policy: Policy::default(),
             concurrency: 3,
             retries: 0,
             overrides: vec![],

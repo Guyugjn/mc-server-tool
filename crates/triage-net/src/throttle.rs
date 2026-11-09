@@ -203,7 +203,7 @@ impl SiteLimiter {
         let now = Instant::now();
         let Some(until) = now.checked_add(duration) else {
             tracing::warn!(site, "站点退避时长超出时钟范围，采用一天的保护期");
-            if let Some(fallback) = now.checked_add(Duration::from_secs(86_400)) {
+            if let Some(fallback) = now.checked_add(Duration::from_hours(24)) {
                 let mut timing = gate
                     .timing
                     .lock()
@@ -294,14 +294,12 @@ impl Permit {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .min_interval;
-        let interval_wait = timing
-            .last_request
-            .map(|prev| min_interval.saturating_sub(now.duration_since(prev)))
-            .unwrap_or(Duration::ZERO);
+        let interval_wait = timing.last_request.map_or(Duration::ZERO, |prev| {
+            min_interval.saturating_sub(now.duration_since(prev))
+        });
         let backoff_wait = timing
             .deferred_until
-            .map(|until| until.saturating_duration_since(now))
-            .unwrap_or(Duration::ZERO);
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
         let wait = interval_wait.max(backoff_wait);
         if wait.is_zero() {
             timing.last_request = Some(now);
@@ -402,6 +400,7 @@ impl InflightTicket {
             .ok()
             .map(|permit| InflightPermit {
                 _permit: Some(permit),
+                generation: Arc::clone(&self.0),
             })
     }
 
@@ -526,6 +525,13 @@ impl InflightLimiter {
 /// 在途许可。持有期间计入全局在途数，drop 时自动归还。
 pub struct InflightPermit {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    generation: Arc<InflightGeneration>,
+}
+
+impl InflightPermit {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.generation.semaphore.is_closed()
+    }
 }
 
 #[cfg(test)]

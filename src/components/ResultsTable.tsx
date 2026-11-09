@@ -67,6 +67,9 @@ import * as api from "../lib/bridge";
 import { IN_TAURI } from "../lib/bridge";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
+import { 时长, 缓动 } from "../lib/motion";
+
+const NAME_COLLATOR = new Intl.Collator("zh-CN");
 
 const FILTERS: { id: SideFilter; label: string }[] = [
   { id: "all", label: t("table.filter.all") },
@@ -139,8 +142,9 @@ export function ResultsTable({
   const rows = useMemo(() => {
     const list = filterProfiles(source, filter, search);
     const scoped = attentionOnly ? list.filter(needsAttention) : list;
-    return [...scoped].sort(byRequirementThenName);
-  }, [source, filter, search, attentionOnly]);
+    // 扫描期保留源索引顺序，避免每条事件重排全表；结束后才进行分类与中文名称排序。
+    return scanning ? scoped : [...scoped].sort(byRequirementThenName);
+  }, [source, filter, search, attentionOnly, scanning]);
 
   // 统计基于当前列表，而不是最终汇总——扫描中数字也要实时变
   const counts = useMemo(() => {
@@ -295,6 +299,16 @@ export function ResultsTable({
         `.toolbar-row` 的窄档换行规则改成「只在真的放不下时才换」。
         可见计数改成 `text-micro` 的弱化文字，它只是核对用的次要信息。
       */}
+      {!scanning && result?.warnings && result.warnings.length > 0 && (
+        <div role="status" className="shrink-0 px-4 py-2">
+          <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+            <p className="font-medium">{t("results.scanWarnings")}</p>
+            <ul className="list-inside list-disc break-words">
+              {result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+            </ul>
+          </Callout>
+        </div>
+      )}
       <div className="toolbar-row shrink-0 border-b border-hairline px-4 py-2">
         <div role="tablist" className="button-group-surface flex shrink-0 gap-0.5">
           {FILTERS.map((f) => {
@@ -822,10 +836,7 @@ function byRequirementThenName(a: ModProfile, b: ModProfile): number {
   const d = rank(a.verdict.requirement) - rank(b.verdict.requirement);
   if (d !== 0) return d;
 
-  return (a.display_name || a.file_name).localeCompare(
-    b.display_name || b.file_name,
-    "zh-CN",
-  );
+  return NAME_COLLATOR.compare(a.display_name || a.file_name, b.display_name || b.file_name);
 }
 
 /** 分类 → 徽章语义色 */
@@ -1222,7 +1233,7 @@ export function DetailPanel({
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 0.18, ease: [0.2, 0, 0, 1] }}
+      transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
     >
       {/* 遮罩：单独一层，避免上面那个容器的 padding 区域也被算作「点遮罩」 */}
       <div className="detail-modal-scrim absolute inset-0" aria-hidden />
@@ -1249,7 +1260,7 @@ export function DetailPanel({
         initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
         animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
         exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-        transition={{ duration: reduce ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+        transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
       >
         <div className="flex shrink-0 items-start gap-3 border-b border-hairline px-5 py-3.5">
           <div className="min-w-0 flex-1">

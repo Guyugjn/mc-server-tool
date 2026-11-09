@@ -18,6 +18,7 @@ import { Button, Callout, Input, Section } from "../../components/ui";
 import { useApp } from "../../store/app";
 import { IN_TAURI, formatUserError, resetAllData } from "../../lib/bridge";
 import { t } from "../../i18n";
+import { normalizeDirPathFolded } from "../../lib/paths";
 
 async function pickDir(): Promise<string | null> {
   if (!IN_TAURI) return null;
@@ -398,11 +399,10 @@ function DirField({
     };
     const otherPaths = otherPathsFor();
     const otherSnapshot = JSON.stringify(otherPaths);
-    const normalize = (s: string) => s.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-    const candidate = normalize(path);
+    const candidate = normalizeDirPathFolded(path);
     const overlaps = otherPaths.some(([key, other]) => {
       if (key === scope || !other) return false;
-      const target = normalize(other);
+      const target = normalizeDirPathFolded(other);
       return candidate === target || candidate.startsWith(`${target}/`) || target.startsWith(`${candidate}/`);
     });
     if (overlaps && !(await confirmPathAction(path, "此目录与其他分类输出目录相同或相互包含，实际输出可能被阻止。请调整目录或确认继续。", scope))) return;

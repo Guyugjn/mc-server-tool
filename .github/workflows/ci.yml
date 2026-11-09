@@ -59,32 +59,18 @@ jobs:
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
 
-      # 工具链来源：仓库当前没有 rust-toolchain.toml（也没有 rustfmt.toml），
-      # 所以这里必须写死版本，否则 CI 的 rustc 与开发者本机的 rustc 会是两个版本，
-      # 「我这儿能过」就会变成常态。
-      #
-      # 为什么写 @stable（分支式 tag）而不是 @v1 之类的版本 tag：
-      # 这个 action 的每个分支名本身就是一个版本标识（@stable / @1.96.0 / @nightly），
-      # 不存在 @v1 这种语义化主版本 tag。
-      # 为什么把 toolchain 也显式写成 "stable"：
-      # 该 action 的 action.yml 把 toolchain 声明为 required 但没有默认值，
-      # 只写 `@stable` 时这个输入是空的，解析步骤会直接报错。
-      # 双重指定（tag + input）是它文档里的标准用法，也是最稳的写法。
-      #
-      # 严格性说明：这里写的是滚动 stable。要做到真正可复现，应当改用
-      # 具体版本（例如 @1.96.0、toolchain: "1.96.0"）并加 rust-toolchain.toml。
-      # 当前项目 MSRV 是 1.90、本机实测 1.96.0，先保持 stable 以便及时
-      # 发现新版本 rustc 带来的破坏，等版本节奏稳定后再钉死。
+      # 安装器代码固定到已核验的提交；toolchain 输入仍沿用滚动 stable。
+      # 源码固定不等于编译器版本固定，当前工作区 MSRV 为 1.93。
       - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable；已核验上游分支
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - name: 缓存 cargo 构建产物
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2；已核验上游标签
         with:
           # 按 job 名分桶，将来加别的 job 不会互相污染缓存
           key: rust-${{ runner.os }}
@@ -117,14 +103,14 @@ jobs:
       #   若这一步实际报错过多，正确做法是在 [workspace.lints.clippy] 里
       #   逐条 allow 并写理由（已有的做法），而不是在 CI 里降低标准。
       - name: 静态检查（cargo clippy -D warnings）
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # ── 门禁 3：测试 ─────────────────────────────────────────────────────
       # 注意：不要在这里加 `| Select-String` 之类的管道。
       # PowerShell 的 $LASTEXITCODE 取的是管道最后一条命令的退出码，
       # 那样会把失败的测试吞成「看起来通过」（项目里被这个坑误导过多次）。
       - name: 单元与集成测试（cargo test）
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # ── 关于「类型契约漂移检查」：本项目**不做**，原因如下 ────────────────
       #
@@ -155,7 +141,7 @@ jobs:
       # 从 GitHub Releases 装二进制并校验 SHA256，比 cargo install 快一个数量级，
       # 也避免为装一个检查工具去编译几百个依赖。
       - name: 安装 cargo-audit 与 cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2；已核验上游标签
         with:
           tool: cargo-audit,cargo-deny
 
@@ -182,10 +168,10 @@ jobs:
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
 
       - name: 安装 Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7；已核验上游标签
         with:
           # 与本地实测版本对齐（node v24.19.0）。
           # vite 8 的 engines 要求是 ^20.19.0 || >=22.12.0，24.x 在范围内。
@@ -197,7 +183,7 @@ jobs:
       # npm ci 而不是 npm install：严格按 lock 安装，不会因为
       # package.json 与 lock 不一致而悄悄改依赖树。
       - name: 安装依赖（npm ci）
-        run: npm ci
+        run: npm ci --registry=https://registry.npmjs.org
 
       # tsc --noEmit，与 package.json 的 typecheck 脚本一致
       - name: 类型检查（tsc --noEmit）
@@ -219,6 +205,9 @@ jobs:
       #
       # 顺序说明：放在 `npm run build` 之后而不是之前，是因为构建是最便宜的
       # 结构性验证（几秒），测试要跑 7~8 秒。先跑快的，失败原因一眼可辨。
+      - name: 归集脚本隔离回归（node test）
+        run: node --test scripts/collect-artifacts.test.mjs
+
       - name: 前端单元测试（vitest）
         run: npm test
 
@@ -261,7 +250,7 @@ jobs:
   #   runs-on: windows-latest
   #   needs: [rust, web]
   #   steps:
-  #     - uses: actions/checkout@v7
-  #     - run: npm ci
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
+  #     - run: npm ci --registry=https://registry.npmjs.org
   #     - run: npm run app:build
   #     - run: npm run e2e   # 待补：tauri-driver + 用例

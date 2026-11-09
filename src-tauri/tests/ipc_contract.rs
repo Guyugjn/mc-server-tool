@@ -65,7 +65,7 @@ fn backend_commands(source: &str) -> BTreeSet<String> {
 
     for line in rest[..end].lines() {
         // 形如 `            commands::start_scan,`
-        let Some((_, tail)) = line.split_once("::") else {
+        let Some((_, tail)) = line.rsplit_once("::") else {
             continue;
         };
         let name: String = tail
@@ -77,6 +77,19 @@ fn backend_commands(source: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+#[test]
+fn 后端命令提取支持领域嵌套模块() {
+    let source = "generate_handler![\ncommands::scan::start_scan,\ncommands::cache::clear_query_cache,\nbackground::set_background,\n]";
+    assert_eq!(
+        backend_commands(source),
+        BTreeSet::from([
+            "start_scan".to_string(),
+            "clear_query_cache".to_string(),
+            "set_background".to_string(),
+        ])
+    );
 }
 
 /// 抽出前端 `call<T>("name")` 里的命令名。
@@ -404,62 +417,34 @@ fn capabilities() -> serde_json::Value {
     serde_json::from_str(&text).expect("capabilities/default.json 不是合法 JSON")
 }
 
-/// 生产 CSP 的 `connect-src` 必须**精确列出**四个数据源，不能有通配。
-///
-/// ## 为什么这条值得单独守
-///
-/// `connect-src https:` 这种写法看起来「也能工作」，实际等于允许 WebView
-/// 向任意站点发请求——CSP 就白配了。而漏掉某一个域名会让对应数据源
-/// **静默失效**：请求被 CSP 拦下，`fetch` 直接 reject，
-/// 界面上只会看到「待确认」变多，没有任何报错。
-///
-/// 四个域名是本项目全部的数据源（见 `scanner::build_sources`）。
+/// 生产窗口只连接 IPC、只加载本地图片；远端数据源由 Rust 请求。
 #[test]
-fn 生产_csp_精确列出四个数据源域名() {
+fn 生产_csp_仅允许实际使用的本地端点() {
     let conf = tauri_conf();
     let csp = conf["app"]["security"]["csp"]
         .as_str()
-        .expect("tauri.conf.json 里没有 app.security.csp");
-
-    let connect = csp
-        .split(';')
-        .map(str::trim)
-        .find(|d| d.starts_with("connect-src"))
-        .expect("csp 里没有 connect-src 指令");
-
-    for host in [
-        "https://api.minekuai.cn",
-        "https://api.modrinth.com",
-        "https://www.mcmod.cn",
-        "https://www.curseforge.com",
-        "ipc: http://ipc.localhost",
+        .expect("缺少生产 CSP");
+    for (directive, allowed) in [
+        (
+            "connect-src",
+            vec!["'self'", "ipc:", "http://ipc.localhost"],
+        ),
+        ("img-src", vec!["'self'", "data:", "http://bg.localhost"]),
     ] {
-        assert!(
-            connect.contains(host),
-            "connect-src 里缺少 {host:?}。少了它，对应数据源的请求会被 CSP 拦下，\
-             而界面只会表现为「待确认变多」，没有任何报错。\n实际：{connect}"
+        let actual: Vec<&str> = csp
+            .split(';')
+            .map(str::trim)
+            .find(|part| part.split_whitespace().next() == Some(directive))
+            .expect("缺少受保护指令")
+            .split_whitespace()
+            .skip(1)
+            .collect();
+        assert_eq!(
+            actual, allowed,
+            "{directive} 不得放行未使用的第三方或通配端点"
         );
     }
-
-    // 不允许用通配把「精确列出」这件事架空。
-    //
-    // 按**空格切 token** 精确比对，不能直接 `contains("https:")`——
-    // 每个具体域名（`https://api.modrinth.com`）里都含 `https:` 这个子串，
-    // 用子串判断会把自己写的正确配置判成失败。
-    let tokens: Vec<&str> = connect.split_whitespace().collect();
-    for banned in ["https:", "http:", "wss:", "*"] {
-        assert!(
-            !tokens.contains(&banned),
-            "connect-src 里不许出现 {banned:?} 通配——那等于允许任意站点，CSP 就白配了。\n\
-             实际 token：{tokens:?}"
-        );
-    }
-
-    // 生产 CSP 不许带 unsafe-eval（只有 devCsp 才有）
-    assert!(
-        !csp.contains("'unsafe-eval'"),
-        "生产 csp 不该有 'unsafe-eval'，那是仅开发需要的"
-    );
+    assert!(!csp.contains("'unsafe-eval'"));
 }
 
 /// `devCsp` 必须存在，并且额外允许 Vite 的 HMR 端口与 `'unsafe-eval'`。

@@ -7,12 +7,13 @@
 #![warn(missing_docs)]
 
 pub mod adjudicate;
+pub mod fingerprint;
 pub mod model;
 pub mod rescue;
 pub mod rules;
 pub mod text;
 
-pub use adjudicate::{Policy, adjudicate, needs_recheck};
+pub use adjudicate::{adjudicate, needs_recheck};
 pub use model::{
     Confidence, Evidence, EvidenceKind, Loader, ModProfile, ScanStage, ScanSummary,
     SideRequirement, Verdict, describe_verdict,

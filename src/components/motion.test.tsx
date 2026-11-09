@@ -25,7 +25,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { 条件区块, 数字跳动, 淡入视图 } from "./motion";
+import { 条件区块, 数字跳动 } from "./motion";
 import { 时长, 缓动, 位移, 弹出, 减少_弹出, 选变体 } from "../lib/motion";
 
 beforeEach(() => {
@@ -127,55 +127,6 @@ describe("条件区块：插入/移除时不瞬间跳变", () => {
      * 而那正是「关闭时元素瞬间消失」这个缺陷的形态。
      */
     expect(screen.queryByText("内容")).not.toBeNull();
-  });
-});
-
-/* ───────────────────────── 视图切换 ───────────────────────── */
-
-describe("视图切换：opacity 不被 CSS 抢走", () => {
-  it("渲染后元素可见（不是停在 opacity: 0）", () => {
-    render(
-      <淡入视图 viewKey="a">
-        <p>页面 A</p>
-      </淡入视图>,
-    );
-
-    const 页 = screen.getByText("页面 A").parentElement!;
-    /*
-     * ⚠ 这一条守的是历史事故：`.view-fade` 把 `opacity: 0` 写在 CSS 里，
-     * 靠 JS 加类推到 1。少了那一步，整页永远透明。
-     *
-     * jsdom 不跑动画，所以这里只验「元素存在且没有被内联成 0」。
-     * 真正的「动画是否播放」只能在真机上看——测试不假装能验它。
-     */
-    expect(页).toBeTruthy();
-    expect(页.style.opacity === "" || 页.style.opacity === "1").toBe(true);
-  });
-
-  it("viewKey 变化后仍渲染新内容（AnimatePresence 不会把新内容吃掉）", async () => {
-    function Page() {
-      const [k, setK] = useState("a");
-      return (
-        <>
-          <button type="button" onClick={() => setK("b")}>
-            切换
-          </button>
-          <淡入视图 viewKey={k}>
-            <p>{`页面 ${k}`}</p>
-          </淡入视图>
-        </>
-      );
-    }
-
-    render(<Page />);
-    expect(screen.getByText("页面 a")).toBeTruthy();
-
-    await act(async () => {
-      screen.getByText("切换").click();
-    });
-
-    // mode="wait" 下新内容会等旧内容退出完才进来，所以用 findBy
-    expect(await screen.findByText("页面 b")).toBeTruthy();
   });
 });
 

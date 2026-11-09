@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Build } from "./Build";
 import { useApp } from "../store/app";
 import { idleTask, type Config, type ModProfile, type ScanResult } from "../lib/types";
@@ -12,7 +12,7 @@ vi.mock("../components/ResultsTable", () => ({ ResultsTable: () => null, DetailP
 beforeEach(() => vi.mocked(listClientWorlds).mockResolvedValue([]));
 afterEach(cleanup);
 
-it("生成选项中的真实服务端配置可修改 JVM 内存", () => {
+it("生成选项中的真实服务端配置可修改 JVM 内存", async () => {
   const config = {
     paths: { last_build_dir: "D:/输出" },
     server: {
@@ -35,7 +35,7 @@ it("生成选项中的真实服务端配置可修改 JVM 内存", () => {
     javaLoading: false, javaScanned: true, findJava: vi.fn(), building: false,
     buildResult: null, buildError: null, buildTask: idleTask(), scanTask: idleTask(),
   });
-  render(<Build />);
+  await act(async () => { render(<Build />); });
   fireEvent.click(screen.getByRole("button", { name: new RegExp(t("build.section.options")) }));
   expect(screen.getByText(t("srv.jvm.title"))).toBeTruthy();
   const input = screen.getByPlaceholderText("4G") as HTMLInputElement;

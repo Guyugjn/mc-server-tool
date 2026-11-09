@@ -55,6 +55,7 @@ function entryText(e: ClassifyLogEntry): string {
 export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean } = {}) {
   const log = useApp((s) => s.classifyLog);
   const dropped = useApp((s) => s.classifyLogDropped);
+  const droppedAtLeast = useApp((s) => s.classifyLogDroppedAtLeast);
   const exportLog = useApp((s) => s.exportClassifyLog);
   const notify = useApp((s) => s.notify);
 
@@ -64,26 +65,22 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
   const [exported, setExported] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const visible = useMemo(() => {
+  // 搜索与级别过滤只检查尾部窗口，不在每次输入时遍历全部两万条日志。
+  const recent = useMemo(() => log.slice(-RENDER_LIMIT), [log]);
+  const shown = useMemo(() => {
     const needle = keyword.trim().toLowerCase();
-    const filtered = log.filter((e) => {
+    return recent.filter((e) => {
       if (filter === "problems" && e.level === "info") return false;
       if (!needle) return true;
-      // 关键词同时匹配模组标识与正文：用户常常只记得其中一个
       return (
-        e.mod_id.toLowerCase().includes(needle) ||
-        e.file_name.toLowerCase().includes(needle) ||
+        (e.mod_id ?? "").toLowerCase().includes(needle) ||
+        (e.file_name ?? "").toLowerCase().includes(needle) ||
         e.message.toLowerCase().includes(needle)
       );
     });
-    return filtered;
-  }, [log, filter, keyword]);
+  }, [recent, filter, keyword]);
 
-  // 只渲染末尾若干条：最新的事件最相关，也避免长列表拖慢界面
-  const shown = visible.length > RENDER_LIMIT ? visible.slice(-RENDER_LIMIT) : visible;
-  const truncated = visible.length - shown.length;
-
-  const problems = log.filter((e) => e.level !== "info").length;
+  const problems = useMemo(() => log.filter((e) => e.level !== "info").length, [log]);
 
   async function doExport() {
     if (exporting || log.length === 0 || !IN_TAURI) return;
@@ -154,6 +151,12 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
           </div>
         </div>
 
+        {log.length > RENDER_LIMIT && (
+          <p className="shrink-0 px-4 py-1.5 text-micro text-ink-faint">
+            {t("log.windowHint", { shown: recent.length, total: log.length })}
+          </p>
+        )}
+
         {/* 空状态：区分「还没扫描」与「筛选后为空」 */}
         {log.length === 0 ? (
           <div className={standalone ? "min-h-0 flex-1 overflow-auto px-4 py-6 text-center text-meta text-muted-foreground" : "px-4 py-6 text-center text-meta text-muted-foreground"}>
@@ -165,11 +168,6 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
           </div>
         ) : (
           <div className={standalone ? "classify-log-scroll min-h-0 flex-1 overflow-auto" : "max-h-80 overflow-auto"}>
-            {truncated > 0 && (
-              <div className="sticky top-0 z-10 bg-surface px-4 py-1.5 text-micro text-ink-faint">
-                {t("log.truncated", { shown: shown.length, total: visible.length })}
-              </div>
-            )}
             <ul className="divide-y divide-hairline">
               {shown.map((e) => (
                 <li key={e.seq} className="flex items-start gap-2 px-4 py-1.5">
@@ -192,7 +190,9 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
         <div className="shrink-0 space-y-1.5 px-4 py-2.5">
           <p className="flex items-start gap-1.5 text-micro leading-relaxed text-ink-faint">
             <Info size={12} className="mt-0.5 shrink-0" />
-            {dropped > 0 ? t("log.droppedHint", { count: dropped }) : t("log.keepHint")}
+            {droppedAtLeast
+              ? t("log.droppedAtLeastHint", { count: dropped })
+              : dropped > 0 ? t("log.droppedHint", { count: dropped }) : t("log.keepHint")}
           </p>
           {exported && (
             <p className="text-micro text-ink-faint">

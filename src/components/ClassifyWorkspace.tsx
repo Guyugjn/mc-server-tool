@@ -1,10 +1,11 @@
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import type { ClassifyTab } from "../store/app";
 import { t } from "../i18n";
-import { Output } from "../pages/Output";
-import { About } from "../pages/About";
 import { ClassifyLogPanel } from "./ClassifyLogPanel";
 import { WorkspaceHost } from "./WorkspaceHost";
+
+const Output = lazy(() => import("../pages/Output").then((module) => ({ default: module.Output })));
+const About = lazy(() => import("../pages/About").then((module) => ({ default: module.About })));
 
 /** 结果与日志各自占满内容区，切换标签时保留筛选、草稿和滚动位置。 */
 export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; children: ReactNode }) {
@@ -20,8 +21,10 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
           <ClassifyLogPanel standalone />
         </div>
       </WorkspaceHost>
-      {tab === "output" && <Output />}
-      {tab === "about" && <About />}
+      <Suspense fallback={<div className="page-pad" role="status">{t("common.loading")}</div>}>
+        {tab === "output" && <Output />}
+        {tab === "about" && <About />}
+      </Suspense>
     </>
   );
 }

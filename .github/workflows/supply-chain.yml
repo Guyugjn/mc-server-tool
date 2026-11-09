@@ -60,14 +60,14 @@ jobs:
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
 
       # 只装 cargo-deny，不装 cargo-audit：本工作流只查公告，
       # 而 cargo-deny 的 advisories 检查已经覆盖 RustSec 公告库。
       # 两个工具都装会让定时任务多花一份下载时间，没有额外收益。
       # （主 CI 里两者都跑，是因为那边还要验许可证、来源、重复版本。）
       - name: 安装 cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2；已核验上游标签
         with:
           tool: cargo-deny
 
@@ -94,10 +94,10 @@ jobs:
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
 
       - name: 安装 Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7；已核验上游标签
         with:
           # 与 ci.yml 保持一致
           node-version: "24"
@@ -106,7 +106,7 @@ jobs:
 
       # 严格按 lock 安装，不会因为 package.json 与 lock 不一致而悄悄改依赖树。
       - name: 安装依赖（npm ci）
-        run: npm ci
+        run: npm ci --registry=https://registry.npmjs.org
 
       # ⚠ 必须显式指定官方源，否则这一步会**恒失败**，而且失败原因极具误导性。
       # 原因：本机与 CI 的 npm 默认源是 npmmirror 镜像，它同步包体和 index，
@@ -114,7 +114,6 @@ jobs:
       # 请求直接返回 404。npm 把非 2xx 当失败，于是退出码非 0 ——
       # 看起来像「发现了漏洞」，其实和漏洞无关。
       #
-      # 只把这一步指向官方源，安装仍走镜像，速度不受影响。
-      # 这条坑在主 CI 里也踩过一次，见 docs/供应链与CI说明.md 第二节。
+      # 安装与审计均显式使用官方源，锁文件只保留官方包地址。
       - name: 前端依赖审计
         run: npm audit --audit-level=high --registry=https://registry.npmjs.org

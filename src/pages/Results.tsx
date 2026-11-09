@@ -12,6 +12,7 @@ import * as api from "../lib/bridge";
 import { needsAttention } from "../lib/types";
 import type { OutputConfig as ExportFormats } from "../lib/types";
 import { t } from "../i18n";
+import { trimDirSeparators } from "../lib/paths";
 
 export function Results({ embedded = false }: { embedded?: boolean } = {}) {
   const inspectingId = useApp((s) => s.inspectingId);
@@ -316,7 +317,7 @@ function checkParts(stats: { unresolved: number; contested: number; damaged: num
 
 /** 只在末级目录确为 mods 时使用父目录，不猜测实例根目录。 */
 function parentOfModsDir(path: string): string | null {
-  const trimmed = path.replace(/[\\/]+$/, "");
+  const trimmed = trimDirSeparators(path);
   const sep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
   if (sep <= 0 || trimmed.slice(sep + 1).toLowerCase() !== "mods") return null;
   const parent = trimmed.slice(0, sep);

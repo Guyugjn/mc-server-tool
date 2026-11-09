@@ -6,16 +6,6 @@
 
 use crate::model::{Confidence, Evidence, SideRequirement, Verdict};
 
-/// 裁决策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Policy {
-    /// 最高可信度优先，同档按独立来源多数裁决。
-    HighestConfidenceWins,
-    /// 兼容历史配置；采用相同的可信度与独立来源裁决。
-    #[default]
-    PreferServerWhenConfident,
-}
-
 /// 一条证据是否**指向某个具体分类**。
 ///
 /// 选取最高可信度与证据分桶共用这一判断。
@@ -31,9 +21,7 @@ fn points_to_requirement(supports: Option<SideRequirement>) -> Option<SideRequir
 }
 
 /// 把证据集合裁决成结论。
-pub fn adjudicate(evidence: Vec<Evidence>, policy: Policy) -> Verdict {
-    // 旧策略标识仍可读取，但均使用同一可信度规则。
-    let _ = policy;
+pub fn adjudicate(evidence: Vec<Evidence>) -> Verdict {
     let winner = pick_by_confidence(&evidence);
 
     let Some(winner) = winner else {
@@ -155,26 +143,18 @@ mod tests {
             from("乙", SideRequirement::DisplayOnly, Confidence::Probable),
             from("丙", SideRequirement::DisplayOnly, Confidence::Probable),
         ];
-        for policy in [
-            Policy::HighestConfidenceWins,
-            Policy::PreferServerWhenConfident,
-        ] {
-            let verdict = adjudicate(evidence.clone(), policy);
-            assert_eq!(verdict.requirement, SideRequirement::DisplayOnly);
-            assert_eq!(verdict.supporting.len(), 2);
-            assert_eq!(verdict.dissenting.len(), 2);
-        }
+        let verdict = adjudicate(evidence);
+        assert_eq!(verdict.requirement, SideRequirement::DisplayOnly);
+        assert_eq!(verdict.supporting.len(), 2);
+        assert_eq!(verdict.dissenting.len(), 2);
     }
 
     #[test]
     fn 相同可信度平票保留双方证据并显示分歧() {
-        let verdict = adjudicate(
-            vec![
-                from("甲", SideRequirement::BothSides, Confidence::Certain),
-                from("乙", SideRequirement::DisplayOnly, Confidence::Certain),
-            ],
-            Policy::default(),
-        );
+        let verdict = adjudicate(vec![
+            from("甲", SideRequirement::BothSides, Confidence::Certain),
+            from("乙", SideRequirement::DisplayOnly, Confidence::Certain),
+        ]);
         assert_eq!(verdict.requirement, SideRequirement::Unresolved);
         assert!(verdict.supporting.is_empty());
         assert_eq!(verdict.dissenting.len(), 2);
@@ -183,84 +163,69 @@ mod tests {
 
     #[test]
     fn 低可信度多数不能压过高可信度() {
-        let verdict = adjudicate(
-            vec![
-                from("甲", SideRequirement::DisplayOnly, Confidence::Certain),
-                from("乙", SideRequirement::BothSides, Confidence::Probable),
-                from("丙", SideRequirement::BothSides, Confidence::Probable),
-                from("丁", SideRequirement::BothSides, Confidence::Probable),
-            ],
-            Policy::default(),
-        );
+        let verdict = adjudicate(vec![
+            from("甲", SideRequirement::DisplayOnly, Confidence::Certain),
+            from("乙", SideRequirement::BothSides, Confidence::Probable),
+            from("丙", SideRequirement::BothSides, Confidence::Probable),
+            from("丁", SideRequirement::BothSides, Confidence::Probable),
+        ]);
         assert_eq!(verdict.requirement, SideRequirement::DisplayOnly);
         assert_eq!(verdict.dissenting.len(), 3);
     }
 
     #[test]
     fn 单来源自相矛盾不会制造票数优势() {
-        let verdict = adjudicate(
-            vec![
-                from("甲", SideRequirement::BothSides, Confidence::Certain),
-                from("甲", SideRequirement::DisplayOnly, Confidence::Certain),
-                from("乙", SideRequirement::BothSides, Confidence::Certain),
-                from("丙", SideRequirement::DisplayOnly, Confidence::Certain),
-            ],
-            Policy::default(),
-        );
+        let verdict = adjudicate(vec![
+            from("甲", SideRequirement::BothSides, Confidence::Certain),
+            from("甲", SideRequirement::DisplayOnly, Confidence::Certain),
+            from("乙", SideRequirement::BothSides, Confidence::Certain),
+            from("丙", SideRequirement::DisplayOnly, Confidence::Certain),
+        ]);
         assert_eq!(verdict.requirement, SideRequirement::Unresolved);
         assert_eq!(verdict.dissenting.len(), 4);
     }
 
     #[test]
     fn 无证据时结果为待确认() {
-        let v = adjudicate(vec![], Policy::default());
+        let v = adjudicate(vec![]);
         assert_eq!(v.requirement, SideRequirement::Unresolved);
         assert!(v.supporting.is_empty());
     }
 
     #[test]
     fn 只有不指向分类的证据也保持待确认() {
-        let v = adjudicate(vec![ev(None, Confidence::Hint)], Policy::default());
+        let v = adjudicate(vec![ev(None, Confidence::Hint)]);
         assert_eq!(v.requirement, SideRequirement::Unresolved);
         assert_eq!(v.inconclusive.len(), 1);
     }
 
     #[test]
     fn 同来源同档矛盾应待确认() {
-        let v = adjudicate(
-            vec![
-                ev(Some(SideRequirement::DisplayOnly), Confidence::Certain),
-                ev(Some(SideRequirement::BothSides), Confidence::Certain),
-            ],
-            Policy::PreferServerWhenConfident,
-        );
+        let v = adjudicate(vec![
+            ev(Some(SideRequirement::DisplayOnly), Confidence::Certain),
+            ev(Some(SideRequirement::BothSides), Confidence::Certain),
+        ]);
         assert_eq!(v.requirement, SideRequirement::Unresolved);
         assert!(v.is_contested());
         assert_eq!(v.dissenting.len(), 2);
     }
 
     #[test]
-    fn 最高置信度策略下弱证据不敌强证据() {
-        let v = adjudicate(
-            vec![
-                ev(Some(SideRequirement::BothSides), Confidence::Hint),
-                ev(Some(SideRequirement::DisplayOnly), Confidence::Certain),
-            ],
-            Policy::HighestConfidenceWins,
-        );
+    fn 弱证据不敌强证据() {
+        let v = adjudicate(vec![
+            ev(Some(SideRequirement::BothSides), Confidence::Hint),
+            ev(Some(SideRequirement::DisplayOnly), Confidence::Certain),
+        ]);
         assert_eq!(v.requirement, SideRequirement::DisplayOnly);
     }
 
     #[test]
     fn 反证被记录而不是被丢弃() {
-        let v = adjudicate(
-            vec![
-                ev(Some(SideRequirement::BothSides), Confidence::Certain),
-                ev(Some(SideRequirement::DisplayOnly), Confidence::Probable),
-                ev(None, Confidence::Hint),
-            ],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![
+            ev(Some(SideRequirement::BothSides), Confidence::Certain),
+            ev(Some(SideRequirement::DisplayOnly), Confidence::Probable),
+            ev(None, Confidence::Hint),
+        ]);
         assert_eq!(v.supporting.len(), 1);
         assert_eq!(v.dissenting.len(), 1);
         assert_eq!(v.inconclusive.len(), 1);
@@ -269,35 +234,32 @@ mod tests {
 
     #[test]
     fn 支撑证据按置信度排序() {
-        let v = adjudicate(
-            vec![
-                ev(Some(SideRequirement::BothSides), Confidence::Hint),
-                ev(Some(SideRequirement::BothSides), Confidence::Certain),
-            ],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![
+            ev(Some(SideRequirement::BothSides), Confidence::Hint),
+            ev(Some(SideRequirement::BothSides), Confidence::Certain),
+        ]);
         assert_eq!(v.supporting[0].confidence, Confidence::Certain);
     }
 
     #[test]
     fn 只有待确认才需要复筛() {
-        let v = adjudicate(vec![], Policy::default());
+        let v = adjudicate(vec![]);
         assert!(needs_recheck(&v));
 
-        let v = adjudicate(
-            vec![ev(Some(SideRequirement::BothSides), Confidence::Certain)],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![ev(
+            Some(SideRequirement::BothSides),
+            Confidence::Certain,
+        )]);
         assert!(!needs_recheck(&v));
     }
 
     /// `Hint` 级证据仅供展示，不参与裁决。
     #[test]
     fn 推测级证据不能定死结论() {
-        let v = adjudicate(
-            vec![ev(Some(SideRequirement::DisplayOnly), Confidence::Hint)],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![ev(
+            Some(SideRequirement::DisplayOnly),
+            Confidence::Hint,
+        )]);
         assert_eq!(
             v.requirement,
             SideRequirement::Unresolved,
@@ -305,19 +267,6 @@ mod tests {
         );
         assert!(v.supporting.is_empty());
         assert_eq!(v.inconclusive.len(), 1, "Hint 应当落进 inconclusive");
-    }
-
-    /// 两条策略对同一条 Hint 输入必须给出一致结论（都是「没定论」）。
-    #[test]
-    fn 两条策略对_hint_输入结论一致() {
-        let evidence = vec![ev(Some(SideRequirement::DisplayOnly), Confidence::Hint)];
-        let conservative = adjudicate(evidence.clone(), Policy::PreferServerWhenConfident);
-        let by_confidence = adjudicate(evidence, Policy::HighestConfidenceWins);
-        assert_eq!(
-            conservative.requirement, by_confidence.requirement,
-            "两条策略对同一输入给出相反结论，说明 Hint 是否参与这件事在两处实现里不一致"
-        );
-        assert_eq!(conservative.requirement, SideRequirement::Unresolved);
     }
 
     /// Hint 不参与竞选，但 `Probable` / `Certain` 照常生效。
@@ -328,20 +277,17 @@ mod tests {
     /// 按文件名猜出来的提示。用户看到的分歧必须是真的分歧。
     #[test]
     fn 非_hint_证据仍然参与裁决() {
-        let v = adjudicate(
-            vec![ev(Some(SideRequirement::DisplayOnly), Confidence::Probable)],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![ev(
+            Some(SideRequirement::DisplayOnly),
+            Confidence::Probable,
+        )]);
         assert_eq!(v.requirement, SideRequirement::DisplayOnly);
 
         // Hint 与 Probable 混在一起：Hint 被忽略，Probable 生效
-        let v = adjudicate(
-            vec![
-                ev(Some(SideRequirement::BothSides), Confidence::Hint),
-                ev(Some(SideRequirement::DisplayOnly), Confidence::Probable),
-            ],
-            Policy::default(),
-        );
+        let v = adjudicate(vec![
+            ev(Some(SideRequirement::BothSides), Confidence::Hint),
+            ev(Some(SideRequirement::DisplayOnly), Confidence::Probable),
+        ]);
         assert_eq!(
             v.requirement,
             SideRequirement::DisplayOnly,

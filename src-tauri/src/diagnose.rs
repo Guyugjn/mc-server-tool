@@ -271,7 +271,8 @@ fn extract_mod_ids(lines: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
 
     for line in lines {
-        let lower = line.to_lowercase();
+        // 关键词全是 ASCII；只折叠 ASCII 大小写，保留原行的 UTF-8 字节位置。
+        let lower = line.to_ascii_lowercase();
 
         // 常见措辞：
         // - Fabric: `Mod 'sodium' (sodium) requires ...`
@@ -440,6 +441,15 @@ mod tests {
             "应当能点出名字，用户才知道去核对哪个模组：{:?}",
             d.mods
         );
+    }
+
+    #[test]
+    fn 大小写映射改变长度的前缀不会导致诊断崩溃() {
+        for prefix in ["ẞ", "İ", "中文ẞİ"] {
+            let log = format!("{prefix} MOD ID: sodium requires missing dependency");
+            let diagnosis = diagnose(&log, false).expect("未就绪时应返回诊断");
+            assert_eq!(diagnosis.mods, vec!["sodium"], "前缀：{prefix}");
+        }
     }
 
     #[test]

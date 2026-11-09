@@ -142,10 +142,18 @@ fn sanitize(s: &str) -> String {
 /// 规则：含逗号、引号、换行时整体加引号，内部引号翻倍。
 /// 这是 RFC 4180 的做法，Excel 与 LibreOffice 都认。
 fn esc(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // 单元格引号不能阻止电子表格执行公式，须先把危险前缀转成文本。
+    let protected;
+    let value = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        protected = format!("'{s}");
+        protected.as_str()
     } else {
-        s.to_string()
+        s
+    };
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 
@@ -662,6 +670,37 @@ mod tests {
         assert_eq!(esc("a,b"), "\"a,b\"");
         assert_eq!(esc("他说\"好\""), "\"他说\"\"好\"\"\"");
         assert_eq!(esc("普通"), "普通");
+    }
+
+    #[test]
+    fn csv_公式前缀转成文本且保留普通字段() {
+        for value in ["=1+1", "+1", "-1", "@SUM(A1)", "\t=1", "\r=1"] {
+            let escaped = esc(value);
+            assert!(
+                escaped.starts_with('\'') || escaped.starts_with("\"'"),
+                "{escaped}"
+            );
+        }
+        assert_eq!(esc("普通中文名"), "普通中文名");
+        assert_eq!(esc("文件,中文.jar"), "\"文件,中文.jar\"");
+        assert_eq!(
+            esc("=HYPERLINK(\"https://example.invalid\",\"点我\")"),
+            "\"'=HYPERLINK(\"\"https://example.invalid\"\",\"\"点我\"\")\""
+        );
+    }
+
+    #[test]
+    fn csv_元数据与改判备注中的公式不会裸写() {
+        let mut p = profile("demo", SideRequirement::BothSides);
+        p.display_name = "=1+1".into();
+        p.file_name = "+demo.jar".into();
+        let mut notes = OverrideNotes::new();
+        notes.insert("demo".into(), "@SUM(A1)".into());
+        let csv = build_csv(&[p], &notes);
+        assert!(csv.contains(",'=1+1,"));
+        assert!(csv.lines().nth(1).unwrap().starts_with("'+demo.jar,"));
+        assert!(csv.contains(",'@SUM(A1),"));
+        assert!(!csv.contains(",=1+1,"));
     }
 
     #[test]

@@ -41,5 +41,16 @@ export default defineConfig({
     sourcemap: false,
     outDir: "dist",
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "vendor-react", test: /node_modules[\\/](react|react-dom|scheduler)(?:[\\/]|$)/, priority: 30 },
+            { name: "vendor-motion", test: /node_modules[\\/](motion|motion-dom|motion-utils|framer-motion)(?:[\\/]|$)/, priority: 20 },
+            { name: "vendor-ui", test: /node_modules[\\/](radix-ui|@radix-ui|@floating-ui)[\\/]/, priority: 10 },
+          ],
+        },
+      },
+    },
   },
 });

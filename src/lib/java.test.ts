@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import javaRequirements from "./java-requirements.fixture.json";
 
 import {
   JAVA_TABLE,
@@ -28,22 +29,8 @@ describe("版本解析", () => {
 });
 
 describe("游戏版本 → 推荐 Java（与后端 required_java_for 对齐）", () => {
-  it.each([
-    ["1.20.1", 17],
-    ["1.18.2", 17],
-    ["1.19.2", 17],
-    ["1.20.4", 17],
-    ["1.16.5", 8],
-    ["1.12.2", 8],
-    ["1.8.9", 8],
-    ["1.17.1", 16],
-    ["1.21.1", 21],
-    ["1.21.10", 21],
-    ["1.20.6", 21],
-    ["1.20.5", 21],
-    ["26.2", 21],
-  ])("%s 需要 Java %i", (game, want) => {
-    expect(requiredJavaFor(game)).toBe(want);
+  it.each(javaRequirements)("共享契约：$version 需要 Java $required", ({ version, required }) => {
+    expect(requiredJavaFor(version)).toBe(required);
   });
 
   it("1.20.4 与 1.20.5 的分界：只差一个小版本，Java 从 17 跳到 21", () => {

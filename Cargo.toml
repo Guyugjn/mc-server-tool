@@ -39,6 +39,9 @@ triage-config = { path = "crates/triage-config" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 官方加载器工件摘要：优先 SHA-256，SHA-1 仅兼容官方 Maven 遗留校验文件。
+sha2 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", default-features = false }
 thiserror = "2"
 tracing = "0.1"
 # `json`：JSONL 日志层需要（见 src-tauri/src/logging.rs）。

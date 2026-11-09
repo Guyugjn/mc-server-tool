@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use triage_archive::{default_probes, read_jar};
-use triage_core::{Policy, SideRequirement, adjudicate, evaluate, rules::RuleSet};
+use triage_core::{SideRequirement, adjudicate, evaluate, rules::RuleSet};
 
 /// 造一个临时 jar。
 fn make_jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> PathBuf {
@@ -50,7 +50,7 @@ fn classify(path: &Path) -> (triage_archive::RawMetadata, SideRequirement) {
     let outcome = evaluate(&parsed.metadata.to_local_input(), &rules);
 
     // 模拟扫描器：把本地证据交给裁决器
-    let verdict = adjudicate(vec![outcome.evidence], Policy::default());
+    let verdict = adjudicate(vec![outcome.evidence]);
 
     (parsed.metadata, verdict.requirement)
 }
@@ -290,7 +290,7 @@ fn 报告能从真实结果导出() {
     let parsed = read_jar(&jar, &probes).unwrap();
     let rules = RuleSet::default();
     let outcome = evaluate(&parsed.metadata.to_local_input(), &rules);
-    let verdict = adjudicate(vec![outcome.evidence], Policy::default());
+    let verdict = adjudicate(vec![outcome.evidence]);
 
     let profile = triage_core::ModProfile {
         id: "test".into(),

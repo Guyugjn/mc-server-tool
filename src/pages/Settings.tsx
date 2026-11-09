@@ -24,21 +24,24 @@
 
 import { useApp, type SettingsTab } from "../store/app";
 import { cn } from "../lib/cn";
-import { SourcesSettings } from "./settings/Sources";
-import { ScanSettings } from "./settings/Scan";
-import { OverridesSettings } from "./settings/Overrides";
-import { RulesSettings } from "./settings/Rules";
-import { PathsSettings } from "./settings/Paths";
-import { AppearanceSettings } from "./settings/Appearance";
+import { lazy, Suspense, type ComponentType } from "react";
+import { t } from "../i18n";
 
-const PANELS: Record<SettingsTab, () => React.ReactElement> = {
+const SourcesSettings = lazy(() => import("./settings/Sources").then((module) => ({ default: module.SourcesSettings })));
+const ScanSettings = lazy(() => import("./settings/Scan").then((module) => ({ default: module.ScanSettings })));
+const OverridesSettings = lazy(() => import("./settings/Overrides").then((module) => ({ default: module.OverridesSettings })));
+const RulesSettings = lazy(() => import("./settings/Rules").then((module) => ({ default: module.RulesSettings })));
+const PathsSettings = lazy(() => import("./settings/Paths").then((module) => ({ default: module.PathsSettings })));
+const AppearanceSettings = lazy(() => import("./settings/Appearance").then((module) => ({ default: module.AppearanceSettings })));
+
+const PANELS = {
   sources: SourcesSettings,
   scan: ScanSettings,
   overrides: OverridesSettings,
   rules: RulesSettings,
   paths: PathsSettings,
   appearance: AppearanceSettings,
-};
+} satisfies Record<SettingsTab, ComponentType>;
 
 export function Settings() {
   const tab = useApp((s) => s.settingsTab);
@@ -83,7 +86,7 @@ export function Settings() {
       <div className={cn("page-pad pb-10", !wide && "mx-auto max-w-3xl")}>
         {/* key 让切换分区时重新挂载子面板，页内状态（展开/输入）随之复位 */}
         <div key={tab}>
-          <Panel />
+          <Suspense fallback={<div role="status">{t("common.loading")}</div>}><Panel /></Suspense>
         </div>
       </div>
     </div>

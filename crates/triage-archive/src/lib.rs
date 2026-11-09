@@ -6,10 +6,13 @@
 //!
 //! 这样加一种新加载器只要写一个 `Probe` 并注册，不用动已有代码。
 
+mod limited;
 pub mod probes;
 pub mod sanitize;
 
-use std::io::Read;
+pub use limited::{PreparedReader, open_limited_archive};
+
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,13 @@ pub enum ArchiveError {
 
     #[error("不是有效的 zip 包：{0}")]
     Zip(#[from] zip::result::ZipError),
+
+    #[error("归档{resource}超过上限：{actual} / {limit}")]
+    Limit {
+        resource: &'static str,
+        actual: u64,
+        limit: u64,
+    },
 
     #[error("元数据文件 {name} 读取失败：{source}")]
     EntryRead {
@@ -202,6 +212,32 @@ pub struct ParsedJar {
 /// 分配失败会直接 abort——用户看到的是程序凭空消失，没有任何提示。
 const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// 单个归档的压缩体积上限。
+pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// 单个归档最多包含的条目数。
+pub const MAX_ARCHIVE_ENTRIES: u64 = 32 * 1024;
+const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 兼容校验入口；生产消费应直接使用 [`open_limited_archive`]，
+/// 不要在检查后重新让另一个解析器选择未经固定的目录。
+/// ZIP64 仍明确拒绝；名称和目录对象均在资源预检后才分配。
+pub fn check_archive_limits<R: Read + Seek>(reader: &mut R) -> Result<(), ArchiveError> {
+    let result = open_limited_archive(&mut *reader).map(drop);
+    reader.rewind()?;
+    result
+}
+
+fn check_limit(resource: &'static str, actual: u64, limit: u64) -> Result<(), ArchiveError> {
+    if actual > limit {
+        return Err(ArchiveError::Limit {
+            resource,
+            actual,
+            limit,
+        });
+    }
+    Ok(())
+}
+
 /// 从 zip 里读一个条目，带解压上限与非 UTF-8 降级。
 ///
 /// 两件事必须一起做：
@@ -222,11 +258,11 @@ fn read_entry_text<R: Read>(entry: &mut zip::read::ZipFile<'_, R>) -> Result<Str
     let mut bytes = Vec::with_capacity(declared.min(MAX_ENTRY_BYTES) as usize);
     entry
         .by_ref()
-        .take(MAX_ENTRY_BYTES)
+        .take(MAX_ENTRY_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(EntryError::Io)?;
 
-    if bytes.len() as u64 >= MAX_ENTRY_BYTES {
+    if bytes.len() as u64 > MAX_ENTRY_BYTES {
         return Err(EntryError::TooLarge(bytes.len() as u64));
     }
 
@@ -261,7 +297,7 @@ enum EntryError {
 /// 这样既修掉遮蔽，也不依赖各探测器的自检是否严格。
 pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, ArchiveError> {
     let file = std::fs::File::open(path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+    let mut archive = open_limited_archive(file)?;
 
     let mut warnings = Vec::new();
     // (信息量, 元数据, 命中的条目路径)
@@ -412,18 +448,72 @@ fn find_entry<R: Read + std::io::Seek>(
     }
 
     // 再试后缀匹配，处理内容被套了一层目录的 jar
-    let names: Vec<String> = archive
+    let suffix = format!("/{wanted}");
+    archive
         .file_names()
-        .filter_map(|r| r.ok().map(|s| s.to_string()))
-        .collect();
-    names
-        .into_iter()
-        .find(|n| n == wanted || n.ends_with(&format!("/{wanted}")))
+        .filter_map(Result::ok)
+        .find(|n| *n == wanted || n.ends_with(&suffix))
+        .map(std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metadata_zip(size: usize) -> std::io::Cursor<Vec<u8>> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "fabric.mod.json",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&vec![b' '; size]).unwrap();
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn 元数据刚好最大字节数可读而超出一字节拒绝() {
+        for size in [MAX_ENTRY_BYTES, MAX_ENTRY_BYTES + 1] {
+            let mut archive = zip::ZipArchive::new(metadata_zip(size as usize)).unwrap();
+            let mut entry = archive.by_name("fabric.mod.json").unwrap();
+            match (size, read_entry_text(&mut entry)) {
+                (MAX_ENTRY_BYTES, Ok(text)) => assert_eq!(text.len() as u64, MAX_ENTRY_BYTES),
+                (size, Err(EntryError::TooLarge(actual))) if size > MAX_ENTRY_BYTES => {
+                    assert_eq!(actual, MAX_ENTRY_BYTES + 1);
+                }
+                _ => panic!("元数据未按精确大小边界处理"),
+            }
+        }
+    }
+
+    #[test]
+    fn 资源上限精确边界() {
+        for (resource, limit) in [
+            ("条目数量", MAX_ARCHIVE_ENTRIES),
+            ("中央目录体积", MAX_DIRECTORY_BYTES),
+        ] {
+            assert!(check_limit(resource, limit, limit).is_ok());
+            assert!(matches!(
+                check_limit(resource, limit + 1, limit),
+                Err(ArchiveError::Limit { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn 归档压缩体积精确边界() {
+        assert!(check_limit("压缩体积", MAX_ARCHIVE_BYTES, MAX_ARCHIVE_BYTES).is_ok());
+        assert!(matches!(
+            check_limit("压缩体积", MAX_ARCHIVE_BYTES + 1, MAX_ARCHIVE_BYTES),
+            Err(ArchiveError::Limit {
+                resource: "压缩体积",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn 文件名降级推断加载器() {

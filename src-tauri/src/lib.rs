@@ -22,10 +22,9 @@
 //!
 //! `app.security.csp` 与 `devCsp` 是两套策略：
 //!
-//! - `csp`（生产）的 `connect-src` **精确列出四个数据源域名**：
-//!   `api.minekuai.cn` / `api.modrinth.com` / `www.mcmod.cn` /
-//!   `www.curseforge.com`，加上 `'self'` 与 IPC 的两个端点。
-//!   不用 `https:` 通配——那等于允许任意站点，CSP 就白配了。
+//! - `csp`（生产）的 `connect-src` 仅允许 `'self'` 与 IPC 端点。
+//!   数据源请求由 Rust HTTP 客户端发出，不受 WebView CSP 限制，
+//!   无需在窗口策略中放行任何第三方域名。
 //! - `devCsp`（**仅开发**）在 `csp` 基础上额外允许两样东西：
 //!   - `http://localhost:5273` 与 `ws://localhost:5273`（`connect-src`）：
 //!     Vite dev server 的 HMR 走 WebSocket，生产版不存在这个端口；
@@ -48,6 +47,7 @@ mod commands;
 mod data_dir;
 mod diagnose;
 mod icon;
+mod image_decode;
 mod installer;
 mod java;
 mod launch;
@@ -55,7 +55,7 @@ mod logging;
 mod manifest;
 mod output;
 mod path_probe;
-// 公开出去只为让验收工具（src/bin/验证取色.rs）能复核推导结果。
+// 公开出去供 examples/验证取色.rs 复核推导结果，通过 cargo run --example 验证取色 运行。
 // 应用内部仍然通过 `crate::palette` 使用它，不构成额外 API 承诺。
 pub mod palette;
 mod proc;
@@ -106,6 +106,8 @@ pub struct AppState {
     background_lock: Mutex<()>,
     /// 运行时的数据目录
     data_dir: PathBuf,
+    /// 日志系统不可写时的用户可见说明。
+    logging_warning: Option<String>,
     /// 扫描结果与缓存的存储
     store: store::Store,
     /// 扫描的取消标志
@@ -146,9 +148,8 @@ pub struct AppState {
     /// 于是**连接池从未被复用**——每次扫描都要重新做 TLS 握手，
     /// 而握手恰好是这个工具里最贵的单次开销（几百个模组 × 每个来源）。
     ///
-    /// 用 `Mutex` 包一层是为了「改缓存 TTL 时重建并原子替换」：
-    /// 用户把保留天数从 7 天改成 1 天，必须**立刻**生效，
-    /// 不能要求重启——而 `Cache` 的 TTL 是构造时固定的，只能整体换一个。
+    /// 改 TTL 时原子替换轻量客户端视图；连接池、限流器、缓存数据、
+    /// 磁盘索引与清除代次仍由所有克隆共享，不新建第二个目录所有者。
     ///
     /// 里面是 `Option`：构造失败（证书库异常）时保持 `None`，
     /// 扫描时报错给用户看，而不是让整个程序起不来。
@@ -261,12 +262,7 @@ impl AppState {
             tracing::warn!(error = %e, "配置保存失败");
         }
 
-        // 缓存 TTL 变了就重建客户端，让新值**立刻**生效。
-        //
-        // 为什么不能只改一个字段：`Cache` 的 TTL 在 `Cache::with_disk` 时
-        // 固定下来，没有 setter。加 setter 意味着 TTL 变成可变状态，
-        // 而它被几十个并发任务共享——那是另一个需要仔细论证的改动。
-        // 重建整个客户端更简单，代价是丢掉连接池（一次扫描开始时发生，无所谓）。
+        // 新请求采用新的 TTL 视图；保留连接池与缓存共享状态。
         if ttl_changed {
             self.rebuild_http(cfg.cache_ttl_secs);
         }
@@ -406,10 +402,18 @@ impl AppState {
         &self.classify_log
     }
 
-    /// 重建共享客户端（TTL 变更时调用）。
+    /// 更新共享客户端的 TTL 视图；尚未构造成功时重新尝试初始化。
     ///
     /// 失败**不清空**已有客户端：换 TTL 失败不该让当前可用的网络直接不可用。
     fn rebuild_http(&self, ttl_secs: u64) {
+        if let Ok(mut guard) = self.http.lock()
+            && let Some(current) = guard.as_ref()
+        {
+            let next = current.with_cache_ttl(std::time::Duration::from_secs(ttl_secs));
+            *guard = Some(Arc::new(next));
+            tracing::info!(ttl_secs, "缓存有效期已更新，连接池与缓存状态保持共享");
+            return;
+        }
         match make_http_client(&self.data_dir, ttl_secs) {
             Ok(client) => {
                 if let Ok(mut guard) = self.http.lock() {
@@ -772,6 +776,7 @@ pub fn run() {
                 config_cache: Mutex::new(cfg.clone()),
                 background_lock: Mutex::new(()),
                 data_dir: data_dir.clone(),
+                logging_warning: log.failure_message.clone(),
                 store: store::Store::new(&data_dir),
                 scan_cancel: Arc::new(AtomicBool::new(false)),
                 scan_running: Arc::new(AtomicBool::new(false)),
@@ -889,50 +894,50 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::app_info,
-            commands::probe_data_dir,
-            commands::data_location_seen,
-            commands::mark_data_location_seen,
-            commands::load_config,
-            commands::save_config,
-            commands::start_scan,
-            commands::cancel_scan,
-            commands::load_last_result,
-            commands::clear_last_result,
-            commands::set_override,
-            commands::clear_override,
-            commands::clear_all_overrides,
-            commands::client_list_status,
-            commands::except_client_mod,
-            commands::reset_client_list,
-            commands::preview_output,
-            commands::apply_output,
-            commands::export_report,
-            commands::read_classify_log,
-            commands::export_classify_log,
-            commands::probe_client_instance,
-            commands::list_client_worlds,
+            commands::app::app_info,
+            commands::app::probe_data_dir,
+            commands::app::data_location_seen,
+            commands::app::mark_data_location_seen,
+            commands::app::load_config,
+            commands::app::save_config,
+            commands::scan::start_scan,
+            commands::scan::cancel_scan,
+            commands::scan::load_last_result,
+            commands::scan::clear_last_result,
+            commands::overrides::set_override,
+            commands::overrides::clear_override,
+            commands::overrides::clear_all_overrides,
+            commands::overrides::client_list_status,
+            commands::overrides::except_client_mod,
+            commands::overrides::reset_client_list,
+            commands::output::preview_output,
+            commands::output::apply_output,
+            commands::report::export_report,
+            commands::log::read_classify_log,
+            commands::log::export_classify_log,
+            commands::java::probe_client_instance,
+            commands::java::list_client_worlds,
             path_probe::probe_path,
-            commands::find_java_runtimes,
-            commands::inspect_java,
-            commands::pick_java_for,
-            commands::start_build,
-            commands::cancel_build,
-            commands::cancel_apply,
-            commands::run_self_check,
-            commands::reveal_in_explorer,
-            commands::open_path,
-            commands::copy_to_clipboard,
-            commands::default_rules,
-            commands::rule_set_view,
-            commands::cache_info,
-            commands::clear_query_cache,
-            commands::set_cache_ttl,
-            commands::build_summary_markdown,
-            commands::report_frontend_ready,
-            commands::init_status,
-            commands::retry_init,
-            commands::reset_all_data,
+            commands::java::find_java_runtimes,
+            commands::java::inspect_java,
+            commands::java::pick_java_for,
+            commands::build::start_build,
+            commands::build::cancel_build,
+            commands::output::cancel_apply,
+            commands::environment::run_self_check,
+            commands::system::reveal_in_explorer,
+            commands::system::open_path,
+            commands::system::copy_to_clipboard,
+            commands::rules::default_rules,
+            commands::rules::rule_set_view,
+            commands::cache::cache_info,
+            commands::cache::clear_query_cache,
+            commands::cache::set_cache_ttl,
+            commands::report::build_summary_markdown,
+            commands::app::report_frontend_ready,
+            commands::app::init_status,
+            commands::app::retry_init,
+            commands::app::reset_all_data,
             background::set_background,
             background::update_background_options,
             background::reset_appearance_config,

@@ -27,6 +27,7 @@ import { useApp } from "../store/app";
 import { IN_TAURI } from "../lib/bridge";
 import { checkPath } from "../lib/path-check";
 import { t } from "../i18n";
+import { 时长, 缓动 } from "../lib/motion";
 
 const STEPS = [
   {
@@ -71,7 +72,7 @@ export function Wizard() {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 0.18, ease: [0.2, 0, 0, 1] }}
+      transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
     >
       <motion.div
         className="surface-card w-full max-w-[540px] overflow-hidden rounded-[var(--radius-panel)] shadow-2xl"
@@ -83,7 +84,7 @@ export function Wizard() {
         initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
         animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
         exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-        transition={{ duration: reduce ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+        transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
       >
         {/* 头部 */}
         <div className="relative px-6 pt-6 pb-5">

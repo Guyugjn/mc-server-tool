@@ -39,12 +39,12 @@ import { t } from "../../i18n";
 import { formatSize } from "../../lib/units";
 
 /**
- * 缓存保留时长的三档。**不提供「永久」**：最长 90 天，避免缓存无限膨胀。
+ * 缓存保留时长的预设档位。**不提供「永久」**：最长 90 天，避免缓存无限膨胀。
  *
  * 用字符串 id 而不是数字：`Segmented` 的泛型约束是 `T extends string`，
  * 传数字档位编译不过；界面上的标签由 `scan.cache.days` 渲染。
  */
-const TTL_CHOICES = ["7", "30", "90"] as const;
+const TTL_CHOICES = ["3", "7", "30", "90"] as const;
 type TtlId = (typeof TTL_CHOICES)[number];
 
 /** 档位 → 天数 */
@@ -132,10 +132,14 @@ export function ScanSettings() {
   }
 
   const retries = config.scan.retries;
-  const ttlDays = Math.round(config.cache_ttl_secs / 86400);
-  /** 配置里若是历史遗留的非标准档位（例如手改过 1 天），就近归到某一档显示 */
-  const ttlValue: TtlId =
-    ttlDays <= 7 ? "7" : ttlDays <= 30 ? "30" : "90";
+  const ttlValue = TTL_CHOICES.find((id) => toDays(id) * 86400 === config.cache_ttl_secs) ?? "custom";
+  const ttlOptions: { id: TtlId | "custom"; label: string }[] = TTL_CHOICES.map((id) => ({
+    id,
+    label: t("scan.cache.days", { count: toDays(id) }),
+  }));
+  if (ttlValue === "custom") {
+    ttlOptions.push({ id: "custom", label: t("scan.cache.custom", { seconds: config.cache_ttl_secs }) });
+  }
 
   /**
    * 复筛额外来源。
@@ -164,9 +168,13 @@ export function ScanSettings() {
     setClearing(true);
     setCacheError(null);
     try {
-      const count = await api.clearQueryCache();
+      const report = await api.clearQueryCache();
       setConfirmClear(false);
-      notify.success(t("scan.cache.cleared", { count }));
+      notify.success(t("scan.cache.clearedReport", {
+        entries: report.memory_entries,
+        files: report.disk_files,
+        size: formatSize(report.disk_bytes),
+      }));
       // 清完立刻重读，用户能马上看到条目归零——否则会怀疑到底删没删
       await readCache();
     } catch (e) {
@@ -225,18 +233,15 @@ export function ScanSettings() {
               <span className="flex items-center gap-1.5 text-meta font-medium text-ink">
                 <Database size={12} className="text-ink-faint" />
                 {t("scan.cache.ttl")}
-                {ttlValue === "7" && (
+                {ttlValue === "3" && (
                   <Badge tone="keep">{t("common.recommended")}</Badge>
                 )}
               </span>
-              <Segmented<TtlId>
+              <Segmented<TtlId | "custom">
                 size="sm"
                 value={ttlValue}
-                onChange={(v) => void changeTtl(v)}
-                options={TTL_CHOICES.map((id) => ({
-                  id,
-                  label: t("scan.cache.days", { count: toDays(id) }),
-                }))}
+                onChange={(v) => { if (v !== "custom") void changeTtl(v); }}
+                options={ttlOptions}
               />
             </div>
             <p className="text-micro leading-relaxed text-ink-faint">
@@ -330,7 +335,7 @@ export function ScanSettings() {
                   variant="danger"
                   icon={<Trash2 size={12} />}
                   disabled={
-                    !IN_TAURI || scanBusy || !cache || cache.entries === 0
+                    !IN_TAURI || scanBusy || clearing
                   }
                   // 扫描中禁用时用 title 说明原因，否则用户只看到一个灰按钮
                   title={scanBusy ? t("scan.cache.busy") : undefined}

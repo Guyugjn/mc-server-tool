@@ -33,16 +33,16 @@
 
 import type { Module } from "../store/app";
 import type { ScanResult } from "./types";
+import { normalizeDirPath } from "./paths";
 
 /** 只复用同一目录中完整且非空的分类，取消后的部分结果不能用于生成。 */
 export function isCompleteScanFor(result: ScanResult | null, directory: string): boolean {
-  const normalize = (path: string) => path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   return Boolean(
     result &&
       !result.cancelled &&
       result.profiles.length > 0 &&
       directory.trim() &&
-      normalize(result.directory) === normalize(directory),
+      normalizeDirPath(result.directory) === normalizeDirPath(directory),
   );
 }
 
@@ -228,53 +228,4 @@ export function nextStep(flow: FlowId, input: FlowInput): FlowStep | null {
  */
 export function canGenerate(input: FlowInput): boolean {
   return input.hasResult && !input.scanning && (input.unresolved === 0 || input.acceptUnresolved);
-}
-
-/**
- * 能否进入某个模块，以及不能时的原因。
- *
- * 用户选的是**软锁**：置灰 + 说明原因 + 提供跳转，不把人卡死。
- * 所以这里只负责给出「能不能」和「缺什么」，**不负责禁止**——
- * 界面拿它来置灰与提示，但用户仍然可以点过去看。
- *
- * 返回 `null` 表示可以进。
- *
- * ⚠ 当前实现**对所有模块都返回 null**，因为用户把功能拆成两条
- * 各自独立的线之后，导航层已经不存在「进不去」的情况：
- *
- *   · 分类模组自己从头开始，没有前置；
- *   · 生成服务端自己第一步就是选实例，缺什么由页内的步骤卡说明；
- *   · 设置本来就不该拦。
- *
- * 参数保留是因为**页内仍需要这个判断**（比如「开始生成」按钮该不该置灰），
- * 那时会由 `canGenerate` 之类的页内判据接管。留着签名，
- * 将来要加导航层的拦截不必再改所有调用点。
- */
-export function blockReason(target: Module, _input: FlowInput): string | null {
-  // 设置用于排障。
-  if (target === "settings") {
-    return null;
-  }
-
-  // 分类模组：自己就是一条从头开始的线，没有前置
-  if (target === "classify") return null;
-
-  // 生成服务端：**没有跨功能的前置**。不能因为用户没做过功能一，
-  // 就不让他进功能二——这是「两个独立功能」的直接体现。
-  if (target === "build") return null;
-
-  return null;
-}
-
-/**
- * 当前该把用户往哪儿引导。
- *
- * 用于「下一步」按钮：在哪个功能里，就沿着哪个功能往下走；
- * 该功能走完了，才提示「去另一个功能」。
- *
- * ⚠ **不自动跨功能跳转。** 功能一做完不会把用户弹到功能二去——
- * 用户可能只想分类、导出报告就结束。跨功能只做**提示**，不做跳转。
- */
-export function suggestedNext(flow: FlowId, input: FlowInput): FlowStep | null {
-  return nextStep(flow, input);
 }

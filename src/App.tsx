@@ -12,7 +12,7 @@
  * 3. 通知条与拖放目录的全局挂载点。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { RotateCcw } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
@@ -26,12 +26,14 @@ import { DataLocationNotice } from "./components/DataLocationNotice";
 import { WorkspaceHost } from "./components/WorkspaceHost";
 import { Results } from "./pages/Results";
 import { ClassifyWorkspace } from "./components/ClassifyWorkspace";
-import { Build } from "./pages/Build";
-import { Settings } from "./pages/Settings";
+import { 时长, 缓动 } from "./lib/motion";
 import { clearConfigSaveError, pendingSaveState, useApp } from "./store/app";
 import { Button, Callout, NoticeStack } from "./components/ui";
 import { IN_TAURI, formatUserError, initStatus, retryInit, probePath } from "./lib/bridge";
 import { t } from "./i18n";
+
+const Build = lazy(() => import("./pages/Build").then((module) => ({ default: module.Build })));
+const Settings = lazy(() => import("./pages/Settings").then((module) => ({ default: module.Settings })));
 
 export default function App() {
   const module = useApp((s) => s.module);
@@ -40,6 +42,7 @@ export default function App() {
   const init = useApp((s) => s.init);
   const scanError = useApp((s) => s.scanError);
   const configError = useApp((s) => s.configError);
+  const loggingWarning = useApp((s) => s.appInfo?.logging_warning);
   const showWizard = useApp((s) => s.showWizard);
   const loadingConfig = useApp((s) => s.loadingConfig);
   const initialLoadSettled = useRef(!loadingConfig);
@@ -119,12 +122,15 @@ export default function App() {
                 原来三处各自写 padding，窗口一窄就和页面内容错开。
               */}
               <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {(!IN_TAURI || scanError || (configError && IN_TAURI)) && (
+                {(!IN_TAURI || scanError || loggingWarning || (configError && IN_TAURI)) && (
                   <div className="page-pad shrink-0 space-y-2 pb-0">
                     {!IN_TAURI && (
                       <Callout tone="warning">{t("error.browserPreview")}</Callout>
                     )}
                     {scanError && <Callout tone="danger">{scanError}</Callout>}
+                    {loggingWarning && (
+                      <Callout tone="warning" className="break-words"><span role="status">{t("error.loggingUnavailable", { detail: loggingWarning })}</span></Callout>
+                    )}
                     {configError && IN_TAURI && (
                       <Callout tone="warning">
                         <div className="flex flex-wrap items-center gap-2">
@@ -157,7 +163,7 @@ export default function App() {
                   <LoadingSkeleton />
                 ) : (
                   /* ── 视图切换淡入 ──
-                     `key` 变化时整块重新挂载，触发 150ms 的 opacity 过渡。
+                     `key` 变化时整块重新挂载，触发时长.fast 的 opacity 过渡。
                      标题栏与左侧栏在这个 div **之外**，所以它们保持静止——
                      切换模块时只有右侧内容区淡入，整窗不会抖。
 
@@ -167,7 +173,7 @@ export default function App() {
                      会在视觉上打架，看起来像整窗在抖一下。 */
                   <>
                     <WorkspaceHost active={module === "build"}>
-                      <Build />
+                      <Suspense fallback={<LoadingSkeleton />}><Build /></Suspense>
                     </WorkspaceHost>
                     {module !== "build" && (
                       <ViewFade
@@ -178,7 +184,7 @@ export default function App() {
                             <Results />
                           </ClassifyWorkspace>
                         )}
-                        {module === "settings" && <Settings />}
+                        {module === "settings" && <Suspense fallback={<LoadingSkeleton />}><Settings /></Suspense>}
                       </ViewFade>
                     )}
                   </>
@@ -232,7 +238,7 @@ function ViewFade({
       className="flex min-h-0 flex-1 flex-col"
       initial={reduce || !mounted.current ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: reduce ? 0 : 0.12, ease: [0.16, 1, 0.3, 1] }}
+      transition={{ duration: reduce ? 0 : 时长.fast, ease: 缓动.进入 }}
     >
       {children}
     </motion.div>
@@ -478,14 +484,14 @@ function useCloseGuard() {
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        transition={{ duration: reduce ? 0 : 0.18, ease: [0.2, 0, 0, 1] }}
+        transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
       >
         <motion.div
           className="surface-card w-full max-w-md rounded-[var(--radius-card)] border border-line p-4"
           initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
           animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
           exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-          transition={{ duration: reduce ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
         >
           <h2
             id="close-guard-title"
@@ -649,7 +655,7 @@ function useDragDrop() {
        */
       initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
       animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-      transition={{ duration: reduce ? 0 : 0.15, ease: [0.16, 1, 0.3, 1] }}
+      transition={{ duration: reduce ? 0 : 时长.view, ease: 缓动.进入 }}
     >
       <div className="text-center">
         <p className="text-title font-semibold text-ink">{t("drop.title")}</p>

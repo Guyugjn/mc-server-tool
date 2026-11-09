@@ -25,8 +25,8 @@
 //! 不猜、不调阈值，直接问那个真正的问题：**在这个位置上，
 //! 深色字和浅色字哪个更清楚？** 答案由 WCAG 对比度给出。
 //!
-//! 1. 壁纸解码后缩到 256 边长（复用 `palette::decode_for_palette` 的同一套缩放，
-//!    理由见那里的注释：解码期采样，大图 CPU 与峰值内存低一个量级）；
+//! 1. 通过共享壁纸缓存取得有界完整解码后缩到 256 边长的 RGB 像素；
+//!    缩略减少后续采样量，不减少首次完整解码的峰值内存；
 //! 2. 按 `Region` 切块，每块算平均合成色（合成顺序与 CSS 严格一致，
 //!    走 `palette::ToneContext::composite`，不另写一份）；
 //! 3. 纯黑文字在全部区域均达到对比度要求时使用纯黑，否则使用纯白；
@@ -339,12 +339,6 @@ pub fn adaptive_text_from_image(img: &DecodedImage, ctx: ToneContext) -> Option<
     ))
 }
 
-/// 从文件字节直接算（带合成上下文）。命令层调这个。
-pub fn adaptive_text_from_bytes(bytes: &[u8], ctx: ToneContext) -> Option<AdaptiveText> {
-    let img = crate::palette::decode_for_adaptive(bytes)?;
-    adaptive_text_from_image(&img, ctx)
-}
-
 /* ───────────────────────── Tauri 命令 ───────────────────────── */
 
 /// 正文与诊断共用采样判据：关掉玻璃或没开背景图时都不读取壁纸。
@@ -398,8 +392,8 @@ pub async fn get_adaptive_text(
     // 解码 + 三块区域取样是 CPU 活（一张 7 MB 壁纸约几十毫秒），
     // 放阻塞线程池，不占 tokio 的工作线程。
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).ok()?;
-        adaptive_text_from_bytes(&bytes, ctx)
+        let img = crate::image_decode::wallpaper(&path)?;
+        adaptive_text_from_image(&img, ctx)
     })
     .await;
 
@@ -459,8 +453,7 @@ pub async fn adaptive_text_diagnostics(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).ok()?;
-        let img = crate::palette::decode_for_adaptive(&bytes)?;
+        let img = crate::image_decode::wallpaper(&path)?;
         Some(decide_surfaces(&img, ctx))
     })
     .await;

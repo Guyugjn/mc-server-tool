@@ -33,24 +33,15 @@ pub struct RescueCandidate {
     pub depends_on: Vec<String>,
 }
 
-/// 一次救援的记录。
+/// 一次救援的记录；候选下标与证据严格一一对应、同序。
 ///
-/// ⚠ **`rescued` 与 `evidence` 必须严格一一对应、同序**，这是调用方按下标
-/// 取用的前提。调用方（`scanner::rescue_dependencies`）的做法是「遍历档案，
-/// 遇到被救回的就去 `evidence_iter.next()` 取下一条证据」——它依赖两件事：
-///
-/// 1. 两个列表长度相同；
-/// 2. 第 i 条证据说的就是 `rescued[i]` 这个模组。
-///
-/// 曾经 `rescued` 用**救回顺序**（可能跨多轮：第 1 轮救 B，第 2 轮救 B 依赖
-/// 的 C），而调用方按**档案下标顺序**遍历。两者的顺序一不同，证据就整体错位：
-/// 界面上 C 会显示「B 依赖它」（实际是 A 依赖 B），而真正的原因完全对不上号。
-/// 用户据此排查会走向错误方向——比不给理由更糟。
+/// 下标引用传入的候选切片，而不是身份字符串。同一身份可以由多个档案提供，
+/// 不能用身份反查或按档案遍历顺序消费证据，否则会改到另一条同名档案。
 #[derive(Debug, Clone)]
 pub struct RescueOutcome {
-    /// 被救回的模组标识（小写化后的第一个 identity），与 `evidence` 同序
-    pub rescued: Vec<String>,
-    /// 给每条被救回的模组配的证据：它被谁依赖、链条有多长，与 `rescued` 同序
+    /// 被救回档案在输入候选切片中的下标，按主身份再按原下标排序。
+    pub rescued: Vec<usize>,
+    /// 被谁依赖、链条有多长；与 `rescued` 等长且同序。
     pub evidence: Vec<Evidence>,
 }
 
@@ -64,110 +55,66 @@ fn key(s: &str) -> String {
 
 /// 执行依赖救援。
 ///
-/// - `kept`：当前被判为「两端都需要」的模组身份列表
-/// - `needs_rescue`：当前被判为「仅客户端」或「待确认」的模组
+/// - `kept`：实际保留档案在 `needs_rescue` 中的下标；重复下标去重，越界下标忽略。
+/// - `needs_rescue`：所有候选，包含已保留档案，以便读取其依赖。
 ///
-/// 返回被救回的那些（含证据）。调用方负责把这些模组的结论改成 `BothSides`。
-pub fn rescue_dependents(kept: &[String], needs_rescue: &[RescueCandidate]) -> RescueOutcome {
-    // 把「留在服务端」的身份展开成图：身份 → 候选
-    let mut kept_index: BTreeMap<String, &RescueCandidate> = BTreeMap::new();
-    // 需要救援的模组按「第一个身份」索引
-    let mut rescue_index: BTreeMap<String, &RescueCandidate> = BTreeMap::new();
-
-    for candidate in needs_rescue {
-        for id in &candidate.identities {
-            rescue_index.insert(key(id), candidate);
+/// 仅实际保留或本轮明确救回的档案可以传播依赖。身份与别名用于判断依赖是否满足，
+/// 不作为档案已保留的凭据。调用方按返回的候选下标把结论改成 `BothSides`。
+pub fn rescue_dependents(kept: &[usize], needs_rescue: &[RescueCandidate]) -> RescueOutcome {
+    let identities: Vec<Vec<String>> = needs_rescue
+        .iter()
+        .map(|candidate| candidate.identities.iter().map(|id| key(id)).collect())
+        .collect();
+    let dependencies: Vec<Vec<String>> = needs_rescue
+        .iter()
+        .map(|candidate| candidate.depends_on.iter().map(|id| key(id)).collect())
+        .collect();
+    // 一个别名可以由多个候选提供，不能用覆盖插入丢失同名候选。
+    let mut by_identity: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, ids) in identities.iter().enumerate() {
+        for id in ids {
+            by_identity.entry(id.as_str()).or_default().push(index);
         }
     }
-
-    // kept 那边我们只知道身份，不知道它们依赖什么。
-    // 所以调用方必须把「留在服务端」的模组也一并传进 needs_rescue，
-    // 只是在 rescue 里它们不会被当作待救对象。这里用 kept 集合保护。
-    let mut already_kept: BTreeSet<String> = kept.iter().map(|s| key(s)).collect();
-
-    // kept 的模组也必须能查到依赖，否则第一轮就展不出 wanted
-    for candidate in needs_rescue {
-        for id in &candidate.identities {
-            kept_index.insert(key(id), candidate);
+    let mut already_kept = BTreeSet::new();
+    let mut active = vec![false; needs_rescue.len()];
+    let mut frontier = BTreeSet::new();
+    for &index in kept {
+        if let Some(ids) = identities.get(index) {
+            active[index] = true;
+            frontier.insert(index);
+            already_kept.extend(ids.iter().cloned());
         }
     }
-
-    let mut rescued: BTreeMap<String, String> = BTreeMap::new();
-    // (主身份, 证据) 成对收集：两个列表必须同序，所以中途不分开存
-    let mut evidence_by_primary: Vec<(String, Evidence)> = Vec::new();
+    let mut evidence_by_primary: Vec<(String, usize, Evidence)> = Vec::new();
     let mut round = 0usize;
-
-    loop {
+    while !frontier.is_empty() {
         round += 1;
-        // 防呆：轮数上限按模组数量的两倍给足，正常情况几轮就收敛。
-        // 万一数据里存在循环依赖且逻辑出错，也不会死循环。
-        if round > needs_rescue.len() * 2 + 8 {
-            break;
-        }
-
-        // 本轮 wanted 集合：所有已保留模组的依赖
-        let mut wanted: BTreeSet<String> = BTreeSet::new();
-        for identity in &already_kept {
-            if let Some(c) = kept_index.get(identity) {
-                for dep in &c.depends_on {
-                    wanted.insert(key(dep));
+        // 按输入顺序选择同一轮的首个依赖者，保持证据文案可复现。
+        let mut newly = BTreeMap::new();
+        for source in frontier {
+            for dependency in &dependencies[source] {
+                if already_kept.contains(dependency) {
+                    continue;
+                }
+                if let Some(candidates) = by_identity.get(dependency.as_str()) {
+                    for &candidate in candidates {
+                        if !active[candidate] && !identities[candidate].is_empty() {
+                            newly.entry(candidate).or_insert(source);
+                        }
+                    }
                 }
             }
         }
-
-        // 按模组（而不是按身份）去重：一个模组有多个身份（id + provides 别名），
-        // 只要任一身份被需要就救回一次，记在主身份上。
-        let mut newly: Vec<(&str, &RescueCandidate, String)> = Vec::new();
-        for candidate in needs_rescue {
-            let Some(primary) = candidate.identities.first() else {
-                continue;
-            };
-            // 已经保留或已经救回过，跳过（按任一身份判断，避免重复记）
-            if candidate
-                .identities
-                .iter()
-                .any(|id| already_kept.contains(&key(id)) || rescued.contains_key(&key(id)))
-            {
-                continue;
-            }
-            // 任一身份被某个已保留模组依赖 → 救回
-            if !candidate
-                .identities
-                .iter()
-                .any(|id| wanted.contains(&key(id)))
-            {
-                continue;
-            }
-            // 找出是「谁」需要它，用于证据文案。
-            // 直接从全部候选里找：某个已保留的模组，其依赖里有本模组的任一身份。
-            let by = needs_rescue
-                .iter()
-                .filter(|c| {
-                    c.identities
-                        .iter()
-                        .any(|id| already_kept.contains(&key(id)))
-                })
-                .find(|c| {
-                    c.depends_on
-                        .iter()
-                        .any(|d| candidate.identities.iter().any(|id| key(id) == key(d)))
-                })
-                .map_or_else(|| "某个服务端模组".to_string(), |c| c.display_name.clone());
-            newly.push((primary.as_str(), candidate, by));
-        }
-
-        if newly.is_empty() {
-            break;
-        }
-
-        for (primary, candidate, by) in newly {
-            // 三个身份全部记为已解决，避免下一轮因别名再次命中
-            for id in &candidate.identities {
-                rescued.insert(key(id), by.clone());
-                already_kept.insert(key(id));
-            }
+        frontier = BTreeSet::new();
+        for (candidate, source) in newly {
+            active[candidate] = true;
+            already_kept.extend(identities[candidate].iter().cloned());
+            frontier.insert(candidate);
+            let by = &needs_rescue[source].display_name;
             evidence_by_primary.push((
-                primary.to_string(),
+                identities[candidate][0].clone(),
+                candidate,
                 Evidence::new(
                     "dependency-rescue",
                     "依赖救援",
@@ -181,24 +128,13 @@ pub fn rescue_dependents(kept: &[String], needs_rescue: &[RescueCandidate]) -> R
         }
     }
 
-    // 按**主身份字典序**输出，而不是按救回顺序。
-    //
-    // ⚠ 这一点是硬要求，不是风格偏好：调用方按**档案下标顺序**遍历，
-    // 再用 `evidence_iter.next()` 依次取证据。救回顺序与下标顺序无关
-    // （A→B→C 的链条里，B 在第 1 轮、C 在第 2 轮，而它们在下标里可能
-    // 是反过来排的），一旦两边顺序不同，证据就整体错位——界面上 C 会显示
-    // 「B 依赖它」，而真实原因是 A 依赖 B。
-    //
-    // 排序键用主身份而不是下标：本函数拿不到调用方的下标。调用方按
-    // 「自己被救回的身份」去查，所以只要**本函数内部两个列表同序**就够，
-    // 顺序本身是什么不影响正确性。这里选字典序纯粹是为了结果可复现
-    // （同一次扫描跑两遍得到同样的证据顺序，便于比对）。
-    evidence_by_primary.sort_by(|a, b| a.0.cmp(&b.0));
+    // 以主身份保持可复现顺序；同主身份用原下标区分，不能合并掉不同档案。
+    evidence_by_primary.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut rescued = Vec::with_capacity(evidence_by_primary.len());
     let mut evidence = Vec::with_capacity(evidence_by_primary.len());
-    for (primary, ev) in evidence_by_primary {
-        rescued.push(primary);
+    for (_, index, ev) in evidence_by_primary {
+        rescued.push(index);
         evidence.push(ev);
     }
 
@@ -208,6 +144,36 @@ pub fn rescue_dependents(kept: &[String], needs_rescue: &[RescueCandidate]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NamedOutcome {
+        rescued: Vec<String>,
+        evidence: Vec<Evidence>,
+    }
+
+    /// 简单样例按主身份指定初始保留项；索引语义和重复主身份另有直接回归。
+    fn rescue_by_primary(kept: &[String], candidates: &[RescueCandidate]) -> NamedOutcome {
+        let kept: BTreeSet<_> = kept.iter().map(|id| key(id)).collect();
+        let indices: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate
+                    .identities
+                    .first()
+                    .is_some_and(|id| kept.contains(&key(id)))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let out = rescue_dependents(&indices, candidates);
+        NamedOutcome {
+            rescued: out
+                .rescued
+                .into_iter()
+                .map(|index| key(&candidates[index].identities[0]))
+                .collect(),
+            evidence: out.evidence,
+        }
+    }
 
     fn cand(id: &str, provides: &[&str], deps: &[&str]) -> RescueCandidate {
         let mut identities = vec![id.to_string()];
@@ -226,7 +192,7 @@ mod tests {
             cand("create", &[], &["flywheel"]),
             cand("flywheel", &[], &[]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert_eq!(out.rescued, vec!["flywheel".to_string()]);
         assert_eq!(out.evidence.len(), 1);
         assert!(out.evidence[0].rationale.contains("create"));
@@ -241,7 +207,7 @@ mod tests {
             cand("lithium", &[], &["fabric"]),
             cand("fabric-api", &["fabric"], &[]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert_eq!(
             out.rescued,
             vec!["fabric-api".to_string()],
@@ -258,7 +224,7 @@ mod tests {
             cand("b", &[], &["c"]),
             cand("c", &[], &[]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert!(out.rescued.contains(&"b".to_string()));
         assert!(
             out.rescued.contains(&"c".to_string()),
@@ -270,7 +236,7 @@ mod tests {
     fn 无人依赖的不会被动() {
         let kept = vec!["a".to_string()];
         let candidates = vec![cand("a", &[], &[]), cand("lone", &[], &[])];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert!(out.rescued.is_empty());
     }
 
@@ -278,7 +244,7 @@ mod tests {
     fn 已经保留的不会被重复救() {
         let kept = vec!["a".to_string(), "b".to_string()];
         let candidates = vec![cand("a", &[], &["b"]), cand("b", &[], &[])];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert!(out.rescued.is_empty());
     }
 
@@ -289,7 +255,7 @@ mod tests {
             cand("create", &[], &["FlyWheel"]),
             cand("flywheel", &[], &[]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         assert_eq!(out.rescued, vec!["flywheel".to_string()]);
     }
 
@@ -309,7 +275,7 @@ mod tests {
             cand("b", &[], &["c"]),
             cand("a", &[], &["b"]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
 
         assert_eq!(out.rescued.len(), out.evidence.len(), "两个列表必须等长");
         assert_eq!(out.rescued.len(), 2, "b 与 c 都该被救回");
@@ -341,8 +307,230 @@ mod tests {
             cand("b", &[], &["c"]),
             cand("c", &[], &["b"]),
         ];
-        let out = rescue_dependents(&kept, &candidates);
+        let out = rescue_by_primary(&kept, &candidates);
         // b 与 c 互相依赖，救回后应终止而不是死循环
         assert!(out.rescued.len() <= 2);
+    }
+    #[test]
+    fn 主身份归一化且别名链证据对应() {
+        let candidates = vec![
+            cand("宿主", &[], &[" Alias "]),
+            cand(" Library ", &["alias"], &["TAIL"]),
+            cand(" Tail ", &[], &[]),
+        ];
+        let out = rescue_by_primary(&["宿主".into()], &candidates);
+        assert_eq!(out.rescued, ["library", "tail"]);
+        assert!(out.evidence[0].rationale.contains("「宿主」"));
+        assert!(out.evidence[0].rationale.contains("第 1 轮"));
+        assert!(out.evidence[1].rationale.contains("「 Library 」"));
+        assert!(out.evidence[1].rationale.contains("第 2 轮"));
+    }
+
+    #[test]
+    fn 长依赖链只展开可达节点并保留轮次() {
+        let count = 1500;
+        let mut candidates: Vec<_> = (0..count)
+            .map(|index| RescueCandidate {
+                identities: vec![format!("m{index:04}")],
+                display_name: format!("m{index:04}"),
+                depends_on: if index + 1 < count {
+                    vec![format!("m{:04}", index + 1)]
+                } else {
+                    vec![]
+                },
+            })
+            .collect();
+        candidates.push(cand("不相关", &[], &["孤立"]));
+        candidates.push(cand("孤立", &[], &[]));
+        let out = rescue_by_primary(&["m0000".into()], &candidates);
+        assert_eq!(out.rescued.len(), count - 1);
+        assert_eq!(out.rescued[0], "m0001");
+        assert_eq!(out.rescued[count - 2], "m1499");
+        assert!(out.evidence[count - 2].rationale.contains("第 1499 轮"));
+        assert!(out.evidence[count - 2].rationale.contains("「m1498」"));
+    }
+
+    #[test]
+    fn 共别名候选未救回时不能传播其依赖() {
+        let candidates = vec![
+            cand("host", &[], &["real"]),
+            cand("client", &["shared"], &["extra"]),
+            cand("extra", &[], &[]),
+            cand("real", &["shared"], &[]),
+        ];
+        let out = rescue_by_primary(&["host".into()], &candidates);
+        assert_eq!(out.rescued, ["real"]);
+        assert_eq!(out.evidence.len(), 1);
+        assert!(out.evidence[0].rationale.contains("「host」"));
+        assert!(out.evidence[0].rationale.contains("第 1 轮"));
+    }
+
+    #[test]
+    fn 共别名救援不依赖候选排列() {
+        let candidates = [
+            cand("host", &[], &["real"]),
+            cand("client", &["shared"], &["extra"]),
+            cand("extra", &[], &[]),
+            cand("real", &["shared"], &[]),
+        ];
+        for first in 0..4 {
+            for second in 0..4 {
+                for third in 0..4 {
+                    for fourth in 0..4 {
+                        let order = [first, second, third, fourth];
+                        if order.into_iter().collect::<BTreeSet<_>>().len() != 4 {
+                            continue;
+                        }
+                        let reordered: Vec<_> = order
+                            .into_iter()
+                            .map(|index| candidates[index].clone())
+                            .collect();
+                        let out = rescue_by_primary(&["host".into()], &reordered);
+                        assert_eq!(out.rescued, ["real"], "候选顺序：{order:?}");
+                        assert!(out.evidence[0].rationale.contains("「host」"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 主身份名单不把提供相同别名的候选当作已保留() {
+        let candidates = vec![
+            cand("host", &["shared"], &[]),
+            cand("client", &["shared"], &["extra"]),
+            cand("extra", &[], &[]),
+        ];
+        let out = rescue_by_primary(&["host".into()], &candidates);
+        assert!(out.rescued.is_empty());
+    }
+
+    #[test]
+    fn 已保留别名碰巧是其他候选主身份时不展开后者() {
+        let candidates = vec![
+            cand("host", &["client"], &["client"]),
+            cand("client", &[], &["extra"]),
+            cand("extra", &[], &[]),
+        ];
+        let out = rescue_by_primary(&["host".into()], &candidates);
+        assert!(out.rescued.is_empty());
+    }
+
+    #[test]
+    fn 重复身份不会重复记录救援或展开无关候选() {
+        let candidates = vec![
+            cand("host", &["host", "shared"], &["lib", "lib"]),
+            cand("client", &["shared", "shared"], &["extra"]),
+            cand("lib", &["lib", "library", "library"], &["tail"]),
+            cand("extra", &[], &[]),
+            cand("tail", &[], &[]),
+        ];
+        let out = rescue_by_primary(&["host".into(), "HOST".into()], &candidates);
+        assert_eq!(out.rescued, ["lib", "tail"]);
+        assert_eq!(out.evidence.len(), 2);
+        assert!(out.evidence[0].rationale.contains("「host」"));
+        assert!(out.evidence[1].rationale.contains("「lib」"));
+    }
+
+    #[test]
+    fn 相同主身份仅实际保留下标可以传播() {
+        for kept_index in [0, 1] {
+            let mut candidates = vec![
+                cand("same", &["shared"], &["extra"]),
+                cand("same", &["shared"], &[]),
+                cand("extra", &[], &[]),
+            ];
+            if kept_index == 0 {
+                candidates.swap(0, 1);
+            }
+            let out = rescue_dependents(&[kept_index], &candidates);
+            assert!(out.rescued.is_empty(), "实际保留下标：{kept_index}");
+        }
+    }
+
+    #[test]
+    fn 同主身份同时被救回时保留各自下标和依赖() {
+        let mut left = cand("same", &[], &["left-tail"]);
+        left.display_name = "左档案".into();
+        let mut right = cand("same", &[], &["right-tail"]);
+        right.display_name = "右档案".into();
+        let candidates = vec![
+            cand("host", &[], &["same"]),
+            left,
+            right,
+            cand("left-tail", &[], &[]),
+            cand("right-tail", &[], &[]),
+        ];
+        let out = rescue_dependents(&[0], &candidates);
+        assert_eq!(out.rescued, [3, 4, 1, 2]);
+        assert_eq!(out.evidence.len(), 4);
+        assert!(out.evidence[0].rationale.contains("「左档案」"));
+        assert!(out.evidence[1].rationale.contains("「右档案」"));
+        assert!(out.evidence[2].rationale.contains("「host」"));
+        assert!(out.evidence[3].rationale.contains("「host」"));
+    }
+
+    #[test]
+    fn 同别名同时被真正依赖时各候选只展开一次() {
+        let candidates = vec![
+            cand("host", &[], &["shared"]),
+            cand("left", &["shared"], &["tail"]),
+            cand("right", &["shared"], &["tail"]),
+            cand("tail", &[], &[]),
+        ];
+        let out = rescue_dependents(&[0, 0, usize::MAX], &candidates);
+        assert_eq!(out.rescued, [1, 2, 3]);
+        assert_eq!(out.evidence.len(), 3);
+        assert!(out.evidence[2].rationale.contains("「left」"));
+        assert!(out.evidence[2].rationale.contains("第 2 轮"));
+    }
+
+    #[test]
+    fn 无身份但实际保留的档案仍可传播依赖() {
+        let candidates = vec![
+            RescueCandidate {
+                identities: vec![],
+                display_name: "无身份宿主".into(),
+                depends_on: vec!["lib".into()],
+            },
+            cand("lib", &[], &[]),
+        ];
+        let out = rescue_dependents(&[0], &candidates);
+        assert_eq!(out.rescued, [1]);
+        assert!(out.evidence[0].rationale.contains("「无身份宿主」"));
+    }
+
+    #[test]
+    fn 候选共享无关别名不遮蔽真实主身份依赖() {
+        let candidates = vec![
+            cand("host", &["shared"], &["real"]),
+            cand("real", &["shared"], &[]),
+        ];
+        let out = rescue_dependents(&[0], &candidates);
+        assert_eq!(out.rescued, [1]);
+        assert!(out.evidence[0].rationale.contains("「host」"));
+    }
+
+    #[test]
+    fn 依赖别名已被实际保留提供者满足时不救替代档案() {
+        let candidates = vec![
+            cand("host", &["shared"], &["shared"]),
+            cand("alternative", &["shared"], &["extra"]),
+            cand("extra", &[], &[]),
+        ];
+        let out = rescue_dependents(&[0], &candidates);
+        assert!(out.rescued.is_empty());
+    }
+
+    #[test]
+    fn 同轮多个依赖者按输入顺序选择证据() {
+        let candidates = vec![
+            cand("先", &[], &["lib"]),
+            cand("后", &[], &["lib"]),
+            cand("lib", &[], &[]),
+        ];
+        let out = rescue_by_primary(&["后".into(), "先".into()], &candidates);
+        assert_eq!(out.rescued, ["lib"]);
+        assert!(out.evidence[0].rationale.contains("「先」"));
     }
 }

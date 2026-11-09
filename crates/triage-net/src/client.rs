@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 use crate::{
     cache::{Cache, CacheKey},
@@ -194,6 +194,28 @@ impl HttpClient {
         &self.cache
     }
 
+    /// 更新所有客户端克隆的共享缓存有效期，保留连接池、限流器与清除代次。
+    #[must_use = "返回的客户端与原实例共享已更新的缓存有效期"]
+    pub fn with_cache_ttl(&self, ttl: Duration) -> Self {
+        Self {
+            cache: self.cache.with_ttl(ttl),
+            ..self.clone()
+        }
+    }
+
+    fn transport_failure(
+        &self,
+        site: &str,
+        permit: &InflightPermit,
+        error: &reqwest::Error,
+    ) -> FetchError {
+        if !permit.is_cancelled() && !error.is_builder() {
+            // 站点采用最大截止时间，与扫描层重试等待并行，不叠加整段延迟。
+            self.limiter.defer(site, Duration::from_secs(1));
+        }
+        FetchError::Transport(error.to_string())
+    }
+
     async fn acquire_request(&self, site: &str) -> Option<(Permit, InflightPermit)> {
         let ticket = self.inflight.ticket();
         let site_permit = tokio::select! {
@@ -297,6 +319,7 @@ impl HttpClient {
         url: &str,
         version: &str,
     ) -> Result<FetchOutcome<String>, FetchError> {
+        let generation = self.cache.generation().await;
         let key = CacheKey::with_version(provider, url, version);
         if let Some(hit) = self.cache.get(&key).await
             && !is_mcmod_soft_limit(site, &hit)
@@ -304,7 +327,7 @@ impl HttpClient {
             return Ok(FetchOutcome::FromCache(hit));
         }
 
-        let Some((_permit, _inflight)) = self.acquire_request(site).await else {
+        let Some((_permit, inflight)) = self.acquire_request(site).await else {
             return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
         };
 
@@ -315,7 +338,7 @@ impl HttpClient {
             .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
             .send()
             .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
+            .map_err(|error| self.transport_failure(site, &inflight, &error))?;
 
         let status = response.status();
 
@@ -363,7 +386,7 @@ impl HttpClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?
+            .map_err(|error| self.transport_failure(site, &inflight, &error))?
         {
             if body_bytes.len() as u64 + chunk.len() as u64 > MAX_BODY_BYTES {
                 return Err(FetchError::Decode(format!(
@@ -393,85 +416,12 @@ impl HttpClient {
             self.limiter.defer(site, Duration::from_millis(1500));
         }
         if !soft_limited && !looks_like_block_page(&body) {
-            self.cache.put(key, body.clone()).await;
+            self.cache
+                .put_if_current(key, body.clone(), generation)
+                .await;
         }
 
         Ok(FetchOutcome::Ok(body))
-    }
-
-    /// 发一个 POST JSON 请求。
-    ///
-    /// 某些 API（如 Modrinth 的批量查询）需要 POST。这类请求不做缓存，
-    /// 因为请求体参与了语义，仅用 URL 做键不安全。
-    pub async fn post_json<B: Serialize, T: DeserializeOwned>(
-        &self,
-        site: &str,
-        url: &str,
-        body: &B,
-    ) -> Result<FetchOutcome<T>, FetchError> {
-        let Some((_permit, _inflight)) = self.acquire_request(site).await else {
-            return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
-        };
-
-        let mut response = self
-            .inner
-            .post(url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
-
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let delay = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(5));
-            self.limiter.defer(site, delay);
-            return Ok(FetchOutcome::RateLimited {
-                retry_after: Some(delay),
-            });
-        }
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(FetchOutcome::NotFound);
-        }
-        if !response.status().is_success() {
-            return Err(FetchError::Status {
-                status: response.status().as_u16(),
-            });
-        }
-
-        // 与 `get_text` 同一套限长逻辑：先看 Content-Length，
-        // 再逐块累加兜住「没声明长度」的情况。POST 的响应体同样是
-        // 远端可控的，不能只靠 `timeout` 限制时间。
-        if let Some(len) = response.content_length()
-            && len > MAX_BODY_BYTES
-        {
-            return Err(FetchError::Decode(format!(
-                "响应体过大（声明 {len} 字节，上限 {MAX_BODY_BYTES}）"
-            )));
-        }
-
-        let mut body_bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?
-        {
-            if body_bytes.len() as u64 + chunk.len() as u64 > MAX_BODY_BYTES {
-                return Err(FetchError::Decode(format!(
-                    "响应体超过 {MAX_BODY_BYTES} 字节上限，已中止读取"
-                )));
-            }
-            body_bytes.extend_from_slice(&chunk);
-        }
-
-        let parsed = serde_json::from_slice::<T>(&body_bytes)
-            .map_err(|e| FetchError::Decode(e.to_string()))?;
-
-        Ok(FetchOutcome::Ok(parsed))
     }
 }
 
@@ -557,22 +507,18 @@ mod tests {
             let url = url.clone();
             tokio::spawn(async move { client.get_text("慢站", "测试", &url).await })
         };
-        let post = {
+        let second_get = {
             let client = client.clone();
-            tokio::spawn(async move {
-                client
-                    .post_json::<_, String>("慢站", &url, &serde_json::json!({}))
-                    .await
-            })
+            tokio::spawn(async move { client.get_text("慢站", "测试", &url).await })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
-            !get.is_finished() && !post.is_finished(),
+            !get.is_finished() && !second_get.is_finished(),
             "请求应正在等待站点额度"
         );
         client.inflight.close();
         assert!(client.inflight.rebuild_if_closed());
-        for task in [get, post] {
+        for task in [get, second_get] {
             let outcome = tokio::time::timeout(Duration::from_millis(300), task)
                 .await
                 .expect("取消应唤醒等待者")
@@ -592,6 +538,102 @@ mod tests {
             client.acquire_request("新站").await.is_some(),
             "重建后新请求可获取许可"
         );
+    }
+
+    #[tokio::test]
+    async fn 传输失败延后本站但不影响其他站点() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let mut client = 测试客户端(2, Duration::ZERO, 2);
+        client.inner = reqwest::Client::builder().no_proxy().build().unwrap();
+        let outcome = client
+            .get_text("失败站点", "测试", &format!("http://{address}/"))
+            .await;
+        assert!(matches!(outcome, Err(FetchError::Transport(_))));
+        let deferred = client.limiter.acquire_slot("失败站点").await;
+        assert!(deferred.wait_to_start() > Duration::from_millis(500));
+        let unaffected = client.limiter.acquire_slot("其他站点").await;
+        assert!(unaffected.wait_to_start().is_zero());
+    }
+
+    #[tokio::test]
+    async fn 取消后重建也不因旧传输错误退避() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = 测试客户端(2, Duration::ZERO, 2);
+        let (_, permit) = client.acquire_request("取消站点").await.unwrap();
+        client.inflight.close();
+        assert!(client.inflight.rebuild_if_closed());
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            client.transport_failure("取消站点", &permit, &error),
+            FetchError::Transport(_)
+        ));
+        assert!(
+            client
+                .limiter
+                .acquire_slot("取消站点")
+                .await
+                .wait_to_start()
+                .is_zero()
+        );
+    }
+
+    #[tokio::test]
+    async fn 在途网络响应不会在清除后回填() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            started.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold")
+                .unwrap();
+        });
+        let mut client = 测试客户端(2, Duration::ZERO, 2);
+        client.inner = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = {
+            let client = client.clone();
+            let url = url.clone();
+            tokio::spawn(async move { client.get_text("测试", "测试", &url).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        client.cache.clear().await;
+        release.send(()).unwrap();
+        assert!(matches!(
+            request.await.unwrap().unwrap(),
+            FetchOutcome::Ok(_)
+        ));
+        assert!(client.cache.is_empty().await);
+        assert!(
+            client
+                .cache
+                .get(&CacheKey::new("测试", &url))
+                .await
+                .is_none()
+        );
+        server.await.unwrap();
     }
 
     #[test]
