@@ -46,18 +46,27 @@ impl ReadBudget {
     }
 
     fn reserve(&self, count: usize) -> io::Result<()> {
-        if self.active.load(Ordering::Relaxed)
-            && self
-                .remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(count as u64)
-                })
-                .is_err()
-        {
-            self.exhausted.store(true, Ordering::Relaxed);
-            return Err(io::Error::other("归档目录预检累计读取超过上限"));
+        if !self.active.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        Ok(())
+        let mut left = self.remaining.load(Ordering::Relaxed);
+        loop {
+            // 额度不足时不扣减，只留下耗尽标记：调用方据此返回超限错误。
+            let Some(next) = left.checked_sub(count as u64) else {
+                self.exhausted.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("归档目录预检累计读取超过上限"));
+            };
+            match self.remaining.compare_exchange_weak(
+                left,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                // 并发扣减时重读最新余额再试，不会扣多也不会扣少。
+                Err(actual) => left = actual,
+            }
+        }
     }
 }
 
