@@ -23,7 +23,7 @@ const 初始: BackgroundConfig = {
 };
 
 const 默认外观: UiConfig = {
-  theme: "light", density: "comfortable", skin: "paper", material: "frosted", glass: true,
+  theme: "light", density: "comfortable", skin: "paper", material: "frosted", glass: true, lightweight: false,
   first_run_done: true, allow_drag_drop: true,
   background: { ...初始, enabled: false, file: null, dim: 0.1, opacity: 1 },
 };
@@ -179,9 +179,7 @@ describe("背景参数保存", () => {
     vi.mocked(api.resetAppearanceConfig).mockReturnValueOnce(清除请求.promise);
     vi.mocked(api.updateBackgroundOptions).mockImplementationOnce(async (参数) => ({ ...初始, file: null, ...参数 }));
     const 重置 = useApp.getState().resetAppearance();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(api.resetAppearanceConfig).toHaveBeenCalled();
+    await vi.waitFor(() => expect(api.resetAppearanceConfig).toHaveBeenCalled());
     const 参数 = useApp.getState().updateBackground({ dim: 0.4 });
     expect(api.updateBackgroundOptions).not.toHaveBeenCalled();
     清除请求.resolve(默认外观);

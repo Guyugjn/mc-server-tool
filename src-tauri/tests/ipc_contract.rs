@@ -280,6 +280,25 @@ fn read_all_rs(dir: &std::path::Path) -> String {
     out
 }
 
+#[test]
+fn 保存配置的既有参数与空返回契约保持兼容() {
+    let root = project_root().expect("找不到项目根");
+    let backend = read(&root.join("src-tauri/src/commands/app.rs")).unwrap();
+    let frontend = read(&root.join("src/lib/bridge.ts")).unwrap();
+    assert!(
+        backend.contains(
+            "pub fn save_config(state: State<'_, AppState>, config: triage_config::Config)"
+        )
+    );
+    assert!(frontend.contains("export function saveConfig(config: Config): Promise<void>"));
+    assert!(frontend.contains("call<void>(\"save_config\", { config })"));
+    let config = triage_config::Config::default();
+    let payload = serde_json::json!({ "config": config });
+    let decoded: triage_config::Config = serde_json::from_value(payload["config"].clone()).unwrap();
+    assert_eq!(decoded.cache_ttl_secs, config.cache_ttl_secs);
+    assert!(payload["config"]["overrides"].is_array());
+}
+
 /// 背景参数的字段名在前后端之间必须逐字一致。
 ///
 /// ## 为什么需要这条

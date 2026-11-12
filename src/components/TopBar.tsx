@@ -25,6 +25,8 @@ import { formatUserError, IN_TAURI, NOT_IN_TAURI_HINT } from "../lib/bridge";
 import { checkPath, invalidatePathCheck } from "../lib/path-check";
 import { loaderLabel } from "../lib/types";
 import { t } from "../i18n";
+import { 导航过渡 } from "../lib/motion";
+import { indicatorGeometry } from "../lib/indicator-geometry";
 import { formatWhen } from "../lib/units";
 
 const CLASSIFY_TABS: { id: ClassifyTab; label: string }[] = [
@@ -333,9 +335,11 @@ function SettingsBar() {
   const hint = (() => {
     switch (tab) {
       case "paths":
-        return t("settings.groupHint.server");
+        return t("settings.desc.paths");
       case "appearance":
         return t("settings.groupHint.ui");
+      case "about":
+        return t("settings.desc.about");
       default:
         return t("settings.groupHint.scan");
     }
@@ -407,9 +411,10 @@ function TabRow<T extends string>({
         setLine(null);
         return;
       }
+      const bounds = indicatorGeometry(root, 活动);
       setLine({
-        left: 活动.offsetLeft + 8,
-        width: Math.max(0, 活动.offsetWidth - 16),
+        left: bounds.left + 8,
+        width: Math.max(0, bounds.width - 16),
       });
     };
 
@@ -429,7 +434,11 @@ function TabRow<T extends string>({
 
     // 字体加载完成与窗口缩放都会改变标签宽度
     const ro = new ResizeObserver(量);
-    if (容器.current) ro.observe(容器.current);
+    if (容器.current) {
+      ro.observe(容器.current);
+      const group = 容器.current.querySelector(".button-group-surface");
+      if (group) ro.observe(group);
+    }
     return () => ro.disconnect();
   }, [value, tabs]);
 
@@ -501,7 +510,7 @@ function TabRow<T extends string>({
           transition={
             reduce
               ? { duration: 0 }
-              : { type: "spring", stiffness: 520, damping: 40, mass: 0.6 }
+              : 导航过渡
           }
         />
       )}

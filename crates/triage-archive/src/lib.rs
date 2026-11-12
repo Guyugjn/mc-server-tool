@@ -80,9 +80,8 @@ pub struct RawMetadata {
     pub entrypoints: Vec<String>,
     /// 依赖块里出现过的**全部** side 值，去重后的原文。
     ///
-    /// 只用于展示与排查，**不参与判定**：它混着「本模组要平台在哪侧」
-    /// 与「本模组的某个依赖要在哪侧」两种语义，直接拿来判定会误判。
-    /// 判定请用 [`RawMetadata::platform_sides`]。
+    /// 只用于展示与排查，**不参与判定**：它描述被依赖方所需侧别，
+    /// 即使依赖的是平台，也不代表本模组自身的侧别。
     pub dependency_sides: Vec<String>,
     /// 只来自「平台依赖」的 side 值。
     ///
@@ -112,7 +111,7 @@ pub struct RawMetadata {
     pub display_test: Option<String>,
 }
 
-/// 平台自身的模组 ID。这几个的 `side` 才代表「本模组要求平台在哪侧」。
+/// 平台自身的模组 ID，用于依赖过滤与原始侧别展示。
 const PLATFORM_MOD_IDS: [&str; 3] = ["forge", "neoforge", "minecraft"];
 
 /// 判断一个依赖 ID 是不是平台自身。
@@ -172,9 +171,8 @@ impl RawMetadata {
         triage_core::LocalInput {
             loader: self.loader,
             flags: self.flags.clone(),
-            // ⚠ 传 platform_sides 而不是 dependency_sides：
-            // 后者混着「依赖方要在哪侧」的语义，拿来判定会误判。
-            dependency_sides: self.platform_sides.clone(),
+            // 所有依赖的 side 都描述被依赖方，只记录展示，不裁决自身。
+            dependency_sides: Vec::new(),
             environment: self.environment.clone(),
             entrypoints: self.entrypoints.clone(),
             display_test: self.display_test.clone(),

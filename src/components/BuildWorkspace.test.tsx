@@ -11,7 +11,7 @@ const steps: BuildWorkspaceStep[] = [
 
 afterEach(cleanup);
 
-it("五步使用等分网格，连接线独立于按钮且首尾结构一致", () => {
+it("五步均完整呈现状态且不再施加固定最小轨道宽度", () => {
   const 五步: BuildWorkspaceStep[] = [
     { id: "实例", title: "选择客户端实例", state: "done" },
     { id: "分类", title: "分类模组", state: "current" },
@@ -21,18 +21,17 @@ it("五步使用等分网格，连接线独立于按钮且首尾结构一致", (
   ];
   const 选择 = vi.fn();
   const { container } = render(<BuildWorkspace steps={五步} activeStep={2} reachableStep={2} onSelect={选择} blockedReason="请完成分类"><section>分类编辑区</section></BuildWorkspace>);
-  const 轨道 = container.querySelector<HTMLOListElement>(".build-step-group")!;
-  expect(轨道.style.gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))");
-  expect(轨道.style.minWidth).toBe("744px");
-  expect(轨道.classList.contains("flex")).toBe(false);
+  const 轨道 = container.querySelector<HTMLOListElement>(".build-steps-list")!;
+  expect(轨道).not.toBeNull();
+  expect(轨道.style.minWidth).toBe("");
   const 格子 = Array.from(轨道.children);
   expect(格子).toHaveLength(5);
-  expect(格子.every((格) => 格.classList.contains("build-step-cell"))).toBe(true);
-  expect(轨道.querySelectorAll(".build-step-connector")).toHaveLength(4);
-  expect(轨道.querySelectorAll("button .build-step-connector")).toHaveLength(0);
-  expect(格子[0]!.querySelector(".build-step-connector")).toBeNull();
+  expect(轨道.querySelectorAll(".build-steps-status")).toHaveLength(5);
+  expect(轨道.querySelector(".button-group-surface")).toBeNull();
   const 按钮 = 格子.map((格) => 格.querySelector("button")!);
-  expect(按钮.every((项) => 项.className === 按钮[0]!.className)).toBe(true);
+  expect(按钮[0]!.textContent).toContain(t("build.status.done"));
+  expect(按钮[1]!.textContent).toContain(t("build.status.current"));
+  expect(按钮[2]!.textContent).toContain("未开始");
   expect(按钮[1]!.getAttribute("aria-current")).toBe("step");
   expect(按钮.map((项) => 项.disabled)).toEqual([false, false, true, true, true]);
   按钮[0]!.focus();

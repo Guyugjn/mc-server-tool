@@ -2,7 +2,7 @@
  * 外观设置。
  *
  * 顺序按「从大局到细节」排列：
- * 皮肤 → 玻璃材质 → 背景图 → 主色 → 信息密度。
+ * 皮肤 → 玻璃材质 → 背景图 → 主色。
  *
  * 这里的每个控件都**立刻生效**：点一套皮肤，整个界面当场换掉，
  * 不需要点保存。用户调外观靠的是眼睛，不是记忆。
@@ -14,8 +14,6 @@ import {
   CheckCircle2,
   ImagePlus,
   Info,
-  Monitor,
-  RefreshCw,
   RotateCcw,
   Trash2,
   XCircle,
@@ -23,7 +21,6 @@ import {
 import clsx from "clsx";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  Badge,
   Button,
   Callout,
   Section,
@@ -32,9 +29,10 @@ import {
   SwitchField,
 } from "../../components/ui";
 import { useApp, applyCustomPalette } from "../../store/app";
-import type { BackgroundFit, Density, Material, Skin } from "../../lib/types";
+import type { BackgroundFit, Material, Skin } from "../../lib/types";
 import { IN_TAURI, formatUserError } from "../../lib/bridge";
 import { t } from "../../i18n";
+import { DEFAULT_UI_SCALE, normalizeUiScale, UI_SCALE_OPTIONS } from "../../lib/ui-scale";
 
 /**
  * 皮肤清单，顺序与 Rust `Skin::ALL`、设置页展示顺序一致：
@@ -65,19 +63,18 @@ const 材质选项 = [
 
 export function AppearanceSettings() {
   const config = useApp((s) => s.config);
-  const appInfo = useApp((s) => s.appInfo);
-  const setDensity = useApp((s) => s.setDensity);
   const setSkin = useApp((s) => s.setSkin);
   const setMaterial = useApp((s) => s.setMaterial);
   const setGlass = useApp((s) => s.setGlass);
+  const setLightweight = useApp((s) => s.setLightweight);
+  const setUiScale = useApp((s) => s.setUiScale);
+  const setCompactLayout = useApp((s) => s.setCompactLayout);
   const resetAppearance = useApp((s) => s.resetAppearance);
   const chooseBackground = useApp((s) => s.chooseBackground);
   const updateBackground = useApp((s) => s.updateBackground);
   const backgroundUrl = useApp((s) => s.backgroundUrl);
   const refreshBackground = useApp((s) => s.refreshBackground);
   const palette = useApp((s) => s.palette);
-  const selfCheck = useApp((s) => s.selfCheck);
-  const runSelfCheck = useApp((s) => s.runSelfCheck);
   const notify = useApp((s) => s.notify);
 
   const [pickError, setPickError] = useState<string | null>(null);
@@ -183,15 +180,53 @@ export function AppearanceSettings() {
     }
   }
 
-  /** 皮肤切换失败时给一条明确的错误，不要静默停在旧配色 */
-  function applySkin(skin: Skin) {
-    void setSkin(skin).catch((error: unknown) => {
+  /** 外观写盘失败统一反馈；状态回退由设置动作处理。 */
+  function applyChange(change: Promise<void>) {
+    void change.catch((error: unknown) => {
       notify.error(t("error.saveFailed", { detail: formatUserError(error) }));
     });
   }
 
+  function applySkin(skin: Skin) {
+    applyChange(setSkin(skin));
+  }
+
   return (
     <div className="module-stack">
+      <Section
+        title={t("ap.scale.title")}
+        description={t("ap.scale.desc")}
+        action={<Button size="sm" variant="ghost" icon={<RotateCcw size={12} />}
+          onClick={() => void setUiScale(DEFAULT_UI_SCALE).catch((error: unknown) => notify.error(t("ap.scale.failed", { detail: formatUserError(error) })))}>
+          {t("ap.scale.reset")}
+        </Button>}
+      >
+        <div className="space-y-3 px-4 py-3">
+          <div role="group" aria-label={t("ap.layout.title")} className="flex flex-wrap gap-2">
+            {[true, false].map((compact) => (
+              <Button key={String(compact)} variant={(config.ui.compact_layout ?? true) === compact ? "primary" : "secondary"}
+                aria-pressed={(config.ui.compact_layout ?? true) === compact}
+                onClick={() => applyChange(setCompactLayout(compact))}>
+                {compact ? t("ap.layout.compact") : t("ap.layout.standard")}
+              </Button>
+            ))}
+          </div>
+          <p className="text-micro leading-relaxed">{t("ap.layout.hint")}</p>
+          <div role="group" aria-label={t("ap.scale.title")} className="flex flex-wrap gap-2">
+            {UI_SCALE_OPTIONS.map((percent) => (
+              <Button key={percent} variant={normalizeUiScale(config.ui.scale_percent) === percent ? "primary" : "secondary"}
+                aria-pressed={normalizeUiScale(config.ui.scale_percent) === percent}
+                onClick={() => void setUiScale(percent).catch((error: unknown) => notify.error(t("ap.scale.failed", { detail: formatUserError(error) })))}>
+                {percent}%
+              </Button>
+            ))}
+          </div>
+          <p role="status" className="text-meta" aria-live="polite">
+            {t("ap.scale.current", { percent: normalizeUiScale(config.ui.scale_percent) })}
+          </p>
+          <p className="text-micro leading-relaxed">{t("ap.scale.hint")}</p>
+        </div>
+      </Section>
       {/* 每套皮肤自带配色，选择后自动同步对应明暗模式。 */}
       <Section
         title={t("ap.skin.title")}
@@ -270,7 +305,7 @@ export function AppearanceSettings() {
                   name="material"
                   value={item.id}
                   checked={config.ui.material === item.id}
-                  onChange={() => void setMaterial(item.id)}
+                  onChange={() => applyChange(setMaterial(item.id))}
                   className="sr-only"
                   aria-describedby={`material-${item.id}-desc`}
                 />
@@ -300,11 +335,25 @@ export function AppearanceSettings() {
           <SwitchField
             label={t("ap.glass.off")}
             checked={!config.ui.glass}
-            onChange={(off) => void setGlass(!off)}
+            onChange={(off) => applyChange(setGlass(!off))}
           />
           <p className="mt-1 text-micro leading-relaxed text-ink-faint">
             {config.ui.glass ? t("ap.material.hint") : t("ap.glass.offHint")}
           </p>
+        </div>
+      </Section>
+
+      <Section title={t("ap.lightweight.title")} description={t("ap.lightweight.hint")} panel>
+        <div className="space-y-2 px-4 py-3">
+          <SwitchField
+            label={t("ap.lightweight.title")}
+            checked={!!config.ui.lightweight}
+            onChange={(on) => applyChange(setLightweight(on))}
+          />
+          {config.ui.lightweight && (
+            <p role="status" className="text-meta text-ink-muted">{t("ap.lightweight.active")}</p>
+          )}
+          <p className="text-micro leading-relaxed text-ink-faint">{t("ap.lightweight.lifecycle")}</p>
         </div>
       </Section>
 
@@ -619,121 +668,9 @@ export function AppearanceSettings() {
         </div>
       </Section>
 
-      {/* ── 五、信息密度 ── */}
-      <Section
-        title={t("ap.density.title")}
-        description={t("ap.density.desc")}
-        panel={false}
-      >
-        <div className="card-module px-4 py-2.5">
-          <Segmented<Density>
-            value={config.ui.density}
-            onChange={(v) => void setDensity(v)}
-            options={[
-              { id: "comfortable", label: t("ap.density.comfortable") },
-              { id: "compact", label: t("ap.density.compact") },
-            ]}
-          />
-        </div>
-      </Section>
-
-      {/* 重置提示：属于整页的说明，放在密度之后、自检之前，不夹在中间 */}
       <Callout tone="info" icon={<Info size={12} />}>
         {t("ap.resetHint")}
       </Callout>
-
-      {/* 环境自检 */}
-      <Section
-        title={t("ap.check.title")}
-        description={t("ap.check.desc")}
-        action={
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<RefreshCw size={12} />}
-            onClick={() => void runSelfCheck()}
-          >
-            {t("ap.check.rerun")}
-          </Button>
-        }
-        panel
-      >
-        <div className="divide-y divide-hairline">
-          {(selfCheck?.items ?? []).map((item) => (
-            <div key={item.id} className="flex items-start gap-2.5 px-4 py-2.5">
-              {item.ok ? (
-                <CheckCircle2 size={14} className="mt-px shrink-0 text-keep" />
-              ) : (
-                <XCircle size={14} className="mt-px shrink-0 text-destructive" />
-              )}
-              <div className="min-w-0 flex-1">
-                {/* label 由后端按实际启用的来源动态生成，前端不拼站点名 */}
-                <p className="text-meta font-medium text-ink">{item.label}</p>
-                <p
-                  className={clsx(
-                    "mt-0.5 text-micro leading-relaxed",
-                    item.ok ? "text-muted-foreground" : "text-destructive",
-                  )}
-                >
-                  {item.detail}
-                </p>
-                {item.advice && (
-                  <p className="mt-1 text-micro leading-relaxed text-unsure">
-                    {item.advice}
-                  </p>
-                )}
-              </div>
-            </div>
-          ))}
-
-          {!selfCheck && (
-            <div className="px-4 py-6 text-center">
-              <p className="text-meta text-muted-foreground">
-                {t("ap.check.never")}
-              </p>
-              <Button
-                size="sm"
-                className="mt-2"
-                onClick={() => void runSelfCheck()}
-              >
-                {t("ap.check.start")}
-              </Button>
-            </div>
-          )}
-        </div>
-      </Section>
-
-      {selfCheck && !selfCheck.all_ok && (
-        <Callout tone="warning">{t("ap.check.failedNotice")}</Callout>
-      )}
-
-      {/* 版本信息 */}
-      <Section title={t("ap.version.title")} panel={false}>
-        <div className="card-module divide-y divide-hairline">
-          <div className="flex items-center justify-between px-4 py-2.5 text-meta">
-            <span className="text-muted-foreground">{t("ap.version.app")}</span>
-            <span className="font-mono text-ink">
-              {appInfo ? `v${appInfo.version}` : "—"}
-            </span>
-          </div>
-          <div className="flex items-center justify-between px-4 py-2.5 text-meta">
-            <span className="text-muted-foreground">
-              {t("ap.version.platform")}
-            </span>
-            <Badge tone="neutral">
-              <Monitor size={12} />
-              {appInfo?.platform ?? "—"}
-            </Badge>
-          </div>
-          <div className="flex items-center justify-between px-4 py-2.5 text-meta">
-            <span className="text-muted-foreground">
-              {t("ap.version.license")}
-            </span>
-            <span className="text-ink">MIT</span>
-          </div>
-        </div>
-      </Section>
-
       <Callout tone="info" icon={<Info size={12} />}>
         {t("ap.hint")}
       </Callout>

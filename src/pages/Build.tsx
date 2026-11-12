@@ -520,10 +520,11 @@ export function Build() {
    *   （`inspect_java` 失败时会出现）。宁可放行让后端在预检查阶段拒绝，
    *   也不要拦下一个可能本来就没问题的实例。
    */
-  const javaMeetsRequirement =
+  const java32Bit = selectedRuntime?.arch === "32";
+  const javaMeetsRequirement = !java32Bit && (
     requiredJava === null ||
     selectedMajor === null ||
-    selectedMajor >= requiredJava;
+    selectedMajor >= requiredJava);
 
   /** 明确查到版本号、且低于要求 */
   const javaTooLow = Boolean(
@@ -531,6 +532,8 @@ export function Build() {
       selectedMajor !== null &&
       selectedMajor < requiredJava,
   );
+
+  const javaRisky = javaTooLow || java32Bit;
 
   const loaderSupported = clientInstance
     ? SUPPORTED_LOADERS.has(clientInstance.loader)
@@ -548,7 +551,7 @@ export function Build() {
   // 逃生舱勾上后不再阻断，但 `accept_java_risk` 会随请求传给后端
   if (!javaMeetsRequirement && !javaRiskAccepted) {
     blockers.push(
-      t("build.javaBlockReason", {
+      java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
         version: clientInstance?.game_version ?? t("build.gameVersionUnknown"),
         required: requiredJava ?? 0,
         major: selectedMajor ?? 0,
@@ -573,8 +576,8 @@ export function Build() {
 
   // 同一目录重扫也需要重新确认，不能把上一轮对待确认项的同意沿用过来。
   useEffect(() => {
-    if (scanning) setAcceptedScan(null);
-  }, [scanning]);
+    setAcceptedScan(null);
+  }, [scanning, selectedDir, clientInstance?.root, result]);
 
   const flowInput: FlowInput = {
     selectedDir,
@@ -596,7 +599,7 @@ export function Build() {
    * 用户拿到一个能启动但什么都没装的目录，界面上看不出任何异常。
    *
    * 所以这里把「扫过」加进 canBuild，并额外要求待确认项已处理
-   * （处理干净或明确忽略），见 `canGenerate`。
+   * （处理干净或明确确认保留），见 `canGenerate`。
    */
   const canBuild =
     hasInstance &&
@@ -635,7 +638,7 @@ export function Build() {
     ? 1
     : !canGenerate(flowInput)
       ? 2
-      : !javaPath || javaLoading || (javaTooLow && !javaRiskAccepted)
+      : !javaPath || javaLoading || (javaRisky && !javaRiskAccepted)
         ? 3
         : Math.min(flowStep, 5);
   const currentStep = Math.min(activeStep ?? reachableStep, reachableStep);
@@ -682,7 +685,7 @@ export function Build() {
           ? t("build.needJava")
           : javaLoading
             ? t("common.loading")
-            : javaTooLow && !javaRiskAccepted
+            : javaRisky && !javaRiskAccepted
               ? blockers[0] ?? t("build.needJava")
               : !effectiveOut.trim()
                 ? t("build.needOutDir")
@@ -810,7 +813,7 @@ export function Build() {
         zipOnly,
         serverIcon,
         acceptEula,
-        acceptJavaRisk: javaTooLow && javaRiskAccepted,
+        acceptJavaRisk: javaRisky && javaRiskAccepted,
         acceptUnresolved,
       });
     } catch (error) {
@@ -901,17 +904,17 @@ export function Build() {
         </div>
 
         {/* 当前。Java 阻断时，把原因也提到顶部一份：用户在页面底部点按钮。            未必会回头看第二步的展开。*/}
-        {javaTooLow && !javaRiskAccepted && (
+        {javaRisky && !javaRiskAccepted && (
           <Callout tone="warning" icon={<AlertTriangle size={12} />}>
             <p className="font-medium">
-              {t("build.javaBlockReason", {
+              {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
                 version: clientInstance?.game_version ?? t("build.gameVersionUnknown"),
                 required: requiredJava ?? 0,
                 major: selectedMajor ?? 0,
               })}
             </p>
             <p className="mt-1 text-micro">
-              {t("build.javaBlockFix", { required: requiredJava ?? 0 })}
+              {java32Bit ? t("build.java32Fix") : t("build.javaBlockFix", { required: requiredJava ?? 0 })}
             </p>
           </Callout>
         )}
@@ -1243,9 +1246,9 @@ export function Build() {
               原来每一项还套一层 `Card`，于是「模块卡 → 小卡 → 每项一张卡」三层框。
             */}
             {javaRuntimes.map((j) => {
-              const exact = requiredJava !== null && j.major === requiredJava;
+              const exact = j.arch !== "32" && requiredJava !== null && j.major === requiredJava;
               const tooLow = requiredJava !== null && j.major < requiredJava;
-              const above = requiredJava !== null && j.major > requiredJava;
+              const above = j.arch !== "32" && requiredJava !== null && j.major > requiredJava;
 
               return (
                 <div key={j.path} className="px-4 py-2.5">
@@ -1273,6 +1276,7 @@ export function Build() {
                             })}
                           </span>
                           {/* 三态标注：适配 / 可用但不是最佳匹。/ 版本不满足要。*/}
+                          {j.arch === "32" && <Badge tone="unsure">{t("build.java32Badge")}</Badge>}
                           {exact && (
                             <Badge tone="keep">{t("build.javaTooSatisfied")}</Badge>
                           )}
@@ -1310,12 +1314,12 @@ export function Build() {
             </div>
 
             {/* 选中低版本：阻断原因 + 逃生舱。两者各占一行，不再套小卡片 */}
-            {javaTooLow && (
+            {javaRisky && (
               <>
                 <div className="px-4 py-2.5">
                   <Callout tone="warning" icon={<AlertTriangle size={12} />}>
                     <p className="font-medium">
-                      {t("build.javaBlockReason", {
+                      {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
                         version:
                           clientInstance?.game_version ??
                           t("build.gameVersionUnknown"),
@@ -1324,7 +1328,7 @@ export function Build() {
                       })}
                     </p>
                     <p className="mt-1 text-micro leading-relaxed">
-                      {t("build.javaBlockFix", { required: requiredJava ?? 0 })}
+                      {java32Bit ? t("build.java32Fix") : t("build.javaBlockFix", { required: requiredJava ?? 0 })}
                     </p>
                   </Callout>
                 </div>

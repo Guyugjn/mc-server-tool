@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppInfo,
+  UpdateCheck,
   BackgroundConfig,
   BackgroundFit,
   BuildProgressPayload,
@@ -73,6 +74,11 @@ export function probePath(path: string, kind: PathKind, sourcePath?: string | nu
 
 export function getAppInfo(): Promise<AppInfo> {
   return call<AppInfo>("app_info");
+}
+
+/** 仅由用户点击发起，匿名查询固定仓库的公开正式发布版本。 */
+export function checkForUpdates(): Promise<UpdateCheck> {
+  return call<UpdateCheck>("check_for_updates");
 }
 
 /**

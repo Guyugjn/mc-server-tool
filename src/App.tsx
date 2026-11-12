@@ -15,6 +15,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { RotateCcw } from "lucide-react";
+import { GlassRefraction } from "./components/GlassRefraction";
+import { startVisualLifecycle } from "./lib/visual-lifecycle";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { TitleBar } from "./components/TitleBar";
@@ -41,6 +43,8 @@ export default function App() {
   const settingsTab = useApp((s) => s.settingsTab);
   const init = useApp((s) => s.init);
   const scanError = useApp((s) => s.scanError);
+  const scanning = useApp((s) => s.scanning);
+  const building = useApp((s) => s.building);
   const configError = useApp((s) => s.configError);
   const loggingWarning = useApp((s) => s.appInfo?.logging_warning);
   const showWizard = useApp((s) => s.showWizard);
@@ -70,12 +74,19 @@ export default function App() {
   // 拖放覆盖层也永远不显示。
   const closeGuard = useCloseGuard();
   const dragDropLayer = useDragDrop();
-  useDragPerformance();
+  useEffect(() => startVisualLifecycle({
+    getWindow: IN_TAURI ? async () => {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      return getCurrentWindow();
+    } : undefined,
+    onResume: () => { void useApp.getState().refreshBackground(); },
+  }), []);
   useInitStatus();
 
   return (
     <>
       <PathCheckDialog />
+      <GlassRefraction />
       {/* 背景图层：固定在最底下，不进任何布局。没有背景时整层不可见。
           z 轴顺序（自下而上）：
             .bg-layer  0  图片本体 + 压暗（唯一的遮罩）
@@ -122,11 +133,13 @@ export default function App() {
                 原来三处各自写 padding，窗口一窄就和页面内容错开。
               */}
               <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {(!IN_TAURI || scanError || loggingWarning || (configError && IN_TAURI)) && (
+                {(!IN_TAURI || scanError || loggingWarning || scanning || building || (configError && IN_TAURI)) && (
                   <div className="page-pad shrink-0 space-y-2 pb-0">
                     {!IN_TAURI && (
                       <Callout tone="warning">{t("error.browserPreview")}</Callout>
                     )}
+                    {scanning && <Callout tone="warning"><span role="status">{t("task.warning.scanRunning")}</span></Callout>}
+                    {building && <Callout tone="warning"><span role="status">{t("task.warning.buildRunning")}</span></Callout>}
                     {scanError && <Callout tone="danger">{scanError}</Callout>}
                     {loggingWarning && (
                       <Callout tone="warning" className="break-words"><span role="status">{t("error.loggingUnavailable", { detail: loggingWarning })}</span></Callout>
@@ -215,7 +228,53 @@ export default function App() {
           由 `useCloseGuard()` 返回，必须在这里渲染——
           丢掉它等于把「窗口关不掉且没有任何提示」做成默认行为。 */}
       {closeGuard}
+      <TaskWarningDialog />
     </>
+  );
+}
+
+export function TaskWarningDialog() {
+  const warning = useApp((s) => s.taskWarnings[0]);
+  const acknowledge = useApp((s) => s.acknowledgeTaskWarning);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const focusButton = () => dialogRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  useEffect(() => {
+    if (!warning) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    focusButton();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.key === "Tab") focusButton();
+      }
+    };
+    const onFocus = (event: FocusEvent) => {
+      if (!dialogRef.current?.contains(event.target as Node)) focusButton();
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("focusin", onFocus, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("focusin", onFocus, true);
+      previous?.focus();
+    };
+  }, [warning]);
+  if (!warning) return null;
+  const title = warning.outcome === "cancelFailed" ? t("task.warning.cancelFailedTitle")
+    : warning.outcome === "cancelled" ? t(warning.kind === "scan" ? "task.warning.scanCancelledTitle" : "task.warning.buildCancelledTitle")
+      : t(warning.kind === "scan" ? "task.warning.scanTitle" : "task.warning.buildTitle");
+  const message = warning.outcome === "cancelFailed" ? t("task.warning.cancelFailedMessage")
+    : warning.outcome === "cancelled" ? t(warning.kind === "scan" ? "task.warning.scanCancelledMessage" : "task.warning.buildCancelledMessage")
+      : t(warning.kind === "scan" ? "task.warning.scanMessage" : "task.warning.buildMessage");
+  return (
+    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-canvas/85 p-6" role="presentation">
+      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="task-warning-title" aria-describedby="task-warning-message" className="surface-card max-h-[calc(100dvh-48px)] w-full max-w-xl overflow-y-auto rounded-[var(--radius-panel)] p-5 shadow-2xl">
+        <h2 id="task-warning-title" className="text-title font-semibold text-ink">{title}</h2>
+        <p id="task-warning-message" className="mt-3 whitespace-pre-wrap break-words text-meta text-ink-muted">{message} {warning.detail}</p>
+        <div className="mt-4 flex justify-end"><Button size="sm" variant="primary" onClick={acknowledge}>{t("task.warning.confirm")}</Button></div>
+      </div>
+    </div>
   );
 }
 
@@ -243,63 +302,6 @@ function ViewFade({
       {children}
     </motion.div>
   );
-}
-
-/**
- * 拖动窗口期间临时关掉面板磨砂。
- *
- * 为什么需要它：`backdrop-filter` 是**每帧重新合成整层**的操作。
- * 拖动窗口时窗口内容本身不动，但窗口位置每帧都在变，
- * 合成器必须为每一帧重新算一遍模糊——在 144Hz 屏上这是 144 次/秒。
- * 表现是面板内容「跟不上窗口」，看起来像掉帧。
- *
- * 做法：拖动开始时给 `<html>` 挂 `is-dragging`，结束时移除。
- * CSS 里那条规则把 `.surface-card` / `.surface-chrome` / `.results-toolbar`
- * 的 `backdrop-filter` 置为 `none`。
- *
- * ⚠ 怎么知道「正在拖动」：
- * 无边框窗口的拖动由 Tauri 的 `data-tauri-drag-region` 处理，
- * 它内部走 `startDragging()`，**没有**"drag start/end" 事件。
- * 所以这里用两条兜底信号：
- *   1. `mousedown` 在拖拽区上 → 认为开始拖动；
- *   2. `mouseup` / `blur` / 鼠标离开窗口 → 认为结束。
- * 宁可多关一次（一次多余的重合成）也不要漏关（一直掉帧）。
- *
- * ⚠ 只关磨砂，不动不透明度与底色——否则拖动时面板会「闪一下变透明」，
- * 比掉帧更刺眼。
- */
-function useDragPerformance() {
-  useEffect(() => {
-    const root = document.documentElement;
-
-    const start = (e: MouseEvent) => {
-      // 只认拖拽区：点在按钮、输入框上不该关磨砂（那不是拖窗口）
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-      const draggable = target.closest("[data-tauri-drag-region]");
-      if (!draggable) return;
-      // 点在拖拽区里的交互元素上（窗口按钮）不算拖动
-      if (target.closest("button, a, input, textarea, select")) return;
-
-      root.classList.add("is-dragging");
-    };
-
-    const end = () => root.classList.remove("is-dragging");
-
-    document.addEventListener("mousedown", start, true);
-    document.addEventListener("mouseup", end, true);
-    // 鼠标在窗口外松开时收不到 mouseup，补两条
-    window.addEventListener("blur", end);
-    document.addEventListener("mouseleave", end);
-
-    return () => {
-      document.removeEventListener("mousedown", start, true);
-      document.removeEventListener("mouseup", end, true);
-      window.removeEventListener("blur", end);
-      document.removeEventListener("mouseleave", end);
-      root.classList.remove("is-dragging");
-    };
-  }, []);
 }
 
 /**
@@ -598,6 +600,7 @@ function useDragDrop() {
           // 用户关掉了拖放：静默忽略是刻意的——他自己关的，
           // 每次拖都弹一条提示反而是骚扰。
           if (!allow) return;
+          if (useApp.getState().scanning) { notify.warning(t("task.warning.scanBusy")); return; }
 
           const paths = event.payload.paths ?? [];
           if (paths.length === 0) return;
@@ -616,6 +619,7 @@ function useDragDrop() {
               if (decision.kind === "missing") { notify.warning(t("drop.notDir")); return; }
               const dir = decision.path;
               if (!await checkPath(dir, "mods", { scope: "mods-choice" }) || disposed || sequence !== dropSequence || useApp.getState().module !== moduleAtDrop) return;
+              if (useApp.getState().scanning) { notify.warning(t("task.warning.scanBusy")); return; }
               setSelectedDir(dir);
               notify.success(t("drop.picked", { path: dir }));
             } catch (error) {

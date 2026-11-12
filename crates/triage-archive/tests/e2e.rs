@@ -56,6 +56,71 @@ fn classify(path: &Path) -> (triage_archive::RawMetadata, SideRequirement) {
 }
 
 #[test]
+fn forge_正式根字段控制整个多模组包而非条目字段() {
+    let dir = temp_dir("forge_root_flag");
+    for (index, raw, expected) in [
+        (
+            0,
+            "clientSideOnly=true\n[[mods]]\nmodId=\"a\"\n[[mods]]\nmodId=\"b\"\n",
+            SideRequirement::DisplayOnly,
+        ),
+        (
+            1,
+            "clientSideOnly=false\n[[mods]]\nmodId=\"a\"\nclientSideOnly=true\n",
+            SideRequirement::Unresolved,
+        ),
+        (
+            2,
+            "[[mods]]\nmodId=\"a\"\nclientSideOnly=true\n[[mods]]\nmodId=\"b\"\nclientSideOnly=true\n",
+            SideRequirement::Unresolved,
+        ),
+    ] {
+        let jar = make_jar(
+            &dir,
+            &format!("forge-{index}.jar"),
+            &[("META-INF/mods.toml", raw)],
+        );
+        let (_, requirement) = classify(&jar);
+        assert_eq!(requirement, expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fabric_非标准旗标不能推翻正式服务端环境() {
+    let dir = temp_dir("fabric_custom_flag");
+    let jar = make_jar(
+        &dir,
+        "fabric.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"example","environment":"server","clientSideOnly":true}"#,
+        )],
+    );
+    let (meta, requirement) = classify(&jar);
+    assert!(!meta.flags.iter().any(|flag| flag == "clientSideOnly"));
+    assert_eq!(requirement, SideRequirement::BothSides);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quilt_非标准旗标不能推翻正式服务端环境() {
+    let dir = temp_dir("quilt_custom_flag");
+    let jar = make_jar(
+        &dir,
+        "quilt.jar",
+        &[(
+            "quilt.mod.json",
+            r#"{"clientSideOnly":true,"quilt_loader":{"id":"example","clientSideOnly":true,"minecraft":{"environment":"server"}}}"#,
+        )],
+    );
+    let (meta, requirement) = classify(&jar);
+    assert!(!meta.flags.iter().any(|flag| flag == "clientSideOnly"));
+    assert_eq!(requirement, SideRequirement::BothSides);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fabric_声明客户端环境判为仅客户端() {
     let dir = temp_dir("fabric_client");
     let jar = make_jar(

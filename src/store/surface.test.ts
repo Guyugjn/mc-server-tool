@@ -11,6 +11,7 @@ vi.mock("../lib/bridge", () => ({
 
 import * as api from "../lib/bridge";
 import { clearConfigSaveError, useApp } from "./app";
+import { startVisualLifecycle } from "../lib/visual-lifecycle";
 
 const 文字结果 = {
   ink: "#101010", inkMuted: "#202020", inkFaint: "#303030",
@@ -22,6 +23,7 @@ function 重置根元素() {
   document.documentElement.removeAttribute("style");
   delete document.documentElement.dataset.skin;
   delete document.documentElement.dataset.material;
+  delete document.documentElement.dataset.lightweight;
   delete document.documentElement.dataset.globalInk;
   // 旧版遗留属性，必须确认它不会再被写入
   delete document.documentElement.dataset.surface;
@@ -37,7 +39,7 @@ beforeEach(() => {
   useApp.setState({
     config: {
       ui: {
-        theme: "light", skin: "paper", material: "frosted", glass: true,
+        theme: "light", skin: "paper", material: "frosted", glass: true, lightweight: false,
         density: "comfortable",
         background: { enabled: true, file: "壁纸.png", fit: "cover", opacity: 0.85, dim: 0.28, blur: 0.12, card_opacity: 0.62, backdrop_blur: 0 },
       },
@@ -263,5 +265,52 @@ describe("快速连切", () => {
     expect(api.saveConfig).toHaveBeenCalledTimes(1);
     expect(document.documentElement.dataset.skin).toBe("harbor");
     expect(useApp.getState().config?.ui.background.file).toBe("壁纸.png");
+  });
+});
+
+
+describe("轻量模式", () => {
+  it("持久化轻量开关但保留壁纸、玻璃、材质，换皮肤也不覆盖独立选择", async () => {
+    const before = structuredClone(useApp.getState().config!.ui);
+    const enable = useApp.getState().setLightweight(true);
+    expect(document.documentElement.dataset.lightweight).toBe("true");
+    expect(useApp.getState().config!.ui).toMatchObject({ lightweight: true, glass: before.glass, material: before.material, background: before.background });
+    await vi.advanceTimersByTimeAsync(300); await enable;
+    expect(api.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ ui: expect.objectContaining({ lightweight: true }) }));
+    const material = useApp.getState().setMaterial("liquid");
+    await vi.advanceTimersByTimeAsync(300); await material;
+    const glass = useApp.getState().setGlass(false);
+    await vi.advanceTimersByTimeAsync(300); await glass;
+    const skin = useApp.getState().setSkin("carbon");
+    await vi.advanceTimersByTimeAsync(300); await skin;
+    expect(useApp.getState().config!.ui).toMatchObject({ lightweight: true, glass: false, material: "liquid", background: before.background });
+    expect(document.documentElement.dataset.material).toBe("liquid");
+    const disable = useApp.getState().setLightweight(false);
+    expect(document.documentElement.dataset.lightweight).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(300); await disable;
+  });
+
+  it("轻量开关写盘失败时DOM与配置一起回滚", async () => {
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
+    const change = useApp.getState().setLightweight(true);
+    await vi.advanceTimersByTimeAsync(300); await change;
+    expect(useApp.getState().config!.ui.lightweight).toBe(false);
+    expect(document.documentElement.dataset.lightweight).toBeUndefined();
+  });
+
+  it("隐藏时不发采样请求，隐藏前的迟到结果不能落到界面", async () => {
+    let finish!: (value: typeof 文字结果) => void;
+    vi.mocked(api.getAdaptiveText).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const sampling = useApp.getState().refreshAdaptiveTextOnly();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const stop = startVisualLifecycle({});
+    try {
+      finish(文字结果); await sampling;
+      await useApp.getState().refreshAdaptiveTextOnly();
+      await useApp.getState().refreshBackground();
+      expect(api.getAdaptiveText).toHaveBeenCalledTimes(1);
+      expect(useApp.getState().adaptiveText).toBeNull();
+      expect(document.documentElement.dataset.globalInk).toBeUndefined();
+    } finally { stop(); vi.restoreAllMocks(); }
   });
 });

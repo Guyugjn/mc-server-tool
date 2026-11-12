@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -87,6 +87,32 @@ test("拒绝以其他文件的硬链接作为交付目标", (t) => {
   linkSync(data, destination);
   assert.throws(() => collectArtifacts({ projectRoot: root, log: silent }), /独立普通文件/);
   assert.equal(readFileSync(data, "utf8"), "用户数据");
+});
+
+test("校验通过后替换旧交付文件并保留数据", (t) => {
+  const { root, destination } = fixture(t, { release: true });
+  const data = join(root, "release", "data", "config.json");
+  mkdirSync(dirname(data));
+  writeFileSync(data, "用户数据");
+  writeFileSync(destination, "原始发行");
+  assert.equal(collectArtifacts({ projectRoot: root, log: silent }).copied, true);
+  assert.equal(readFileSync(destination, "utf8"), "新构建");
+  assert.equal(readFileSync(data, "utf8"), "用户数据");
+  assert.deepEqual(readdirSync(join(root, "release")).sort(), ["data", "测试工具_v0.1.0.exe"].sort());
+});
+
+test("暂存文件校验失败时保留旧交付文件", (t) => {
+  const { root, source, destination } = fixture(t, { release: true });
+  writeFileSync(destination, "原始发行");
+  const log = {
+    log(message) {
+      if (message.startsWith("[归集] sha256：")) writeFileSync(source, "复制前被改变");
+    },
+    warn() {},
+  };
+  assert.throws(() => collectArtifacts({ projectRoot: root, log }), /sha256/);
+  assert.equal(readFileSync(destination, "utf8"), "原始发行");
+  assert.deepEqual(readdirSync(join(root, "release")), ["测试工具_v0.1.0.exe"]);
 });
 
 test("相同内容跳过复制且返回一致哈希", (t) => {

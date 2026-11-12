@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import javaRequirements from "./java-requirements.fixture.json";
+import javaRules from "./java-requirements.rules.json";
 
 import {
   JAVA_TABLE,
@@ -67,6 +68,34 @@ describe("Java 是否够用", () => {
 });
 
 describe("对照表", () => {
+  it("中文展示、主版本与样本直接取自生产规则", () => {
+    expect(JAVA_TABLE).toEqual(javaRules.rules.map(({ range, major, samples }) => ({
+      range, major, samples,
+    })));
+    expect(JAVA_TABLE).toEqual([
+      { range: "1.20.5 及以后", major: 21, samples: ["1.21.10", "1.21.1", "1.20.6"] },
+      { range: "1.18 – 1.20.4", major: 17, samples: ["1.20.4", "1.19.2", "1.18.2"] },
+      { range: "1.17.x", major: 16, samples: ["1.17.1"] },
+      { range: "1.8 – 1.16.5", major: 8, samples: ["1.16.5", "1.12.2", "1.8.9"] },
+    ]);
+  });
+
+  it("生产阈值为有界整数、严格降序且覆盖最早版本", () => {
+    const thresholds = javaRules.rules.map(({ from }) => from);
+    expect(thresholds.at(-1)).toEqual([0, 0]);
+    for (const [index, from] of thresholds.entries()) {
+      expect(from).toHaveLength(2);
+      for (const value of from) {
+        expect(Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff).toBe(true);
+      }
+      const previous = thresholds[index - 1];
+      if (previous) {
+        expect(previous[0]! > from[0]! ||
+          (previous[0] === from[0] && previous[1]! > from[1]!)).toBe(true);
+      }
+    }
+  });
+
   it("从新到旧排列", () => {
     const majors = JAVA_TABLE.map((r) => r.major);
     expect(majors).toEqual([...majors].sort((a, b) => b - a));

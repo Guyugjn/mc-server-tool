@@ -6,6 +6,7 @@
  * 而不是版本号与许可。
  */
 
+import { RulesSettings } from "./settings/Rules";
 import { Boxes, GitBranch, Layers, Wifi } from "lucide-react";
 import { Badge, KV, Section } from "../components/ui";
 import { useApp } from "../store/app";
@@ -114,6 +115,8 @@ export function About() {
             </div>
           </div>
         </Section>
+
+        <RulesSettings />
 
         {/* 当前生效的配置 */}
         <Section title={t("about.config.title")} panel={false}>

@@ -30,7 +30,7 @@ import { t } from "../i18n";
 const SourcesSettings = lazy(() => import("./settings/Sources").then((module) => ({ default: module.SourcesSettings })));
 const ScanSettings = lazy(() => import("./settings/Scan").then((module) => ({ default: module.ScanSettings })));
 const OverridesSettings = lazy(() => import("./settings/Overrides").then((module) => ({ default: module.OverridesSettings })));
-const RulesSettings = lazy(() => import("./settings/Rules").then((module) => ({ default: module.RulesSettings })));
+const ProgramAbout = lazy(() => import("./settings/ProgramAbout").then((module) => ({ default: module.ProgramAbout })));
 const PathsSettings = lazy(() => import("./settings/Paths").then((module) => ({ default: module.PathsSettings })));
 const AppearanceSettings = lazy(() => import("./settings/Appearance").then((module) => ({ default: module.AppearanceSettings })));
 
@@ -38,7 +38,7 @@ const PANELS = {
   sources: SourcesSettings,
   scan: ScanSettings,
   overrides: OverridesSettings,
-  rules: RulesSettings,
+  about: ProgramAbout,
   paths: PathsSettings,
   appearance: AppearanceSettings,
 } satisfies Record<SettingsTab, ComponentType>;

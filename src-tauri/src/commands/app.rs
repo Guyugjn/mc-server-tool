@@ -261,14 +261,8 @@ pub fn init_status(state: State<'_, AppState>) -> InitStatus {
 /// 重试同样是失败，只会让用户反复点。真要修必须先改权限。
 #[tauri::command]
 pub fn retry_init(state: State<'_, AppState>) -> bool {
-    let ttl = state.config().cache_ttl_secs;
-
-    match crate::make_http_client(state.data_dir(), ttl) {
-        Ok(client) => {
-            if let Ok(mut guard) = state.http.lock() {
-                *guard = Some(std::sync::Arc::new(client));
-            }
-            state.clear_init_failure();
+    match state.retry_http_init() {
+        Ok(()) => {
             tracing::info!("手动重试初始化：网络客户端已就绪");
             true
         }
@@ -353,7 +347,7 @@ pub fn load_config(state: State<'_, AppState>) -> ConfigView {
     ConfigView { config, sources }
 }
 
-/// 保存整份配置。
+/// 保存设置；人工改判由专用命令维护，保留后端当前记录。
 ///
 /// ## 为什么要在这里做范围校验
 ///
@@ -388,5 +382,82 @@ pub fn save_config(state: State<'_, AppState>, config: triage_config::Config) {
     // 并发：0 会让扫描一个模组都查不动，上限与 `effective_concurrency` 保持一致。
     config.scan.concurrency = config.scan.concurrency.clamp(1, 32);
 
-    state.update_config(config);
+    state.mutate_config(|current| replace_settings(current, config));
+}
+
+fn replace_settings(current: &mut triage_config::Config, mut incoming: triage_config::Config) {
+    incoming.overrides = std::mem::take(&mut current.overrides);
+    *current = incoming;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, mpsc};
+    use triage_config::{Config, ConfigStore, OverrideEntry};
+    use triage_core::SideRequirement;
+
+    fn 改判(id: &str) -> OverrideEntry {
+        OverrideEntry {
+            mod_id: id.into(),
+            requirement: SideRequirement::BothSides,
+            note: "依据".into(),
+            created_at: "原始时间".into(),
+            last_used_at: Some("最近使用".into()),
+        }
+    }
+
+    #[test]
+    fn 旧配置延迟保存不覆盖新改判或复活已撤销记录() {
+        let root =
+            std::env::temp_dir().join(format!("modtriage_旧配置交错_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = ConfigStore::new(root.join("config.json"));
+        let mut base = Config::default();
+        base.overrides.insert(改判("撤销"));
+        let cache = Mutex::new(base.clone());
+        let mut stale = base;
+        stale.ui.background.opacity = 0.4;
+        stale.cache_ttl_secs = 600;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let cache_ref = &cache;
+            let store_ref = &store;
+            scope.spawn(move || {
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                let (_, changed, result) = crate::persist_config_change(
+                    cache_ref,
+                    |current| replace_settings(current, stale),
+                    |current| store_ref.save(current),
+                    false,
+                );
+                assert!(changed);
+                result.unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let (_, _, result) = crate::persist_config_change(
+                &cache,
+                |current| {
+                    current.overrides.remove("撤销");
+                    current.overrides.insert(改判("新增"));
+                },
+                |current| store.save(current),
+                false,
+            );
+            result.unwrap();
+            go_tx.send(()).unwrap();
+        });
+        for actual in [cache.lock().unwrap().clone(), store.load()] {
+            assert!(actual.overrides.get("撤销").is_none());
+            let entry = actual.overrides.get("新增").unwrap();
+            assert_eq!(entry.note, "依据");
+            assert_eq!(entry.created_at, "原始时间");
+            assert_eq!(entry.last_used_at.as_deref(), Some("最近使用"));
+            assert_eq!(actual.ui.background.opacity, 0.4);
+            assert_eq!(actual.cache_ttl_secs, 600);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

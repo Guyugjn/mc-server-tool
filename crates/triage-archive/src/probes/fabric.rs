@@ -75,16 +75,6 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
         }
     }
 
-    // clientSideOnly 不是 Fabric 规范字段，但社区模组会自行加入，
-    // 见到就采信——模组作者自己声明的最准。
-    if json
-        .get("clientSideOnly")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        meta.flags.push("clientSideOnly".into());
-    }
-
     meta
 }
 
@@ -154,10 +144,10 @@ mod tests {
     }
 
     #[test]
-    fn 识别_client_side_only_标记() {
+    fn 非标准_client_side_only_不作为正式标记() {
         let raw = r#"{"id": "x", "clientSideOnly": true}"#;
         let m = FabricProbe.parse(raw).unwrap();
-        assert!(m.flags.contains(&"clientSideOnly".to_string()));
+        assert!(!m.flags.contains(&"clientSideOnly".to_string()));
     }
 
     #[test]

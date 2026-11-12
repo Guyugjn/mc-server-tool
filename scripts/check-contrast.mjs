@@ -45,7 +45,10 @@ function 找样式表() {
   process.exit(2);
 }
 
-const 样式表路径 = 找样式表();
+const 参数位置 = process.argv.indexOf("--css");
+const 样式表路径 = 参数位置 >= 0
+  ? resolve(process.argv[参数位置 + 1] ?? "")
+  : 找样式表();
 const 源码 = readFileSync(样式表路径, "utf8");
 
 /* ───────────────────────── 第一步：解析样式表 ───────────────────────── */
@@ -455,45 +458,12 @@ const 取值问题 = [];
 
 /* ───────────────────────── 第四步：检查项 ───────────────────────── */
 
-/**
- * 每条检查：标签、前景令牌、背景令牌、门限。
- * 颜色**全部经令牌**，不写死十六进制——这是脚本能真正发现回归的前提。
- *
- * ⚠ 背景一律用各皮肤自己的 `--bg-solid`（面板真实底色）。
- * 旧版有两条拿 `--color-surface` 当底，皮肤化之后那两块在浅色皮肤上
- * 恰好同值、在深色皮肤上却差一档，会得出偏乐观的结论。
- */
+/* 最终文字由全局纯黑白规则绘制，不能继续拿已被覆盖的彩色文字令牌验收。 */
 const 检查项 = [
-  // ── 文字三档：最常出问题的就是 faint 那一档（11px 最小字号）──
-  ["ink / 表面", "--color-ink", "--bg-solid", 4.5],
-  ["ink-muted / 表面", "--color-ink-muted", "--bg-solid", 4.5],
-  ["ink-faint / 表面", "--color-ink-faint", "--bg-solid", 4.5],
-
-  // ── 强调色当文字用（text-primary：选中项、分组小标题）──
-  ["brand / 表面", "--color-brand", "--bg-solid", 4.5],
-
-  // ── 主按钮：底色 + 悬停态都要达标 ──
-  ["按钮字 / 按钮", "--color-primary-foreground", "--color-primary", 4.5],
-  ["按钮字 / 按钮悬停", "--color-primary-foreground", "--color-brand-hover", 4.5],
-
-  // ── 三分类语义色 + 错误色（都是正文级文字）──
-  ["keep / 表面", "--color-keep", "--bg-solid", 4.5],
-  ["drop / 表面", "--color-drop", "--bg-solid", 4.5],
-  ["unsure / 表面", "--color-unsure", "--bg-solid", 4.5],
-  ["danger / 表面", "--color-danger", "--bg-solid", 4.5],
-
-  // ── 弹层字色：弹层是实底，与主面板同色系 ──
-  ["弹层 ink / 表面", "--popup-ink", "--bg-solid", 4.5],
-  ["弹层 ink-muted / 表面", "--popup-ink-muted", "--bg-solid", 4.5],
-  ["弹层 ink-faint / 表面", "--popup-ink-faint", "--bg-solid", 4.5],
-
-  // ── 卡片面（raised 比面板亮/暗一档，文字压在上面）──
-  ["ink / 卡片面", "--color-ink", "--color-surface-raised", 4.5],
-  ["ink-faint / 卡片面", "--color-ink-faint", "--color-surface-raised", 4.5],
-
-  // ── 画布（引导层遮罩下的底色）──
-  ["ink / 画布", "--color-ink", "--color-canvas", 4.5],
-  ["ink-faint / 画布", "--color-ink-faint", "--color-canvas", 4.5],
+  ...["--color-canvas", "--bg-solid", "--bg-chrome-solid", "--bg-card-solid", "--color-surface", "--color-surface-raised", "--color-surface-hover", "--color-surface-active"].map((底) => ["全局文字 / " + 底, "--color-ink", 底, 4.5]),
+  ["全局文字 / 主按钮", "--color-ink", "--color-brand-solid", 4.5],
+  ["全局文字 / 主按钮悬停", "--color-ink", "--color-brand-hover", 4.5],
+  ["弹层文字 / 弹层", "--popup-ink", "--bg-card-solid", 4.5],
 ];
 
 /**
@@ -517,23 +487,34 @@ const 窗口按钮检查 = [
   ["关闭键常态 / 表面", 4.5],
 ];
 
-const 标题栏亮字 = "#f4f4f5";
-const 标题栏暗字 = "#18181b";
+const 标题栏亮字 = "#ffffff";
+const 标题栏暗字 = "#000000";
 
 /* ───────────────────────── 第五步：跑并输出 ───────────────────────── */
 
 const 行 = [];
 const 未通过 = [];
 
-行.push("对比度自检 · 第 19.6 节（皮肤化）");
+/* 校验最终绘制规则，防止只测令牌而遗漏全局覆盖被移除。 */
+const 无注释源码 = 去注释(源码);
+for (const 必需规则 of [
+  'html[data-global-ink="black"] { --global-text-ink: #000; }',
+  'html[data-global-ink="white"] { --global-text-ink: #fff; }',
+  "color: var(--global-text-ink) !important",
+  "-webkit-text-fill-color: var(--global-text-ink) !important",
+]) {
+  if (!无注释源码.includes(必需规则)) 未通过.push(`缺少最终统一文字规则：${必需规则}`);
+}
+
+行.push("对比度自检 · 十套皮肤最终纯黑白文字");
 行.push(`样式表：${relative(项目根, 样式表路径) || 样式表路径}`);
 行.push(
   `令牌来源：@theme ${主题档.length} 块 · :root ${暗色档.length} 块 · ` +
     `html.light ${明色档.length} 块 · 皮肤 ${皮肤档.size} 套`,
 );
 
-/* 缺皮肤是硬错误：八套必须齐全，少一套说明 CSS 被改坏了 */
-const 期望皮肤 = ["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush"];
+/* 十套兼容标识缺一即失败。 */
+const 期望皮肤 = ["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush", "cream", "lavender"];
 const 缺失皮肤 = 期望皮肤.filter((名) => !皮肤档.has(名));
 if (缺失皮肤.length) {
   行.push("");
@@ -568,6 +549,7 @@ const 必须存在 = [
   "--color-line-strong",
   "--bg-solid",
   "--bg-card-solid",
+  "--bg-chrome-solid",
   "--popup-ink",
   "--popup-ink-muted",
   "--popup-ink-faint",
@@ -592,6 +574,11 @@ let 总检查 = 0;
 
 for (const [皮肤, 表] of 皮肤令牌) {
   const 浅 = 浅色皮肤.has(皮肤);
+  const 预期文字 = 浅 ? "#000000" : "#ffffff";
+  for (const 名 of ["--color-ink", "--color-ink-muted", "--color-ink-faint", "--popup-ink", "--popup-ink-muted", "--popup-ink-faint", "--color-brand-ink"]) {
+    总检查 += 1;
+    if (表.get(名) !== 预期文字) 未通过.push(`${皮肤} ${名} 必须为统一纯黑白文字 ${预期文字}`);
+  }
   行.push("");
   行.push(`── ${皮肤}（${浅 ? "浅色" : "深色"}）──`);
 
@@ -678,26 +665,8 @@ function 同色(a, b) {
 行.push(`共 ${皮肤档.size} 套皮肤、${总检查} 项检查。`);
 console.log(行.join("\n"));
 
-// ── 明确写出这道门禁**测不到**什么 ──
-//
-// 门禁算的是「文字色 vs 实色底」：`--bg-solid` 这些不透明的面板色。
-// 但用户开了背景图之后，实际基底是**壁纸**，而文字色会由
-// `adaptive_text` 命令按壁纸分区域解出来（写进 `--app-ink*`）。
-//
-// 那套令牌的达标与否只有 `get_adaptive_text` 的 `worst` 字段能回答，
-// 这里读不到（它依赖一张具体的图片）。所以门禁绿了**不代表**有背景图时
-// 也达标——实测过 3.18 / 3.47 / 2.51 全部低于 4.5 而门禁依然是绿的情况。
-//
-// 这行提示是给「看日志的人」的：没有它，一次通过会被当成「全场景都过了」。
-console.log("");
-console.log(
-  "⚠ 本检查只覆盖实色底（--bg-solid 等），" +
-    "不覆盖有背景图时的自适应令牌 --app-ink*。",
-);
-console.log(
-  "   背景图场景请调 get_adaptive_text，看返回的 worst 是否 ≥ 4.5、" +
-    "meets_aa 是否为 true。",
-);
+console.log("\n⚠ 静态检查覆盖无壁纸的默认黑白文字；不保证任意壁纸或手动反色达到 AA。");
+console.log("   液态 url backdrop-filter 的实际位移、降级与 DPI 仍需原生 WebView 像素验证。");
 
 if (未通过.length === 0) {
   console.log("");

@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import App from "./App";
+import { VISUAL_WINDOW_STATE_EVENT } from "./lib/visual-lifecycle";
 import { IN_TAURI, reportFrontendReady } from "./lib/bridge";
 import { useApp } from "./store/app";
 import "./styles.css";
@@ -86,6 +87,7 @@ async function showWindow() {
   try {
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     await getCurrentWindow().show();
+    window.dispatchEvent(new Event(VISUAL_WINDOW_STATE_EVENT));
   } catch {
     // 拿不到窗口句柄：Rust 侧的 3 秒兜底会补上，这里不阻断
   }

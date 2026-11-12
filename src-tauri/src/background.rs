@@ -259,6 +259,9 @@ fn reset_appearance_fields(cfg: &mut triage_config::Config) {
     cfg.ui.skin = defaults.skin;
     cfg.ui.material = defaults.material;
     cfg.ui.glass = defaults.glass;
+    cfg.ui.lightweight = defaults.lightweight;
+    cfg.ui.scale_percent = defaults.scale_percent;
+    cfg.ui.compact_layout = defaults.compact_layout;
     cfg.ui.background = defaults.background;
 }
 
@@ -592,12 +595,17 @@ mod tests {
         let mut cfg = triage_config::Config::default();
         cfg.ui.first_run_done = true;
         cfg.ui.allow_drag_drop = false;
+        cfg.ui.lightweight = true;
+        cfg.ui.scale_percent = 80;
         cfg.ui.background.file = Some("旧图.png".into());
         cfg.ui.background.enabled = true;
         cfg.cache_ttl_secs = 1234;
         reset_appearance_fields(&mut cfg);
         assert!(cfg.ui.first_run_done);
         assert!(!cfg.ui.allow_drag_drop);
+        assert!(!cfg.ui.lightweight);
+        assert_eq!(cfg.ui.scale_percent, 100);
+        assert!(cfg.ui.compact_layout);
         assert!(cfg.ui.background.file.is_none());
         assert!(!cfg.ui.background.enabled);
         assert_eq!(cfg.cache_ttl_secs, 1234);

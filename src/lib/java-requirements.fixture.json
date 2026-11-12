@@ -34,5 +34,16 @@
   { "version": "", "required": null },
   { "version": "未知", "required": null },
   { "version": "snapshot", "required": null },
-  { "version": "24w14a", "required": null }
+  { "version": "24w14a", "required": null },
+  { "version": " +1.+20.5 ", "required": 21 },
+  { "version": "1.20.5.99", "required": 21 },
+  { "version": "0.20.1", "required": 21 },
+  { "version": "1.4294967295", "required": 21 },
+  { "version": "1.16.9999", "required": 8 },
+  { "version": "1.20.", "required": 17 },
+  { "version": "1.20.-5", "required": 17 },
+  { "version": "1.20. 5", "required": 17 },
+  { "version": "1.21.invalid", "required": 21 },
+  { "version": ".20", "required": null },
+  { "version": "1.２０.5", "required": null }
 ]

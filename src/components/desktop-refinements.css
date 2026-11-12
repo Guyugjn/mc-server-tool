@@ -1,0 +1,207 @@
+/* 桌面控件、导航与排版；色彩和材质继续使用皮肤令牌。 */
+@layer base {
+  body {
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+  }
+
+  button:not(:disabled),
+  summary,
+  [role="tab"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .ui-button {
+    position: relative;
+    border: 1px solid transparent;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ui-empty-state {
+    gap: 16px;
+  }
+
+  .ui-empty-state > div:first-child {
+    width: 48px;
+    height: 48px;
+    border-radius: var(--radius-card);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  }
+
+  .ui-empty-state > div:nth-child(2) {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ui-empty-state p:first-child {
+    font-weight: 600;
+  }
+
+  .ui-section > div:first-child {
+    padding-block: 2px;
+  }
+
+  .ui-section > div:first-child h2 {
+    line-height: 1.5;
+    letter-spacing: 0;
+  }
+
+  .ui-section > div:first-child p {
+    max-width: 68ch;
+    line-height: 1.75;
+  }
+
+  .table-flat th {
+    font-weight: 500;
+    line-height: 1.5;
+  }
+
+  .table-flat td {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* 与共享操作组的状态样式同层级，避免影响各分区独立的选择语义。 */
+.app-navigation .app-module-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px;
+  background-color: transparent;
+}
+
+.app-navigation .app-module-nav > button {
+  min-height: 42px;
+  padding-inline: 12px;
+}
+
+.app-navigation .app-module-nav > button[aria-current="page"] {
+  background-color: var(--color-brand-soft);
+  box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+  font-weight: 600;
+}
+
+.app-navigation .app-module-nav > button > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.app-navigation nav .button-group-surface > button[aria-current="page"] {
+  font-weight: 600;
+}
+
+.app-page-header .page-heading {
+  align-items: center;
+  min-height: 52px;
+  margin-bottom: 12px;
+}
+
+.app-page-header .page-heading h1 {
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+
+.app-page-header .page-heading > div:first-child > div:last-child {
+  height: auto;
+  min-height: 20px;
+  line-height: 20px;
+  margin-top: 5px;
+}
+
+.app-page-header .title-accent {
+  height: 18px;
+  width: 3px;
+}
+
+.ui-button[data-variant="primary"] {
+  background-color: var(--color-brand-soft);
+  border-color: var(--color-brand);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 var(--surface-highlight);
+}
+
+.ui-button[data-variant="primary"]:not(:disabled):hover {
+  background-color: var(--color-faint-strong);
+  box-shadow: inset 0 0 0 1px var(--color-brand);
+}
+
+.ui-button[data-variant="primary"]:not(:disabled):active {
+  background-color: var(--color-faint);
+}
+
+.ui-button[data-variant="secondary"] {
+  border-color: var(--color-hairline-strong);
+}
+
+.ui-button[data-variant="danger"] {
+  border-color: var(--color-danger);
+  border-style: dashed;
+}
+
+.results-table .toolbar-row {
+  gap: 8px;
+}
+
+.results-table .toolbar-row > .button-group-surface > button {
+  border-radius: var(--radius-control);
+  padding-inline: 8px;
+}
+
+.results-table .toolbar-row > .button-group-surface > button[aria-selected="true"] {
+  font-weight: 600;
+}
+
+.results-table .toolbar-row > .button-group-surface > button > .font-mono {
+  min-width: 18px;
+  padding-inline: 4px;
+  border-radius: 4px;
+  background-color: var(--color-faint-strong);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  text-align: center;
+}
+
+.skin-option-heading,
+.material-option-heading {
+  font-size: var(--text-meta);
+}
+
+.skin-option-desc,
+.material-option-desc {
+  font-size: var(--text-micro);
+  line-height: 1.7;
+}
+
+.skin-option:hover .skin-option-body,
+.material-option:hover .material-option-body {
+  transform: none;
+}
+
+@media (max-width: 1099px) {
+  .results-table .toolbar-row > .button-group-surface > button {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
+  .results-table .toolbar-row > .button-group-surface > button > .font-mono {
+    min-width: 16px;
+    padding-inline: 3px;
+  }
+
+  .results-table .toolbar-row > .search-field {
+    width: 208px;
+  }
+}
+
+@media (forced-colors: active) {
+  .ui-button[data-variant="primary"],
+  .app-navigation .app-module-nav > button[aria-current="page"] {
+    outline: 1px solid Highlight;
+    outline-offset: -2px;
+  }
+}

@@ -41,8 +41,11 @@ import * as api from "../lib/bridge";
 import { formatUserError } from "../lib/bridge";
 import { modsDirOf, normalizeDirPath } from "../lib/paths";
 import { ClassifyLogBuffer } from "./classify-log";
+import { createScanRowBatch } from "../lib/scan-row-batch";
 import { isCompleteScanFor } from "../lib/flow";
 import { t } from "../i18n";
+import { isVisualPaused, subscribeVisualPaused } from "../lib/visual-lifecycle";
+import { applyCompactLayout, applyUiScale, DEFAULT_UI_SCALE, normalizeUiScale } from "../lib/ui-scale";
 
 /** 初始配置读取合并，避免 StrictMode 或重试入口并发恢复两份视图。 */
 let initFlight: Promise<void> | null = null;
@@ -51,7 +54,14 @@ let bgSeq = 0;
 /** 背景参数请求串行化，避免旧结果覆盖新修改。 */
 let backgroundSaveFlight: Promise<void> | null = null;
 let backgroundEditSeq = 0;
-const appearanceEditSeq = { theme: 0, density: 0, skin: 0, material: 0, glass: 0 };
+const appearanceEditSeq = { theme: 0, density: 0, skin: 0, material: 0, glass: 0, lightweight: 0, scale: 0 };
+const scaleApplications = new Set<Promise<void>>();
+
+async function applyTrackedUiScale(percent: unknown): Promise<void> {
+  const pending = applyUiScale(percent);
+  scaleApplications.add(pending);
+  try { await pending; } finally { scaleApplications.delete(pending); }
+}
 let backgroundSaved: BackgroundConfig | null = null;
 let backgroundFileFlight: Promise<void> | null = null;
 const backgroundWaiting = new Set<Promise<void>>();
@@ -121,6 +131,22 @@ const NOTICE_LIMIT = 3;
  * 后端 run_id」的那段窗口期，光靠 `run_id` 过滤不住。
  */
 let scanToken = 0;
+/** 换轮时立即释放旧队列和订阅；迟到的订阅仍由各轮 finally 回收。 */
+let disposeScanEvents: (() => void) | null = null;
+let buildWarningRun = 0;
+let lastBuildRun = 0;
+let scanStarting = false;
+let buildStarting = false;
+let cancelWarningSequence = 0;
+let scanReady = true;
+let buildReady = true;
+let scanCancelSent = false;
+let buildCancelSent = false;
+
+/** 后端返回的明确取消语句必须位于开头，避免把错误详情中的普通“取消”误判为成功停止。 */
+function isBuildCancellation(detail: string): boolean {
+  return /^(?:(?:打包失败：)?打包已取消|(?:操作|构建|存档预检查|复制存档|安装)已取消|已取消(?:启动验证|加载器安装|安装器摘要校验|获取官方文件摘要))(?=$|[。；，：])/u.test(detail.trim());
+}
 
 let outputPreviewSeq = 0;
 type OutputSnapshot = { plan: api.OutputPlan; profiles: ModProfile[] };
@@ -202,6 +228,10 @@ function resolveScheduled(): void {
 
 /** 把待写的配置真正落盘。页面卸载前、以及关闭窗口前都会调它。 */
 async function flushConfigSave(): Promise<void> {
+  if (scaleApplications.size) {
+    await Promise.allSettled([...scaleApplications]);
+    return flushConfigSave();
+  }
   if (configSaveTimer !== null) {
     clearTimeout(configSaveTimer);
     configSaveTimer = null;
@@ -310,7 +340,7 @@ async function flushConfigSave(): Promise<void> {
  * 导出成函数而不是让 App 直接读模块变量，是为了让「判断依据」只有一处。
  */
 export function pendingSaveState(): { hasPending: boolean; error: string | null } {
-  return { hasPending: pendingConfig !== null || configSaveFlight !== null || backgroundSaveFlight !== null || backgroundFileFlight !== null || backgroundWaiting.size > 0, error: lastConfigSaveError };
+  return { hasPending: scaleApplications.size > 0 || pendingConfig !== null || configSaveFlight !== null || backgroundSaveFlight !== null || backgroundFileFlight !== null || backgroundWaiting.size > 0, error: lastConfigSaveError };
 }
 
 /** 清掉失败记录。用户明确选择「不保存直接关」时调 */
@@ -341,7 +371,7 @@ export type SettingsTab =
   | "sources"
   | "scan"
   | "overrides"
-  | "rules"
+  | "about"
   | "paths"
   | "appearance";
 
@@ -364,6 +394,12 @@ interface AppState {
     error: (message: string, action?: Notice["action"]) => void;
   };
   dismissNotice: (id: number) => void;
+
+  taskWarnings: { key: string; kind: "scan" | "build"; detail: string; outcome: "failed" | "cancelled" | "cancelFailed" }[];
+  taskWarningSeen: string[];
+  taskWarningDetails: Record<string, string>;
+  warnTask: (key: string, kind: "scan" | "build", detail: string, outcome?: "failed" | "cancelled" | "cancelFailed") => void;
+  acknowledgeTaskWarning: () => void;
 
   /* ── 统一的长任务状态（扫描 / 构建 / 复制） ── */
   scanTask: TaskState;
@@ -469,6 +505,9 @@ interface AppState {
   setMaterial: (m: Material) => Promise<void>;
   /** 开关玻璃。关掉后界面为不透明纯色，材质保留。 */
   setGlass: (on: boolean) => Promise<void>;
+  setLightweight: (on: boolean) => Promise<void>;
+  setUiScale: (percent: number, compactLayout?: boolean) => Promise<void>;
+  setCompactLayout: (compact: boolean) => Promise<void>;
   resetAppearance: () => Promise<void>;
 
   /** 背景图当前解析出的 data URL。null 表示没有可用背景 */
@@ -512,6 +551,8 @@ interface AppState {
   /** 只重扫上次结果里仍是「待确认」的那些 */
   recheckPending: () => Promise<void>;
   cancel: () => Promise<void>;
+  dispatchScanCancel: () => Promise<void>;
+  dispatchBuildCancel: () => Promise<void>;
   clearResult: () => Promise<void>;
 
   setOverride: (
@@ -578,7 +619,7 @@ interface AppState {
     acceptEula: boolean;
     /** 用户明确确认「就用这个低版本 Java 继续」 */
     acceptJavaRisk: boolean;
-    /** 本次生成明确确认忽略待确认项，不复用其它批次的确认。 */
+    /** 本次生成明确确认保留待确认项，不复用其它批次的确认。 */
     acceptUnresolved?: boolean;
   }) => Promise<void>;
   cancelBuild: () => Promise<void>;
@@ -775,10 +816,15 @@ function stageTotal(stage: ScanStage): number {
   })();
 }
 
-function applyDensity(density: Density) {
+function applyLightweight(on: boolean) {
+  if (on) document.documentElement.dataset.lightweight = "true";
+  else delete document.documentElement.dataset.lightweight;
+}
+
+function applyDensity(_density: Density) {
   const root = document.documentElement;
   root.classList.remove("density-comfortable", "density-compact");
-  root.classList.add(`density-${density}`);
+  root.classList.add("density-compact");
 }
 
 /**
@@ -1094,6 +1140,23 @@ export const useApp = create<AppState>((set, get) => ({
   dismissNotice: (id) =>
     set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),
 
+  taskWarnings: [],
+  taskWarningSeen: [],
+  taskWarningDetails: {},
+  warnTask: (key, kind, detail, outcome = "failed") => set((s) => {
+    const previous = s.taskWarningDetails[key];
+    if (previous === detail) return {};
+    const existing = s.taskWarnings.find((warning) => warning.key === key);
+    const updated = existing
+      ? s.taskWarnings.map((warning) => warning.key === key ? { ...warning, detail, outcome } : warning)
+      : [...s.taskWarnings, { key, kind, detail, outcome }];
+    return {
+      taskWarningSeen: s.taskWarningSeen.includes(key) ? s.taskWarningSeen : [...s.taskWarningSeen, key],
+      taskWarningDetails: { ...s.taskWarningDetails, [key]: detail },
+      taskWarnings: updated,
+    };
+  }),
+  acknowledgeTaskWarning: () => set((s) => ({ taskWarnings: s.taskWarnings.slice(1) })),
   scanTask: idleTask(),
   buildTask: idleTask(),
   applyTask: idleTask(),
@@ -1164,7 +1227,16 @@ export const useApp = create<AppState>((set, get) => ({
 
         applyTheme(view.config.ui.theme);
         applyDensity(view.config.ui.density);
+        applyLightweight(view.config.ui.lightweight ?? false);
+        applyCompactLayout(view.config.ui.compact_layout ?? true);
         applyAppearance(view.config.ui.skin, view.config.ui.material, view.config.ui.glass);
+        try {
+          await applyTrackedUiScale(view.config.ui.scale_percent);
+        } catch (error) {
+          get().notify.error(t("ap.scale.failed", { detail: formatUserError(error) }));
+        }
+        // 缩放等待期间的配置更改优先，不能被旧初始化快照覆盖。
+        if (get().config !== before.config) return;
 
         // 只在首次初始化恢复磁盘结果；重试不能覆盖已经开始的新扫描与改判。
         const restore = before.config === null && token === scanToken &&
@@ -1224,6 +1296,10 @@ export const useApp = create<AppState>((set, get) => ({
   setSearch: (search) => set({ search }),
 
   setSelectedDir: (selectedDir) => {
+    if (get().scanning) {
+      get().notify.warning(t("task.warning.scanBusy"));
+      return;
+    }
     const prev = get().selectedDir;
 
     /*
@@ -1258,6 +1334,8 @@ export const useApp = create<AppState>((set, get) => ({
      * 这是唯一可达的路径，也是这条缺陷真实存在的原因。
      */
     scanToken += 1;
+    disposeScanEvents?.();
+    disposeScanEvents = null;
 
     set({
       selectedDir,
@@ -1303,7 +1381,7 @@ export const useApp = create<AppState>((set, get) => ({
    * 深色壁纸切浅色主题时就是白底白字。
    */
   async refreshAdaptiveTextOnly() {
-    if (!api.IN_TAURI) return;
+    if (!api.IN_TAURI || isVisualPaused()) return;
     /*
      * ⚠ **必须自增 `bgSeq`，不能只读快照。**
      *
@@ -1323,20 +1401,22 @@ export const useApp = create<AppState>((set, get) => ({
       return;
     }
     try {
+      if (isVisualPaused()) return;
       const ink = await api.getAdaptiveText();
-      if (seq !== bgSeq) return;
+      if (seq !== bgSeq || isVisualPaused()) return;
       applyAdaptiveText(ink);
       set({ adaptiveText: ink });
     } catch {
       // 取不到结论就回落静态令牌——这是正常路径，不是错误
-      if (seq === bgSeq) {
+      if (seq === bgSeq && !isVisualPaused()) {
         applyAdaptiveText(null);
         set({ adaptiveText: null });
       }
     }
   },
 
-  async setDensity(density) {
+  async setDensity(_density) {
+    const density: Density = "compact";
     appearanceEditSeq.density += 1;
     applyDensity(density);
     set((s) => ({
@@ -1391,7 +1471,7 @@ export const useApp = create<AppState>((set, get) => ({
       c.ui.skin = skin;
       c.ui.theme = nextTheme;
     });
-    if (seq !== bgSeq) return;
+    if (seq !== bgSeq || isVisualPaused()) return;
 
     // 保存失败可能回滚配置，DOM 必须跟随实际留下的值
     const kept = get().config?.ui;
@@ -1419,6 +1499,44 @@ export const useApp = create<AppState>((set, get) => ({
     if (kept) applyAppearance(kept.skin, kept.material, kept.glass);
   },
 
+  async setCompactLayout(compact) {
+    await get().setUiScale(DEFAULT_UI_SCALE, compact);
+  },
+
+  async setUiScale(percent, compactLayout) {
+    if (!get().config) return;
+    const version = ++appearanceEditSeq.scale;
+    const next = normalizeUiScale(percent);
+    // 原生拒绝或失败时不保存尚未生效的选择。
+    try {
+      await applyTrackedUiScale(next);
+    } catch (error) {
+      if (version === appearanceEditSeq.scale) {
+        await applyTrackedUiScale(get().config?.ui.scale_percent).catch(() => {});
+      }
+      throw error;
+    }
+    if (version !== appearanceEditSeq.scale) return;
+    if (compactLayout !== undefined) applyCompactLayout(compactLayout);
+    await get().patchConfig((c) => {
+      c.ui.scale_percent = next;
+      if (compactLayout !== undefined) c.ui.compact_layout = compactLayout;
+    });
+    // 布局同步只读取最新配置；即使缩放请求过期，也要同步配置回滚后的排版。
+    applyCompactLayout(get().config?.ui.compact_layout ?? true);
+    // 写盘完成后只按当前保留配置同步原生比例，不使用此动作的旧请求值。
+    // 即使请求已过期，也需覆盖旧保存失败后恢复出的比例。
+    await applyTrackedUiScale(get().config?.ui.scale_percent);
+  },
+
+  async setLightweight(on) {
+    appearanceEditSeq.lightweight += 1;
+    if (!get().config) return;
+    applyLightweight(on);
+    await get().patchConfig((c) => { c.ui.lightweight = on; });
+    applyLightweight(get().config?.ui.lightweight ?? false);
+  },
+
   async setGlass(on) {
     appearanceEditSeq.glass += 1;
     const cur = get().config;
@@ -1432,7 +1550,7 @@ export const useApp = create<AppState>((set, get) => ({
     await get().patchConfig((c) => {
       c.ui.glass = on;
     });
-    if (seq !== bgSeq) return;
+    if (seq !== bgSeq || isVisualPaused()) return;
     const kept = get().config?.ui;
     if (kept) applyAppearance(kept.skin, kept.material, kept.glass);
     await get().refreshAdaptiveTextOnly();
@@ -1451,8 +1569,15 @@ export const useApp = create<AppState>((set, get) => ({
     await runBackgroundFileOperation(async () => {
       const before = get().config?.ui;
       if (!before) return;
-      // 后端一次提交外观及背景；失败时不改前端状态与 DOM。
-      const saved = await api.resetAppearanceConfig();
+      // 先确认原生默认比例可应用，权限失败时不落盘未生效的默认缩放。
+      await applyTrackedUiScale(DEFAULT_UI_SCALE);
+      let saved;
+      try {
+        saved = await api.resetAppearanceConfig();
+      } catch (error) {
+        await applyTrackedUiScale(get().config?.ui.scale_percent).catch(() => {});
+        throw error;
+      }
       const current = get().config;
       if (!current) return;
       // 在途期间用户可能更改了其他外观项；这些修改优先于较早的重置。
@@ -1464,12 +1589,17 @@ export const useApp = create<AppState>((set, get) => ({
         skin: appearanceEditSeq.skin === versions.skin && latest.skin === before.skin ? saved.skin : latest.skin,
         material: appearanceEditSeq.material === versions.material && latest.material === before.material ? saved.material : latest.material,
         glass: appearanceEditSeq.glass === versions.glass && latest.glass === before.glass ? saved.glass : latest.glass,
+        lightweight: appearanceEditSeq.lightweight === versions.lightweight && latest.lightweight === before.lightweight ? (saved.lightweight ?? false) : latest.lightweight,
+        scale_percent: appearanceEditSeq.scale === versions.scale && latest.scale_percent === before.scale_percent ? normalizeUiScale(saved.scale_percent) : normalizeUiScale(latest.scale_percent),
+        compact_layout: appearanceEditSeq.scale === versions.scale && latest.compact_layout === before.compact_layout ? (saved.compact_layout ?? true) : (latest.compact_layout ?? true),
         background: saved.background,
       };
       ++bgSeq;
       applyTheme(ui.theme);
       applyDensity(ui.density);
+      applyLightweight(ui.lightweight ?? false);
       applyAppearance(ui.skin, ui.material, ui.glass);
+      applyCompactLayout(ui.compact_layout);
       applyBackground(null, undefined);
       applyPalette(null);
       applyAdaptiveText(null);
@@ -1479,8 +1609,9 @@ export const useApp = create<AppState>((set, get) => ({
         palette: null,
         adaptiveText: null,
       });
+      await applyTrackedUiScale(ui.scale_percent);
       if (ui.theme !== saved.theme || ui.density !== saved.density || ui.skin !== saved.skin ||
-          ui.material !== saved.material || ui.glass !== saved.glass) {
+          ui.material !== saved.material || ui.glass !== saved.glass || ui.lightweight !== (saved.lightweight ?? false) || ui.scale_percent !== normalizeUiScale(saved.scale_percent) || ui.compact_layout !== (saved.compact_layout ?? true)) {
         preservationSave = get().patchConfig(() => {});
       }
       get().notify.success(t("notice.configSaved"));
@@ -1489,19 +1620,19 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async refreshBackground() {
-    if (!api.IN_TAURI) return;
+    if (!api.IN_TAURI || isVisualPaused()) return;
     // 记住这次请求的序号：用户快速连点两下「选图」时，
     // 先发出去的那次可能后返回，把新的覆盖掉。
     const seq = ++bgSeq;
     try {
       const url = await api.backgroundUrl();
-      if (seq !== bgSeq) return;
+      if (seq !== bgSeq || isVisualPaused()) return;
       const bg = get().config?.ui.background;
       applyBackground(url, bg);
       set({ backgroundUrl: url });
     } catch {
       // 读背景失败不该打扰用户：回落到底色即可
-      if (seq === bgSeq) {
+      if (seq === bgSeq && !isVisualPaused()) {
         applyBackground(null, undefined);
         set({ backgroundUrl: null });
       }
@@ -1518,16 +1649,17 @@ export const useApp = create<AppState>((set, get) => ({
      * 期间如果旧配色还挂着，用户会看到「新背景 + 旧品牌色」的中间态，
      * 那比直接闪回默认色更别扭。
      */
+    if (seq !== bgSeq || isVisualPaused()) return;
     applyPalette(null);
     try {
       const tokens = await api.getAdaptivePalette();
       // 期间用户又换了图，这次结果作废
-      if (seq !== bgSeq) return;
+      if (seq !== bgSeq || isVisualPaused()) return;
       applyPalette(tokens);
       set({ palette: tokens });
     } catch {
       // 取色失败是正常回落路径：静态令牌已经在生效，什么都不用做
-      if (seq === bgSeq) set({ palette: null });
+      if (seq === bgSeq && !isVisualPaused()) set({ palette: null });
     }
 
     /*
@@ -1542,13 +1674,14 @@ export const useApp = create<AppState>((set, get) => ({
      * 同样只在「背景变了」时需要重算。
      */
     try {
+      if (seq !== bgSeq || isVisualPaused()) return;
       const ink = await api.getAdaptiveText();
-      if (seq !== bgSeq) return;
+      if (seq !== bgSeq || isVisualPaused()) return;
       applyAdaptiveText(ink);
       set({ adaptiveText: ink });
     } catch {
       // 浏览器预览 / 命令未注册 / 无背景图：回落到静态令牌，不打扰用户
-      if (seq === bgSeq) {
+      if (seq === bgSeq && !isVisualPaused()) {
         applyAdaptiveText(null);
         set({ adaptiveText: null });
       }
@@ -1704,9 +1837,12 @@ export const useApp = create<AppState>((set, get) => ({
    */
   async runScan() {
     const { selectedDir, config } = get();
-    if (!selectedDir || !config) return;
+    if (!selectedDir || !config || get().scanning) return;
 
     const myToken = ++scanToken;
+    scanStarting = true;
+    scanReady = false;
+    scanCancelSent = false;
 
     // 日志先本地清空（同步），订阅与补拉放到后台。
     //
@@ -1757,13 +1893,42 @@ export const useApp = create<AppState>((set, get) => ({
     let unlistenProgress: (() => void) | undefined;
     let unlistenRow: (() => void) | undefined;
 
-    /** 事件是否属于本轮。token 变了就一律不要 */
+    let eventsClosed = false;
+    const rows = createScanRowBatch<ModProfile>((updates) => {
+      if (eventsClosed || myToken !== scanToken) return;
+      set((s) => {
+        const live = s.live.slice();
+        for (const [index, profile] of updates) {
+          // 人工判定优先；事件的新元数据仍更新，重复事件也不能反盖人工证据。
+          const current = s.live[index];
+          live[index] = current?.id === profile.id && current.overridden
+            ? { ...profile, overridden: true, verdict: current.verdict }
+            : profile;
+        }
+        return { live };
+      });
+    });
+    const disposeEvents = () => {
+      eventsClosed = true;
+      rows.dispose();
+      unlistenProgress?.();
+      unlistenRow?.();
+      unlistenProgress = undefined;
+      unlistenRow = undefined;
+      if (disposeScanEvents === disposeEvents) disposeScanEvents = null;
+    };
+    disposeScanEvents?.();
+    disposeScanEvents = disposeEvents;
+
+    /** 事件是否属于本轮。结束后即使补拉日志尚未返回也不再接收事件。 */
     const isCurrent = (runId: number) =>
-      myToken === scanToken && (myRun === 0 || runId === myRun);
+      !eventsClosed && myToken === scanToken && (myRun === 0 || runId === myRun);
 
     try {
       unlistenProgress = await api.onScanProgress((p) => {
-        if (!isCurrent(p.run_id)) return;
+        if (scanStarting || !isCurrent(p.run_id)) return;
+        scanReady = true;
+        if (get().scanTask.status === "cancelling") void get().dispatchScanCancel();
         set((s) => ({
           stage: p.stage,
           progressText: api.describeStage(p.stage),
@@ -1781,16 +1946,23 @@ export const useApp = create<AppState>((set, get) => ({
         }));
       });
 
+      if (myToken !== scanToken || eventsClosed) return;
       unlistenRow = await api.onScanRow((p) => {
-        if (!isCurrent(p.run_id)) return;
-        set((s) => {
-          // 行更新可能乱序，也可能重复更新；进度由独立阶段事件提供。
-          const next = s.live.slice();
-          next[p.index] = p.profile;
-          return { live: next };
-        });
+        if (scanStarting || !isCurrent(p.run_id)) return;
+        scanReady = true;
+        if (get().scanTask.status === "cancelling") void get().dispatchScanCancel();
+        // 行更新可能乱序或重复；按下标合并，进度仍由独立阶段事件提供。
+        rows.push(p.index, p.profile);
       });
 
+      if (myToken !== scanToken || eventsClosed) return;
+      if (get().scanTask.status === "cancelling") {
+        scanStarting = false;
+        get().warnTask(`scan-${myToken}`, "scan", t("task.warning.cancelled"), "cancelled");
+        set({ scanning: false, scanTask: taskCancelled(0, 0, t("task.warning.cancelled")) });
+        return;
+      }
+      scanStarting = false;
       const result = await api.startScan({
         directory: selectedDir,
         recheck: config.recheck.enabled,
@@ -1802,8 +1974,12 @@ export const useApp = create<AppState>((set, get) => ({
 
       // 用后端给的真实 run_id 校准，之后只认这一轮的事件
       myRun = result.run_id;
+      // 返回值是完整权威快照，不让尚未发布或迟到的事件覆盖它。
+      disposeEvents();
 
       const summary = result.summary;
+      if (!result.cancelled && get().scanTask.status === "cancelling") get().warnTask(`scan-late-${myToken}`, "scan", t("task.warning.cancelTooLate"), "cancelFailed");
+      if (result.cancelled) get().warnTask(`scan-${myToken}`, "scan", t("task.warning.cancelled"), "cancelled");
       set({
         result,
         live: result.profiles,
@@ -1827,11 +2003,17 @@ export const useApp = create<AppState>((set, get) => ({
 
       // 事件可能丢包（窗口切走、推送失败）。结束前补拉一次全量，
       // 让用户导出到的内容与内存里的一致。
-      await get().refreshClassifyLog();
+      await get().refreshClassifyLog().catch((e: unknown) => {
+        get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
+      });
     } catch (e) {
       if (myToken !== scanToken) return;
+      // 没有最终快照时保留已收到的行，包括不足一批的尾部。
+      rows.flush();
+      disposeEvents();
 
       const detail = formatUserError(e);
+      get().warnTask(`scan-${myToken}`, "scan", detail);
       set((s) => ({
         scanning: false,
         scanError: detail,
@@ -1844,8 +2026,8 @@ export const useApp = create<AppState>((set, get) => ({
         }),
       }));
     } finally {
-      unlistenProgress?.();
-      unlistenRow?.();
+      if (myToken === scanToken) scanStarting = false;
+      disposeEvents();
     }
   },
 
@@ -1857,7 +2039,7 @@ export const useApp = create<AppState>((set, get) => ({
    */
   async recheckPending() {
     const { selectedDir, config, result } = get();
-    if (!selectedDir || !config) return;
+    if (!selectedDir || !config || get().scanning) return;
 
     const pendingCount =
       result?.profiles.filter((p) => p.verdict.requirement === "unresolved").length ?? 0;
@@ -1867,6 +2049,9 @@ export const useApp = create<AppState>((set, get) => ({
     }
 
     const myToken = ++scanToken;
+    scanStarting = true;
+    scanReady = false;
+    scanCancelSent = false;
     void get().resetClassifyLog().catch((error: unknown) => {
       if (myToken !== scanToken) return;
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
@@ -1895,12 +2080,25 @@ export const useApp = create<AppState>((set, get) => ({
     let unlistenProgress: (() => void) | undefined;
     let unlistenRow: (() => void) | undefined;
     let myRun = 0;
+    let eventsClosed = false;
+    const disposeEvents = () => {
+      eventsClosed = true;
+      unlistenProgress?.();
+      unlistenRow?.();
+      unlistenProgress = undefined;
+      unlistenRow = undefined;
+      if (disposeScanEvents === disposeEvents) disposeScanEvents = null;
+    };
+    disposeScanEvents?.();
+    disposeScanEvents = disposeEvents;
     const isCurrent = (runId: number) =>
-      myToken === scanToken && (myRun === 0 || runId === myRun);
+      !eventsClosed && myToken === scanToken && (myRun === 0 || runId === myRun);
 
     try {
       unlistenProgress = await api.onScanProgress((p) => {
-        if (!isCurrent(p.run_id)) return;
+        if (scanStarting || !isCurrent(p.run_id)) return;
+        scanReady = true;
+        if (get().scanTask.status === "cancelling") void get().dispatchScanCancel();
         set((s) => ({
           stage: p.stage,
           progressText: api.describeStage(p.stage),
@@ -1917,10 +2115,21 @@ export const useApp = create<AppState>((set, get) => ({
       });
 
       // 局部重扫结果完成后再合并；行事件可能乱序或重复，不用于计数。
+      if (myToken !== scanToken || eventsClosed) return;
       unlistenRow = await api.onScanRow((p) => {
-        if (!isCurrent(p.run_id)) return;
+        if (scanStarting || !isCurrent(p.run_id)) return;
+        scanReady = true;
+        if (get().scanTask.status === "cancelling") void get().dispatchScanCancel();
       });
 
+      if (myToken !== scanToken || eventsClosed) return;
+      if (get().scanTask.status === "cancelling") {
+        scanStarting = false;
+        get().warnTask(`scan-${myToken}`, "scan", t("task.warning.cancelled"), "cancelled");
+        set({ scanning: false, scanTask: taskCancelled(0, pendingCount, t("task.warning.cancelled")) });
+        return;
+      }
+      scanStarting = false;
       const fresh = await api.startScan({
         directory: selectedDir,
         recheck: false,
@@ -1929,6 +2138,9 @@ export const useApp = create<AppState>((set, get) => ({
 
       if (myToken !== scanToken) return;
       myRun = fresh.run_id;
+      disposeEvents();
+      if (!fresh.cancelled && get().scanTask.status === "cancelling") get().warnTask(`scan-late-${myToken}`, "scan", t("task.warning.cancelTooLate"), "cancelFailed");
+      if (fresh.cancelled) get().warnTask(`scan-${myToken}`, "scan", t("task.warning.cancelled"), "cancelled");
 
       // 合并：把新结论按 id 覆盖回原列表，保留不在本批里的条目。
       // 直接替换会把「已确定的 116 条」弄丢，界面上只剩 12 条。
@@ -1943,7 +2155,14 @@ export const useApp = create<AppState>((set, get) => ({
         const mergedResult = fullScan
           ? { ...fresh, warnings }
           : s.result
-            ? { ...s.result, warnings, profiles: s.result.profiles.map((p) => byId.get(p.id) ?? p) }
+            ? {
+                ...s.result,
+                // 仅成功局部重扫会更新后端完整快照；取消时仍沿用此前已保存的标识。
+                run_id: fresh.cancelled ? s.result.run_id : fresh.run_id,
+                finished_at: fresh.cancelled ? s.result.finished_at : fresh.finished_at,
+                warnings,
+                profiles: s.result.profiles.map((p) => byId.get(p.id) ?? p),
+              }
             : null;
         const profilesForSummary = mergedResult?.profiles ?? merged;
         const progressText = fresh.cancelled
@@ -1976,10 +2195,13 @@ export const useApp = create<AppState>((set, get) => ({
 
       for (const warning of fresh.warnings ?? []) get().notify.warning(warning);
       if (!fresh.cancelled) get().notify.success(t("classify.done", { count: fresh.profiles.length }));
-      await get().refreshClassifyLog();
+      await get().refreshClassifyLog().catch((e: unknown) => {
+        get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
+      });
     } catch (e) {
       if (myToken !== scanToken) return;
       const detail = formatUserError(e);
+      get().warnTask(`scan-${myToken}`, "scan", detail);
       set((s) => ({
         scanning: false,
         scanError: detail,
@@ -1992,12 +2214,14 @@ export const useApp = create<AppState>((set, get) => ({
         }),
       }));
     } finally {
-      unlistenProgress?.();
-      unlistenRow?.();
+      if (myToken === scanToken) scanStarting = false;
+      disposeEvents();
     }
   },
 
   async cancel() {
+    if (!get().scanning || get().scanTask.status !== "running") return;
+    scanCancelSent = false;
     // 先把状态切到「取消中」再发命令：按钮要立刻变成不可点的
     //「正在停止…」，否则用户会连点，而每一次点击都是一次 IPC。
     set((s) => ({
@@ -2008,12 +2232,22 @@ export const useApp = create<AppState>((set, get) => ({
           : s.scanTask,
     }));
 
+    if (!scanStarting && scanReady) await get().dispatchScanCancel();
+  },
+
+  async dispatchScanCancel() {
+    if (scanCancelSent || !get().scanning || get().scanTask.status !== "cancelling") return;
+    scanCancelSent = true;
+    const token = scanToken;
     try {
       await api.cancelScan();
     } catch (e) {
+      if (token === scanToken) scanCancelSent = false;
+      get().warnTask(`scan-cancel-${++cancelWarningSequence}`, "scan", formatUserError(e), "cancelFailed");
       // 取消失败要告诉用户，但不能把界面卡在「取消中」——
       // 后端可能已经停了，也可能还在跑，让扫描自然结束最稳。
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
+      if (token !== scanToken || !get().scanning) return;
       set((s) => ({
         // ⚠ 回滚时**不能**用 `progressText` 当 stage：函数开头已经把它
         // 改成「正在停止」了，拿它回滚会让状态条出现「正在扫描 N/M」
@@ -2035,8 +2269,11 @@ export const useApp = create<AppState>((set, get) => ({
    * 用户看到清空了但重启后结果又回来。现在**先清后端，成功了再清界面**。
    */
   async clearResult() {
+    if (get().scanning) { get().notify.warning(t("task.warning.scanBusy")); return; }
     // 让还在跑的这一轮作废：清空之后到达的进度/行事件都不该再写进界面
     scanToken += 1;
+    disposeScanEvents?.();
+    disposeScanEvents = null;
 
     try {
       await api.clearLastResult();
@@ -2626,24 +2863,28 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async startBuild(params) {
-    const { config, clientInstance, live, result, selectedDir, scanning, building } = get();
+    const { config, clientInstance, live, result: classificationResult, selectedDir, scanning, building } = get();
     if (building || !config || !clientInstance) return;
     const modsDir = modsDirOf(clientInstance.root);
     if (scanning || normalizeDir(params.clientRoot) !== normalizeDir(clientInstance.root)
       || normalizeDir(selectedDir) !== normalizeDir(modsDir)
-      || !isCompleteScanFor(result, modsDir)) {
+      || !isCompleteScanFor(classificationResult, modsDir)) {
       get().notify.warning(t("build.classify.needScan"));
       return;
     }
-    if (live.some((p) => p && p.verdict.requirement === "unresolved") && !params.acceptUnresolved) {
+    if ([...live, ...classificationResult!.profiles].some((p) => p && p.verdict.requirement === "unresolved") && !params.acceptUnresolved) {
       get().notify.warning(t("build.classify.needReview"));
       return;
     }
 
-    // 服务端只装「两端都需要」的模组：待确认的放进去会把一个本来能开的服
-    // 拖成启动失败，仅客户端的装上去纯属浪费。
+    const warningRun = ++buildWarningRun;
+    buildStarting = true;
+    buildReady = false;
+    buildCancelSent = false;
+    // 确认只改变复制选择，不修改待确认标签及其证据。
     const serverMods = live
-      .filter((p) => p && p.verdict.requirement === "both-sides")
+      .filter((p) => p && (p.verdict.requirement === "both-sides"
+        || (params.acceptUnresolved && p.verdict.requirement === "unresolved")))
       .map((p) => p.file_name);
 
     set({
@@ -2669,11 +2910,18 @@ export const useApp = create<AppState>((set, get) => ({
     // 前面的监听退不掉），事件必须按 run_id 过滤（否则上一轮构建的
     // 尾部事件会污染新一轮的进度文案）。
     let myRun = 0;
+    const previousRun = lastBuildRun;
+    let active = true;
     let unlisten: (() => void) | undefined;
 
     try {
       unlisten = await api.onBuildProgress((p: BuildProgressPayload) => {
-        if (myRun !== 0 && p.run_id !== myRun) return;
+        if (!active || buildStarting || p.run_id <= previousRun || (myRun !== 0 && p.run_id !== myRun)) return;
+        myRun = p.run_id;
+        buildReady = true;
+        if (get().buildTask.status === "cancelling") void get().dispatchBuildCancel();
+        lastBuildRun = Math.max(lastBuildRun, p.run_id);
+        if (p.stage.kind === "failed") get().warnTask(`build-${warningRun}`, "build", p.stage.error, isBuildCancellation(p.stage.error) ? "cancelled" : "failed");
         const { text, percent } = api.describeBuildStage(p.stage);
         set((s) => ({
           buildStageText: text,
@@ -2688,7 +2936,7 @@ export const useApp = create<AppState>((set, get) => ({
             // 不用等命令返回——Forge 安装失败时命令可能还要几十秒才返回
             ...(p.stage.kind === "failed"
               ? {
-                  status: "failed" as const,
+                  status: isBuildCancellation(p.stage.error) ? "cancelled" as const : "failed" as const,
                   error: p.stage.error,
                   retryable: p.stage.retryable,
                   stage: p.stage.stage_label,
@@ -2698,6 +2946,14 @@ export const useApp = create<AppState>((set, get) => ({
         }));
       });
 
+      if (get().buildTask.status === "cancelling") {
+        buildStarting = false;
+        active = false;
+        get().warnTask(`build-${warningRun}`, "build", t("task.warning.cancelled"), "cancelled");
+        set({ building: false, buildTask: taskCancelled(0, serverMods.length, t("task.warning.cancelled")) });
+        return;
+      }
+      buildStarting = false;
       const result = await api.startBuild({
         client_root: params.clientRoot,
         world_name: params.worldName ?? null,
@@ -2719,35 +2975,59 @@ export const useApp = create<AppState>((set, get) => ({
         server_icon: params.serverIcon,
         accept_eula: params.acceptEula,
         accept_java_risk: params.acceptJavaRisk,
+        include_unresolved: params.acceptUnresolved ?? false,
+        classification_run_id: classificationResult!.run_id,
+        classification_finished_at: classificationResult!.finished_at,
         server_mods: serverMods,
         server_mods_resolved: true,
       });
       myRun = result.run_id;
+      lastBuildRun = Math.max(lastBuildRun, result.run_id);
+      active = false;
+      if (get().buildTask.status === "cancelling") get().warnTask(`build-late-${warningRun}`, "build", t("task.warning.cancelTooLate"), "cancelFailed");
 
+      // 文件已生成不代表开服验证成功；保留诊断结果并要求确认失败。
+      const launchFailure = result.launch_failed
+        ? [result.diagnosis?.summary ?? t("build.launchVerifiedFailed"), result.launch_log].filter(Boolean).join("\n")
+        : null;
+      if (launchFailure) get().warnTask(`build-${warningRun}`, "build", launchFailure, "failed");
       set({
         buildResult: result,
         building: false,
         buildPercent: 100,
-        buildStageText: t("build.done"),
-        buildTask: taskSuccess(
-          result.copied_mods,
-          result.copied_mods,
-          t("build.done"),
-        ),
+        buildStageText: launchFailure ? t("build.launchVerifiedFailed") : t("build.done"),
+        buildTask: launchFailure
+          ? taskFailed(t("build.launchVerifiedFailed"), launchFailure, {
+              retryable: true,
+              done: result.copied_mods,
+              total: result.copied_mods,
+              logPath: result.launch_log,
+            })
+          : taskSuccess(
+              result.copied_mods,
+              result.copied_mods,
+              t("build.done"),
+            ),
       });
 
       await get().patchConfig((c) => {
         c.paths.last_build_dir = params.outDir;
+      }).catch((e: unknown) => {
+        get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
       });
     } catch (e) {
+      active = false;
       const detail = formatUserError(e);
+      get().warnTask(`build-${warningRun}`, "build", detail, isBuildCancellation(detail) ? "cancelled" : "failed");
       set((s) => ({
         building: false,
         buildError: detail,
         // 失败摘要留在任务状态里，页面顶部能直接看到；
         // buildError 保留给「预检查就失败」这类没有阶段事件的场景。
         buildTask:
-          s.buildTask.status === "failed"
+          isBuildCancellation(detail)
+            ? taskCancelled(s.buildTask.done, s.buildTask.total, t("task.warning.cancelled"))
+            : s.buildTask.status === "failed"
             ? s.buildTask
             : taskFailed(t("task.buildTitle"), detail, {
                 retryable: true,
@@ -2756,6 +3036,11 @@ export const useApp = create<AppState>((set, get) => ({
               }),
       }));
     } finally {
+      if (warningRun === buildWarningRun) {
+        buildStarting = false;
+        buildReady = true;
+        buildCancelSent = false;
+      }
       unlisten?.();
     }
   },
@@ -2763,6 +3048,7 @@ export const useApp = create<AppState>((set, get) => ({
   async cancelBuild() {
     const task = get().buildTask;
     if (!get().building || task.status !== "running") return;
+    buildCancelSent = false;
     // 立刻切到「取消中」，按钮随即不可点（文档 P2 明确要求）
     set((s) => ({
       buildStageText: t("classify.stopping"),
@@ -2772,10 +3058,19 @@ export const useApp = create<AppState>((set, get) => ({
           : s.buildTask,
     }));
 
+    if (!buildStarting && buildReady) await get().dispatchBuildCancel();
+  },
+
+  async dispatchBuildCancel() {
+    if (buildCancelSent || !get().building || get().buildTask.status !== "cancelling") return;
+    buildCancelSent = true;
+    const run = buildWarningRun;
     try {
       await api.cancelBuild();
     } catch (e) {
-      set((s) => s.building && s.buildTask.status === "cancelling"
+      if (run === buildWarningRun) buildCancelSent = false;
+      get().warnTask(`build-cancel-${++cancelWarningSequence}`, "build", formatUserError(e), "cancelFailed");
+      set((s) => run === buildWarningRun && s.building && s.buildTask.status === "cancelling"
         ? { buildStageText: t("task.buildTitle"), buildTask: { ...s.buildTask, status: "running", stage: t("task.buildTitle") } }
         : {});
       get().notify.warning(
@@ -3200,3 +3495,19 @@ export function summaryStats(summary: ScanSummary | null) {
     seconds: (summary.elapsed_ms / 1000).toFixed(1),
   };
 }
+
+// 视觉暂停不改扫描、下载、生成和日志订阅；只隔离已经发出的视觉请求。
+subscribeVisualPaused(() => {
+  if (isVisualPaused()) {
+    ++bgSeq;
+    return;
+  }
+  // 隐藏期间保存失败可能回滚配置；恢复时先按最终配置同步外观，再恢复采样。
+  const ui = useApp.getState().config?.ui;
+  if (!ui) return;
+  applyTheme(ui.theme);
+  applyDensity(ui.density);
+  applyLightweight(ui.lightweight ?? false);
+  applyCompactLayout(ui.compact_layout ?? true);
+  applyAppearance(ui.skin, ui.material, ui.glass);
+});

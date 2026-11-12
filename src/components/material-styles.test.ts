@@ -6,7 +6,10 @@
  * 浅色皮肤被 `html.light` 盖掉、材质只改模糊不改高光，
  * 都不会报错，只会让某一套皮肤「看起来不太对」。
  */
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const 样式 = readFileSync("src/styles.css", "utf8");
@@ -43,6 +46,16 @@ describe("十套皮肤", () => {
       "--bg-solid",
       "--popup-ink",
       "--app-glow",
+      "--bg-chrome-solid",
+      "--bg-card-solid",
+      "--color-surface-raised",
+      "--color-surface-active",
+      "--radius-card",
+      "--radius-control",
+      "--radius-panel",
+      "--shadow-card",
+      "--shadow-card-strong",
+      "--surface-highlight",
     ]) {
       expect(块, `${名} 缺少 ${令牌}`).toContain(令牌);
     }
@@ -66,14 +79,13 @@ describe("十套皮肤", () => {
     expect(块).toMatch(/color-scheme: (dark|light);/);
   });
 
-  it("深色皮肤用近黑按钮字，浅色皮肤用白字", () => {
-    for (const 名 of ["graphite", "harbor", "moss", "clay", "carbon"]) {
+  it("主按钮与正文保持同一套纯黑白文字", () => {
+    for (const 名 of 皮肤) {
       const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
-      expect(块, `${名} 的按钮字应为近黑（亮底深字）`).toContain("--color-brand-ink: #12131a");
-    }
-    for (const 名 of ["paper", "frost", "blush", "cream", "lavender"]) {
-      const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
-      expect(块, `${名} 的按钮字应为白（深底白字）`).toContain("--color-brand-ink: #ffffff");
+      const 字色 = ["paper", "frost", "blush", "cream", "lavender"].includes(名) ? "#000000" : "#ffffff";
+      for (const 令牌 of ["--color-brand-ink", "--color-ink", "--color-ink-muted", "--color-ink-faint", "--popup-ink"]) {
+        expect(块, `${名} 的 ${令牌} 不应另作彩色字或灰字`).toContain(`${令牌}: ${字色}`);
+      }
     }
   });
 
@@ -224,9 +236,104 @@ describe("内容卡片层次", () => {
   });
 });
 
+describe("完整皮肤与局部效果防线", () => {
+  const 取值 = (块: string | undefined, 名: string) => new RegExp(`${名}: ([^;]+);`).exec(块 ?? "")?.[1];
+
+  it.each(皮肤)("%s 预览与实际皮肤逐项同源", (名) => {
+    const 实际 = 取块(`html[data-skin="${名}"]`);
+    const 预览 = 取块(`.skin-preview[data-skin-preview="${名}"]`);
+    for (const [图, 真] of [["glow", "color-canvas"], ["chrome", "bg-chrome-solid"], ["surface", "color-surface"], ["ink", "color-ink"], ["brand", "color-brand"], ["radius", "radius-control"]]) {
+      expect(取值(预览, `--skin-preview-${图}`), `${名} ${图}`).toBe(取值(实际, `--${真}`));
+    }
+  });
+
+  it("五系列都有独立表面与几何，皮肤不覆盖材质", () => {
+    for (const 令牌 of ["--color-canvas", "--bg-chrome-solid", "--color-surface", "--color-surface-raised"]) {
+      const 色阶 = 皮肤.map((名) => 取值(取块(`html[data-skin="${名}"]`), 令牌));
+      expect(new Set(色阶).size, 令牌).toBeGreaterThanOrEqual(9);
+    }
+    expect(new Set(皮肤.map((名) => 取值(取块(`html[data-skin="${名}"]`), "--radius-control"))).size).toBe(5);
+    for (const 名 of 皮肤) expect(取块(`html[data-skin="${名}"]`)).not.toMatch(/--glass-|--user-blur|--app-card-opacity/);
+  });
+
+  it("真位移仅在导航与顶栏背景伪元素，且有能力、材质和轻量门控", () => {
+    const 无注释 = 样式.replace(/\/\*[\s\S]*?\*\//g, "");
+    const 位移块 = [...无注释.matchAll(/([^{}]+)\{([^{}]*backdrop-filter:\s*url\([^{}]+)\}/g)];
+    expect(位移块).toHaveLength(1);
+    const 首块 = 位移块[0];
+    if (!首块?.[1] || !首块[2]) throw new Error("缺少局部折射样式声明");
+    const 选择器 = 首块[1];
+    const 声明 = 首块[2];
+    for (const 选择 of 选择器.split(",")) {
+      expect(选择).toContain('html.panel-glass[data-material="liquid"]:not([data-lightweight="true"])');
+      expect(选择).toMatch(/\.(app-navigation|app-page-header) \.button-group-surface::before/);
+    }
+    expect(声明).toContain('url("#liquid-refraction")');
+    expect(样式).toContain('@supports (backdrop-filter: url("#liquid-refraction"))');
+    expect(无注释).not.toMatch(/(?:^|[;\s])filter:\s*url\(/);
+  });
+
+  it("轻量不改透明度与壁纸，暂停不改任务，且没有文字衬底", () => {
+    const 轻量 = 取块('html[data-lightweight="true"] *::after') ?? "";
+    expect(轻量).toContain("backdrop-filter: none !important");
+    expect(轻量).not.toMatch(/opacity|background|display/);
+    expect(取块('html[data-lightweight="true"] .bg-layer::after')).toContain("filter: none !important");
+    const 暂停 = 取块('html[data-visual-paused="true"] *::after') ?? "";
+    expect(暂停).toContain("animation-play-state: paused !important");
+    expect(暂停).toContain("transition: none !important");
+    expect(样式).not.toMatch(/text-scrim|text-on-image|is-dragging/);
+    expect(取块(".anim-row")).toContain("animation: none");
+  });
+
+  function 运行对比度(内容: string) {
+    const 目录 = mkdtempSync(join(tmpdir(), "皮肤对比度-"));
+    try {
+      const 路径 = join(目录, "styles.css");
+      writeFileSync(路径, 内容, "utf8");
+      const 结果 = spawnSync(process.execPath, [resolve("scripts/check-contrast.mjs"), "--css", 路径], { encoding: "utf8" });
+      if (结果.error) throw 结果.error;
+      return { 状态: 结果.status, 输出: 结果.stdout + 结果.stderr };
+    } finally {
+      rmSync(目录, { recursive: true, force: true });
+    }
+  }
+
+  it("真实脚本接受当前样式", () => {
+    const 结果 = 运行对比度(样式);
+    expect(结果.状态, 结果.输出).toBe(0);
+    expect(结果.输出).toContain("10 套皮肤");
+  });
+
+  it.each(["cream", "lavender"])("缺少 %s 时脚本必须失败而非沿用兜底", (名) => {
+    const 变异 = 样式.replace(new RegExp(`html\\[data-skin="${名}"\\] \\{[\\s\\S]*?\\}`), "");
+    expect(变异).not.toBe(样式);
+    const 结果 = 运行对比度(变异);
+    expect(结果.状态).toBe(1);
+    expect(结果.输出).toContain(`${名}`);
+  });
+
+  it("最终全局文字绘制规则缺失时脚本必须失败", () => {
+    const 变异 = 样式.replace("-webkit-text-fill-color: var(--global-text-ink) !important", "-webkit-text-fill-color: inherit");
+    expect(变异).not.toBe(样式);
+    const 结果 = 运行对比度(变异);
+    expect(结果.状态).toBe(1);
+    expect(结果.输出).toContain("缺少最终统一文字规则");
+  });
+
+  it("实际侧栏底色跌破阈值时脚本必须失败", () => {
+    const 原块 = 取块('html[data-skin="harbor"]')!;
+    const 坏块 = 原块.replace(/--bg-chrome-solid: [^;]+;/, "--bg-chrome-solid: #ffffff;");
+    expect(坏块).not.toBe(原块);
+    const 结果 = 运行对比度(样式.replace(原块, 坏块));
+    expect(结果.状态).toBe(1);
+    expect(结果.输出).toContain("harbor 全局文字 / --bg-chrome-solid");
+    expect(结果.输出).toContain("1.00:1");
+  });
+});
+
 describe("玻璃合成层契约", () => {
   it("背景模糊和额外磨砂均归零时，任何材质都不强制模糊图片", () => {
-    const 背景 = 取块(".bg-layer");
+    const 背景 = 取块("html.has-bg .bg-layer::before");
     expect(背景).toContain(
       "filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)))",
     );
@@ -234,10 +341,37 @@ describe("玻璃合成层契约", () => {
     expect(背景).not.toMatch(/filter:\s*blur\([^;]*--glass-base-blur/);
   });
 
-  it("裁切外壳不再重复模糊，拖动只关闭额外材质磨砂", () => {
-    const 外壳 = 取块("html.panel-glass.has-bg .app-shell");
-    expect(外壳).toContain("backdrop-filter: none");
-    const 拖动 = 取块("html.is-dragging .bg-layer");
-    expect(拖动).toContain("filter: blur(var(--app-bg-blur, 0px))");
+  it("裁切外壳不再重复模糊，拖动保持所有材质效果", () => {
+    expect(取块("html.panel-glass.has-bg .app-shell")).toContain("backdrop-filter: none");
+    expect(样式).not.toContain("is-dragging");
+  });
+
+  it("原图托底不扩大图片定位盒，模糊副本继承同一壁纸与压暗", () => {
+    const 背景 = 取块(".bg-layer") ?? "";
+    expect(背景).toContain("filter: none;");
+    expect(背景).toContain("inset: 0;");
+    expect(背景).toContain("clip-path: inset(0 round var(--window-radius))");
+    expect(背景).toContain("background-position: center");
+    expect(背景).not.toMatch(/transform\s*:/);
+    const 图片 = 取块("html.has-bg .bg-layer") ?? "";
+    expect(图片).toContain("background-image: var(--bg-image-dim), var(--app-bg-image, none)");
+    expect(图片).toContain("background-size: 100% 100%, var(--app-bg-size, cover)");
+    expect(图片).toContain("background-repeat: no-repeat, var(--app-bg-repeat, no-repeat)");
+    expect(图片).toContain("opacity: var(--app-bg-opacity");
+    const 副本 = 取块("html.has-bg .bg-layer::before") ?? "";
+    expect(副本).toContain("background: inherit;");
+    expect(副本).not.toMatch(/opacity\s*:/);
+    expect(取块("html.is-maximized .bg-layer")).toContain("clip-path: none");
+  });
+
+  it("深浅压暗色与桌面隔离层保持，轻量模式关闭背景副本滤镜", () => {
+    expect(取块(".bg-layer")).toContain("rgb(8 8 10 / var(--app-bg-dim, 0.05))");
+    expect(取块(".bg-layer")).toContain("rgb(6 6 8 / calc(var(--app-bg-dim, 0.05) * 1.6))");
+    expect(取块("html.light .bg-layer")).toContain("rgb(244 246 250 / var(--app-bg-dim, 0.05))");
+    expect(取块("html.light .bg-layer")).toContain("rgb(238 241 246 / calc(var(--app-bg-dim, 0.05) * 1.6))");
+    const 轻量 = 取块('html[data-lightweight="true"] .bg-layer::after') ?? "";
+    expect(轻量).toContain("filter: none !important");
+    expect(取块("body::before")).toContain("background: var(--bg-solid)");
+    expect(取块("body::before")).toContain("clip-path: inset(0 round var(--window-radius))");
   });
 });

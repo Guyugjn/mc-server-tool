@@ -17,6 +17,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
+encoding_rs = "0.8"
+mime = "0.3"
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。

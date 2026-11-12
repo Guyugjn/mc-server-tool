@@ -17,6 +17,7 @@ pub(crate) mod report;
 pub(crate) mod rules;
 pub(crate) mod scan;
 pub(crate) mod system;
+pub(crate) mod updates;
 
 #[cfg(test)]
 mod tests;

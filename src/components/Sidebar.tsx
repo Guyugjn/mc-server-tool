@@ -32,13 +32,14 @@
  *    出现两个 Logo，视线没有落点。侧栏因此直接从窗口顶端开始。
  */
 
+import "../pages/settings/settings-layout.css";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { motion, useReducedMotion } from "motion/react";
 import {
   ArrowLeft,
   Database,
-  FileCode2,
+  Info,
   FolderCog,
   Hammer,
   ListFilter,
@@ -53,6 +54,8 @@ import type { LucideIcon } from "lucide-react";
 import { useApp, type Module, type SettingsTab } from "../store/app";
 import { IconButton } from "./ui";
 import { t } from "../i18n";
+import { 导航过渡 } from "../lib/motion";
+import { indicatorGeometry } from "../lib/indicator-geometry";
 
 /**
  * 主导航。
@@ -90,9 +93,9 @@ const SETTINGS_NAV: {
   { id: "sources", label: t("settings.tab.sources"), desc: t("settings.desc.sources"), icon: Database },
   { id: "scan", label: t("settings.tab.scan"), desc: t("settings.desc.scan"), icon: ScanLine },
   { id: "overrides", label: t("settings.tab.overrides"), desc: t("settings.desc.overrides"), icon: PenLine },
-  { id: "rules", label: t("settings.tab.rules"), desc: t("settings.desc.rules"), icon: FileCode2 },
   { id: "paths", label: t("settings.tab.paths"), desc: t("settings.desc.paths"), icon: FolderCog },
   { id: "appearance", label: t("settings.tab.appearance"), desc: t("settings.desc.appearance"), icon: Palette },
+  { id: "about", label: t("settings.tab.about"), desc: t("settings.desc.about"), icon: Info },
 ];
 
 export function Sidebar() {
@@ -137,8 +140,9 @@ export function Sidebar() {
         set指示器(null);
         return;
       }
+      const bounds = indicatorGeometry(root, 活动);
       set指示器({
-        top: 活动.offsetTop + (活动.offsetHeight - 16) / 2,
+        top: bounds.top + (bounds.height - 16) / 2,
         height: 16,
       });
     };
@@ -147,7 +151,11 @@ export function Sidebar() {
 
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(量);
-    if (导航.current) ro.observe(导航.current);
+    if (导航.current) {
+      ro.observe(导航.current);
+      const group = 导航.current.querySelector(".button-group-surface");
+      if (group) ro.observe(group);
+    }
     return () => ro.disconnect();
   }, [module, inSettings, unresolved]);
 
@@ -183,11 +191,11 @@ export function Sidebar() {
               transition={
                 reduce
                   ? { duration: 0 }
-                  : { type: "spring", stiffness: 520, damping: 40, mass: 0.6 }
+                  : 导航过渡
               }
             />
           )}
-          <div className="button-group-surface">
+          <div className="app-module-nav button-group-surface">
               {NAV_ITEMS.map(({ id, label, icon: Icon, hint }) => {
                 const active = module === id;
                 return (
@@ -348,12 +356,12 @@ function SettingsNav({
         return;
       }
       /*
-       * 用相对 nav 的偏移而不是屏幕坐标：nav 自己会滚动，
-       * 用 getBoundingClientRect 相减的话滚动后会算进 scrollTop，
-       * 竖线会跟着往下漂。
+       * 按钮组可能独立定位，不能直接把 offsetTop 当作 nav 坐标。
+       * 统一换算到 nav 的内容坐标，包含滚动补偿并排除边框。
        */
+      const bounds = indicatorGeometry(root, 活动);
       set指示器({
-        top: 活动.offsetTop + (活动.offsetHeight - 16) / 2,
+        top: bounds.top + (bounds.height - 16) / 2,
         height: 16,
       });
     };
@@ -363,7 +371,11 @@ function SettingsNav({
     // jsdom 没有 ResizeObserver；缺它不该让整个设置页渲染失败
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(量);
-    if (导航.current) ro.observe(导航.current);
+    if (导航.current) {
+      ro.observe(导航.current);
+      const group = 导航.current.querySelector(".button-group-surface");
+      if (group) ro.observe(group);
+    }
     return () => ro.disconnect();
     // 搜索过滤会改变列表高度与顺序，所以 q 也在依赖里
   }, [current, q]);
@@ -398,57 +410,10 @@ function SettingsNav({
         </button>
       </div>
 
-      {/* 分区标题与搜索合成一行。
-          ⚠ 原来「设置分区」标题独占一行（约 22px），而它下面的搜索框
-          已经用 placeholder「搜索设置…」表达了同一件事——两行说的是
-          同一个意思。合并后省下 22px，这是让设置分区在小窗口里
-          一屏放下所需空间的一部分。 */}
-      <div className="mt-2 px-2">
-        <div className="relative">
-          <Search
-            size={12}
-            aria-hidden
-            className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-faint"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("settings.nav.search")}
-            aria-label={t("settings.nav.search")}
-            className={clsx(
-              /*
-               * ⚠ 与 `Input` 组件同一套表面语言：极淡白底 + 内描边。
-               * 原来写的是 `border border-line bg-surface/60`——
-               * `bg-surface` 在玻璃模式下是**主面板色**，与侧栏的
-               * `chrome-tint` 又不同，于是这个搜索框是侧栏里唯一
-               * 一块第三种颜色的方形区域，看起来像贴上去的。
-               */
-              "h-7 w-full rounded-[var(--radius-control)] bg-faint text-micro text-ink",
-              "pl-6.5 pr-6 shadow-[inset_0_0_0_1px_var(--color-line)]",
-              "placeholder:text-ink-faint",
-              "transition-colors duration-150",
-              "hover:bg-faint-strong hover:shadow-[inset_0_0_0_1px_var(--color-line-strong)]",
-              "focus:bg-faint-strong focus:shadow-[inset_0_0_0_1px_var(--color-primary)] focus:outline-none",
-            )}
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              aria-label={t("common.clearSearch")}
-              className="absolute top-1/2 right-1 -translate-y-1/2 rounded-[4px] p-0.5 text-ink-faint hover:text-ink"
-            >
-              <X size={11} />
-            </button>
-          )}
-        </div>
-      </div>
-
       {/* 设置项列表可独立滚动。 */}
       <nav
         ref={导航}
-        className="relative mt-1.5 min-h-0 flex-1 overflow-y-auto px-2 pb-2"
+        className="relative mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2"
       >
         {/*
           唯一的选中竖线。在列表**之前**渲染，靠绝对定位贴左。
@@ -463,17 +428,46 @@ function SettingsNav({
             transition={
               reduce
                 ? { duration: 0 }
-                : { type: "spring", stiffness: 520, damping: 40, mass: 0.6 }
+                : 导航过渡
             }
           />
         )}
-        {matched.length === 0 ? (
-          <p className="px-1.5 py-2 text-micro text-ink-faint">
-            {t("settings.nav.searchEmpty")}
-          </p>
-        ) : (
-          <div className="button-group-surface">
-              {matched.map(({ id, label, desc, icon: Icon }) => {
+        <div className="button-group-surface">
+          <div className="settings-search-field relative mb-2">
+            <Search
+              size={12}
+              aria-hidden
+              className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-faint"
+            />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("settings.nav.search")}
+              aria-label={t("settings.nav.search")}
+              className={clsx(
+                "h-9 w-full rounded-[var(--radius-control)] bg-transparent text-micro text-ink",
+                "pl-6.5 pr-6 placeholder:text-ink-faint",
+                "transition-colors duration-150 focus:outline-none",
+              )}
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label={t("common.clearSearch")}
+                className="absolute top-1/2 right-1 -translate-y-1/2 rounded-[4px] p-0.5 text-ink-faint hover:text-ink"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+          {matched.length === 0 ? (
+            <p className="px-2 py-1.5 text-micro text-ink-faint">
+              {t("settings.nav.searchEmpty")}
+            </p>
+          ) : (
+              matched.map(({ id, label, desc, icon: Icon }) => {
                 const active = current === id;
                 return (
                   <button
@@ -513,9 +507,9 @@ function SettingsNav({
                     )}
                   </button>
                 );
-              })}
-          </div>
-        )}
+              })
+          )}
+        </div>
       </nav>
     </div>
   );

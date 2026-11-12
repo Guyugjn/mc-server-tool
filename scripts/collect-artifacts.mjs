@@ -4,10 +4,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   lstatSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -89,9 +92,20 @@ export function collectArtifacts({ projectRoot = defaultRoot, dryRun = false, lo
       log.warn("[归集] 警告：已有交付文件更新，将按本次构建覆盖；不保留历史副本");
     }
     mkdirSync(releaseDir, { recursive: true });
-    copyFileSync(portablePath, releasePortable);
-    if (sha256Of(releasePortable) !== srcHash) {
-      throw new Error("归集后的 sha256 与构建来源不一致");
+    const stagingDir = mkdtempSync(join(releaseDir, ".归集-"));
+    const stagedPortable = join(stagingDir, portableName);
+    try {
+      copyFileSync(portablePath, stagedPortable);
+      if (sha256Of(stagedPortable) !== srcHash) {
+        throw new Error("归集暂存文件的 sha256 与构建来源不一致");
+      }
+      const current = lstatSync(releasePortable, { throwIfNoEntry: false });
+      if (current && (!current.isFile() || current.nlink > 1)) {
+        throw new Error("目标 exe 不是独立普通文件，已拒绝覆盖");
+      }
+      renameSync(stagedPortable, releasePortable);
+    } finally {
+      rmSync(stagingDir, { recursive: true, force: true });
     }
     log.log(`[归集] 已复制：${releasePortable}`);
   }

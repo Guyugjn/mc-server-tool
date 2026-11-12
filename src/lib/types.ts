@@ -348,6 +348,10 @@ export interface PaletteTokens {
 export interface UiConfig {
   theme: Theme;
   density: Density;
+  /** 整体界面缩放百分比，默认 100，范围 75–125；旧配置可缺省。 */
+  scale_percent?: number;
+  /** 紧凑排版默认开启，独立于整页缩放。 */
+  compact_layout?: boolean;
   /** 皮肤：一整套语义配色。 */
   skin: Skin;
   /** 玻璃材质：毛玻璃 / 液态玻璃。 */
@@ -359,6 +363,8 @@ export interface UiConfig {
    * 也不参与壁纸文字采样。**材质会保留**，下次打开就回来。
    */
   glass: boolean;
+  /** 轻量模式只关闭昂贵视觉效果，不改壁纸、玻璃或材质选择。 */
+  lightweight: boolean;
   background: BackgroundConfig;
   /** 首次引导是否已完成 */
   first_run_done: boolean;
@@ -574,6 +580,12 @@ export interface AppInfo {
   logging_warning?: string | null;
 }
 
+export interface UpdateCheck {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+}
+
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
 /** 落地计划 */
@@ -714,7 +726,11 @@ export interface BuildRequest {
    * 「生成了一个开不起来的服务端」的老问题。
    */
   accept_java_risk: boolean;
-  /** 要装进服务端的模组文件名，来自分类结果里「两端都需要」的那些 */
+  /** 明确确认保留待确认项；后端仍校验完整扫描标识。 */
+  include_unresolved?: boolean;
+  classification_run_id?: number;
+  classification_finished_at?: string;
+  /** 要装进服务端的模组文件名，含已确认保留的待确认项。 */
   server_mods: string[];
   /** 已根据完整分类确定名单；此时空数组明确表示不复制任何模组。 */
   server_mods_resolved: boolean;

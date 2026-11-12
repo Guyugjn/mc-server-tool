@@ -43,21 +43,25 @@ describe("导航共享背景分组", () => {
     const 按钮 = within(导航).getAllByRole("button");
     const 组 = 按钮[0]!.parentElement!;
     expect(组.classList.contains("button-group-surface")).toBe(true);
-    expect(按钮.map((按钮) => 按钮.textContent)).toEqual(["数据源", "扫描行为", "改判记录", "判定规则", "路径", "外观"]);
+    expect(按钮.map((按钮) => 按钮.textContent)).toEqual(["数据源", "扫描行为", "改判记录", "常规设置", "外观", "关于"]);
     expect(按钮.every((按钮) => 按钮.parentElement === 组)).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "路径" }));
-    expect(screen.getByRole("button", { name: "路径" }).getAttribute("aria-current")).toBe("page");
+    fireEvent.click(screen.getByRole("button", { name: "常规设置" }));
+    expect(screen.getByRole("button", { name: "常规设置" }).getAttribute("aria-current")).toBe("page");
     expect(container.querySelectorAll('span[aria-hidden][class*="w-[3px]"]')).toHaveLength(1);
     const 搜索 = screen.getByRole("searchbox");
+    expect(搜索.closest(".button-group-surface")).toBe(组);
+    // 搜索框常驻同一表面，其清除按钮也是 button，统计导航项时要排除。
+    const 导航项 = () => within(导航).getAllByRole("button").filter((项) => 项.hasAttribute("title"));
     fireEvent.change(搜索, { target: { value: "路径" } });
-    expect(within(导航).getAllByRole("button")).toHaveLength(1);
-    expect(within(导航).getByRole("button", { name: "路径" }).parentElement?.classList.contains("button-group-surface")).toBe(true);
+    expect(导航项()).toHaveLength(1);
+    expect(within(导航).getByRole("button", { name: "常规设置" }).parentElement?.classList.contains("button-group-surface")).toBe(true);
     fireEvent.change(搜索, { target: { value: "没有这样的设置xyz" } });
-    expect(within(导航).queryAllByRole("button")).toHaveLength(0);
-    expect(导航.querySelector(".button-group-surface")).toBeNull();
+    expect(导航项()).toHaveLength(0);
+    expect(screen.getByRole("searchbox")).toBe(搜索);
+    expect(导航.querySelector(".button-group-surface")).not.toBeNull();
     expect(导航.textContent).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
-    expect(within(导航).getAllByRole("button")).toHaveLength(6);
+    expect(导航项()).toHaveLength(6);
   });
 
   it("外观快捷入口仍可通过键盘聚焦并进入外观设置", () => {

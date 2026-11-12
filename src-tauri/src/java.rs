@@ -110,8 +110,11 @@ fn parse_vendor(output: &str) -> String {
 fn parse_arch(output: &str) -> String {
     if output.contains("64-Bit") || output.contains("64-bit") {
         "64".into()
-    } else {
+    } else if output.contains("32-Bit") || output.contains("32-bit") || output.contains("Client VM")
+    {
         "32".into()
+    } else {
+        "未知".into()
     }
 }
 
@@ -422,6 +425,7 @@ Java(TM) SE Runtime Environment (build 1.8.0_401-b10)"#;
     fn 识别_64_位() {
         assert_eq!(parse_arch("OpenJDK 64-Bit Server VM"), "64");
         assert_eq!(parse_arch("OpenJDK Client VM (32-bit)"), "32");
+        assert_eq!(parse_arch("openjdk version \"17.0.1\""), "未知");
     }
 
     #[test]

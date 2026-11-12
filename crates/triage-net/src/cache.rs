@@ -281,6 +281,52 @@ impl Cache {
         }
     }
 
+    /// 仅逐出本次读到的坏条目，不影响清除后的代次或已被并发替换的新值。
+    /// 磁盘删除同样持有清除屏障；调用方随后可重新请求，而无需清空其它缓存。
+    pub(crate) async fn invalidate_if_current(
+        &self,
+        key: &CacheKey,
+        expected: &str,
+        generation: u64,
+    ) {
+        let mut disk = self.disk.clone().lock_owned().await;
+        {
+            let mut state = self.state.lock().await;
+            if state.generation != generation
+                || state
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.value != expected)
+            {
+                return;
+            }
+            state.entries.remove(key);
+        }
+        let Some(dir) = &self.disk_dir else {
+            return;
+        };
+        let path = dir.join(format!("{}.json", key.file_stem()));
+        let expected = expected.to_owned();
+        let policy = Arc::clone(&self.ttl);
+        let _ = tokio::task::spawn_blocking(move || {
+            let ttl = read_ttl(&policy);
+            if read_disk_entry(&path, *ttl).is_some_and(|entry| entry.value == expected) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => disk.forget(&path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        disk.forget(&path);
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "坏缓存条目删除失败");
+                    }
+                }
+            } else if !path.exists() {
+                disk.forget(&path);
+            }
+        })
+        .await;
+    }
+
     pub async fn put(&self, key: CacheKey, value: String) {
         let generation = self.generation().await;
         self.put_if_current(key, value, generation).await;
@@ -524,6 +570,98 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn 缓存锁等待期间取消并重建后旧请求不得发出() {
+        for explicit_ticket in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let cache = Cache::with_default_ttl();
+            let client = crate::HttpClient::new(
+                crate::SiteLimiter::new(crate::ThrottleConfig::api()),
+                cache.clone(),
+            )
+            .unwrap();
+            let ticket = client.inflight().ticket().clone();
+            let state = cache.state.lock().await;
+            let request = async {
+                if explicit_ticket {
+                    client
+                        .get_json_versioned_with_ticket::<serde_json::Value>(
+                            "测试", "测试", &url, "v1", &ticket,
+                        )
+                        .await
+                } else {
+                    client
+                        .get_json_versioned::<serde_json::Value>("测试", "测试", &url, "v1")
+                        .await
+                }
+            };
+            let mut request = std::pin::pin!(request);
+            确认等待(request.as_mut()).await;
+            client.inflight().close();
+            assert!(client.inflight().rebuild_if_closed());
+            assert!(ticket.is_closed());
+            drop(state);
+            let outcome = tokio::time::timeout(Duration::from_millis(300), request)
+                .await
+                .expect("旧请求必须立刻观察到原代次取消")
+                .unwrap();
+            assert!(matches!(outcome, crate::FetchOutcome::Failed(_)));
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "缓存等待结束后不得误用新代次建立连接"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 坏条目失效同步逐出磁盘而不改代次和其他条目() {
+        let dir = temp_dir("invalidate");
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        let key = CacheKey::new("测试", "坏条目");
+        let other = CacheKey::new("测试", "保留条目");
+        cache.put(key.clone(), "坏JSON".into()).await;
+        cache.put(other.clone(), "保留".into()).await;
+        let generation = cache.generation().await;
+        cache
+            .invalidate_if_current(&key, "坏JSON", generation)
+            .await;
+        assert_eq!(cache.generation().await, generation);
+        assert!(cache.get(&key).await.is_none());
+        let fresh = Cache::with_disk(Duration::from_hours(1), &dir);
+        assert!(fresh.get(&key).await.is_none(), "逐出的坏值不可从磁盘复活");
+        assert_eq!(fresh.get(&other).await.as_deref(), Some("保留"));
+        let disk = cache.disk.lock().await;
+        assert_eq!(disk.files.len(), 1);
+        assert_eq!(disk.bytes, "保留".len() as u64);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 旧坏值失效不能逐出并发替换或清除后新代条目() {
+        let dir = temp_dir("invalidate_race");
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        let key = CacheKey::new("测试", "同一条目");
+        let generation = cache.generation().await;
+        cache.put(key.clone(), "新值".into()).await;
+        cache.invalidate_if_current(&key, "旧值", generation).await;
+        assert_eq!(cache.get(&key).await.as_deref(), Some("新值"));
+        cache.clear().await;
+        cache.put(key.clone(), "旧值".into()).await;
+        cache.invalidate_if_current(&key, "旧值", generation).await;
+        assert_eq!(cache.get(&key).await.as_deref(), Some("旧值"));
+        assert_eq!(
+            Cache::with_disk(Duration::from_hours(1), &dir)
+                .get(&key)
+                .await
+                .as_deref(),
+            Some("旧值")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -4,7 +4,14 @@ use super::{RUN_SEQ, app::known_source_ids};
 use crate::{AppState, scanner::ScanRequest, store::SavedResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 只记录实际启动的扫描；构建递增公共序号不会使本轮确认失效。
+static LAST_STARTED_SCAN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn current_scan_run_id() -> u64 {
+    LAST_STARTED_SCAN.load(Ordering::SeqCst)
+}
 use tauri::{Emitter, State};
 use triage_core::{ScanStage, ScanSummary, SideRequirement};
 
@@ -80,19 +87,34 @@ pub(super) fn scan_task_concurrency(
         .clamp(1, 12)
 }
 
+fn acquire_scan_config(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    read_config: impl FnOnce() -> triage_config::Config,
+) -> Option<(crate::ScanRunningGuard, triage_config::Config)> {
+    let guard = crate::ScanRunningGuard::try_acquire(flag)?;
+    Some((guard, read_config()))
+}
+
 #[tauri::command]
 pub async fn start_scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     params: ScanParams,
 ) -> Result<ScanResult, String> {
-    let config = state.config();
     let run_id = RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
 
-    let Some(_scan_running) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
-        return Err("上一次扫描还没有结束，请等待完成或取消后重试。".into());
-    };
+    let (_scan_running, config) = acquire_scan_config(state.scan_running(), || state.config())
+        .ok_or("上一次扫描还没有结束，请等待完成或取消后重试。")?;
+    LAST_STARTED_SCAN.store(run_id, Ordering::SeqCst);
     state.scan_cancel().store(false, Ordering::SeqCst);
+    // 先告知本轮已就绪，使前端能在目录身份哈希期间发出取消。
+    let _ = app.emit(
+        "scan-progress",
+        ProgressPayload {
+            run_id,
+            stage: ScanStage::Enumerating { found: 0 },
+        },
+    );
 
     let source_ids = params
         .source_ids
@@ -259,10 +281,53 @@ pub async fn start_scan(
             }
         });
 
+    let snapshot_dir = request.directory.clone();
+    let before_dir = snapshot_dir.clone();
+    let before_cancel = cancel.clone();
+    let before = tokio::task::spawn_blocking(move || {
+        crate::scanner::jar_snapshot(&before_dir, before_cancel.as_ref())
+    })
+    .await
+    .map_err(|e| format!("扫描身份检查失败：{e}"))
+    .and_then(|snapshot| snapshot);
     let outcome = scanner
-        .run(request, progress, on_row, cancel, on_log)
+        .run(request, progress, on_row, cancel.clone(), on_log)
         .await
         .map_err(|e| e.to_string())?;
+
+    let mut identity_warning = None;
+    let identity = if outcome.cancelled || cancel() {
+        None
+    } else if let Ok(before) = before {
+        let after_cancel = cancel.clone();
+        let after = tokio::task::spawn_blocking(move || {
+            crate::scanner::jar_snapshot(&snapshot_dir, after_cancel.as_ref())
+        })
+        .await
+        .map_err(|e| format!("扫描身份检查失败：{e}"))
+        .and_then(|snapshot| snapshot);
+        match after {
+            Ok(after) if before == after => Some(after),
+            Ok(_) => {
+                identity_warning =
+                    Some("扫描期间模组文件发生变化，请重新完整分类后再生成。".to_owned());
+                None
+            }
+            Err(e) => {
+                if !cancel() {
+                    identity_warning =
+                        Some(format!("无法校验模组身份：{e}。请重新完整分类后再生成。"));
+                }
+                None
+            }
+        }
+    } else {
+        if !cancel() {
+            identity_warning =
+                Some("无法校验扫描前的模组身份，请重新完整分类后再生成。".to_owned());
+        }
+        None
+    };
 
     let finished_at = triage_config::now_iso8601();
     let directory = params.directory.clone();
@@ -281,11 +346,11 @@ pub async fn start_scan(
         run_id,
         profiles: outcome.profiles,
         summary: outcome.summary,
-        cancelled: outcome.cancelled,
+        cancelled: outcome.cancelled || cancel(),
         partial,
         finished_at: finished_at.clone(),
         directory: directory.clone(),
-        warnings: Vec::new(),
+        warnings: identity_warning.into_iter().collect(),
     };
 
     // 存下来，下次打开软件能直接看到。
@@ -301,13 +366,20 @@ pub async fn start_scan(
         //
         // 直接整份覆盖会让重启后只剩这十几条：用户明明扫过 128 个，
         // 下次打开却显示「共 12 个模组」——和「取消后覆盖」是同一类数据丢失。
-        let merged = merge_into_saved(&state, &result);
+        let mut merged = merge_into_saved(&state, &result);
+        preserve_partial_identity(&mut merged, identity.as_ref());
+        if merged.jar_digests.is_none() {
+            result
+                .warnings
+                .push("局部重扫后的完整结果缺少可信文件身份，请重新完整分类后再生成。".into());
+        }
         if let Err(e) = state.store().save_result(&merged) {
             record_scan_save_failure(&mut result, &e);
         }
         // 回给前端的仍是这一批（前端按 id 自行合并），但汇总要给合并后的口径，
         // 否则结果页的指标卡会停在「12 个」。
         result.summary = merged.summary.clone();
+        result.profiles.clone_from(&merged.profiles);
     } else {
         let saved = SavedResult {
             run_id,
@@ -316,6 +388,7 @@ pub async fn start_scan(
             cancelled: result.cancelled,
             finished_at: finished_at.clone(),
             directory: directory.clone(),
+            jar_digests: identity,
         };
 
         if let Err(e) = state.store().save_result(&saved) {
@@ -396,6 +469,15 @@ fn needs_pending_scan(
                     .any(|evidence| evidence.provider == "manual")))
 }
 
+pub(super) fn preserve_partial_identity(
+    saved: &mut SavedResult,
+    current: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    if saved.jar_digests.as_ref() != current {
+        saved.jar_digests = None;
+    }
+}
+
 /// 把局部重扫的结果按 id 合并进上次结果。
 pub(super) fn merge_into_saved(state: &AppState, result: &ScanResult) -> SavedResult {
     let Some(mut saved) = state.store().load_result() else {
@@ -407,9 +489,15 @@ pub(super) fn merge_into_saved(state: &AppState, result: &ScanResult) -> SavedRe
             cancelled: false,
             finished_at: result.finished_at.clone(),
             directory: result.directory.clone(),
+            jar_digests: None,
         };
     };
 
+    merge_profiles(&mut saved, result);
+    saved
+}
+
+fn merge_profiles(saved: &mut SavedResult, result: &ScanResult) {
     let fresh: std::collections::HashMap<&str, &triage_core::ModProfile> =
         result.profiles.iter().map(|p| (p.id.as_str(), p)).collect();
 
@@ -420,10 +508,11 @@ pub(super) fn merge_into_saved(state: &AppState, result: &ScanResult) -> SavedRe
         }
     }
 
+    let on_row: crate::scanner::RowFn = std::sync::Arc::new(|_, _, _| {});
+    crate::scanner::Scanner::rescue_dependencies(&mut saved.profiles, &on_row);
     saved.run_id = result.run_id;
     saved.finished_at.clone_from(&result.finished_at);
     saved.summary = ScanSummary::tally(&saved.profiles, result.summary.elapsed_ms);
-    saved
 }
 
 /// 把本轮真正命中的改判记录的 `last_used_at` 更新为现在。
@@ -534,6 +623,189 @@ mod tests {
                 inconclusive: vec![],
             },
         }
+    }
+
+    #[test]
+    fn 扫描准备事件必须在守卫和取消重置之后且在全目录哈希之前() {
+        let source = include_str!("scan.rs");
+        let command = source
+            .split("pub async fn start_scan(")
+            .nth(1)
+            .unwrap()
+            .split("/// 保存失败")
+            .next()
+            .unwrap();
+        let steps = [
+            "acquire_scan_config(state.scan_running()",
+            "LAST_STARTED_SCAN.store(run_id",
+            "state.scan_cancel().store(false",
+            "let _ = app.emit(",
+            "stage: ScanStage::Enumerating { found: 0 }",
+            "crate::scanner::jar_snapshot(&before_dir",
+        ];
+        let mut cursor = 0;
+        for step in steps {
+            let offset = command[cursor..]
+                .find(step)
+                .unwrap_or_else(|| panic!("扫描准备顺序缺失或提前：{step}"));
+            cursor += offset + step.len();
+        }
+        let ready = &command[command.find("let _ = app.emit(").unwrap()..];
+        let payload = ready.split(");").next().unwrap();
+        assert!(payload.contains("\"scan-progress\""));
+        assert!(payload.contains("run_id,"), "准备事件必须沿用本轮标识");
+        assert!(!payload.contains("Finished"), "准备事件不能伪装完成");
+    }
+
+    #[test]
+    fn 准备事件沿用现有枚举协议() {
+        let payload = ProgressPayload {
+            run_id: 42,
+            stage: ScanStage::Enumerating { found: 0 },
+        };
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::json!({ "run_id": 42, "stage": { "kind": "enumerating", "found": 0 } })
+        );
+    }
+
+    #[test]
+    fn 临时大jar在哈希读取中收到取消即中止() {
+        use std::io::Write;
+        use std::sync::{Arc, atomic::AtomicBool, atomic::AtomicUsize, mpsc};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "modtriage-scan-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("大模组.jar");
+        let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        jar.start_file("fabric.mod.json", options).unwrap();
+        jar.write_all(br#"{"id":"cancel_test","version":"1"}"#)
+            .unwrap();
+        jar.start_file("payload.bin", options).unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..32 {
+            jar.write_all(&chunk).unwrap();
+        }
+        jar.finish().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 32 * 1024 * 1024);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checks = AtomicUsize::new(0);
+        let (reading_tx, reading_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let flag = Arc::clone(&cancel);
+            scope.spawn(move || {
+                reading_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                flag.store(true, Ordering::SeqCst);
+                cancelled_tx.send(()).unwrap();
+            });
+            let outcome = crate::scanner::jar_snapshot(&dir, &|| {
+                let check = checks.fetch_add(1, Ordering::SeqCst) + 1;
+                if check == 3 {
+                    reading_tx.send(()).unwrap();
+                    cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                cancel.load(Ordering::SeqCst)
+            });
+            assert_eq!(outcome.unwrap_err(), "操作已取消");
+        });
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            3,
+            "应在第三次读取前检查处停止"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn 局部合并后基于完整图救援依赖() {
+        let mut app = 快照档案(SideRequirement::Unresolved, false, false);
+        app.id = "应用".into();
+        app.mod_id = "app".into();
+        app.depends_on = vec!["lib".into()];
+        let mut lib = 快照档案(SideRequirement::DisplayOnly, false, false);
+        lib.id = "依赖".into();
+        lib.mod_id = "lib".into();
+        let mut saved = SavedResult {
+            run_id: 1,
+            profiles: vec![app.clone(), lib],
+            summary: ScanSummary::default(),
+            cancelled: false,
+            finished_at: String::new(),
+            directory: String::new(),
+            jar_digests: None,
+        };
+        app.verdict.requirement = SideRequirement::BothSides;
+        let result = ScanResult {
+            run_id: 2,
+            profiles: vec![app],
+            summary: ScanSummary::default(),
+            cancelled: false,
+            partial: true,
+            finished_at: String::new(),
+            directory: String::new(),
+            warnings: vec![],
+        };
+        merge_profiles(&mut saved, &result);
+        assert_eq!(
+            saved.profiles[1].verdict.requirement,
+            SideRequirement::BothSides
+        );
+        assert_eq!(saved.summary.both_sides, 2);
+    }
+
+    #[test]
+    fn 扫描取得守卫后读取刚完成的改判() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
+        let running = Arc::new(AtomicBool::new(false));
+        let config = Mutex::new(triage_config::Config::default());
+        let (held_tx, held_rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let running_ref = &running;
+            let config_ref = &config;
+            scope.spawn(move || {
+                let _guard = crate::ScanRunningGuard::try_acquire(running_ref).unwrap();
+                held_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+                config_ref
+                    .lock()
+                    .unwrap()
+                    .overrides
+                    .insert(triage_config::OverrideEntry {
+                        mod_id: "sample".into(),
+                        requirement: SideRequirement::BothSides,
+                        note: String::new(),
+                        created_at: String::new(),
+                        last_used_at: None,
+                    });
+            });
+            held_rx.recv().unwrap();
+            assert!(acquire_scan_config(&running, || panic!("守卫未取得时不能读配置")).is_none());
+            continue_tx.send(()).unwrap();
+        });
+        let (guard, snapshot) = acquire_scan_config(&running, || {
+            assert!(running.load(Ordering::SeqCst));
+            config.lock().unwrap().clone()
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.overrides.get("sample").unwrap().requirement,
+            SideRequirement::BothSides
+        );
+        drop(guard);
     }
 
     #[test]

@@ -314,9 +314,7 @@ pub fn looks_like_captcha(html: &str) -> bool {
 /// 于是 `Canary` 明明在 MC百科 上有条目，却在七天里稳定显示「未找到」。
 /// 用户看到的就是「我明明能在浏览器搜到」。
 pub fn looks_like_too_frequent(html: &str) -> bool {
-    // 两个标记都取自站点真实文案，任一出现即判定。
-    // 刻意不写「请稍后再试」单独匹配：那句话过于通用，别的提示页也可能有。
-    html.contains("搜索太频繁") || html.contains("搜索过于频繁")
+    triage_net::looks_like_mcmod_soft_limit(html)
 }
 
 /// 真实「没有找到任何内容」的页面文案。
@@ -395,7 +393,10 @@ fn extract_anchor_text(after_href: &str) -> String {
             continue;
         }
         // `<em>` 开标签：可能带属性，跳到它的 `>`
-        if after.len() > 3 && after[..3].eq_ignore_ascii_case("<em") {
+        if after
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<em"))
+        {
             match after.find('>') {
                 Some(gt) => {
                     rest = &after[gt + 1..];
@@ -617,7 +618,7 @@ pub fn parse_environment(html: &str) -> Option<Environment> {
     let idx = html.find("运行环境")?;
     let tail = &html[idx..];
     // 值到下一个标签为止
-    let end = tail.find('<').unwrap_or(tail.len().min(80));
+    let end = tail.find('<').unwrap_or_else(|| prefix_boundary(tail, 80));
     let raw = tail[..end].trim();
 
     // 去掉「运行环境:」前缀本身
@@ -638,15 +639,28 @@ pub fn parse_environment(html: &str) -> Option<Environment> {
     })
 }
 
+fn prefix_boundary(value: &str, max_bytes: usize) -> usize {
+    if value.len() <= max_bytes {
+        value.len()
+    } else {
+        value
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= max_bytes)
+            .last()
+            .unwrap_or(0)
+    }
+}
+
 /// 从「客户端需装, 服务端无效」里取出某一侧的取值。
 fn side_token(text_value: &str, who: &str) -> Option<SideTag> {
     let pos = text_value.find(who)?;
-    let rest = &text_value[pos + who.len()..];
+    let rest = text_value[pos + who.len()..].trim_start();
     // 取值紧跟在侧别之后，形如「需装」「可选」「无效」。
     // 截到分隔符为止，避免「服务端可选」把后面的内容也吃进来。
     let cut = rest
         .find([',', '，', ';', '；'])
-        .unwrap_or(rest.len().min(6));
+        .unwrap_or_else(|| prefix_boundary(rest, 6));
     let seg = rest[..cut].trim();
 
     if seg.starts_with("需装") || seg.starts_with("必须") || seg.starts_with("需要") {
@@ -768,6 +782,14 @@ mod tests {
     }
 
     #[test]
+    fn 非高亮多字节标签不会中断候选解析() {
+        let html = r#"<div class="search-result-list"><a href="/class/1.html">名称<中>忽略</中></a></div>"#;
+        let got = find_class_candidates(html, 5);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].title, "名称");
+    }
+
+    #[test]
     fn 没有结果时返回空() {
         assert_eq!(
             find_class_candidates("<div>无结果</div>", 5).len(),
@@ -832,6 +854,123 @@ mod tests {
         );
     }
 
+    /// 本机服务只接受指定的请求数，拒绝把多重试或缓存命中当成成功。
+    fn 模拟搜索服务(responses: Vec<&'static str>) -> (String, tokio::task::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::task::spawn_blocking(move || {
+            for body in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "应收到预定的搜索请求");
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("本机监听失败：{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0 && request.len() + count <= 16 * 1024);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, server)
+    }
+
+    fn 搜索测试客户端() -> HttpClient {
+        HttpClient::new(
+            triage_net::SiteLimiter::new(triage_net::ThrottleConfig {
+                concurrency: 1,
+                min_interval: std::time::Duration::ZERO,
+            }),
+            triage_net::Cache::with_default_ttl(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn 两种软限流均实际重试后返回正常搜索页() {
+        for body in ["搜索太频繁，请稍后再试", "搜索过于频繁"] {
+            let (url, server) = 模拟搜索服务(vec![body, "正常搜索结果"]);
+            let client = 搜索测试客户端();
+            assert!(matches!(
+                fetch_search_page(&client, &url, "测试版本").await,
+                SearchPage::Html(value) if value == "正常搜索结果"
+            ));
+            server.await.unwrap();
+            assert_eq!(
+                client
+                    .cache()
+                    .get(&triage_net::CacheKey::with_version(
+                        "mcmod-search",
+                        &url,
+                        "测试版本"
+                    ))
+                    .await
+                    .as_deref(),
+                Some("正常搜索结果")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 两种持续软限流均在第二次后停止且不缓存() {
+        for body in ["搜索太频繁，请稍后再试", "搜索过于频繁"] {
+            let (url, server) = 模拟搜索服务(vec![body, body]);
+            let client = 搜索测试客户端();
+            assert!(matches!(
+                fetch_search_page(&client, &url, "").await,
+                SearchPage::TooFrequent
+            ));
+            server.await.unwrap();
+            assert!(
+                client
+                    .cache()
+                    .get(&triage_net::CacheKey::new("mcmod-search", &url))
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 真无结果通用提示及挑战页都不触发软限流重试() {
+        for body in [
+            "没有找到与查询词有关的内容，请教度娘",
+            "请稍后再试",
+            "安全验证",
+        ] {
+            let (url, server) = 模拟搜索服务(vec![body]);
+            let client = 搜索测试客户端();
+            assert!(matches!(
+                fetch_search_page(&client, &url, "").await,
+                SearchPage::Html(value) if value == body
+            ));
+            server.await.unwrap();
+        }
+    }
+
     /// 重试参数是契约：多试一次就是多一次请求，改之前要重测命中率。
     #[test]
     fn 限流重试只多试一次() {
@@ -839,6 +978,27 @@ mod tests {
     }
 
     // ── 运行环境字段 ──
+
+    #[test]
+    fn 无标签结尾的长环境字段安全截断() {
+        let html = format!("运行环境: x{}", "界".repeat(30));
+        let env = parse_environment(&html).expect("应保留完整字符");
+        assert_eq!(env.raw, format!("x{}", "界".repeat(21)));
+    }
+
+    #[test]
+    fn 侧别值前后有空白或多字节字符时安全解析() {
+        assert_eq!(
+            side_token("服务端 无效", "服务端"),
+            Some(SideTag::Unsupported)
+        );
+        assert_eq!(
+            side_token("服务端　需装", "服务端"),
+            Some(SideTag::Required)
+        );
+        assert_eq!(side_token("服务端😀未知", "服务端"), None);
+        assert_eq!(side_token("服务端 ", "服务端"), None);
+    }
 
     #[test]
     fn 解析服务端无效为仅客户端() {

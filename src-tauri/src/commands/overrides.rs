@@ -7,6 +7,13 @@ use triage_core::SideRequirement;
 
 /* ───────────────────────── 手动改判 ───────────────────────── */
 
+pub(super) fn lock_override_change(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::ScanRunningGuard, String> {
+    crate::ScanRunningGuard::try_acquire(flag)
+        .ok_or_else(|| "正在分类或生成，请等待结束后再修改分类。".into())
+}
+
 /// 记录一次手动改判。
 ///
 /// **备注是「不传就保留」，不是「不传就清空」。** 前端在只想改分类、
@@ -23,7 +30,8 @@ pub fn set_override(
     mod_id: String,
     requirement: SideRequirement,
     note: String,
-) -> triage_config::OverrideEntry {
+) -> Result<triage_config::OverrideEntry, String> {
+    let _scan_guard = lock_override_change(state.scan_running())?;
     let entry = triage_config::OverrideEntry {
         mod_id: mod_id.clone(),
         requirement,
@@ -58,21 +66,37 @@ pub fn set_override(
         }
     }
 
-    saved
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn clear_override(state: State<'_, AppState>, mod_id: String) {
+pub fn clear_override(state: State<'_, AppState>, mod_id: String) -> Result<(), String> {
+    let Some(_scan_guard) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
+        return Err("正在分类或生成，请等待结束后再撤销改判。".into());
+    };
+    state
+        .store()
+        .restore_automatic_verdicts(Some(std::slice::from_ref(&mod_id)))
+        .map_err(|error| format!("恢复自动分类失败，改判尚未撤销：{error}"))?;
     state.mutate_config(|c| {
         c.overrides.remove(&mod_id);
     });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn clear_all_overrides(state: State<'_, AppState>) {
+pub fn clear_all_overrides(state: State<'_, AppState>) -> Result<(), String> {
+    let Some(_scan_guard) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
+        return Err("正在分类或生成，请等待结束后再撤销改判。".into());
+    };
+    state
+        .store()
+        .restore_automatic_verdicts(None)
+        .map_err(|error| format!("恢复自动分类失败，改判尚未撤销：{error}"))?;
     state.mutate_config(|c| {
         c.overrides.clear();
     });
+    Ok(())
 }
 
 /* ───────────────────────── 内置客户端名单 ───────────────────────── */

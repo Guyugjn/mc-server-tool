@@ -13,6 +13,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
   AlertTriangle,
@@ -36,7 +37,7 @@ import {
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
 import { formatUserError, IN_TAURI } from "../lib/bridge";
-import { SIDE_META } from "../lib/types";
+import { SIDE_META, type CopyItem } from "../lib/types";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 
@@ -45,6 +46,67 @@ const FAILED_PREVIEW = 3;
 
 /** 「已复制」短暂提示的停留时长 */
 const COPIED_FLASH_MS = 2200;
+
+/** 保留原生表格语义；首帧和尚未量出高度时也只挂载有界窗口。 */
+export function OutputPreviewTable({ items }: { items: CopyItem[] }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const rowHeight = 28;
+  const headerHeight = 32;
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 8,
+    scrollMargin: headerHeight,
+    initialRect: { width: 800, height: 256 },
+  });
+  const window = virtualizer.getVirtualItems();
+  const start = window[0]?.index ?? 0;
+  const end = window.length ? window[window.length - 1]!.index + 1 : Math.min(24, items.length);
+  const top = start * rowHeight;
+  const bottom = Math.max(0, (items.length - end) * rowHeight);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    virtualizer.measure();
+  }, [items, virtualizer]);
+
+  return (
+    <div
+      ref={scrollRef}
+      className="max-h-64 overflow-auto rounded-[var(--radius-control)] bg-faint"
+      tabIndex={0}
+      role="region"
+      aria-label={t("output.preview")}
+    >
+      <table className="table-flat w-full table-fixed text-micro" aria-rowcount={items.length + 1}>
+        <colgroup><col style={{ width: "40%" }} /><col /><col style={{ width: 80 }} /></colgroup>
+        <thead className="surface-chrome sticky top-0 z-1">
+          <tr className="border-b border-hairline-strong text-left" style={{ height: headerHeight }}>
+            <th className="px-2.5 py-1.5">{t("output.col.file")}</th>
+            <th className="px-2 py-1.5">{t("output.col.target")}</th>
+            <th className="px-2 py-1.5">{t("output.col.size")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {top > 0 && <tr aria-hidden="true"><td colSpan={3} style={{ height: top, padding: 0, border: 0 }} /></tr>}
+          {items.slice(start, end).map((it, offset) => (
+            <tr key={`${start + offset}:${it.to}`} aria-rowindex={start + offset + 2} style={{ height: rowHeight }}>
+              <td className="px-2.5 py-1 font-mono text-ink-muted">
+                <span className="block truncate" title={it.file_name}>{it.file_name}</span>
+              </td>
+              <td className="px-2 py-1">
+                <span className="block truncate font-mono text-micro text-ink-faint" title={it.to}>{it.to}</span>
+              </td>
+              <td className="px-2 py-1 font-mono text-ink-faint tabular-nums whitespace-nowrap">{formatSize(it.file_size)}</td>
+            </tr>
+          ))}
+          {bottom > 0 && <tr aria-hidden="true"><td colSpan={3} style={{ height: bottom, padding: 0, border: 0 }} /></tr>}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export function Output() {
   const result = useApp((s) => s.result);
@@ -372,43 +434,7 @@ export function Output() {
                 （`overflow-auto` + `max-h-64`），而不是页面。 */}
             {preview && preview.items.length > 0 && (
               <div className="p-3">
-                <div className="max-h-64 overflow-auto rounded-[var(--radius-control)] bg-faint">
-                  <table className="table-flat w-full text-micro">
-                    <thead className="surface-chrome sticky top-0">
-                      <tr className="border-b border-hairline-strong text-left">
-                        <th className="px-2.5 py-1.5">
-                          {t("output.col.file")}
-                        </th>
-                        <th className="px-2 py-1.5">
-                          {t("output.col.target")}
-                        </th>
-                        <th className="w-16 px-2 py-1.5">
-                          {t("output.col.size")}
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.items.map((it) => (
-                        <tr key={it.to}>
-                          <td className="px-2.5 py-1 font-mono text-ink-muted">
-                            <span className="truncate">{it.file_name}</span>
-                          </td>
-                          <td className="max-w-0 px-2 py-1">
-                            <span
-                              className="block truncate font-mono text-micro text-ink-faint"
-                              title={it.to}
-                            >
-                              {it.to}
-                            </span>
-                          </td>
-                          <td className="px-2 py-1 font-mono text-ink-faint tabular-nums">
-                            {formatSize(it.file_size)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <OutputPreviewTable items={preview.items} />
               </div>
             )}
           </div>

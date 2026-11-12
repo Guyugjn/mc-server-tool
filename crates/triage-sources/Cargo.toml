@@ -17,9 +17,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
-
-[dev-dependencies]
-# 验证示例通过 `#[tokio::main]` 启动运行时；来源实现的退避由 triage-net 负责。
+# 文件级识别使用既有 SHA-512 实现，流式计算不占用异步工作线程。
+sha2 = { workspace = true }
 tokio = { workspace = true }
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。

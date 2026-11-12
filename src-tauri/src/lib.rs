@@ -60,6 +60,7 @@ mod path_probe;
 pub mod palette;
 mod proc;
 mod report;
+mod runtime_check;
 mod scanner;
 mod scripts;
 mod store;
@@ -264,7 +265,7 @@ impl AppState {
 
         // 新请求采用新的 TTL 视图；保留连接池与缓存共享状态。
         if ttl_changed {
-            self.rebuild_http(cfg.cache_ttl_secs);
+            self.rebuild_http();
         }
     }
 
@@ -299,7 +300,7 @@ impl AppState {
         }
 
         if ttl_changed {
-            self.rebuild_http(next.cache_ttl_secs);
+            self.rebuild_http();
         }
 
         next
@@ -314,7 +315,7 @@ impl AppState {
             persist_config_change(&self.config_cache, f, |next| self.config.save(next), true);
         result.map_err(|e| format!("保存配置失败：{e}"))?;
         if ttl_changed {
-            self.rebuild_http(next.cache_ttl_secs);
+            self.rebuild_http();
         }
         Ok(next)
     }
@@ -402,30 +403,39 @@ impl AppState {
         &self.classify_log
     }
 
-    /// 更新共享客户端的 TTL 视图；尚未构造成功时重新尝试初始化。
-    ///
-    /// 失败**不清空**已有客户端：换 TTL 失败不该让当前可用的网络直接不可用。
-    fn rebuild_http(&self, ttl_secs: u64) {
-        if let Ok(mut guard) = self.http.lock()
-            && let Some(current) = guard.as_ref()
-        {
+    /// 按配置锁、客户端锁、缓存有效期锁的顺序发布当前配置。
+    /// 未初始化时串行构造，避免同一目录出现互不共享的缓存管理器。
+    fn publish_http(&self) -> Result<(), String> {
+        let config = self
+            .config_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut http = self
+            .http
+            .lock()
+            .map_err(|_| "网络客户端状态异常，请重启程序".to_string())?;
+        let ttl_secs = config.cache_ttl_secs;
+        if let Some(current) = http.as_ref() {
             let next = current.with_cache_ttl(std::time::Duration::from_secs(ttl_secs));
-            *guard = Some(Arc::new(next));
-            tracing::info!(ttl_secs, "缓存有效期已更新，连接池与缓存状态保持共享");
-            return;
+            *http = Some(Arc::new(next));
+        } else {
+            *http = Some(Arc::new(make_http_client(&self.data_dir, ttl_secs)?));
         }
-        match make_http_client(&self.data_dir, ttl_secs) {
-            Ok(client) => {
-                if let Ok(mut guard) = self.http.lock() {
-                    *guard = Some(Arc::new(client));
-                }
-                tracing::info!(ttl_secs, "缓存有效期变更，已重建 HTTP 客户端");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "重建 HTTP 客户端失败，继续使用旧客户端");
-                self.record_init_failure("重建网络客户端", &e);
-            }
+        Ok(())
+    }
+
+    /// 更新共享客户端的有效期；构造失败不清空已有状态。
+    fn rebuild_http(&self) {
+        if let Err(e) = self.publish_http() {
+            tracing::warn!(error = %e, "重建 HTTP 客户端失败，继续使用旧客户端");
+            self.record_init_failure("重建网络客户端", &e);
         }
+    }
+
+    fn retry_http_init(&self) -> Result<(), String> {
+        self.publish_http()?;
+        self.clear_init_failure();
+        Ok(())
     }
 
     /// 记一条初始化失败，供前端查询。
@@ -586,20 +596,7 @@ fn show_startup_error(message: &str) {
 
     #[cfg(windows)]
     {
-        // mshta 的 `javascript:` URL 是**单行**的，换行与双引号都会把它弄坏。
-        //
-        // - 双引号 `"` → 单引号 `'`：JS 字符串用双引号包着，
-        //   里面再出现双引号会提前闭合；
-        // - 换行 → 空格：错误信息本来是多行的，压成一行才塞得进 URL。
-        //
-        // ⚠ 不再把单引号也换掉——`replace('\'', "'")` 是把字符换成它自己，
-        // 等于什么都没做，clippy 的 `no_effect_replace` 直接指出这一点。
-        // 实际上单引号在双引号包裹的 JS 字符串里是安全的，不需要处理。
-        let escaped = message.replace('"', "'").replace(['\r', '\n'], " ");
-
-        // VBScript 的字符串拼接是 `&`，这里不需要拼接，
-        // 整个提示已经压成一行了。
-        let script = format!("javascript:alert(\"{escaped}\");close();");
+        let script = startup_alert_script(message);
 
         // ⚠ 用 `visible` 而不是 `hidden`：`mshta` 的任务就是弹窗口，
         // 用 hidden 会把 `CREATE_NO_WINDOW` 加在它身上，对话框一样出不来。
@@ -614,8 +611,37 @@ fn show_startup_error(message: &str) {
     }
 }
 
+/// JSON 字符串编码覆盖路径反斜杠、引号及换行，避免错误文本变成脚本。
+#[cfg(any(windows, test))]
+fn startup_alert_script(message: &str) -> String {
+    let encoded = serde_json::to_string(message)
+        .unwrap_or_else(|_| "\"应用启动失败，请查看日志。\"".to_string());
+    format!("javascript:alert({encoded});close();")
+}
+
+#[cfg(test)]
+mod startup_alert_tests {
+    #[test]
+    fn 启动错误路径及引号经过完整字符串转义() {
+        let message = "C:\\new\\user\\日志 \"失败\"\n下一步";
+        let script = super::startup_alert_script(message);
+        let encoded = script
+            .strip_prefix("javascript:alert(")
+            .unwrap()
+            .strip_suffix(");close();")
+            .unwrap();
+        assert_eq!(serde_json::from_str::<String>(encoded).unwrap(), message);
+        assert!(!encoded.contains('\n'));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Err(message) = runtime_check::check() {
+        show_startup_error(&message);
+        std::process::exit(1);
+    }
+
     // ── 第一段：数据目录与日志，必须在 Builder 之前 ──
     //
     // 顺序上的硬约束：日志要写进数据目录 → 数据目录要能算出来。
@@ -679,7 +705,7 @@ pub fn run() {
         );
     }
 
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         // 背景图自定义协议。
         //
         // **必须注册在 Builder 链上**：自定义协议要在窗口/WebView 创建时就已存在，
@@ -895,6 +921,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app::app_info,
+            commands::updates::check_for_updates,
             commands::app::probe_data_dir,
             commands::app::data_location_seen,
             commands::app::mark_data_location_seen,
@@ -948,8 +975,14 @@ pub fn run() {
             adaptive_text::get_adaptive_text,
             adaptive_text::adaptive_text_diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("应用启动失败");
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        tracing::error!(%error, "应用启动失败");
+        show_startup_error(&format!(
+            "应用启动失败：{error}。请检查或修复 WebView2 Runtime，确认程序目录可写；详细信息见程序旁 data/logs。"
+        ));
+        std::process::exit(1);
+    }
 }
 
 /// 构造一个 HTTP 客户端。
@@ -1032,6 +1065,128 @@ pub(crate) static FRONTEND_READY_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 延迟发布旧有效期不能覆盖新配置并影响旧客户端() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("modtriage_ttl交错_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = triage_config::Config {
+            cache_ttl_secs: 0,
+            ..Default::default()
+        };
+        let client = make_http_client(&root, 600).unwrap();
+        let state = AppState {
+            config: triage_config::ConfigStore::new(root.join("config.json")),
+            config_cache: Mutex::new(cfg),
+            background_lock: Mutex::new(()),
+            data_dir: root.clone(),
+            logging_warning: None,
+            store: store::Store::new(&root),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_running: Arc::new(AtomicBool::new(false)),
+            build_cancel: Arc::new(AtomicBool::new(false)),
+            build_running: Arc::new(AtomicBool::new(false)),
+            apply_cancel: Arc::new(AtomicBool::new(false)),
+            apply_running: Arc::new(AtomicBool::new(false)),
+            classify_log: classify_log::ClassifyLog::new(),
+            http: Mutex::new(Some(Arc::new(client))),
+            init_error: Mutex::new(None),
+            palette_cache: Mutex::new(None),
+        };
+        let old = state.http().unwrap();
+        let key = triage_net::CacheKey::new("测试", "共享有效期");
+        old.cache().put(key.clone(), "保留".into()).await;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                let previous_ttl = state.config().cache_ttl_secs;
+                assert_eq!(previous_ttl, 0);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                state.rebuild_http();
+            });
+            ready_rx.recv().unwrap();
+            state.mutate_config(|config| config.cache_ttl_secs = 600);
+            go_tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(state.config().cache_ttl_secs, 600);
+        assert_eq!(old.cache().get(&key).await.as_deref(), Some("保留"));
+        assert_eq!(
+            state.http().unwrap().cache().get(&key).await.as_deref(),
+            Some("保留")
+        );
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                assert_eq!(state.config().cache_ttl_secs, 600);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                state.retry_http_init().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            state.mutate_config(|config| config.cache_ttl_secs = 0);
+            go_tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(old.cache().get(&key).await, None);
+        state.mutate_config(|config| config.cache_ttl_secs = 700);
+        let after_retry = state.http().unwrap();
+        let second = triage_net::CacheKey::new("测试", "重试后共享");
+        after_retry.cache().put(second.clone(), "共享".into()).await;
+        assert_eq!(old.cache().get(&second).await.as_deref(), Some("共享"));
+        drop(old);
+        drop(after_retry);
+        state.mutate_config(|config| config.cache_ttl_secs = 600);
+        *state.http.lock().unwrap() = None;
+        let barrier = std::sync::Barrier::new(2);
+        let clients = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                state.retry_http_init().unwrap();
+                state.http().unwrap()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                state.retry_http_init().unwrap();
+                state.http().unwrap()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let third = triage_net::CacheKey::new("测试", "并发初始化");
+        clients
+            .0
+            .cache()
+            .put(third.clone(), "同一缓存".into())
+            .await;
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            clients.1.cache().get(&third).await.as_deref(),
+            Some("同一缓存")
+        );
+        drop(clients);
+        state.mutate_config(|config| config.cache_ttl_secs = 0);
+        *state.http.lock().unwrap() = None;
+        state.retry_http_init().unwrap();
+        let first_client = state.http().unwrap();
+        let minimum = triage_net::CacheKey::new("测试", "首次构造最短有效期");
+        first_client
+            .cache()
+            .put(minimum.clone(), "保留".into())
+            .await;
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            first_client.cache().get(&minimum).await.as_deref(),
+            Some("保留")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn 扫描守卫拒绝重入并在退出后释放() {

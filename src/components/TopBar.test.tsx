@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { TopBar } from "./TopBar";
 import { useApp } from "../store/app";
 import { t } from "../i18n";
+import * as geometry from "../lib/indicator-geometry";
 import { idleTask } from "../lib/types";
 
 vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), IN_TAURI: true }));
@@ -75,4 +76,18 @@ it("主操作保留自身高度，不再让按钮溢出标题槽", () => {
   const { container } = render(<TopBar />);
   expect(container.querySelector(".page-heading-actions")?.classList.contains("h-6")).toBe(false);
   expect(screen.getByRole("button", { name: t("classify.startScan") })).toBeTruthy();
+});
+
+
+it("标签线换算使用自身外层，而不是中间按钮组的offsetParent", () => {
+  const measure = vi.spyOn(geometry, "indicatorGeometry").mockReturnValue({ left: 28.5, top: 0, width: 76.25, height: 32 });
+  try {
+    const { container } = render(<TopBar />);
+    const root = container.querySelector('[role="tablist"]')!;
+    const active = root.querySelector('[data-tab-active="true"]')!;
+    expect(measure).toHaveBeenCalledWith(root, active);
+    const line = root.querySelector('span.absolute[aria-hidden]') as HTMLElement;
+    expect(line.style.left).toBe("36.5px");
+    expect(line.style.width).toBe("60.25px");
+  } finally { measure.mockRestore(); }
 });

@@ -86,6 +86,22 @@ export const zhCN = {
   "task.applyTitle": "复制",
   "task.scanning": "正在扫描 {done} / {total}",
   "task.percentValue": "{percent}%",
+  "task.warning.scanRunning": "扫描期间请勿更改、移动或删除正在扫描的文件。",
+  "task.warning.buildRunning": "生成期间请勿更改、移动或删除输入文件及输出目录中的文件。",
+  "task.warning.scanTitle": "扫描已中断",
+  "task.warning.buildTitle": "生成已中断",
+  "task.warning.scanMessage": "扫描未正常完成，请检查原因后重新扫描。",
+  "task.warning.buildMessage": "生成未正常完成，输出目录中的文件可能不完整，请检查后重新生成。",
+  "task.warning.cancelled": "操作已停止。",
+  "task.warning.confirm": "确认",
+  "task.warning.scanBusy": "扫描进行中，请等待完成或停止后再更换目录。",
+  "task.warning.scanCancelledTitle": "扫描已停止",
+  "task.warning.buildCancelledTitle": "生成已停止",
+  "task.warning.scanCancelledMessage": "扫描已取消，结果可能不完整，请重新扫描。",
+  "task.warning.buildCancelledMessage": "生成已取消，输出目录中的文件可能不完整，请检查后重新生成。",
+  "task.warning.cancelFailedTitle": "停止请求未能完成",
+  "task.warning.cancelFailedMessage": "任务可能仍在运行，请继续留意任务状态。",
+  "task.warning.cancelTooLate": "停止请求未能及时生效，任务已结束。",
 
   /* ═══════════════ 自绘标题栏 ═══════════════ */
 
@@ -129,7 +145,7 @@ export const zhCN = {
 
   /* ── 页面级标题（第 18.2 节第 4 点：标题 + 副标题） ── */
 
-  "classify.title": "分类结果",
+  "classify.title": "分类模组",
   "classify.subtitle.idle": "判断每个模组该装在哪边",
   "classify.subtitle.scanning": "正在扫描 {done} / {total}",
 
@@ -426,10 +442,10 @@ export const zhCN = {
   "build.classify.summary":
     "两端都需要 {both} 个 · 仅客户端 {client} 个 · 待确认 {unresolved} 个",
   "build.classify.pendingNote":
-    "还有 {count} 个待确认。请先调整分类，或明确确认忽略；忽略后它们不会复制到服务端。",
-  "build.classify.acceptUnresolved": "忽略这 {count} 个待确认项，直接生成",
+    "还有 {count} 个待确认。请先核对分类，或明确确认将它们一起保留到服务端。",
+  "build.classify.acceptUnresolved": "保留这 {count} 个待确认项并生成",
   "build.classify.acceptUnresolvedHint":
-    "这些模组所有数据源都没有给出结论。忽略意味着它们不会进入服务端，联机时若确实需要，可能出现缺内容的报错。",
+    "这些模组的服务端需求尚未确认，可能存在证据冲突。确认后会与两端都需要的模组一起复制，待确认标签和证据保持不变；若开服失败，请根据检测结果进一步核对。",
   "build.classify.needScan": "请先完成当前实例的模组分类。",
   "build.classify.needReview": "请确认待确认项的处理方式后再生成。",
   "build.classify.empty": "所选目录未发现模组，请检查目录后重新分类。",
@@ -539,7 +555,7 @@ export const zhCN = {
   "build.zipAfter": "同时生成 zip",
   "build.zipAfterHint": "额外输出一份压缩包，便于分发",
   "build.zipOnly": "只输出 ZIP",
-  "build.zipOnlyHint": "在临时目录生成并打包，成功后清理临时目录，不修改已有服务端目录。",
+  "build.zipOnlyHint": "在临时目录生成并打包，ZIP 写入所选空目录；成功后清理临时目录，不修改已有服务端目录。",
   "build.serverIcon": "服务端图标（可选）",
   "build.serverIconHint":
     "选择后会自动缩为 64×64 的 server-icon.png，玩家在多人游戏列表中可见。不选则不生成。",
@@ -607,8 +623,8 @@ export const zhCN = {
   "settings.tab.sources": "数据源",
   "settings.tab.scan": "扫描行为",
   "settings.tab.overrides": "改判记录",
-  "settings.tab.rules": "判定规则",
-  "settings.tab.paths": "路径",
+  "settings.tab.about": "关于",
+  "settings.tab.paths": "常规设置",
   "settings.tab.appearance": "外观",
 
   /* ── 设置分区导航（左侧栏）──
@@ -631,15 +647,14 @@ export const zhCN = {
   "settings.desc.sources": "麦块、Modrinth、MC百科、CurseForge 的启停与查询顺序",
   "settings.desc.scan": "重试次数、缓存有效期、复筛待确认项",
   "settings.desc.overrides": "手工改判记录与备注，可逐条撤销",
-  "settings.desc.rules": "本地判定规则表（只读，顺序即语义）",
-  "settings.desc.paths": "上次扫描目录、三个落地目录、导出位置",
-  "settings.desc.appearance": "主题、视觉风格、背景图、信息密度",
+  "settings.desc.about": "程序版本、作者、仓库链接与更新检测",
+  "settings.desc.paths": "环境自检、Java、目录路径与程序数据管理",
+  "settings.desc.appearance": "皮肤、玻璃材质、背景图与配色",
 
   /* ── 设置分组（第 8.1 节：按用户任务分组） ── */
 
   "settings.group.ui": "界面",
-  "settings.groupHint.scan": "数据源、扫描行为、改判记录与判定规则决定扫描结果怎么来的。",
-  "settings.groupHint.server": "服务端默认值与路径决定生成出来的目录长什么样。",
+  "settings.groupHint.scan": "数据源、扫描行为与改判记录决定扫描结果怎么来的。",
   "settings.groupHint.ui": "外观只影响显示，不改变任何判定结果。",
 
   /* ── 设置：数据源 ── */
@@ -695,6 +710,29 @@ export const zhCN = {
 
   /* ── 设置：扫描行为 ── */
 
+  "build.java32Reason": "当前选择的是 32 位 Java，服务端可能因内存地址空间不足而无法启动。",
+  "build.java32Fix": "建议安装并选择与游戏版本匹配的 64 位 JDK；确需继续时，请明确确认下方 Java 风险。",
+  "build.java32Badge": "32 位 · 内存受限",
+  "program.title": "关于 MC服务器工具",
+  "program.description": "分类模组、整理服务端包，并保留可追溯的判定依据。",
+  "program.fontLicense": "字体与开源许可",
+  "program.fontDescription": "内置 Noto Sans SC 可变中文字体，支持离线显示，使用 SIL 开源字体许可证 1.1。",
+  "program.fontLicenseExpand": "查看完整字体许可",
+  "program.author": "作者",
+  "program.repository": "项目仓库",
+  "program.openRepository": "打开仓库",
+  "program.updates": "检查更新",
+  "program.updateDescription": "仅在点击时查询 GitHub 公开正式发布版本，不自动下载或安装；私有仓库或未发布版本会提示无法检查。",
+  "program.check": "检查更新",
+  "program.checking": "正在检查更新…",
+  "program.openReleases": "打开发布页面",
+  "program.notChecked": "尚未检查更新。",
+  "program.available": "发现新版本 v{latest}，当前为 v{current}。请在发布页面查看说明并下载。",
+  "program.current": "当前为 v{current}，公开正式版为 v{latest}，未发现更高版本。",
+  "build.steps.viewing": "正在查看",
+  "build.steps.pending": "未开始",
+  "build.steps.keyboardHint": "方向键移动焦点，Enter 或空格打开步骤。",
+  "scan.controls.selected": "已选",
   "scan.retries.title": "失败重试",
   "scan.retries.desc": "单个模组查询失败后的重试次数。间隔约 1 秒、3 秒，并加入随机抖动。",
   "scan.retries.count": "{count} 次",
@@ -903,30 +941,40 @@ export const zhCN = {
 
   /* ── 设置：外观 ── */
 
+  "ap.scale.title": "界面大小",
+  "ap.scale.desc": "字体、按钮、表格与间距一起缩放，不改变窗口尺寸。",
+  "ap.scale.current": "当前界面大小：{percent}%",
+  "ap.scale.reset": "恢复 100%",
+  "ap.scale.hint": "100% 为默认渲染比例。非整数缩放可能让小字发虚；希望显示更多内容时，优先选择紧凑布局。修改后自动保存。",
+  "ap.layout.title": "布局大小",
+  "ap.layout.compact": "紧凑布局",
+  "ap.layout.standard": "标准布局",
+  "ap.layout.hint": "紧凑布局使用较小字号、按钮和留白，不压缩整张界面。切换布局会恢复 100% 渲染，以尽量保持文字清晰。",
+  "ap.scale.failed": "界面大小调整失败：{detail}。请重试或重新启动程序。",
   "ap.skin.title": "皮肤",
   "ap.skin.darkGroup": "黑色系",
   "ap.skin.lightGroup": "白色系",
-  "ap.skin.desc": "每套皮肤是一整套配色，切换后立即生效并自动保存。不会清除背景图与其它设置。",
+  "ap.skin.desc": "五个系列，各有深浅两款。切换表面、边缘与高光，不改变玻璃材质、轻量模式或壁纸设置。",
   "ap.skin.graphite": "石墨",
-  "ap.skin.graphiteDesc": "中性深灰，长时间看表格最省眼。",
-  "ap.skin.harbor": "港湾",
-  "ap.skin.harborDesc": "青灰底色，冷调但不刺眼。",
-  "ap.skin.moss": "苔原",
-  "ap.skin.mossDesc": "灰绿底色，安静耐看。",
-  "ap.skin.clay": "陶土",
-  "ap.skin.clayDesc": "暖灰底色，暖调但不腻。",
-  "ap.skin.carbon": "碳黑",
-  "ap.skin.carbonDesc": "近乎无彩，极简专注。",
+  "ap.skin.graphiteDesc": "极简黑白 · 深色，冷静的墨面与利落银边。",
+  "ap.skin.harbor": "深海",
+  "ap.skin.harborDesc": "冷调海蓝 · 深色，深海蓝层次与冰蓝高光。",
+  "ap.skin.moss": "夜苔",
+  "ap.skin.mossDesc": "自然苔绿 · 深色，林下绿底与柔和叶色。",
+  "ap.skin.clay": "赤陶",
+  "ap.skin.clayDesc": "温润砂陶 · 深色，陶土暖面与铜色轮廓。",
+  "ap.skin.carbon": "紫晶",
+  "ap.skin.carbonDesc": "个性紫晶 · 深色，深紫晶面与清晰紫光。",
   "ap.skin.paper": "纸白",
-  "ap.skin.paperDesc": "暖白纸感，白天截图最干净。",
-  "ap.skin.frost": "霜白",
-  "ap.skin.frostDesc": "冷白底色，通透轻盈。",
-  "ap.skin.blush": "藕粉",
-  "ap.skin.blushDesc": "极淡粉白，柔和克制。",
-  "ap.skin.cream": "奶油暖白",
-  "ap.skin.creamDesc": "柔和奶油色，温暖自然。",
-  "ap.skin.lavender": "薰衣草白",
-  "ap.skin.lavenderDesc": "淡淡紫调，宁静柔和。",
+  "ap.skin.paperDesc": "极简黑白 · 浅色，干净纸面与克制灰阶。",
+  "ap.skin.frost": "冰湾",
+  "ap.skin.frostDesc": "冷调海蓝 · 浅色，冰白蓝面与清透细边。",
+  "ap.skin.blush": "晨苔",
+  "ap.skin.blushDesc": "自然苔绿 · 浅色，浅苔白面与清新绿影。",
+  "ap.skin.cream": "砂岩",
+  "ap.skin.creamDesc": "温润砂陶 · 浅色，砂岩白面与温暖陶色。",
+  "ap.skin.lavender": "浅晶",
+  "ap.skin.lavenderDesc": "个性紫晶 · 浅色，淡紫白面与轻盈晶边。",
   "ap.skin.hint": "缩略图用的是该皮肤本身的配色，所见即所得。",
 
   "ap.material.title": "玻璃材质",
@@ -934,15 +982,19 @@ export const zhCN = {
   "ap.material.frosted": "毛玻璃",
   "ap.material.frostedDesc": "细腻均匀的磨砂与柔和亮边。",
   "ap.material.liquid": "液态玻璃",
-  "ap.material.liquidDesc": "更强的折射与清晰高光，层次更立体。",
-  "ap.material.hint": "有背景图时更容易观察玻璃的边缘与高光。",
+  "ap.material.liquidDesc": "导航与按钮组局部折射，正文和表格保持清晰。",
+  "ap.material.hint": "有背景图时更容易观察边缘与高光。液态折射仅作用于导航和顶部按钮组；不支持时自动保留静态高光。",
+  "ap.lightweight.title": "轻量模式",
+  "ap.lightweight.hint": "保留壁纸与透明度，暂停背景模糊和局部折射。玻璃材质与模糊参数会保留，关闭后恢复。",
+  "ap.lightweight.active": "轻量模式已开启：壁纸与透明度保留，模糊和折射暂不绘制。",
+  "ap.lightweight.lifecycle": "窗口隐藏或最小化时暂停视觉动画；分类、下载、生成与日志继续运行。拖动窗口不降低效果。",
 
   "ap.glass.off": "关闭玻璃（纯色界面）",
   "ap.glass.offHint": "当前为不透明纯色：壁纸被完全遮住，不做背景模糊。材质选择已保留，关闭此开关即恢复。",
 
   "ap.reset": "恢复默认外观",
   "ap.resetHint":
-    "将皮肤、主题、材质、背景、配色、密度一并恢复为默认：纸白 + 浅色 + 毛玻璃 + 无背景 + 自动配色 + 宽松。",
+    "将皮肤、主题、材质、背景与配色恢复为默认：纸白 + 浅色 + 毛玻璃 + 无背景 + 自动配色，并关闭轻量模式。",
 
   "ap.palette.title": "配色",
   "ap.palette.desc":
@@ -994,10 +1046,6 @@ export const zhCN = {
   "ap.bg.picked": "背景已更新",
   "ap.bg.loadFailed": "无法读取背景图（文件可能已被删除）。请重新选择。",
 
-  "ap.density.title": "信息密度",
-  "ap.density.desc": "仅影响表格行高，不改变字号。",
-  "ap.density.comfortable": "宽松（一屏约 10 行）",
-  "ap.density.compact": "紧凑（一屏约 15 行）",
 
   "ap.check.title": "环境自检",
   "ap.check.desc": "检查配置目录、数据源、网络与 Java 是否就绪。",
@@ -1007,12 +1055,11 @@ export const zhCN = {
   "ap.check.failedNotice":
     "有项目未通过。未通过的项不一定会阻止使用，但会使对应功能不可用或被削弱。",
 
-  "ap.version.title": "版本",
   "ap.version.app": "程序版本",
   "ap.version.platform": "平台",
   "ap.version.license": "许可",
 
-  "ap.hint": "主题、风格与密度会立即生效并保存，下次打开软件时自动恢复。窗口大小与位置也会记录。",
+  "ap.hint": "外观调整会立即生效并保存，下次打开软件时自动恢复。列表统一使用紧凑行高，实际可见行数随窗口大小变化。窗口大小与位置也会记录。",
 
   /* ═══════════════ 首次引导 ═══════════════ */
 

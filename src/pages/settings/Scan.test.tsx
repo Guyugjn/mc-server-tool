@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
 import { ScanSettings } from "./Scan";
 import { useApp } from "../../store/app";
 import * as api from "../../lib/bridge";
@@ -69,6 +70,78 @@ describe("COR-BD03F：缓存时长精确显示", () => {
     fireEvent.click(screen.getByRole("button", { name: "3 天" }));
     await waitFor(() => expect(api.setCacheTtl).toHaveBeenCalledWith(3));
     await waitFor(() => expect(useApp.getState().config?.cache_ttl_secs).toBe(259200));
+  });
+});
+
+describe("扫描设置离散选项的可读状态", () => {
+  it("重试0至5次直接可选，当前次数及推荐保持完整，选中态不只靠颜色", async () => {
+    await act(async () => { render(<ScanSettings />); });
+    const retries = screen.getByRole("group", { name: "失败重试" });
+    const choices = within(retries).getAllByRole("button");
+    expect(choices).toHaveLength(6);
+    for (const count of [0, 1, 2, 3, 4, 5]) {
+      const choice = within(retries).getByRole("button", { name: `${count} 次` });
+      expect(choice.getAttribute("aria-pressed")).toBe(String(count === 2));
+    }
+    const selected = within(retries).getByRole("button", { name: "2 次" });
+    expect(within(selected).getByText("已选")).toBeTruthy();
+    expect(selected.querySelector("svg")).toBeTruthy();
+    const summary = document.querySelector(".scan-retries-summary");
+    expect(summary?.textContent).toContain("2 次");
+    expect(summary?.textContent).toContain("推荐");
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1, 2, 3, 4, 5])("选择%d次只更新原重试配置", async (count) => {
+    await act(async () => { render(<ScanSettings />); });
+    const retries = screen.getByRole("group", { name: "失败重试" });
+    fireEvent.click(within(retries).getByRole("button", { name: `${count} 次` }));
+    await waitFor(() => expect(useApp.getState().config?.scan.retries).toBe(count));
+    expect(useApp.getState().config?.cache_ttl_secs).toBe(259200);
+    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    const selected = within(retries).getByRole("button", { name: `${count} 次` });
+    expect(selected.getAttribute("aria-pressed")).toBe("true");
+    expect(within(selected).getByText("已选")).toBeTruthy();
+  });
+
+  it("缓存每个预设选中后都有勾选与文字，保留后端天数契约", async () => {
+    await act(async () => { render(<ScanSettings />); });
+    const group = screen.getByRole("group", { name: "保留时长" });
+    for (const days of [3, 7, 30, 90]) {
+      const choice = within(group).getByRole("button", { name: `${days} 天` });
+      fireEvent.click(choice);
+      await waitFor(() => expect(api.setCacheTtl).toHaveBeenLastCalledWith(days));
+      await waitFor(() => expect(choice.getAttribute("aria-pressed")).toBe("true"));
+      expect(within(choice).getByText("已选")).toBeTruthy();
+      expect(choice.querySelector("svg")).toBeTruthy();
+      expect(group.querySelectorAll('[aria-pressed="true"]')).toHaveLength(1);
+    }
+  });
+
+  it("自定义秒数保留显式选中标记，选择预设前不改写", async () => {
+    useApp.setState({ config: config(259201) });
+    await act(async () => { render(<ScanSettings />); });
+    const group = screen.getByRole("group", { name: "保留时长" });
+    const custom = within(group).getByRole("button", { name: "自定义（259201 秒）" });
+    expect(within(custom).getByText("已选")).toBeTruthy();
+    fireEvent.click(custom);
+    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    fireEvent.click(within(group).getByRole("button", { name: "7 天" }));
+    await waitFor(() => expect(useApp.getState().config?.cache_ttl_secs).toBe(7 * 86400));
+    expect(within(group).queryByRole("button", { name: "自定义（259201 秒）" })).toBeNull();
+  });
+
+  it("专用样式使用主题墨色、非颜色轮廓、键盘焦点和不拆字布局", () => {
+    const css = readFileSync("src/pages/settings/scan-controls.css", "utf8");
+    expect(css).toContain("var(--color-ink)");
+    expect(css).toContain("border-color: currentColor");
+    expect(css).toContain(":focus-visible");
+    expect(css).toContain("white-space: nowrap");
+    expect(css).toContain("flex-wrap: wrap");
+    expect(css).toContain("overflow-wrap: anywhere");
+    expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
   });
 });
 

@@ -380,7 +380,10 @@ impl InflightGeneration {
     }
 }
 
-pub(crate) struct InflightTicket(Arc<InflightGeneration>);
+/// 固定扫描代次的取消票据，重建全局额度不会让旧票据重新生效。
+/// 可在阻塞文件读取或备用查询前检查，不持有任何在途许可。
+#[derive(Clone)]
+pub struct InflightTicket(Arc<InflightGeneration>);
 
 impl InflightTicket {
     pub(crate) async fn cancelled(&self) {
@@ -404,7 +407,8 @@ impl InflightTicket {
             })
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    /// 查询捕获代次是否已取消；不受下一轮扫描重建的影响。
+    pub fn is_closed(&self) -> bool {
         self.0.semaphore.is_closed()
     }
 }
@@ -482,7 +486,8 @@ impl InflightLimiter {
         self.ticket().acquire().await
     }
 
-    pub(crate) fn ticket(&self) -> InflightTicket {
+    /// 捕获当前扫描代次，供多阶段操作持续观察同一次取消。
+    pub fn ticket(&self) -> InflightTicket {
         InflightTicket(self.snapshot())
     }
 
@@ -537,6 +542,23 @@ impl InflightPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 取消票据跨重建仍绑定旧扫描代次() {
+        let limiter = InflightLimiter::new(1);
+        let old = limiter.ticket();
+        assert!(!old.is_closed());
+        limiter.close();
+        assert!(old.is_closed());
+        assert!(limiter.rebuild_if_closed());
+        assert!(!limiter.is_closed());
+        assert!(old.is_closed(), "重建不得掩盖旧代次的取消");
+        let current = limiter.ticket();
+        assert!(!current.is_closed());
+        limiter.close();
+        assert!(current.is_closed());
+        assert!(old.is_closed());
+    }
 
     #[tokio::test]
     async fn 不同来源使用独立并发限制() {

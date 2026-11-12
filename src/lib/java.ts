@@ -1,15 +1,10 @@
 /**
  * Minecraft 版本与 Java 主版本的对应关系。
  *
- * 这张表是 Minecraft 的**硬事实**，不是经验值。分界点尤其关键：
- * 1.20.4 与 1.20.5 只差一个小版本，Java 要求却从 17 跳到 21。
- *
- * 后端 `src-tauri/src/builder.rs` 的 `required_java_for` 是同一张表的另一份
- * 实现（那边要给安装器与启动脚本用）。两份必须一致——这里多一份是为了
- * 让界面能在**不调后端**的情况下画出「各版本推荐」对照表。
- *
- * 两侧测试均读取 `java-requirements.fixture.json`，覆盖版本分界与解析边界。
+ * 前端推断、中文对照表与后端 required_java_for 共用内嵌生产规则，
+ * 不依赖网络、磁盘文件或后端调用。独立契约样本覆盖版本分界与解析边界。
  */
+import javaRequirements from "./java-requirements.rules.json";
 
 /** 一条对照记录。 */
 export interface JavaRecommendation {
@@ -27,12 +22,9 @@ export interface JavaRecommendation {
  * 只列到 1.8 为止：更早的版本（1.6 及以前）不在本工具的适用范围内，
  * 列出来只会让表格变长而没有决策价值。
  */
-export const JAVA_TABLE: JavaRecommendation[] = [
-  { range: "1.20.5 及以后", major: 21, samples: ["1.21.10", "1.21.1", "1.20.6"] },
-  { range: "1.18 – 1.20.4", major: 17, samples: ["1.20.4", "1.19.2", "1.18.2"] },
-  { range: "1.17.x", major: 16, samples: ["1.17.1"] },
-  { range: "1.8 – 1.16.5", major: 8, samples: ["1.16.5", "1.12.2", "1.8.9"] },
-];
+export const JAVA_TABLE: JavaRecommendation[] = javaRequirements.rules.map(
+  ({ range, major, samples }) => ({ range, major, samples: [...samples] }),
+);
 
 /**
  * 解析版本号的前三段。解析不出来返回 null。
@@ -60,26 +52,18 @@ export function parseVersion(v: string): [number, number, number] | null {
 /**
  * 某个游戏版本需要的 Java 主版本。解析不出来返回 null（不猜）。
  *
- * 与后端 `required_java_for` 逐分支对齐：
- * - 主版本不是 1（如 26.2）→ 按当前最新要求给 21
- * - 1.0–1.16 → 8
- * - 1.17 → 16
- * - 1.18 / 1.19 → 17
- * - 1.20 → patch ≥ 5 时 21，否则 17
- * - 1.21 及以后 → 21
+ * 规则按次版本、补丁版本阈值从新到旧排列；其他主版本使用共享默认要求。
  */
 export function requiredJavaFor(gameVersion: string): number | null {
   const parsed = parseVersion(gameVersion);
   if (!parsed) return null;
   const [major, minor, patch] = parsed;
 
-  if (major !== 1) return 21;
+  if (major !== javaRequirements.version_major) return javaRequirements.default_java;
 
-  if (minor <= 16) return 8;
-  if (minor === 17) return 16;
-  if (minor === 18 || minor === 19) return 17;
-  if (minor === 20) return patch >= 5 ? 21 : 17;
-  return 21;
+  return javaRequirements.rules.find(({ from }) =>
+    minor > from[0]! || (minor === from[0]! && patch >= from[1]!),
+  )?.major ?? javaRequirements.default_java;
 }
 
 /**

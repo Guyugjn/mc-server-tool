@@ -1,6 +1,6 @@
 /** 使用真实 App 宿主验证初始化与扫描不会重挂结果工作区。 */
 import { useEffect } from "react";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import { useApp } from "./store/app";
@@ -28,7 +28,7 @@ vi.mock("./pages/Results", () => ({ Results: () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, appInfo: null, scanError: null, scanning: false, result: null, live: [], showWizard: false, notices: [] });
+  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, appInfo: null, scanError: null, scanning: false, building: false, taskWarnings: [], taskWarningSeen: [], result: null, live: [], showWizard: false, notices: [] });
 });
 afterEach(cleanup);
 
@@ -100,4 +100,46 @@ it("生成工作区首次访问才懒加载，切换模块后保留同一份草�
   act(() => useApp.setState({ module: "build" }));
   expect(screen.getByRole("textbox", { name: "生成草稿" })).toBe(输入);
   expect(输入.value).toBe("保留生成配置");
+});
+
+
+it("任务提醒和确认框跨模块导航始终挂在真实应用宿主", async () => {
+  render(<App />);
+  act(() => useApp.setState({ scanning: true }));
+  expect(screen.getByText("扫描期间请勿更改、移动或删除正在扫描的文件。")).toBeTruthy();
+  await act(async () => useApp.setState({ module: "build" }));
+  await screen.findByRole("textbox", { name: "生成草稿" });
+  expect(screen.getByText("扫描期间请勿更改、移动或删除正在扫描的文件。")).toBeTruthy();
+  act(() => { useApp.setState({ scanning: false, building: true }); });
+  expect(screen.getByText("生成期间请勿更改、移动或删除输入文件及输出目录中的文件。")).toBeTruthy();
+  act(() => { useApp.setState({ module: "classify", building: false }); useApp.getState().warnTask("跨页测试", "build", "生成失败"); });
+  const 弹窗 = screen.getByRole("alertdialog");
+  expect(弹窗.textContent).toContain("输出目录中的文件可能不完整");
+  act(() => useApp.setState({ module: "build" }));
+  expect(screen.getByRole("alertdialog")).toBe(弹窗);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.getByRole("alertdialog")).toBe(弹窗);
+  fireEvent.click(screen.getByRole("button", { name: "确认" }));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("拖动区按下不再降级，隐藏时业务状态继续同步且恢复不重挂宿主", () => {
+  const { container } = render(<App />);
+  const host = screen.getByTestId("结果宿主");
+  const drag = document.createElement("div");
+  drag.dataset.tauriDragRegion = "deep";
+  container.append(drag);
+  fireEvent.mouseDown(drag);
+  expect(document.documentElement.classList.contains("is-dragging")).toBe(false);
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  visibility.mockReturnValue("hidden");
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(document.documentElement.dataset.visualPaused).toBe("true");
+  act(() => useApp.setState({ scanning: false, result: 批次(8) }));
+  expect(host.textContent).toContain("批次8");
+  visibility.mockReturnValue("visible");
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(document.documentElement.dataset.visualPaused).toBeUndefined();
+  expect(screen.getByTestId("结果宿主")).toBe(host);
+  visibility.mockRestore();
 });

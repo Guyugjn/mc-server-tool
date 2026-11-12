@@ -42,6 +42,37 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe("整体界面大小", () => {
+  it("旧配置默认100%，六档比例可选并显示当前值", () => {
+    render(<AppearanceSettings />);
+    const 分组=screen.getByRole("group",{name:"界面大小"});
+    expect(within(分组).getAllByRole("button").map(项=>项.textContent)).toEqual(["75%","80%","90%","100%","110%","125%"]);
+    expect(within(分组).getByRole("button",{name:"100%"}).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("当前界面大小：100%")).toBeTruthy();
+  });
+  it("选择比例与恢复默认均调用真实设置动作", async () => {
+    const 原动作=useApp.getState().setUiScale;
+    const 设置=vi.fn(async()=>{});useApp.setState({setUiScale:设置});
+    try {
+      render(<AppearanceSettings />);
+      fireEvent.click(screen.getByRole("button",{name:"80%"}));
+      fireEvent.click(screen.getByRole("button",{name:"恢复 100%"}));
+      expect(设置.mock.calls).toEqual([[80],[100]]);
+    } finally {cleanup();useApp.setState({setUiScale:原动作});}
+  });
+  it("默认选中紧凑布局，可主动切换标准布局",()=>{
+    const 原动作=useApp.getState().setCompactLayout;const 设置=vi.fn(async()=>{});useApp.setState({setCompactLayout:设置});
+    try {render(<AppearanceSettings />);expect(screen.getByRole('button',{name:'紧凑布局'}).getAttribute('aria-pressed')).toBe('true');fireEvent.click(screen.getByRole('button',{name:'标准布局'}));expect(设置).toHaveBeenCalledWith(false);}
+    finally {cleanup();useApp.setState({setCompactLayout:原动作});}
+  });
+  it("原生应用失败通知用户而不是静默忽略", async()=>{
+    const 原动作=useApp.getState().setUiScale;const 原通知=useApp.getState().notify;
+    const 错误=vi.fn();useApp.setState({setUiScale:vi.fn(async()=>{throw Error("缩放失败");}),notify:{...原通知,error:错误}});
+    try {render(<AppearanceSettings />);await act(async()=>fireEvent.click(screen.getByRole("button",{name:"80%"})));expect(错误).toHaveBeenCalledWith(expect.stringContaining("界面大小调整失败"));}
+    finally {cleanup();useApp.setState({setUiScale:原动作,notify:原通知});}
+  });
+});
+
 describe("背景预览与提示", () => {
   it.each<[BackgroundFit, string, string]>([
     ["cover", "cover", "no-repeat"],
@@ -88,7 +119,7 @@ describe("背景预览与提示", () => {
     准备配置("paper", "frosted", false);
     useApp.setState({ backgroundUrl: "http://bg.localhost/壁纸.png" });
     render(<AppearanceSettings />);
-    expect(screen.getByRole("status").textContent).toContain("纯色界面会隐藏背景图");
+    expect(screen.getByText(/纯色界面会隐藏背景图/)).toBeTruthy();
     expect(useApp.getState().config?.ui.background.file).toBe("壁纸.png");
   });
 
@@ -147,8 +178,8 @@ describe("皮肤设置", () => {
       .toEqual(["graphite", "harbor", "moss", "clay", "carbon"]);
     expect(within(白色系).getAllByRole("radio").map((输入) => (输入 as HTMLInputElement).value))
       .toEqual(["paper", "frost", "blush", "cream", "lavender"]);
-    expect(within(白色系).getByRole("radio", { name: /奶油暖白/ })).toBeTruthy();
-    expect(within(白色系).getByRole("radio", { name: /薰衣草白/ })).toBeTruthy();
+    expect(within(白色系).getByRole("radio", { name: /砂岩/ })).toBeTruthy();
+    expect(within(白色系).getByRole("radio", { name: /浅晶/ })).toBeTruthy();
     expect(screen.queryByText("明暗主题")).toBeNull();
   });
 
@@ -173,7 +204,7 @@ describe("皮肤设置", () => {
 
   it("点选皮肤会立刻落到状态上", () => {
     render(<AppearanceSettings />);
-    fireEvent.click(screen.getByRole("radio", { name: /霜白/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /冰湾/ }));
     expect(useApp.getState().config?.ui.skin).toBe("frost");
   });
 });
@@ -254,5 +285,43 @@ describe("关闭玻璃", () => {
     expect(screen.getByText("卡片不透明度")).toBeTruthy();
     expect(useApp.getState().config?.ui.glass).toBe(true);
     expect(useApp.getState().config?.ui.material).toBe("liquid");
+  });
+});
+
+
+describe("轻量模式入口", () => {
+  it("仅有一个开关，开启保留壁纸、玻璃与材质，关闭恢复原设置", async () => {
+    准备配置("paper", "liquid", true);
+    const 前 = useApp.getState().config!.ui;
+    render(<AppearanceSettings />);
+    const 开关 = screen.getByRole("switch", { name: "轻量模式" });
+    expect(screen.getAllByRole("switch", { name: "轻量模式" })).toHaveLength(1);
+    await act(async () => { fireEvent.click(开关); });
+    expect(useApp.getState().config?.ui.lightweight).toBe(true);
+    expect(useApp.getState().config?.ui.material).toBe("liquid");
+    expect(useApp.getState().config?.ui.glass).toBe(true);
+    expect(useApp.getState().config?.ui.background).toEqual(前.background);
+    expect(screen.getByText(/轻量模式已开启/)).toBeTruthy();
+    await act(async () => { fireEvent.click(开关); });
+    expect(useApp.getState().config?.ui.lightweight).toBe(false);
+    expect(useApp.getState().config?.ui.background).toEqual(前.background);
+  });
+
+  it("设置失败有明确反馈，不留下未处理拒绝", async () => {
+    const 原设置 = useApp.getState().setLightweight;
+    const 原通知 = useApp.getState().notify;
+    const 错误 = vi.fn();
+    useApp.setState({
+      setLightweight: vi.fn(async () => { throw new Error("磁盘写入失败"); }),
+      notify: { ...原通知, error: 错误 },
+    });
+    try {
+      render(<AppearanceSettings />);
+      await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "轻量模式" })); });
+      expect(错误).toHaveBeenCalledWith(expect.stringContaining("磁盘写入失败"));
+    } finally {
+      cleanup();
+      useApp.setState({ setLightweight: 原设置, notify: 原通知 });
+    }
   });
 });

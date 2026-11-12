@@ -248,10 +248,16 @@ impl Skin {
 #[serde(rename_all = "kebab-case")]
 pub enum Density {
     /// 宽松，一屏 10 行左右
-    #[default]
     Comfortable,
-    /// 紧凑，一屏 15 行以上
+    /// 紧凑，实际可见行数由窗口大小决定
+    #[default]
     Compact,
+}
+
+/// 兼容读取旧密度字段，当前界面统一采用紧凑布局。
+fn read_fixed_density<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Density, D::Error> {
+    let _legacy = Density::deserialize(reader)?;
+    Ok(Density::Compact)
 }
 
 /// 玻璃材质：**两档**，只描述玻璃的质感风格，不描述透明度。
@@ -477,7 +483,13 @@ fn clamp01(value: f32, fallback: f32) -> f32 {
 #[serde(default)]
 pub struct UiConfig {
     pub theme: Theme,
+    #[serde(deserialize_with = "read_fixed_density")]
     pub density: Density,
+    /// 整体界面缩放百分比，默认 100，范围为 75–125。
+    #[serde(deserialize_with = "read_scale_percent")]
+    pub scale_percent: u16,
+    /// 紧凑排版默认开启，不依赖整页缩小。
+    pub compact_layout: bool,
     /// 皮肤：一整套语义配色。见 [`Skin`]。
     pub skin: Skin,
     /// 玻璃材质：毛玻璃 / 液态玻璃两档，见 [`Material`]。
@@ -492,6 +504,8 @@ pub struct UiConfig {
     /// 这正是旧版 `solid` 那一档的语义，现在拆成独立开关，
     /// 用户切到纯色再切回来不会丢掉自己挑的材质。
     pub glass: bool,
+    /// 轻量模式只关闭昂贵视觉效果，不覆盖壁纸、材质及玻璃选择。
+    pub lightweight: bool,
     /// 旧版材质字段，**只在读老配置时出现**。
     ///
     /// 读完立刻被 [`migrate_surface`] 消费掉，并在下一次存盘时消失。
@@ -513,6 +527,24 @@ pub struct UiConfig {
     pub allow_drag_drop: bool,
 }
 
+/// 数值缩放先取整再夹紧，避免手改的负数或小数导致整份配置回退。
+fn read_scale_percent<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<u16, D::Error> {
+    let value = f64::deserialize(reader)?;
+    Ok(if value.is_finite() {
+        value.round().clamp(75.0, 125.0) as u16
+    } else {
+        UiConfig::default().scale_percent
+    })
+}
+
+impl UiConfig {
+    /// 程序内直接构造的缩放值也必须位于有效区间。
+    #[must_use]
+    pub fn effective_scale_percent(&self) -> u16 {
+        self.scale_percent.clamp(75, 125)
+    }
+}
+
 /// 把旧配置里的 `surface` 迁移成 `material` + `glass`。
 ///
 /// 幂等：迁移过一遍之后 `surface` 是 `None`，再调用什么都不做。
@@ -530,11 +562,14 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
-            density: Density::Comfortable,
+            density: Density::Compact,
+            scale_percent: 100,
+            compact_layout: true,
             skin: Skin::default(),
             material: Material::default(),
             // 默认开玻璃：壁纸从面板里透出来，是产品出厂的观感基准。
             glass: true,
+            lightweight: false,
             // 新配置不写旧字段
             surface: None,
             background: BackgroundConfig::default(),
@@ -1213,6 +1248,7 @@ impl ConfigStore {
                 // 这里把它消费掉，调用方拿到的永远是当前形态；
                 // 下一次存盘旧键自然消失（`skip_serializing_if`）。
                 migrate_surface(&mut cfg.ui);
+                cfg.ui.scale_percent = cfg.ui.effective_scale_percent();
                 let has_skin = serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
                     .and_then(|value| value.get("ui")?.get("skin").cloned())
@@ -1428,6 +1464,110 @@ mod tests {
     }
 
     #[test]
+    fn 缩放默认与旧配置均为原生百分百() {
+        assert_eq!(UiConfig::default().scale_percent, 100);
+        for text in ["{}", r#"{"ui":{}}"#, r#"{"ui":{"first_run_done":true}}"#] {
+            let cfg: Config = serde_json::from_str(text).expect("旧配置必须能读取");
+            assert_eq!(cfg.ui.scale_percent, 100, "{text}");
+            assert!(cfg.ui.compact_layout);
+        }
+        let value = serde_json::to_value(Config::default()).expect("默认配置必须能序列化");
+        assert_eq!(value["ui"]["scale_percent"], 100);
+    }
+
+    #[test]
+    fn 标准布局与紧凑布局可独立保存() {
+        for compact_layout in [true, false] {
+            let mut cfg = Config::default();
+            cfg.ui.compact_layout = compact_layout;
+            cfg.ui.scale_percent = 90;
+            let text = serde_json::to_string(&cfg).expect("布局配置可序列化");
+            let back: Config = serde_json::from_str(&text).expect("布局配置可读回");
+            assert_eq!(back.ui.compact_layout, compact_layout);
+            assert_eq!(back.ui.scale_percent, 90);
+        }
+    }
+
+    #[test]
+    fn 缩放可序列化往返且保持整数() {
+        for scale_percent in [75, 90, 100, 125] {
+            let mut cfg = Config::default();
+            cfg.ui.scale_percent = scale_percent;
+            let value = serde_json::to_value(&cfg).expect("缩放配置必须能序列化");
+            assert_eq!(
+                value["ui"]["scale_percent"].as_u64(),
+                Some(u64::from(scale_percent))
+            );
+            let back: Config = serde_json::from_value(value).expect("缩放配置必须能读回");
+            assert_eq!(back.ui.scale_percent, scale_percent);
+        }
+    }
+
+    #[test]
+    fn 缩放数值取整夹紧且保留其它配置() {
+        for (input, expected) in [
+            ("-1", 75),
+            ("0", 75),
+            ("74", 75),
+            ("75", 75),
+            ("89.6", 90),
+            ("100.4", 100),
+            ("125", 125),
+            ("126", 125),
+            ("65536", 125),
+            ("1e100", 125),
+        ] {
+            let text = format!(
+                r#"{{"scan":{{"retries":5}},"ui":{{"scale_percent":{input},"first_run_done":true}}}}"#
+            );
+            let cfg: Config = serde_json::from_str(&text).expect("数值缩放不能使整份配置回退");
+            assert_eq!(cfg.ui.scale_percent, expected, "{input}");
+            assert!(cfg.ui.first_run_done);
+            assert_eq!(cfg.scan.retries, 5);
+        }
+        for (scale_percent, expected) in [(0, 75), (75, 75), (90, 90), (125, 125), (u16::MAX, 125)]
+        {
+            let ui = UiConfig {
+                scale_percent,
+                ..UiConfig::default()
+            };
+            assert_eq!(ui.effective_scale_percent(), expected);
+        }
+    }
+
+    #[test]
+    fn 载入缩放夹紧但不写盘且重置恢复默认() {
+        let dir = std::env::temp_dir().join(format!("modtriage_scale_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("创建隔离测试目录");
+        let path = dir.join("config.json");
+        let text = r#"{"scan":{"retries":5},"ui":{"scale_percent":999,"first_run_done":true}}"#;
+        std::fs::write(&path, text).expect("写入隔离配置");
+        let store = ConfigStore::new(&path);
+        let mut cfg = store.load();
+        assert_eq!(cfg.ui.scale_percent, 125);
+        assert!(cfg.ui.first_run_done);
+        assert_eq!(cfg.scan.retries, 5);
+        assert_eq!(std::fs::read_to_string(&path).expect("读取原配置"), text);
+        cfg.ui = UiConfig::default();
+        assert_eq!(cfg.ui.scale_percent, 100);
+        store.save(&cfg).expect("保存默认外观");
+        assert_eq!(store.load().ui.scale_percent, 100);
+        std::fs::remove_dir_all(&dir).expect("清理隔离测试目录");
+    }
+
+    #[test]
+    fn 旧宽松配置与缺省密度统一读取为紧凑() {
+        assert_eq!(UiConfig::default().density, Density::Compact);
+        for density in ["comfortable", "compact"] {
+            let text = format!(r#"{{"ui":{{"density":"{density}"}}}}"#);
+            let cfg: Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(cfg.ui.density, Density::Compact);
+        }
+        let cfg: Config = serde_json::from_str(r#"{"ui":{}}"#).unwrap();
+        assert_eq!(cfg.ui.density, Density::Compact);
+    }
+
+    #[test]
     fn 旧配置缺新字段时仍能读() {
         // 模拟只有第一版字段的配置文件
         let old = r#"{
@@ -1466,6 +1606,7 @@ mod tests {
         assert_eq!(cfg.ui.skin, Skin::Paper);
         assert_eq!(cfg.ui.material, Material::Frosted);
         assert!(cfg.ui.glass);
+        assert!(!cfg.ui.lightweight, "旧配置默认不启用轻量模式");
         assert!(!cfg.ui.background.enabled);
         assert!(cfg.ui.background.file.is_none());
         assert_eq!(cfg.ui.background.fit, BackgroundFit::Cover);
@@ -1489,6 +1630,7 @@ mod tests {
         );
         assert_eq!(cfg.ui.material, Material::Frosted, "默认材质必须是毛玻璃");
         assert!(cfg.ui.glass, "默认必须开玻璃");
+        assert!(!cfg.ui.lightweight, "默认必须关闭轻量模式");
 
         // 序列化出去的值也要对得上，前端按字符串匹配
         let v: serde_json::Value = serde_json::to_value(&cfg).unwrap();
@@ -1504,6 +1646,7 @@ mod tests {
         cfg.ui.skin = Skin::Frost;
         cfg.ui.material = Material::Liquid;
         cfg.ui.glass = false;
+        cfg.ui.lightweight = true;
         // 用 `..Default::default()` 补齐其余字段，而不是逐个列全：
         // 这条测试关心的是「外观字段能往返」，不是「BackgroundConfig 有几个字段」。
         // 逐字段列全的话，每次新增参数都要来这里补一行——
@@ -1524,6 +1667,7 @@ mod tests {
         assert_eq!(back.ui.skin, Skin::Frost);
         assert_eq!(back.ui.material, Material::Liquid);
         assert!(!back.ui.glass);
+        assert!(back.ui.lightweight);
         assert!(back.ui.background.enabled);
         assert_eq!(back.ui.background.fit, BackgroundFit::Tile);
         assert!((back.ui.background.dim - 0.7).abs() < 1e-6);

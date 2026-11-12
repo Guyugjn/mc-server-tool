@@ -20,13 +20,23 @@ import { checkPath, wasPathWarningAccepted } from "../lib/path-check";
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn().mockResolvedValue(null) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue([]), isTauri: () => true, convertFileSrc: (s: string) => s }));
 import { listClientWorlds } from "../lib/bridge";
+import * as api from "../lib/bridge";
+import { TaskWarningDialog } from "../App";
 
 vi.mock("../lib/bridge", async (original) => ({
   ...(await original<typeof import("../lib/bridge")>()),
   IN_TAURI: true,
   listClientWorlds: vi.fn().mockResolvedValue([]),
+  onScanProgress: vi.fn(async () => () => {}),
+  onScanRow: vi.fn(async () => () => {}),
+  startScan: vi.fn(),
+  onBuildProgress: vi.fn(async () => () => {}),
+  startBuild: vi.fn(),
+  cancelBuild: vi.fn(async () => true),
 }));
 
+const 原始任务 = { runScan: useApp.getState().runScan, recheckPending: useApp.getState().recheckPending, startBuild: useApp.getState().startBuild };
+const 原始配置保存 = useApp.getState().patchConfig;
 const startBuild = vi.fn().mockResolvedValue(undefined);
 const runScan = vi.fn().mockResolvedValue(undefined);
 const cancelScan = vi.fn().mockResolvedValue(undefined);
@@ -39,12 +49,26 @@ async function renderBuild() {
   return view;
 }
 
+it("手选32位Java不能仅凭主版本显示适配且必须确认风险", async () => {
+  useApp.setState({ javaRuntimes: [{ path: "C:/Java/bin/java.exe", major: 17, version: "17.0.1", arch: "32", vendor: "示例", source: "manual" }] });
+  await renderBuild();
+  expect(screen.queryByText(t("build.javaTooSatisfied"))).toBeNull();
+  expect(screen.getByText(t("build.java32Badge"))).toBeTruthy();
+  expect(generateButton().disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: t("build.javaOverride.toggle") }));
+  expect(generateButton().disabled).toBe(false);
+  expandGenerate();
+  fireEvent.click(generateButton());
+  await waitFor(() => expect(startBuild).toHaveBeenCalled());
+  expect(startBuild.mock.calls[0]![0]).toMatchObject({ acceptJavaRisk: true });
+});
+
 function scan(unresolved = 0, overrides: Partial<ScanResult> = {}): ScanResult {
   const profiles = [{
     id: "示例模组",
     file_name: "示例模组.jar",
     readable: true,
-    verdict: { requirement: unresolved ? "unresolved" : "both-sides", dissenting: [] },
+    verdict: { requirement: unresolved ? "unresolved" : "both-sides", supporting: [], dissenting: [], inconclusive: [] },
   }] as unknown as ModProfile[];
   return {
     run_id: 1,
@@ -104,17 +128,185 @@ beforeEach(() => {
     selectedDir: result.directory,
     scanning: false,
     building: false,
+    taskWarnings: [], taskWarningSeen: [], taskWarningDetails: {},
     buildError: null,
     buildResult: null,
     buildTask: idleTask(),
     scanTask: idleTask(),
-    startBuild, runScan, cancel: cancelScan,
+    startBuild, runScan, cancel: cancelScan, patchConfig: 原始配置保存,
   });
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe("任务中断确认", () => {
+  it.each([true, false])("启动业务失败保留诊断但不显示成功，且必须确认（诊断=%s）", async (有诊断) => {
+    useApp.setState({ ...原始任务, patchConfig: vi.fn(async () => {}) });
+    const 诊断 = { kind: "missing-dependency", title: "缺少前置模组", summary: "缺少依赖 示例库", advice: "补齐前置模组后重新生成。", highlights: ["Missing dependency 示例库"], mods: ["示例库"], log_text: "Missing dependency 示例库", log_path: "D:/输出/启动验证日志.txt" };
+    const 结果 = { run_id: 1, out_dir: "D:/输出", zip_path: null, copied_mods: 1, copied_configs: 1, warnings: ["开服检测失败：缺少依赖 示例库"], launch_verified: false, launch_log: 诊断.log_path, launch_failed: true, diagnosis: 有诊断 ? 诊断 : null };
+    vi.mocked(api.startBuild).mockResolvedValueOnce(结果);
+    await act(async () => { await useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: true, checkLaunch: true, zipAfter: false, serverIcon: null, acceptEula: true, acceptJavaRisk: false }); });
+    expect(useApp.getState().buildResult).toBe(结果);
+    expect(useApp.getState().building).toBe(false);
+    expect(useApp.getState().buildTask.status).toBe("failed");
+    expect(useApp.getState().buildStageText).toBe(t("build.launchVerifiedFailed"));
+    render(<TaskWarningDialog />);
+    const 弹窗 = screen.getByRole("alertdialog");
+    expect(弹窗.textContent).toContain(有诊断 ? 诊断.summary : t("build.launchVerifiedFailed"));
+    expect(弹窗.textContent).toContain(诊断.log_path);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeNull();
+    fireEvent.click(within(弹窗).getByRole("button", { name: "确认" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+  it("普通扫描取消和重扫失败均排队确认，遮罩、ESC 与焦点不能绕过", async () => {
+    useApp.setState({ ...原始任务, config: { ...useApp.getState().config!, recheck: { enabled: false } } as Config, resetClassifyLog: vi.fn(async () => {}), refreshClassifyLog: vi.fn(async () => {}) });
+    vi.mocked(api.startScan).mockResolvedValueOnce(scan(0, { cancelled: true }));
+    await act(async () => { await useApp.getState().runScan(); });
+    useApp.setState({ result: scan(1), live: scan(1).profiles });
+    vi.mocked(api.startScan).mockRejectedValueOnce(new Error("重扫故障"));
+    await act(async () => { await useApp.getState().recheckPending(); });
+    render(<><button>其他操作</button><TaskWarningDialog /></>);
+    expect(useApp.getState().taskWarnings).toHaveLength(2);
+    let 弹窗 = screen.getByRole("alertdialog");
+    expect(弹窗.textContent).toContain("操作已停止");
+    expect(弹窗.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(弹窗.parentElement!);
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    screen.getByText("其他操作").focus();
+    expect(弹窗.contains(document.activeElement)).toBe(true);
+    fireEvent.click(within(弹窗).getByRole("button", { name: "确认" }));
+    弹窗 = screen.getByRole("alertdialog");
+    expect(弹窗.textContent).toContain("重扫故障");
+    fireEvent.click(within(弹窗).getByRole("button", { name: "确认" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("普通扫描失败与局部重扫取消均产生确认提醒", async () => {
+    useApp.setState({ ...原始任务, config: { ...useApp.getState().config!, recheck: { enabled: false } } as Config, resetClassifyLog: vi.fn(async () => {}), refreshClassifyLog: vi.fn(async () => {}) });
+    vi.mocked(api.startScan).mockRejectedValueOnce(new Error("扫描故障"));
+    await act(async () => { await useApp.getState().runScan(); });
+    useApp.setState({ result: scan(1), live: scan(1).profiles });
+    vi.mocked(api.startScan).mockResolvedValueOnce(scan(1, { cancelled: true, partial: true }));
+    await act(async () => { await useApp.getState().recheckPending(); });
+    expect(useApp.getState().taskWarnings.map((w) => w.detail)).toEqual([expect.stringContaining("扫描故障"), "操作已停止。"]);
+  });
+
+  it("生成失败事件中的明确取消语句立即显示取消", async () => {
+    useApp.setState({ ...原始任务 });
+    let event!: (p: never) => void;
+    let reject!: (error: Error) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(async (callback) => { event = callback as (p: never) => void; return () => {}; });
+    vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const task = useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(reject).toBeDefined());
+    act(() => event({ run_id: 100, stage: { kind: "failed", error: "复制存档已取消；部分 World 保留", retryable: false, stage_label: "复制存档" } } as never));
+    expect(useApp.getState().buildTask.status).toBe("cancelled");
+    expect(useApp.getState().taskWarnings.at(-1)?.outcome).toBe("cancelled");
+    await act(async () => { reject(new Error("复制存档已取消；部分 World 保留")); await task; });
+  });
+
+  it("生成监听建立前停止，不调用后端生成或取消", async () => {
+    useApp.setState({ ...原始任务 });
+    let ready!: (unlisten: () => void) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(() => new Promise((resolve) => { ready = resolve; }));
+    const task = useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(ready).toBeDefined());
+    await act(async () => { await useApp.getState().cancelBuild(); });
+    expect(useApp.getState().buildTask.status).toBe("cancelling");
+    ready(() => {});
+    await act(async () => { await task; });
+    expect(api.startBuild).not.toHaveBeenCalled();
+    expect(api.cancelBuild).not.toHaveBeenCalled();
+    expect(useApp.getState().buildTask.status).toBe("cancelled");
+  });
+
+  it("生成请求发出后等待启动事件才发送取消", async () => {
+    useApp.setState({ ...原始任务 });
+    let event!: (p: never) => void;
+    let reject!: (error: Error) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(async (callback) => { event = callback as (p: never) => void; return () => {}; });
+    vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const task = useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(reject).toBeDefined());
+    await act(async () => { await useApp.getState().cancelBuild(); });
+    expect(api.cancelBuild).not.toHaveBeenCalled();
+    act(() => { event({ run_id: 101, stage: { kind: "failed", error: "构建已取消", retryable: false, stage_label: "停止" } } as never); });
+    await waitFor(() => expect(api.cancelBuild).toHaveBeenCalledTimes(1));
+    await act(async () => { reject(new Error("构建已取消")); await task; });
+    expect(useApp.getState().buildTask.status).toBe("cancelled");
+  });
+
+  it("生成停止 IPC 失败需要确认并保留运行状态", async () => {
+    useApp.setState({ ...原始任务 });
+    let event!: (p: never) => void;
+    let finish!: (value: never) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(async (callback) => { event = callback as (p: never) => void; return () => {}; });
+    vi.mocked(api.cancelBuild).mockRejectedValueOnce(new Error("停止请求失败"));
+    vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const task = useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(finish).toBeDefined());
+    act(() => { event({ run_id: 102, stage: { kind: "failed", error: "模拟事件", retryable: false, stage_label: "处理" } } as never); });
+    useApp.setState({ buildTask: { ...useApp.getState().buildTask, status: "running" }, taskWarnings: [] });
+    await act(async () => { await useApp.getState().cancelBuild(); });
+    expect(useApp.getState().buildTask.status).toBe("running");
+    expect(useApp.getState().taskWarnings.at(-1)).toMatchObject({ outcome: "cancelFailed", detail: expect.stringContaining("停止请求失败") });
+    await act(async () => { finish({ run_id: 102, copied_mods: 1 } as never); await task; });
+  });
+
+  it.each([
+    "存档预检查已取消", "复制存档已取消；部分 World 保留，请检查。", "打包已取消。", "打包失败：打包已取消。；已生成的文件保留在：D:/暂存",
+    "安装已取消，Java 安装器进程已被终止。", "已取消启动验证。日志：D:/日志",
+  ])("后端取消返回 %s 时显示取消状态", async (detail) => {
+    useApp.setState({ ...原始任务 });
+    vi.mocked(api.startBuild).mockRejectedValueOnce(new Error(detail));
+    await act(async () => { await useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false }); });
+    expect(useApp.getState().buildTask.status).toBe("cancelled");
+    expect(useApp.getState().taskWarnings.at(-1)).toMatchObject({ outcome: "cancelled", detail });
+  });
+
+  it.each(["取消请求失败", "安装失败：操作已取消选项不受支持", "安装已取消但磁盘写入失败"])("非取消错误 %s 不应显示已取消", async (detail) => {
+    useApp.setState({ ...原始任务 });
+    vi.mocked(api.startBuild).mockRejectedValueOnce(new Error(detail));
+    await act(async () => { await useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false }); });
+    expect(useApp.getState().buildTask.status).toBe("failed");
+    expect(useApp.getState().taskWarnings.at(-1)).toMatchObject({ outcome: "failed", detail });
+  });
+
+  it("生成取消以命令错误返回时提示输出可能不完整", async () => {
+    useApp.setState({ ...原始任务 });
+    vi.mocked(api.startBuild).mockRejectedValueOnce(new Error("已取消"));
+    await act(async () => { await useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false }); });
+    render(<TaskWarningDialog />);
+    expect(screen.getByRole("alertdialog").textContent).toContain("输出目录中的文件可能不完整");
+    expect(screen.getByRole("alertdialog").textContent).toContain("已取消");
+  });
+
+  it("生成失败事件立即提示且重复事件与命令拒绝不重复弹窗", async () => {
+    useApp.setState({ ...原始任务 });
+    let 事件!: (p: never) => void;
+    let 拒绝!: (reason: Error) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(async (callback) => { 事件 = callback as (p: never) => void; return () => {}; });
+    vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((_, reject) => { 拒绝 = reject; }));
+    const 任务 = useApp.getState().startBuild({ clientRoot: "D:/实例", outDir: "D:/输出", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(事件).toBeDefined());
+    const 失败 = { run_id: 103, stage: { kind: "failed", error: "安装失败", retryable: true, stage_label: "安装" } } as never;
+    act(() => { 事件(失败); 事件(失败); });
+    render(<TaskWarningDialog />);
+    expect(screen.getByRole("alertdialog").textContent).toContain("可能不完整");
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    await act(async () => { 拒绝(new Error("安装失败；临时文件保留在：D:/暂存")); await 任务; });
+    expect(useApp.getState().taskWarnings).toHaveLength(1);
+    expect(screen.getByRole("alertdialog").textContent).toContain("D:/暂存");
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    act(() => { 事件(失败); });
+    expect(useApp.getState().taskWarnings).toHaveLength(0);
+  });
 });
 
 describe("结果页扫描完成语义", () => {
@@ -236,14 +428,14 @@ describe("生成服务端异步动作回归", () => {
     useApp.setState({ selectedDir: "D:/其他实例/mods", result: scan(1, { directory: "D:/其他实例/mods" }) });
     await renderBuild();
     expect(stageButton(t("build.section.generate")).disabled).toBe(true);
-    expect(screen.queryByRole("checkbox", { name: /忽略这/ })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /保留这/ })).toBeNull();
     expect(screen.queryByTestId("分类结果表")).toBeNull();
   });
 
   it("待确认决策位于嵌入表格之前，不藏在长表格后面", async () => {
     useApp.setState({ result: scan(1) });
     await renderBuild();
-    const accept = screen.getByRole("checkbox", { name: /忽略这/ });
+    const accept = screen.getByRole("checkbox", { name: /保留这/ });
     const table = screen.getByTestId("分类结果表");
     expect(accept.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
@@ -342,6 +534,30 @@ describe("生成服务端异步动作回归", () => {
 });
 
 describe("生成服务端的线性流程", () => {
+  it("步骤条键盘导航不绕过分类和Java门槛，查看完成阶段不会误标完成事实", async () => {
+    useApp.setState({ clientInstance: null, result: null });
+    await renderBuild();
+    const first = stageButton(t("build.section.pick"));
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(document.activeElement).toBe(first);
+    await update({ clientInstance: { root: "D:/实例", loader: "fabric", loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [] } });
+    fireEvent.keyDown(first, { key: "End" });
+    const classify = stageButton(t("build.section.classify"));
+    expect(document.activeElement).toBe(classify);
+    expect(stageButton(t("build.section.java")).disabled).toBe(true);
+    fireEvent.click(first);
+    expect(first.getAttribute("aria-current")).toBe("step");
+    expect(first.textContent).toContain(t("build.status.done"));
+    expect(first.textContent).toContain(t("build.steps.viewing"));
+    expect(classify.textContent).toContain(t("build.status.current"));
+    expect(screen.getAllByRole("region")).toHaveLength(1);
+    await update({ result: scan(), javaPath: "" });
+    fireEvent.keyDown(first, { key: "End" });
+    expect(document.activeElement).toBe(stageButton(t("build.section.java")));
+    expect(stageButton(t("build.section.options")).disabled).toBe(true);
+  });
+
   it("生成选项阶段包含服务端配置", async () => {
     await renderBuild();
     fireEvent.click(stageButton(t("build.section.options")));
@@ -513,7 +729,7 @@ describe("生成服务端的线性流程", () => {
   it("存在待确认项时分类确认内容可见，接受后才生成并传给store", async () => {
     useApp.setState({ result: scan(1) });
     await renderBuild();
-    const accept = screen.getByRole("checkbox", { name: /忽略这 1 个待确认项/ });
+    const accept = screen.getByRole("checkbox", { name: /保留这 1 个待确认项并生成/ });
     const start = generateButton();
     const generateStep = stageButton(t("build.section.generate")) as HTMLButtonElement;
     expect(generateStep.disabled).toBe(true);
@@ -532,13 +748,29 @@ describe("生成服务端的线性流程", () => {
   it("待确认接受状态不沿用到新一轮或新实例", async () => {
     useApp.setState({ result: scan(1) });
     await renderBuild();
-    fireEvent.click(screen.getByRole("checkbox", { name: /忽略这 1 个待确认项/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /保留这 1 个待确认项并生成/ }));
     await update({ result: scan(1, { run_id: 2 }) });
-    expect(screen.getByRole("checkbox", { name: /忽略这 1 个待确认项/ }).getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(screen.getByRole("checkbox", { name: /忽略这 1 个待确认项/ }));
+    expect(screen.getByRole("checkbox", { name: /保留这 1 个待确认项并生成/ }).getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(screen.getByRole("checkbox", { name: /保留这 1 个待确认项并生成/ }));
     await update({ clientInstance: { ...useApp.getState().clientInstance!, root: "D:/另一个实例" } });
     expandGenerate();
     expect(generateButton().disabled).toBe(true);
+  });
+
+  it("重扫失败保留旧结果以及目录往返都不会恢复已确认状态", async () => {
+    const result = scan(1);
+    useApp.setState({ result });
+    await renderBuild();
+    const checkbox = () => screen.getByRole("checkbox", { name: /保留这 1 个待确认项并生成/ });
+    fireEvent.click(checkbox());
+    expect(generateButton().disabled).toBe(false);
+    await update({ scanning: true });
+    await update({ scanning: false, result });
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(checkbox());
+    await update({ selectedDir: "D:/其他目录/mods" });
+    await update({ selectedDir: result.directory });
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
   });
 
   it.each([

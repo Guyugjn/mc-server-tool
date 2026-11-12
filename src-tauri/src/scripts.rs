@@ -39,46 +39,60 @@ pub struct Scripts {
 /// 生成三份启动脚本。
 ///
 /// `embedded_java` 是生成时选中的 java 绝对路径，作为 `variables.txt`
-/// 里 `SERVER_JAVA` 留空时的回退值。`loader_relative_entries` 是各加载器
-/// 需要检查是否存在的关键文件（相对服务端目录）。
+/// 里 `SERVER_JAVA` 留空时的回退值。`out_dir` 用于查找加载器参数，
+/// 交付脚本中的加载器参数只记录相对包根的路径，不依赖构建时的目录位置。
 pub fn build_all(loader: Loader, embedded_java: &Path, out_dir: &Path) -> Scripts {
-    let launch = launch_command(loader, out_dir);
+    let launch = launch_command(loader, out_dir, false);
+    let unix_launch = launch_command(loader, out_dir, true);
 
     Scripts {
         bat: render_bat(embedded_java, &launch),
-        sh: render_sh(embedded_java, &launch),
+        sh: render_sh(embedded_java, &unix_launch),
         ps1: render_ps1(embedded_java, &launch),
     }
 }
 
-/// 按加载器算出「怎么启动」这一段，三份脚本共用同一份语义。
+/// 按加载器与目标平台算出启动参数和需要检查的文件。
 ///
-/// 返回 (启动参数, 需要预先存在才能启动的文件的说明)。
-/// 说明文字会进脚本，所以写成用户能看懂的中文。
-fn launch_command(loader: Loader, out_dir: &Path) -> LaunchCommand {
+/// Windows 脚本共用 `win_args.txt`，Unix 脚本使用同版本的 `unix_args.txt`；
+/// 对应参数不存在时，只检查并交给该平台的官方脚本。
+fn launch_command(loader: Loader, out_dir: &Path, unix: bool) -> LaunchCommand {
     match loader {
         Loader::Forge | Loader::NeoForge => {
-            // Forge/NeoForge 靠安装器生成的 win_args.txt（Windows）、
-            // unix_args.txt（Linux）或参数文件来启动。
-            // 找不到就退回官方的 run.bat / run.sh，让加载器自己决定。
-            match crate::launch::find_win_args(out_dir, loader) {
-                Ok(win_args) => LaunchCommand {
-                    require_file: Some((
-                        win_args.display().to_string(),
-                        "加载器的启动参数文件".into(),
-                    )),
-                    at_file: Some(win_args.display().to_string()),
+            // 保留与启动验证相同的版本选择；Unix 参数必须来自同一个版本。
+            // 三份脚本均先切到包根，参数路径统一使用可跨平台的正斜杠。
+            let args_file = crate::launch::find_win_args(out_dir, loader)
+                .ok()
+                .map(|path| {
+                    if unix {
+                        path.with_file_name("unix_args.txt")
+                    } else {
+                        path
+                    }
+                })
+                .filter(|path| path.is_file())
+                .and_then(|path| {
+                    path.strip_prefix(out_dir)
+                        .ok()
+                        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                });
+            if let Some(args_file) = args_file {
+                LaunchCommand {
+                    require_file: Some((args_file.clone(), "加载器的启动参数文件".into())),
+                    at_file: Some(args_file),
                     tail: "nogui".into(),
                     fallback_sh: Some("sh ./run.sh nogui".into()),
                     fallback_ps1: Some("& ./run.bat nogui".into()),
-                },
-                Err(_) => LaunchCommand {
-                    require_file: Some(("run.bat".into(), "官方安装器生成的 run.bat".into())),
+                }
+            } else {
+                let script = if unix { "run.sh" } else { "run.bat" };
+                LaunchCommand {
+                    require_file: Some((script.into(), format!("官方安装器生成的 {script}"))),
                     at_file: None,
                     tail: String::new(),
                     fallback_sh: Some("sh ./run.sh nogui".into()),
                     fallback_ps1: Some("& ./run.bat nogui".into()),
-                },
+                }
             }
         }
         _ => LaunchCommand {
@@ -322,7 +336,11 @@ fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     s.push_str("if ($EXTRA) { $javaArgs += $EXTRA.Split(' ') }\n\n");
 
     if let Some((file, desc)) = &cmd.require_file {
-        s.push_str(&format!("if (-not (Test-Path -LiteralPath '{file}')) {{\n"));
+        // Windows PowerShell 5.1 在包根含方括号时会把相对检查错误地解析为通配路径。
+        // 检查时按运行位置拼出字面路径；脚本中仍只保存包内相对路径。
+        s.push_str(&format!(
+            "if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot '{file}'))) {{\n"
+        ));
         s.push_str(&format!("  Write-Host '找不到 {desc}：{file}'\n"));
         s.push_str("  Write-Host '下一步：用本程序重新生成一次服务端，或手动跑一次官方安装器。'\n");
         s.push_str("  exit 1\n");
@@ -542,6 +560,45 @@ mod tests {
     }
 
     #[test]
+    fn 两种加载器的参数路径相对包根且按平台分开() {
+        for (loader, library) in [
+            (Loader::Forge, "minecraftforge/forge"),
+            (Loader::NeoForge, "neoforged/neoforge"),
+        ] {
+            let dir = loader_out_dir(loader, "relative");
+            let relative = format!("libraries/net/{library}/1.20.1-47.2.0/win");
+            std::fs::write(dir.join(&relative).join("unix_args.txt"), "参数\n")
+                .expect("写入 Unix 加载器参数");
+            for (unix, name) in [(false, "win_args.txt"), (true, "unix_args.txt")] {
+                let launch = launch_command(loader, &dir, unix);
+                let expected = format!("{relative}/{name}");
+                assert_eq!(launch.at_file.as_deref(), Some(expected.as_str()));
+                assert_eq!(
+                    launch.require_file.as_ref().map(|(path, _)| path.as_str()),
+                    Some(expected.as_str())
+                );
+                assert!(!Path::new(&expected).is_absolute(), "交付路径必须相对包根");
+            }
+            std::fs::remove_dir_all(&dir).expect("清理加载器参数夹具");
+        }
+    }
+
+    #[test]
+    fn 缺少_unix_args_只回退并检查_run_sh() {
+        for loader in [Loader::Forge, Loader::NeoForge] {
+            let dir = loader_out_dir(loader, "unix-fallback");
+            let launch = launch_command(loader, &dir, true);
+            assert!(launch.is_empty(), "不能把 Windows 参数交给 Unix Java");
+            assert_eq!(
+                launch.require_file.as_ref().map(|(path, _)| path.as_str()),
+                Some("run.sh")
+            );
+            assert_eq!(launch.fallback_sh.as_deref(), Some("sh ./run.sh nogui"));
+            std::fs::remove_dir_all(&dir).expect("清理平台回退夹具");
+        }
+    }
+
+    #[test]
     fn 自动重启只在_variables_开启时才循环() {
         let scripts = build_all(Loader::Fabric, &java(), &out_dir());
         assert!(scripts.bat.contains("SERVER_RESTART"));
@@ -743,6 +800,10 @@ mod tests {
     /// 路径必须与 `find_win_args` 的搜索范围一致，否则它会返回 Err，
     /// 生成的脚本走「退回 run.bat」那条分支，测试就测不到拼接逻辑了。
     fn forge_out_dir(tag: &str) -> PathBuf {
+        loader_out_dir(Loader::Forge, tag)
+    }
+
+    fn loader_out_dir(loader: Loader, tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "modtriage_forge_{}_{}_{}",
             tag,
@@ -752,8 +813,12 @@ mod tests {
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let args_dir = dir.join("libraries/net/minecraftforge/forge/1.20.1-47.2.0/win");
-        std::fs::create_dir_all(&args_dir).expect("造 Forge 目录结构失败");
+        let library = match loader {
+            Loader::NeoForge => "neoforged/neoforge",
+            _ => "minecraftforge/forge",
+        };
+        let args_dir = dir.join(format!("libraries/net/{library}/1.20.1-47.2.0/win"));
+        std::fs::create_dir_all(&args_dir).expect("创建加载器目录结构失败");
         std::fs::write(args_dir.join("win_args.txt"), "-p libraries\n")
             .expect("写 win_args.txt 失败");
         dir

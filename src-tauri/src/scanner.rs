@@ -215,7 +215,7 @@ impl Scanner {
         ids.iter()
             .filter_map(|id| -> Option<Arc<dyn RemoteSource>> {
                 match id.as_str() {
-                    "modrinth" => Some(Arc::new(ModrinthSource)),
+                    "modrinth" => Some(Arc::new(ModrinthSource::default())),
                     "minekuai" => Some(Arc::new(MinekuaiSource)),
                     "mcmod" => Some(Arc::new(McModSource)),
                     "curseforge" => Some(Arc::new(CurseForgeSource)),
@@ -558,7 +558,7 @@ impl Scanner {
     /// 「因为 X 依赖它」这句话，而不是莫名其妙从「仅客户端」变成「两端都需要」。
     ///
     /// 不需要 `self`：这是一段纯编排，不碰 HTTP 客户端也不碰探测器。
-    fn rescue_dependencies(profiles: &mut [ModProfile], on_row: &RowFn) {
+    pub(crate) fn rescue_dependencies(profiles: &mut [ModProfile], on_row: &RowFn) {
         use triage_core::rescue::{RescueCandidate, rescue_dependents};
 
         if profiles.is_empty() {
@@ -1142,28 +1142,89 @@ fn filter_jars(jars: Vec<PathBuf>, only: Option<&[String]>) -> Vec<PathBuf> {
 
 /// 列出目录下的 jar 文件，按名字排序保证结果稳定。
 fn enumerate_jars(dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
-    let mut jars = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|e| ScanError::ReadDir {
         path: dir.display().to_string(),
         detail: e.to_string(),
     })?;
+    collect_jar_paths(dir, entries.map(|entry| entry.map(|item| item.path())))
+}
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
+fn collect_jar_paths(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>, ScanError> {
+    let mut jars = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| ScanError::ReadDir {
+            path: dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
         let is_jar = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-        if is_jar {
+        if !is_jar {
+            continue;
+        }
+        let metadata = std::fs::metadata(&path).map_err(|e| ScanError::ReadDir {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        if metadata.is_file() {
             jars.push(path);
         }
     }
 
     jars.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     Ok(jars)
+}
+
+/// 流式计算文件摘要，可在读取过程中取消。
+pub(crate) fn digest_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input =
+        std::fs::File::open(path).map_err(|e| format!("读取模组 {} 失败：{e}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        if cancel() {
+            return Err("操作已取消".into());
+        }
+        let n = input
+            .read(&mut buf)
+            .map_err(|e| format!("读取模组 {} 失败：{e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize() {
+        use std::fmt::Write as _;
+        write!(digest, "{byte:02x}").expect("写入字符串不会失败");
+    }
+    Ok(digest)
+}
+
+/// 为目录中的全部 JAR 建立内容身份。
+pub(crate) fn jar_snapshot(
+    dir: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut result = std::collections::BTreeMap::new();
+    for path in enumerate_jars(dir).map_err(|e| e.to_string())? {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("模组文件名不是有效 UTF-8，请重命名后重试。")?
+            .to_owned();
+        let digest = digest_file(&path, cancel)?;
+        if result.insert(name, digest).is_some() {
+            return Err("模组文件名重复，请重新分类。".into());
+        }
+    }
+    Ok(result)
 }
 
 /// 由完整路径的 UTF-8 展示字节派生稳定 ID，沿用既有 FNV-1a 编码。
@@ -1198,6 +1259,39 @@ mod tests {
     use triage_core::rules::RuleSet;
     use triage_net::{Cache, SiteLimiter, ThrottleConfig};
     use triage_sources::inconclusive;
+
+    #[test]
+    fn 枚举错误和模组属性读取失败不能当作完整扫描() {
+        let dir = std::env::temp_dir().join(format!(
+            "modtriage-enumerate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let jar = dir.join("模组.jar");
+        std::fs::write(&jar, "测试").unwrap();
+        let entries = vec![
+            Ok(jar.clone()),
+            Err(std::io::Error::other("模拟目录读取失败")),
+        ];
+        let error = collect_jar_paths(&dir, entries).err().unwrap();
+        assert!(error.to_string().contains("模拟目录读取失败"));
+
+        let missing = dir.join("缺失.jar");
+        let error = collect_jar_paths(&dir, vec![Ok(missing)]).err().unwrap();
+        assert!(error.to_string().contains("缺失.jar"));
+        assert_eq!(
+            collect_jar_paths(&dir, vec![Ok(jar.clone())])
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_file(jar).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     fn make_http() -> HttpClient {
         HttpClient::new(

@@ -9,6 +9,7 @@
     "dialog:allow-open",
 
     "core:window:allow-set-theme",
+    "core:webview:allow-set-webview-zoom",
 
     "core:window:allow-close",
     "core:window:allow-destroy",
@@ -17,6 +18,7 @@
     "core:window:allow-unmaximize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-is-maximized",
+    "core:window:allow-is-minimized",
     "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",
 

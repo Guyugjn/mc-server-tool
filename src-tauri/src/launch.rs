@@ -95,14 +95,17 @@ pub struct LaunchOutcome {
     pub forced_stop: bool,
     /// 完整启停日志的路径，失败时直接展示给用户
     pub log_path: String,
+    /// 服务端业务失败（未就绪退出、超时或无法正常关停）；取消和基础设施错误仍返回 Err。
+    pub failure: Option<String>,
 }
 
 /// 启动一次服务端，直到出现完成标志或进程结束。
 ///
 /// `wait_for_done = true`：等到日志出现完成标志才算成功，随后发 `stop` 让它
 /// 体面地关掉——存档要落盘，直接 kill 会留下没保存的世界。
-/// `wait_for_done = false`：只要进程跑到写出 `eula.txt` 与 `server.properties`
-/// 就算这次运行成功，用于「先跑一次拿到默认配置 → 改配置 → 再正式验证」。
+/// `wait_for_done = false`：用于补齐默认配置；原先缺失的文件齐全后优雅关停。
+/// 两文件均已预写时，必须等到真实就绪后再关停，不能把存在性当成本次启动成功。
+/// 未就绪退出和超时返回带 failure 的观察结果；取消与基础设施错误返回 Err。
 ///
 /// `cancel` 与 `progress` 都是同步回调：前者每 250 毫秒问一次，后者每条日志调
 /// 一次。两个都不进后台线程，调用方可以放心传闭包。
@@ -113,6 +116,19 @@ pub async fn run_once(
     wait_for_done: bool,
     cancel: &(dyn Fn() -> bool + Send + Sync),
     progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<LaunchOutcome, String> {
+    run_once_with_budget(java, out_dir, loader, wait_for_done, cancel, progress, None).await
+}
+
+/// 缺省预算用于生产；测试可缩短等待，但不替换进程监督与日志链路。
+pub(crate) async fn run_once_with_budget(
+    java: &Path,
+    out_dir: &Path,
+    loader: Loader,
+    wait_for_done: bool,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    progress: &(dyn Fn(&str) + Send + Sync),
+    budget: Option<Duration>,
 ) -> Result<LaunchOutcome, String> {
     if !out_dir.is_dir() {
         return Err(format!(
@@ -192,6 +208,7 @@ pub async fn run_once(
         eula_preexisting,
         properties_preexisting,
         log_display,
+        budget,
     };
 
     let result = supervise(&mut child, &mut stdin, &mut rx, flags.as_ref(), &watch).await;
@@ -206,6 +223,12 @@ pub async fn run_once(
     })
     .await;
 
+    if flags.io_failed.load(Ordering::Relaxed) {
+        return Err(format!(
+            "读取服务端输出或写入启动验证日志失败，无法完成可靠验证。日志：{}",
+            paths.log.display()
+        ));
+    }
     result
 }
 
@@ -418,9 +441,9 @@ impl LogSink {
     }
 
     /// 追加一行。写不进去（磁盘满、文件被占用）就停止写，但绝不影响读取。
-    async fn append(&mut self, line: &str) {
+    async fn append(&mut self, line: &str) -> Result<(), ()> {
         if self.capped {
-            return;
+            return Ok(());
         }
 
         let mut row = String::with_capacity(line.len() + 1);
@@ -430,15 +453,16 @@ impl LogSink {
         let add = row.len() as u64;
         if self.written.saturating_add(add) > LOG_LIMIT_BYTES {
             self.capped = true;
-            return;
+            return Ok(());
         }
 
         if self.file.write_all(row.as_bytes()).await.is_err() {
             self.capped = true;
-            return;
+            return Err(());
         }
 
         self.written += add;
+        Ok(())
     }
 }
 
@@ -452,6 +476,7 @@ impl LogSink {
 struct ReadFlags {
     reached_done: AtomicBool,
     eula_hint: AtomicBool,
+    io_failed: AtomicBool,
 }
 
 /// 读完一路输出：写日志、记录标志、再转给判定循环做进度展示。
@@ -484,6 +509,7 @@ async fn pump<R>(
             // let-else：读失败（管道被关、句柄失效）时直接结束这个循环。
             // 成败仍由进程状态决定，不在这里下结论。
             let Ok(available) = buf.fill_buf().await else {
+                flags.io_failed.store(true, Ordering::Relaxed);
                 break;
             };
 
@@ -553,7 +579,9 @@ async fn deliver_line(
         flags.eula_hint.store(true, Ordering::Relaxed);
     }
 
-    sink.lock().await.append(&text).await;
+    if sink.lock().await.append(&text).await.is_err() {
+        flags.io_failed.store(true, Ordering::Relaxed);
+    }
 
     // 判定循环那边慢了就等它——背压一路传到子进程，比堆内存好
     let _ = line_tx.send(text).await;
@@ -607,17 +635,15 @@ fn decide_stop_action(retries_done: usize) -> StopAction {
 
 /// 「首次启动」这一步是否已经达成目的。
 ///
-/// 判据是「启动前没有、启动后有了」，而不是「现在存在」。
-/// 后者在重复构建时会在第一次轮询就成立（那两个文件由上层在启动前写好），
-/// 于是进程刚 spawn 就被 kill，首次启动一步完全白跑——
-/// 名义上要「让服务端自己生成一份完整配置」，实际一行日志都没读到。
+/// 只有本次补齐原先缺失的文件才算生成完成。两文件均已预写时，
+/// 存在性不能证明实际启动过，监督循环必须等到就绪后正常关停。
 fn first_run_goal_reached(
     eula_preexisting: bool,
     eula_now: bool,
     properties_preexisting: bool,
     properties_now: bool,
 ) -> bool {
-    (!eula_preexisting && eula_now) && (!properties_preexisting && properties_now)
+    eula_now && properties_now && (!eula_preexisting || !properties_preexisting)
 }
 
 /// 超时时该报哪一句。
@@ -653,6 +679,7 @@ struct Watch<'a> {
     /// 启动之前 server.properties 是否已经存在
     properties_preexisting: bool,
     log_display: String,
+    budget: Option<Duration>,
 }
 
 /// 盯着进程与日志，直到有结论。
@@ -666,16 +693,18 @@ async fn supervise(
     flags: &ReadFlags,
     watch: &Watch<'_>,
 ) -> Result<LaunchOutcome, String> {
-    let budget = if watch.wait_for_done {
+    let expects_ready =
+        watch.wait_for_done || (watch.eula_preexisting && watch.properties_preexisting);
+    let budget = watch.budget.unwrap_or(if expects_ready {
         READY_TIMEOUT
     } else {
         FIRST_RUN_TIMEOUT
-    };
+    });
     let deadline = Instant::now() + budget;
 
     let mut readers_open = true;
     let mut exit: Option<ExitStatus> = None;
-    // 关停阶段只在「已经出现完成标志」之后进入，那时不再受上面那个 deadline 约束
+    // 就绪或默认配置生成完成后进入关停阶段，不再受启动 deadline 约束
     let mut stop_deadline: Option<Instant> = None;
     let mut stop_sent = false;
     let mut stop_retries = 0usize;
@@ -735,7 +764,15 @@ async fn supervise(
         // 3. 关停阶段：只等它自己退出
         if let Some(stop_at) = stop_deadline {
             if exit.is_some() {
-                break 'supervise Ok(build_outcome(true, watch));
+                let outcome = if exit.is_some_and(|status| status.success()) {
+                    build_outcome(flags.reached_done.load(Ordering::Relaxed), watch)
+                } else {
+                    build_failure(
+                        watch,
+                        "服务端关停时异常退出，日志中保留了退出前的输出。".into(),
+                    )
+                };
+                break 'supervise Ok(outcome);
             }
             if Instant::now() >= stop_at {
                 // 关不掉不是「没启动成功」：完成标志已经出现过，启动这件事已经
@@ -767,7 +804,10 @@ async fn supervise(
                             "服务端多次要求关闭后仍未退出，已强制结束。\
                              注意：强制结束可能丢掉尚未保存的世界数据，建议首次开服后自己正常关闭一次。",
                         );
-                        break 'supervise Ok(build_outcome_forced(true, watch));
+                        break 'supervise Ok(build_outcome_forced(
+                            flags.reached_done.load(Ordering::Relaxed),
+                            watch,
+                        ));
                     }
                 }
             }
@@ -777,17 +817,28 @@ async fn supervise(
         // 4. 超时
         if Instant::now() >= deadline {
             kill_and_reap(child).await;
-            break 'supervise Err(timeout_message(watch.wait_for_done, &watch.log_display));
+            break 'supervise Ok(build_failure(
+                watch,
+                timeout_message(expects_ready, &watch.log_display),
+            ));
         }
 
+        if exit.is_some() && readers_open {
+            drain_tail(rx, watch.progress, DRAIN_GRACE).await;
+            readers_open = false;
+        }
         let reached_done = flags.reached_done.load(Ordering::Relaxed);
         let eula_hint = flags.eula_hint.load(Ordering::Relaxed);
 
-        if watch.wait_for_done {
+        if expects_ready || reached_done {
             if reached_done {
                 if exit.is_some() {
                     // 完成标志出现过，进程随后自己退出：启动这件事已经验证过了
-                    break 'supervise Ok(build_outcome(true, watch));
+                    break 'supervise Ok(if exit.is_some_and(|status| status.success()) {
+                        build_outcome(true, watch)
+                    } else {
+                        build_failure(watch, "服务端报告就绪后异常退出。".into())
+                    });
                 }
 
                 // 优雅关停。控制台只认 stdin 上的 stop；直接 kill 会丢存档
@@ -811,14 +862,14 @@ async fn supervise(
                 if eula_hint {
                     message.push_str("日志里提到 EULA，先写好 eula=true 再重试。");
                 }
-                break 'supervise Err(message);
+                break 'supervise Ok(build_failure(watch, message));
             }
             continue;
         }
 
         // wait_for_done = false：两个配置文件都生成、或已经看到 EULA 提示，
         // 这次运行就到站了。判据见 `first_run_goal_reached`：
-        // 必须是「启动前没有、启动后有了」，否则重复构建时会立刻误判。
+        // 原先缺失的文件应被补齐；两文件均已预写时改等真实就绪。
         let goal_reached = first_run_goal_reached(
             watch.eula_preexisting,
             watch.eula.is_file(),
@@ -827,8 +878,11 @@ async fn supervise(
         );
         if goal_reached || eula_hint {
             if exit.is_none() {
-                // 目的达到就收工，不让一个只写文件的服务端继续占内存
-                kill_and_reap(child).await;
+                // 配置已生成仍须正常关停，避免强杀正在写入的世界。
+                let _ = write_stop(stdin).await;
+                stop_sent = true;
+                stop_deadline = Some(Instant::now() + STOP_GRACE);
+                continue;
             }
             break 'supervise Ok(build_outcome(false, watch));
         }
@@ -838,10 +892,13 @@ async fn supervise(
                 // 正常退出但文件没齐：如实返回，别让上层以为文件齐了
                 break 'supervise Ok(build_outcome(false, watch));
             }
-            break 'supervise Err(format!(
-                "服务端在生成 eula.txt / server.properties 之前退出了（{}）。日志：{}。下一步：打开日志看最后几十行。",
-                describe_exit(&status),
-                watch.log_display
+            break 'supervise Ok(build_failure(
+                watch,
+                format!(
+                    "服务端在生成 eula.txt / server.properties 之前退出了（{}）。日志：{}。下一步：打开日志看最后几十行。",
+                    describe_exit(&status),
+                    watch.log_display
+                ),
             ));
         }
     };
@@ -907,7 +964,14 @@ fn build_outcome(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
         properties_generated: watch.properties.is_file(),
         forced_stop: false,
         log_path: watch.log_display.clone(),
+        failure: None,
     }
+}
+
+fn build_failure(watch: &Watch<'_>, message: String) -> LaunchOutcome {
+    let mut outcome = build_outcome(false, watch);
+    outcome.failure = Some(message);
+    outcome
 }
 
 /// 强制结束进程后的结果。
@@ -922,6 +986,75 @@ fn build_outcome_forced(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome 
         properties_generated: watch.properties.is_file(),
         forced_stop: true,
         log_path: watch.log_display.clone(),
+        failure: Some(
+            "服务端已就绪，但多次 stop 后仍未正常关闭，已强制结束；请检查日志与世界完整性。".into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod controlled_process {
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    pub(crate) fn java() -> &'static Path {
+        static JAVA: OnceLock<PathBuf> = OnceLock::new();
+        JAVA.get_or_init(|| {
+            let root = std::env::temp_dir().join(format!("modtriage_controlled_java_{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let source = root.join("controlled.rs");
+            std::fs::write(&source, r#"
+use std::{fs, io::{self, BufRead, Write}, path::Path};
+fn main() {
+    if std::env::args().any(|arg| arg == "-version") {
+        eprintln!("openjdk version \"17.0.1\"");
+        return;
+    }
+    let mode = fs::read_to_string("mode").unwrap_or_default();
+    let count = fs::read_to_string("runs").unwrap_or_default().parse::<usize>().unwrap_or(0) + 1;
+    fs::write("runs", count.to_string()).unwrap();
+    if (mode.trim() == "zero_first" && count == 1) || (mode.trim() == "zero_second" && count == 2) {
+        println!("[Server thread/INFO]: startup ended before readiness");
+        return;
+    }
+    if mode.trim() == "fail" || (mode.trim() == "fail_second" && count == 2) {
+        eprintln!("[Server thread/ERROR]: Missing or unsupported mandatory dependencies: examplelib not installed");
+        std::process::exit(1);
+    }
+    if !Path::new("eula.txt").exists() { fs::write("eula.txt", "eula=false\n").unwrap(); }
+    if !Path::new("server.properties").exists() { fs::write("server.properties", "spawn-protection=16\nserver-port=25565\n").unwrap(); }
+    let mut properties = fs::read_to_string("server.properties").unwrap();
+    if !properties.contains("spawn-protection=") {
+        properties.push_str("spawn-protection=16\n");
+        fs::write("server.properties", &properties).unwrap();
+    }
+    fs::write(format!("properties-{count}"), properties).unwrap();
+    if mode.trim() == "generate_only" {
+        println!("[Server thread/INFO]: configuration generated");
+        return;
+    }
+    if mode.trim() != "timeout" {
+        println!("[Server thread/INFO]: Done (0.100s)! For help, type \"help\"");
+    } else {
+        println!("[Server thread/INFO]: preparing world");
+    }
+    io::stdout().flush().unwrap();
+    for line in io::stdin().lock().lines() {
+        if line.unwrap().trim() == "stop" {
+            fs::write(format!("stopped-{count}"), "stop").unwrap();
+            println!("[Server thread/INFO]: saved world");
+            break;
+        }
+    }
+}
+"#).unwrap();
+            let java = root.join(format!("controlled{}", std::env::consts::EXE_SUFFIX));
+            let output = crate::proc::hidden_output("rustc")
+                .args(["--edition=2024", "--crate-name", "controlled_java"])
+                .arg(&source).arg("-o").arg(&java).output().unwrap();
+            assert!(output.status.success(), "受控进程编译失败：{}", String::from_utf8_lossy(&output.stderr));
+            java
+        })
     }
 }
 
@@ -943,6 +1076,177 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // 占位内容，只为让文件存在
         std::fs::write(path, "由安装器生成\n".as_bytes()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_预写配置首启必须就绪并优雅关闭() {
+        let dir = 临时目录("controlled_preexisting");
+        std::fs::write(dir.join("eula.txt"), "# 保留同意\neula=true\n").unwrap();
+        std::fs::write(dir.join("server.properties"), "spawn-protection=31\n").unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_once(
+                controlled_process::java(),
+                &dir,
+                Loader::Fabric,
+                false,
+                &|| false,
+                &|_| {},
+            ),
+        )
+        .await;
+        assert!(result.is_ok(), "健康首启不能继续等待不存在的文件生成条件");
+        let outcome = result.unwrap().unwrap();
+        assert!(outcome.reached_done);
+        assert!(!outcome.forced_stop);
+        assert!(dir.join("stopped-1").is_file(), "必须收到stop而非强杀");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("server.properties")).unwrap(),
+            "spawn-protection=31\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_业务失败必须可诊断而取消仍为错误() {
+        let dir = 临时目录("controlled_failure");
+        std::fs::write(dir.join("mode"), "fail").unwrap();
+        let result = run_once(
+            controlled_process::java(),
+            &dir,
+            Loader::Fabric,
+            true,
+            &|| false,
+            &|_| {},
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "业务失败要携带观察结果而非挡住诊断：{result:?}"
+        );
+        let outcome = result.unwrap();
+        assert!(!outcome.reached_done);
+        assert!(
+            std::fs::read_to_string(&outcome.log_path)
+                .unwrap()
+                .contains("examplelib")
+        );
+        std::fs::write(dir.join("mode"), "timeout").unwrap();
+        assert!(
+            run_once(
+                controlled_process::java(),
+                &dir,
+                Loader::Fabric,
+                true,
+                &|| true,
+                &|_| {}
+            )
+            .await
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_正式超时有失败原因且创建失败仍为错误() {
+        let dir = 临时目录("controlled_timeout");
+        std::fs::write(dir.join("mode"), "timeout").unwrap();
+        let outcome = run_once_with_budget(
+            controlled_process::java(),
+            &dir,
+            Loader::Fabric,
+            true,
+            &|| false,
+            &|_| {},
+            Some(Duration::from_millis(350)),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.reached_done);
+        assert!(outcome.failure.unwrap().contains("没有报告就绪"));
+        assert!(
+            std::fs::read_to_string(&outcome.log_path)
+                .unwrap()
+                .contains("preparing world")
+        );
+        assert!(
+            !dir.join("stopped-1").exists(),
+            "超时进程应被结束而非误报正常stop"
+        );
+        let error = run_once(
+            &dir.join("不存在的java.exe"),
+            &dir,
+            Loader::Fabric,
+            true,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("无法启动 Java"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_预写首启零码无就绪必须保留失败事实() {
+        let dir = 临时目录("controlled_zero_first");
+        std::fs::write(dir.join("mode"), "zero_first").unwrap();
+        std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        std::fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+        let outcome = run_once(
+            controlled_process::java(),
+            &dir,
+            Loader::Fabric,
+            false,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.reached_done);
+        let failure = outcome
+            .failure
+            .expect("两文件已预写时，退出码0不能替代真实Done");
+        assert!(failure.contains("就绪标志前退出"));
+        assert!(failure.contains("退出码 0"));
+        assert!(
+            std::fs::read_to_string(outcome.log_path)
+                .unwrap()
+                .contains("startup ended before readiness")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_缺失配置正常补齐仍兼容纯生成模式() {
+        for (eula, properties) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = 临时目录(&format!("controlled_generate_{eula}_{properties}"));
+            std::fs::write(dir.join("mode"), "generate_only").unwrap();
+            if eula {
+                std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+            }
+            if properties {
+                std::fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+            }
+            let outcome = run_once(
+                controlled_process::java(),
+                &dir,
+                Loader::Fabric,
+                false,
+                &|| false,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.reached_done);
+            assert!(outcome.eula_generated && outcome.properties_generated);
+            assert_eq!(
+                outcome.failure.is_some(),
+                eula && properties,
+                "仅两文件均预写时必须等Done，原状态 eula={eula} properties={properties}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /* ── 完成标志 ── */
@@ -1307,10 +1611,9 @@ mod tests {
         assert!(!first_run_goal_reached(false, true, false, false));
         assert!(!first_run_goal_reached(false, false, false, true));
 
-        // 一个本来就有、另一个新生成：整体不算完成
-        // （服务端只会「第一次跑时把两个都写出来」，只有一个新的是异常态）
-        assert!(!first_run_goal_reached(true, true, false, true));
-        assert!(!first_run_goal_reached(false, true, true, true));
+        // 一个已预写、另一个本次补齐，也属于配置生成完成。
+        assert!(first_run_goal_reached(true, true, false, true));
+        assert!(first_run_goal_reached(false, true, true, true));
     }
 
     /* ── 超时话术 ── */
@@ -1355,6 +1658,7 @@ mod tests {
             eula_preexisting: false,
             properties_preexisting: false,
             log_display: paths.log.display().to_string(),
+            budget: None,
         };
 
         // 正常结束：没有标记
@@ -1387,6 +1691,7 @@ mod tests {
             eula_preexisting: false,
             properties_preexisting: false,
             log_display: paths.log.display().to_string(),
+            budget: None,
         };
 
         let outcome = build_outcome(false, &watch);

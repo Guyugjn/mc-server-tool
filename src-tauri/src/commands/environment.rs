@@ -170,7 +170,16 @@ pub(super) async fn check_any_endpoint(source_ids: &[String]) -> NetworkCheck {
         };
         checked.push(label.to_string());
 
-        let (ok, detail) = check_endpoint(url).await;
+        let (mut ok, mut detail) = check_endpoint(url).await;
+        if !ok && id == "modrinth" {
+            let official = format!(
+                "{}/search?query=jei&limit=1",
+                triage_sources::modrinth::OFFICIAL_API
+            );
+            let (fallback_ok, fallback_detail) = check_endpoint(&official).await;
+            ok = fallback_ok;
+            detail = format!("MCIM 镜像：{detail}；官方备用：{fallback_detail}");
+        }
         if ok {
             return NetworkCheck {
                 ok: true,
@@ -206,7 +215,7 @@ pub(super) fn probe_endpoint_for(id: &str) -> Option<(&'static str, &'static str
         )),
         "modrinth" => Some((
             "Modrinth",
-            "https://api.modrinth.com/v2/search?query=jei&limit=1",
+            "https://mod.mcimirror.top/modrinth/v2/search?query=jei&limit=1",
         )),
         "mcmod" => Some(("MC百科", "https://www.mcmod.cn/")),
         "curseforge" => Some(("CurseForge", "https://www.curseforge.com/")),

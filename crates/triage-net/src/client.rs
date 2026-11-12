@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     cache::{Cache, CacheKey},
-    throttle::{InflightLimiter, InflightPermit, Permit, SiteLimiter},
+    throttle::{InflightLimiter, InflightPermit, InflightTicket, Permit, SiteLimiter},
 };
 
 /// 一次取数的结果。
@@ -48,6 +48,16 @@ pub enum FetchError {
 /// 而这只是一个查模组元数据的工具。超限直接判失败，不解析也不缓存。
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum ResponseKind {
+    Json,
+    Text,
+}
+
+fn json_cache_key(provider: &str, url: &str, version: &str) -> CacheKey {
+    CacheKey::with_version(provider, format!("\0json-utf8-v1:{url}"), version)
+}
+
 /// 判断一段响应内容是不是「拦截页」而不是真数据。
 ///
 /// 只做保守的特征嗅探：宁可漏判（照常缓存），也不要把正常内容误判成拦截页
@@ -69,25 +79,13 @@ fn looks_like_block_page(body: &str) -> bool {
         "访问过于频繁",
         "access denied",
         "attention required",
-        // MC百科的「软限流」：HTTP 200 + 页面结构完整，只把结果区换成
-        // 「搜索太频繁，请稍后再试」。它不含上面任何一条标记（站点写的是
-        // 「搜索太频繁」而不是「访问过于频繁」），所以必须单列。
-        //
-        // 不这样做的后果是实测过的：一份「太频繁」页会被当成「站点没有结果」
-        // 缓存 7 天，于是 `Canary` 明明在 MC百科 上有条目，却七天里稳定显示
-        // 「未找到」——用户看到的就是「我明明能在浏览器搜到」。
-        //
-        // 判定依据与 `triage_sources::mcmod::looks_like_too_frequent` 保持一致；
-        // 两个 crate 之间没有依赖方向，故各自维护同一份文案。
-        "搜索太频繁",
-        "搜索过于频繁",
     ];
 
-    MARKERS.iter().any(|m| lower.contains(m))
+    MARKERS.iter().any(|m| lower.contains(m)) || crate::looks_like_mcmod_soft_limit(body)
 }
 
 fn is_mcmod_soft_limit(site: &str, body: &str) -> bool {
-    site == "mcmod" && (body.contains("搜索太频繁") || body.contains("搜索过于频繁"))
+    site == "mcmod" && crate::looks_like_mcmod_soft_limit(body)
 }
 
 /// HTTP 客户端。
@@ -216,8 +214,11 @@ impl HttpClient {
         FetchError::Transport(error.to_string())
     }
 
-    async fn acquire_request(&self, site: &str) -> Option<(Permit, InflightPermit)> {
-        let ticket = self.inflight.ticket();
+    async fn acquire_request(
+        &self,
+        site: &str,
+        ticket: &InflightTicket,
+    ) -> Option<(Permit, InflightPermit)> {
         let site_permit = tokio::select! {
             biased;
             () = ticket.cancelled() => return None,
@@ -274,22 +275,32 @@ impl HttpClient {
         url: &str,
         version: &str,
     ) -> Result<FetchOutcome<T>, FetchError> {
-        let body = match self
-            .get_text_versioned(site, provider, url, version)
-            .await?
-        {
-            FetchOutcome::Ok(text) | FetchOutcome::FromCache(text) => text,
-            FetchOutcome::RateLimited { retry_after } => {
-                return Ok(FetchOutcome::RateLimited { retry_after });
-            }
-            FetchOutcome::NotFound => return Ok(FetchOutcome::NotFound),
-            FetchOutcome::Failed(msg) => return Ok(FetchOutcome::Failed(msg)),
-        };
+        let ticket = self.inflight.ticket();
+        self.get_json_versioned_with_ticket(site, provider, url, version, &ticket)
+            .await
+    }
 
-        match serde_json::from_str(&body) {
-            Ok(v) => Ok(FetchOutcome::Ok(v)),
-            Err(e) => Err(FetchError::Decode(e.to_string())),
-        }
+    /// 用同一扫描票据贯穿文件哈希、缓存等待及请求许可，避免重建后误发旧请求。
+    /// 票据应从本客户端的全局在途限流器捕获。
+    pub async fn get_json_versioned_with_ticket<T: DeserializeOwned>(
+        &self,
+        site: &str,
+        provider: &str,
+        url: &str,
+        version: &str,
+        ticket: &InflightTicket,
+    ) -> Result<FetchOutcome<T>, FetchError> {
+        self.get_validated(
+            site,
+            json_cache_key(provider, url, version),
+            url,
+            (ResponseKind::Json, |body| {
+                serde_json::from_str(body).map_err(|error| FetchError::Decode(error.to_string()))
+            }),
+            |_, value| FetchOutcome::Ok(value),
+            ticket,
+        )
+        .await
     }
 
     /// 取文本。走完整的限流与缓存流程。
@@ -319,15 +330,44 @@ impl HttpClient {
         url: &str,
         version: &str,
     ) -> Result<FetchOutcome<String>, FetchError> {
+        let ticket = self.inflight.ticket();
+        self.get_validated(
+            site,
+            CacheKey::with_version(provider, url, version),
+            url,
+            (ResponseKind::Text, |body| Ok(body.to_owned())),
+            |body, _| FetchOutcome::FromCache(body),
+            &ticket,
+        )
+        .await
+    }
+
+    /// 文本与 JSON 共用传输路径，只有通过调用方解码后才允许缓存。
+    /// 缓存命中也要按当前类型校验，旧坏条目逐出后在本次调用中重新请求。
+    async fn get_validated<T>(
+        &self,
+        site: &str,
+        key: CacheKey,
+        url: &str,
+        (kind, decode): (ResponseKind, impl Fn(&str) -> Result<T, FetchError>),
+        cached: impl FnOnce(String, T) -> FetchOutcome<T>,
+        ticket: &InflightTicket,
+    ) -> Result<FetchOutcome<T>, FetchError> {
         let generation = self.cache.generation().await;
-        let key = CacheKey::with_version(provider, url, version);
         if let Some(hit) = self.cache.get(&key).await
             && !is_mcmod_soft_limit(site, &hit)
         {
-            return Ok(FetchOutcome::FromCache(hit));
+            match decode(&hit) {
+                Ok(value) => return Ok(cached(hit, value)),
+                Err(_) => {
+                    self.cache
+                        .invalidate_if_current(&key, &hit, generation)
+                        .await;
+                }
+            }
         }
 
-        let Some((_permit, inflight)) = self.acquire_request(site).await else {
+        let Some((_permit, inflight)) = self.acquire_request(site, ticket).await else {
             return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
         };
 
@@ -367,6 +407,18 @@ impl HttpClient {
             });
         }
 
+        let encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<mime::Mime>().ok())
+            .and_then(|content_type| {
+                content_type.get_param(mime::CHARSET).and_then(|charset| {
+                    encoding_rs::Encoding::for_label(charset.as_str().as_bytes())
+                })
+            })
+            .unwrap_or(encoding_rs::UTF_8);
+
         // 流式读取并**边读边限长**。
         //
         // 之前这里是 `response.text()` 读完再比较长度——那时内存已经吃满了，
@@ -396,12 +448,22 @@ impl HttpClient {
             body_bytes.extend_from_slice(&chunk);
         }
 
-        // 编码由 reqwest 的 `charset` 特性处理过；这里再兜一次非 UTF-8，
-        // 免得老站点返回 GBK 时整份内容被丢弃
-        let body = match String::from_utf8(body_bytes) {
-            Ok(text) => text,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        let body = match kind {
+            ResponseKind::Json => {
+                let mut body = String::from_utf8(body_bytes)
+                    .map_err(|error| FetchError::Decode(error.to_string()))?;
+                if body.starts_with('\u{feff}') {
+                    body.drain(..'\u{feff}'.len_utf8());
+                }
+                body
+            }
+            ResponseKind::Text => encoding.decode(&body_bytes).0.into_owned(),
         };
+        if body.len() as u64 > MAX_BODY_BYTES {
+            return Err(FetchError::Decode(format!(
+                "解码后响应体超过 {MAX_BODY_BYTES} 字节上限"
+            )));
+        }
 
         // 只缓存成功结果，避免把临时故障固化下来。
         //
@@ -415,13 +477,13 @@ impl HttpClient {
         if soft_limited {
             self.limiter.defer(site, Duration::from_millis(1500));
         }
+        // JSON 必须同时满足语法及调用方必填字段约束，不能把一次坏响应固化。
+        let value = decode(&body)?;
         if !soft_limited && !looks_like_block_page(&body) {
-            self.cache
-                .put_if_current(key, body.clone(), generation)
-                .await;
+            self.cache.put_if_current(key, body, generation).await;
         }
 
-        Ok(FetchOutcome::Ok(body))
+        Ok(FetchOutcome::Ok(value))
     }
 }
 
@@ -437,6 +499,510 @@ fn user_agent() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, serde::Deserialize)]
+    struct 必填响应 {
+        required: String,
+    }
+
+    /// 只接受预定次数的本机 GET；多发请求会因监听关闭而使调用失败。
+    fn 模拟结构化服务(
+        responses: Vec<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::task::spawn_blocking(move || {
+            for body in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "应收到预定的请求");
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("本机接收失败：{error}"),
+                    }
+                };
+                // Windows 接收的套接字可能继承监听端的非阻塞模式。
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0 && request.len() + count <= 16 * 1024);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, server)
+    }
+
+    fn 本机客户端() -> HttpClient {
+        let mut client = 测试客户端(2, Duration::ZERO, 2);
+        client.inner = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn 坏语法及缺必填字段不得缓存且下次能重请求() {
+        for bad in ["不是JSON", "{}"] {
+            let (url, server) = 模拟结构化服务(vec![bad, r#"{"required":"成功"}"#]);
+            let client = 本机客户端();
+            let key = json_cache_key("测试", &url, "版本1");
+            assert!(matches!(
+                client
+                    .get_json_versioned::<必填响应>("测试", "测试", &url, "版本1")
+                    .await,
+                Err(FetchError::Decode(_))
+            ));
+            assert!(client.cache.get(&key).await.is_none(), "坏内容不可进入缓存");
+            let outcome = client
+                .get_json_versioned::<必填响应>("测试", "测试", &url, "版本1")
+                .await
+                .unwrap();
+            assert!(matches!(outcome, FetchOutcome::Ok(value) if value.required == "成功"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn 结构化响应成功命中不重发且仍返回解析结果() {
+        let (url, server) = 模拟结构化服务(vec![r#"{"required":"成功"}"#]);
+        let client = 本机客户端();
+        let first = client
+            .get_json::<必填响应>("测试", "测试", &url)
+            .await
+            .unwrap();
+        assert!(matches!(first, FetchOutcome::Ok(value) if value.required == "成功"));
+        server.await.unwrap();
+        let second = client
+            .get_json::<必填响应>("测试", "测试", &url)
+            .await
+            .unwrap();
+        assert!(matches!(second, FetchOutcome::Ok(value) if value.required == "成功"));
+        assert_eq!(client.cache.stats().await.hits, 1);
+    }
+
+    #[tokio::test]
+    async fn 坏结构化缓存逐条失效并在本次调用重新请求() {
+        for bad in ["坏JSON", "{}"] {
+            let (url, server) = 模拟结构化服务(vec![r#"{"required":"新结果"}"#]);
+            let client = 本机客户端();
+            let key = json_cache_key("测试", &url, "v1");
+            let other = CacheKey::new("测试", "保留条目");
+            client.cache.put(key.clone(), bad.into()).await;
+            client.cache.put(other.clone(), "其它结果".into()).await;
+            let generation = client.cache.generation().await;
+            let outcome = client
+                .get_json_versioned::<必填响应>("测试", "测试", &url, "v1")
+                .await
+                .unwrap();
+            assert!(matches!(outcome, FetchOutcome::Ok(value) if value.required == "新结果"));
+            assert_eq!(
+                client.cache.get(&key).await.as_deref(),
+                Some(r#"{"required":"新结果"}"#)
+            );
+            assert_eq!(client.cache.get(&other).await.as_deref(), Some("其它结果"));
+            assert_eq!(client.cache.generation().await, generation);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn 磁盘坏结构化缓存重启后也会逐出并重新请求() {
+        let (url, server) = 模拟结构化服务(vec![r#"{"required":"磁盘新结果"}"#]);
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "modtriage_json_disk_{}_{}",
+            std::process::id(),
+            port
+        ));
+        let key = json_cache_key("测试", &url, "");
+        let original = Cache::with_disk(Duration::from_hours(1), &dir);
+        original.put(key.clone(), "{}".into()).await;
+        let mut client = 本机客户端();
+        client.cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        let outcome = client
+            .get_json::<必填响应>("测试", "测试", &url)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, FetchOutcome::Ok(value) if value.required == "磁盘新结果"));
+        server.await.unwrap();
+        let fresh = Cache::with_disk(Duration::from_hours(1), &dir);
+        assert_eq!(
+            fresh.get(&key).await.as_deref(),
+            Some(r#"{"required":"磁盘新结果"}"#)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 旧坏缓存遇到仍坏的网络响应不会留下条目() {
+        let (url, server) = 模拟结构化服务(vec!["{}"]);
+        let client = 本机客户端();
+        let key = json_cache_key("测试", &url, "");
+        client.cache.put(key.clone(), "坏JSON".into()).await;
+        assert!(matches!(
+            client.get_json::<必填响应>("测试", "测试", &url).await,
+            Err(FetchError::Decode(_))
+        ));
+        assert!(client.cache.get(&key).await.is_none());
+        server.await.unwrap();
+    }
+
+    fn 模拟字节服务(
+        content_type: &'static str,
+        body: &[u8],
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let body = body.to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn 带字符集的响应正确解码并命中缓存() {
+        let (url, server) = 模拟字节服务("text/html; charset=GBK", &[0xd6, 0xd0, 0xce, 0xc4]);
+        let client = 本机客户端();
+        let first = client.get_text("测试", "测试", &url).await.unwrap();
+        assert!(matches!(first, FetchOutcome::Ok(value) if value == "中文"));
+        server.await.unwrap();
+        let second = client.get_text("测试", "测试", &url).await.unwrap();
+        assert!(matches!(second, FetchOutcome::FromCache(value) if value == "中文"));
+    }
+
+    #[tokio::test]
+    async fn 字符集回退和结构化结果保持语义() {
+        for content_type in [
+            "text/plain; charset=UTF-8",
+            "text/plain; charset=unknown-charset",
+            "text/plain",
+        ] {
+            let (url, server) = 模拟字节服务(content_type, "中文".as_bytes());
+            let client = 本机客户端();
+            assert!(
+                matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value == "中文")
+            );
+            server.await.unwrap();
+            assert!(
+                matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::FromCache(value) if value == "中文")
+            );
+        }
+        let (url, server) = 模拟字节服务(
+            "application/json; charset=GBK",
+            r#"{"required":"中文"}"#.as_bytes(),
+        );
+        let client = 本机客户端();
+        assert!(
+            matches!(client.get_json::<必填响应>("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.required == "中文")
+        );
+        server.await.unwrap();
+        assert!(
+            matches!(client.get_json::<必填响应>("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.required == "中文")
+        );
+    }
+
+    #[tokio::test]
+    async fn 文本缓存不得污染结构化请求() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = tokio::task::spawn_blocking(move || {
+            for _ in 0..2 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "应收到第二次请求");
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("监听失败：{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                let body = b"{\"required\":\"\xff\"}";
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let client = 本机客户端();
+        assert!(
+            matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.contains('�'))
+        );
+        assert!(matches!(
+            client.get_json::<必填响应>("测试", "测试", &url).await,
+            Err(FetchError::Decode(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 旧结构化乱码缓存不能证明原始编码安全() {
+        let (url, server) = 模拟结构化服务(vec![r#"{"required":"新结果"}"#]);
+        let client = 本机客户端();
+        client
+            .cache
+            .put(CacheKey::new("测试", &url), r#"{"required":"�"}"#.into())
+            .await;
+        assert!(
+            matches!(client.get_json::<必填响应>("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.required == "新结果")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 结构化响应可移除一个utf8标记后缓存() {
+        let (url, server) =
+            模拟字节服务("application/json", b"\xef\xbb\xbf{\"required\":\"ok\"}");
+        let client = 本机客户端();
+        assert!(
+            matches!(client.get_json::<必填响应>("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.required == "ok")
+        );
+        server.await.unwrap();
+        assert!(
+            matches!(client.get_json::<必填响应>("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.required == "ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn 非法编码和带标记的结构化内容不得缓存() {
+        for bytes in [
+            b"{\"required\":\"\xff\"}".as_slice(),
+            b"\xef\xbb\xbf\xef\xbb\xbf{\"required\":\"ok\"}".as_slice(),
+        ] {
+            let (url, server) = 模拟字节服务("application/json; charset=UTF-8", bytes);
+            let client = 本机客户端();
+            assert!(matches!(
+                client.get_json::<必填响应>("测试", "测试", &url).await,
+                Err(FetchError::Decode(_))
+            ));
+            assert!(
+                client
+                    .cache
+                    .get(&json_cache_key("测试", &url, ""))
+                    .await
+                    .is_none()
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn 解码后恰好达到上限的网页仍可缓存() {
+        let mut bytes = vec![0x80; MAX_BODY_BYTES as usize / 3];
+        bytes.push(b'a');
+        let (url, server) = 模拟字节服务("text/html; charset=windows-1252", &bytes);
+        let client = 本机客户端();
+        assert!(
+            matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value.len() == MAX_BODY_BYTES as usize)
+        );
+        server.await.unwrap();
+        assert!(
+            matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::FromCache(value) if value.len() == MAX_BODY_BYTES as usize)
+        );
+    }
+
+    #[tokio::test]
+    async fn 解码后超过缓存容量的网页不得返回或缓存() {
+        let bytes = vec![0x80; (MAX_BODY_BYTES as usize / 3) + 1];
+        let (url, server) = 模拟字节服务("text/html; charset=windows-1252", &bytes);
+        let client = 本机客户端();
+        assert!(matches!(
+            client.get_text("测试", "测试", &url).await,
+            Err(FetchError::Decode(_))
+        ));
+        assert!(
+            client
+                .cache
+                .get(&CacheKey::new("测试", &url))
+                .await
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 无声明长度的超限响应不得缓存() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=GBK\r\nConnection: close\r\n\r\n").unwrap();
+            let _ = stream.write_all(&vec![b'a'; MAX_BODY_BYTES as usize + 1]);
+        });
+        let client = 本机客户端();
+        assert!(matches!(
+            client.get_text("测试", "测试", &url).await,
+            Err(FetchError::Decode(_))
+        ));
+        assert!(
+            client
+                .cache
+                .get(&CacheKey::new("测试", &url))
+                .await
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 旧文本缓存保持命中直到自然过期() {
+        let client = 本机客户端();
+        let url = "http://127.0.0.1:1/";
+        let key = CacheKey::new("测试", url);
+        client.cache.put(key, "旧乱码�".into()).await;
+        assert!(
+            matches!(client.get_text("测试", "测试", url).await.unwrap(), FetchOutcome::FromCache(value) if value == "旧乱码�")
+        );
+    }
+
+    #[tokio::test]
+    async fn 文本缓存命中仍保留原始文本语义() {
+        let (url, server) = 模拟结构化服务(vec!["不是JSON"]);
+        let client = 本机客户端();
+        assert!(
+            matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::Ok(value) if value == "不是JSON")
+        );
+        server.await.unwrap();
+        assert!(
+            matches!(client.get_text("测试", "测试", &url).await.unwrap(), FetchOutcome::FromCache(value) if value == "不是JSON")
+        );
+    }
+
+    #[tokio::test]
+    async fn 百科两种软限流响应均不缓存且只退避本站() {
+        for body in ["搜索太频繁，请稍后再试", "搜索过于频繁"] {
+            let (url, server) = 模拟结构化服务(vec![body]);
+            let client = 本机客户端();
+            let outcome = client
+                .get_text("mcmod", "mcmod-search", &url)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, FetchOutcome::Ok(value) if value == body));
+            server.await.unwrap();
+            assert!(
+                client
+                    .cache
+                    .get(&CacheKey::new("mcmod-search", &url))
+                    .await
+                    .is_none()
+            );
+            assert!(
+                client.limiter.acquire_slot("mcmod").await.wait_to_start()
+                    > Duration::from_millis(500),
+                "软限流应登记共享站点退避"
+            );
+            assert!(
+                client
+                    .limiter
+                    .acquire_slot("其他站点")
+                    .await
+                    .wait_to_start()
+                    .is_zero()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 百科两种旧软限流缓存均跳过并重新请求() {
+        for old in ["搜索太频繁，请稍后再试", "搜索过于频繁"] {
+            let (url, server) = 模拟结构化服务(vec!["没有找到与查询词有关的内容"]);
+            let client = 本机客户端();
+            let key = CacheKey::new("mcmod-search", &url);
+            client.cache.put(key.clone(), old.into()).await;
+            let generation = client.cache.generation().await;
+            let outcome = client
+                .get_text("mcmod", "mcmod-search", &url)
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, FetchOutcome::Ok(value) if value == "没有找到与查询词有关的内容")
+            );
+            server.await.unwrap();
+            assert_eq!(
+                client.cache.get(&key).await.as_deref(),
+                Some("没有找到与查询词有关的内容")
+            );
+            assert_eq!(client.cache.generation().await, generation);
+        }
+    }
+
+    #[tokio::test]
+    async fn 正常无结果及通用提示仍缓存而挑战页不缓存() {
+        for (body, cacheable) in [
+            ("<div class=\"search-result-list\">Canary</div>", true),
+            ("没有找到与查询词有关的内容，请教度娘", true),
+            ("请稍后再试", true),
+            ("<title>安全验证</title>", false),
+            ("<title>Just a Moment</title><div>cf-challenge</div>", false),
+        ] {
+            let (url, server) = 模拟结构化服务(vec![body]);
+            let client = 本机客户端();
+            assert!(matches!(
+                client.get_text("mcmod", "mcmod-search", &url).await.unwrap(),
+                FetchOutcome::Ok(value) if value == body
+            ));
+            server.await.unwrap();
+            assert_eq!(
+                client
+                    .cache
+                    .get(&CacheKey::new("mcmod-search", &url))
+                    .await
+                    .as_deref(),
+                cacheable.then_some(body),
+                "缓存语义不应改变：{body}"
+            );
+            assert!(
+                client
+                    .limiter
+                    .acquire_slot("mcmod")
+                    .await
+                    .wait_to_start()
+                    .is_zero()
+            );
+        }
+    }
 
     #[test]
     fn 百科软限流识别限定站点和文案() {
@@ -462,15 +1028,22 @@ mod tests {
         let held = client.limiter.acquire("慢站").await;
         let waiting = {
             let client = client.clone();
-            tokio::spawn(async move { client.acquire_request("慢站").await })
+            tokio::spawn(async move {
+                client
+                    .acquire_request("慢站", &client.inflight.ticket())
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!waiting.is_finished());
         assert_eq!(client.inflight.available_permits(), 1);
-        let fast = tokio::time::timeout(Duration::from_millis(300), client.acquire_request("快站"))
-            .await
-            .expect("其他站点不应被本站排队阻塞")
-            .expect("未取消");
+        let fast = tokio::time::timeout(
+            Duration::from_millis(300),
+            client.acquire_request("快站", &client.inflight.ticket()),
+        )
+        .await
+        .expect("其他站点不应被本站排队阻塞")
+        .expect("未取消");
         drop(fast);
         drop(held);
         drop(waiting.await.expect("等待任务应正常结束"));
@@ -479,18 +1052,30 @@ mod tests {
     #[tokio::test]
     async fn 间隔等待不占全局额度() {
         let client = 测试客户端(2, Duration::from_millis(350), 1);
-        drop(client.acquire_request("慢站").await.expect("首次许可"));
+        drop(
+            client
+                .acquire_request("慢站", &client.inflight.ticket())
+                .await
+                .expect("首次许可"),
+        );
         let waiting = {
             let client = client.clone();
-            tokio::spawn(async move { client.acquire_request("慢站").await })
+            tokio::spawn(async move {
+                client
+                    .acquire_request("慢站", &client.inflight.ticket())
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!waiting.is_finished());
         assert_eq!(client.inflight.available_permits(), 1);
-        let fast = tokio::time::timeout(Duration::from_millis(200), client.acquire_request("快站"))
-            .await
-            .expect("其他站点不应被间隔等待阻塞")
-            .expect("未取消");
+        let fast = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.acquire_request("快站", &client.inflight.ticket()),
+        )
+        .await
+        .expect("其他站点不应被间隔等待阻塞")
+        .expect("未取消");
         drop(fast);
         drop(waiting.await.expect("等待任务应正常结束"));
     }
@@ -535,7 +1120,10 @@ mod tests {
             "旧请求不得建立连接"
         );
         assert!(
-            client.acquire_request("新站").await.is_some(),
+            client
+                .acquire_request("新站", &client.inflight.ticket())
+                .await
+                .is_some(),
             "重建后新请求可获取许可"
         );
     }
@@ -563,7 +1151,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let client = 测试客户端(2, Duration::ZERO, 2);
-        let (_, permit) = client.acquire_request("取消站点").await.unwrap();
+        let (_, permit) = client
+            .acquire_request("取消站点", &client.inflight.ticket())
+            .await
+            .unwrap();
         client.inflight.close();
         assert!(client.inflight.rebuild_if_closed());
         let error = reqwest::Client::builder()
@@ -634,6 +1225,80 @@ mod tests {
                 .is_none()
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 结构化在途响应不会在清除后回填() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            started.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let body = r#"{"required":"旧结果"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = 本机客户端();
+        let request = {
+            let client = client.clone();
+            let url = url.clone();
+            tokio::spawn(async move { client.get_json::<必填响应>("测试", "测试", &url).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        client.cache.clear().await;
+        release.send(()).unwrap();
+        assert!(
+            matches!(request.await.unwrap().unwrap(), FetchOutcome::Ok(value) if value.required == "旧结果")
+        );
+        assert!(
+            client
+                .cache
+                .get(&json_cache_key("测试", &url, ""))
+                .await
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 结构化取消及重建后排队请求不会发出() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = 本机客户端();
+        let held = client.limiter.acquire("测试").await;
+        let held_second = client.limiter.acquire("测试").await;
+        let request = client.get_json::<必填响应>("测试", "测试", &url);
+        let mut request = std::pin::pin!(request);
+        let pending = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(request.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(pending, "请求应在等待站点许可");
+        client.inflight.close();
+        assert!(client.inflight.rebuild_if_closed());
+        assert!(matches!(request.await.unwrap(), FetchOutcome::Failed(_)));
+        drop((held, held_second));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "已取消的JSON请求不得建立连接"
+        );
     }
 
     #[test]

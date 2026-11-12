@@ -35,7 +35,7 @@ describe("卡片式按钮", () => {
     expect(contrast).toBeGreaterThanOrEqual(4.5);
   });
 
-  it("步骤共享一层背景且保持每一步独立交互和状态", () => {
+  it("步骤独立状态卡保持每一步交互和状态", () => {
     const onSelect = vi.fn();
     render(<BuildWorkspace steps={[
       { id: "first", title: "第一步", state: "done" },
@@ -45,7 +45,7 @@ describe("卡片式按钮", () => {
     const first = screen.getByRole("button", { name: /第一步/ });
     const second = screen.getByRole("button", { name: /第二步/ });
     const third = screen.getByRole("button", { name: /^第三步 ·/ });
-    const group = first.closest(".button-group-surface");
+    const group = first.closest(".build-steps-list");
     expect(group).toBeTruthy();
     expect(within(group as HTMLElement).getAllByRole("button")).toHaveLength(3);
     expect(second.getAttribute("aria-current")).toBe("step");

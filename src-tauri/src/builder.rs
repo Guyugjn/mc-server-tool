@@ -259,20 +259,28 @@ const CANDIDATE_DIRS: &[(&str, bool)] = &[
     ("tconstruct", false),
 ];
 
-/// 按游戏版本推断需要的 Java 主版本。
+#[derive(Deserialize)]
+struct JavaRequirements {
+    version_major: u32,
+    default_java: u32,
+    rules: Vec<JavaRequirement>,
+}
+
+#[derive(Deserialize)]
+struct JavaRequirement {
+    from: [u32; 2],
+    major: u32,
+}
+
+/// 按游戏版本推断需要的 Java 主版本，解析失败时不猜。
 ///
-/// 这张表是 Minecraft 的硬事实，不是猜测：
-///
-/// | 游戏版本 | Java |
-/// |---|---|
-/// | ≤ 1.16.5 | 8 |
-/// | 1.17.x | 16 |
-/// | 1.18 – 1.20.4 | 17 |
-/// | ≥ 1.20.5 | 21 |
-///
-/// 分界点很关键：1.20.4 与 1.20.5 只差一个小版本，但 Java 要求
-/// 从 17 跳到 21。写错会让用户拿着 17 去开 1.20.6 的服，直接崩在启动阶段。
+/// 与前端推断及中文对照表共用编译时内嵌规则；运行时不读取磁盘或网络。
+/// 规则按次版本、补丁版本阈值从新到旧排列，其他主版本使用共享默认要求。
 pub fn required_java_for(game_version: &str) -> Option<u32> {
+    static REQUIREMENTS: std::sync::LazyLock<JavaRequirements> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../src/lib/java-requirements.rules.json"))
+            .expect("内嵌 Java 生产规则必须符合约定结构")
+    });
     let mut parts = game_version.trim().split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next()?.parse().ok()?;
@@ -282,24 +290,17 @@ pub fn required_java_for(game_version: &str) -> Option<u32> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(0);
 
-    if major != 1 {
-        // 未来的 2.x 之类，先按当前最新的要求给
-        return Some(21);
+    if major != REQUIREMENTS.version_major {
+        return Some(REQUIREMENTS.default_java);
     }
 
-    Some(match minor {
-        0..=16 => 8,
-        17 => 16,
-        18 | 19 => 17,
-        20 => {
-            if patch >= 5 {
-                21
-            } else {
-                17
-            }
-        }
-        _ => 21,
-    })
+    Some(
+        REQUIREMENTS
+            .rules
+            .iter()
+            .find(|rule| [minor, patch] >= rule.from)
+            .map_or(REQUIREMENTS.default_java, |rule| rule.major),
+    )
 }
 
 /// 从一个实例目录里解析出来的版本信息。
@@ -1173,19 +1174,44 @@ pub struct ServerPaths {
 
 /// 把服务端目录打包成一个 zip。
 ///
-/// 目标是「用户拿到就能解压开服」，所以把 `out_dir` 下**所有内容**
+/// 目标是「用户拿到就能解压开服」，把 `out_dir` 下除本次压缩包以外的内容
 /// 按相对路径原样收进去，不只是 jar。用 deflate 压缩——
 /// jar 本身就是压缩过的，再压收益不大，但配置文件、日志文本能压不少。
 ///
 /// 返回 zip 的完整路径。同名 zip 已存在时自动加数字后缀，
 /// 不覆盖——覆盖掉用户上一份可开服包是危险的。
-pub fn pack_zip(out_dir: &Path) -> Result<PathBuf, String> {
-    pack_zip_named(out_dir, out_dir)
+pub(crate) fn pack_zip(out_dir: &Path, cancel: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+    let name = out_dir.file_name().ok_or("输出目录缺少名称。")?;
+    pack_zip_named_cancellable(out_dir, &out_dir.join(name), cancel)
 }
 
 /// 将目录内容打包到指定输出目录名对应的 ZIP，不覆盖已有文件。
+#[cfg(test)]
 pub fn pack_zip_named(out_dir: &Path, output_name: &Path) -> Result<PathBuf, String> {
+    pack_zip_named_cancellable(out_dir, output_name, &|| false)
+}
+
+fn report_zip_failure(zip_path: &Path, error: &str) -> String {
+    match std::fs::remove_file(zip_path) {
+        Ok(()) => error.to_owned(),
+        Err(cleanup) => format!(
+            "{error}；未能清理不完整压缩包 {}：{cleanup}",
+            zip_path.display()
+        ),
+    }
+}
+
+pub(crate) fn pack_zip_named_cancellable(
+    out_dir: &Path,
+    output_name: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
+
+    if cancel() {
+        return Err("打包已取消。".into());
+    }
 
     if !out_dir.is_dir() {
         return Err(format!("不是一个目录：{}", out_dir.display()));
@@ -1212,64 +1238,82 @@ pub fn pack_zip_named(out_dir: &Path, output_name: &Path) -> Result<PathBuf, Str
         .create_new(true)
         .open(&zip_path)
         .map_err(|e| format!("创建 zip 失败：{e}"))?;
-    struct PartialZip(PathBuf, bool);
-    impl Drop for PartialZip {
-        fn drop(&mut self) {
-            if !self.1 {
-                let _ = std::fs::remove_file(&self.0);
+    let result = (|| -> Result<usize, String> {
+        let mut zw = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+
+        // 收集所有文件。用栈而不是递归，避免深目录把调用栈打爆
+        let mut stack = vec![out_dir.to_path_buf()];
+        let mut written = 0usize;
+
+        while let Some(cur) = stack.pop() {
+            let entries = std::fs::read_dir(&cur)
+                .map_err(|e| format!("读取目录失败 {}：{e}", cur.display()))?;
+            for entry in entries {
+                let p = entry.map_err(|e| format!("读取目录项失败：{e}"))?.path();
+                if p == zip_path {
+                    continue;
+                }
+                let kind = std::fs::symlink_metadata(&p)
+                    .map_err(|e| format!("读取文件信息失败 {}：{e}", p.display()))?;
+                if kind.file_type().is_symlink() {
+                    return Err(format!("不能打包符号链接：{}", p.display()));
+                }
+                if kind.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+
+                // zip 里的路径用相对路径，且统一用正斜杠——
+                // Windows 的反斜杠在其他平台上解析不出来
+                if !kind.is_file() {
+                    return Err(format!("不能打包特殊文件：{}", p.display()));
+                }
+                let rel = p
+                    .strip_prefix(out_dir)
+                    .map_err(|e| format!("计算压缩路径失败：{e}"))?;
+                let rel_str = rel
+                    .to_str()
+                    .ok_or_else(|| format!("文件路径不是有效文本：{}", p.display()))?;
+                let entry_name = rel_str.replace('\\', "/");
+
+                let mut src = std::fs::File::open(&p)
+                    .map_err(|e| format!("打开文件失败 {}：{e}", p.display()))?;
+                zw.start_file(&entry_name, options)
+                    .map_err(|e| format!("写入压缩包条目失败 {entry_name}：{e}"))?;
+                let mut buffer = vec![0u8; 65536];
+                loop {
+                    if cancel() {
+                        return Err("打包已取消。".into());
+                    }
+                    let count = src
+                        .read(&mut buffer)
+                        .map_err(|e| format!("读取文件失败 {}：{e}", p.display()))?;
+                    if count == 0 {
+                        break;
+                    }
+                    zw.write_all(&buffer[..count])
+                        .map_err(|e| format!("压缩文件失败 {}：{e}", p.display()))?;
+                }
+                written += 1;
             }
         }
-    }
-    let mut partial = PartialZip(zip_path.clone(), false);
-    let mut zw = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o644);
 
-    // 收集所有文件。用栈而不是递归，避免深目录把调用栈打爆
-    let mut stack = vec![out_dir.to_path_buf()];
-    let mut written = 0usize;
-
-    while let Some(cur) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&cur).map_err(|e| format!("读取目录失败 {}：{e}", cur.display()))?;
-        for entry in entries {
-            let p = entry.map_err(|e| format!("读取目录项失败：{e}"))?.path();
-            let kind = std::fs::symlink_metadata(&p)
-                .map_err(|e| format!("读取文件信息失败 {}：{e}", p.display()))?;
-            if kind.file_type().is_symlink() {
-                return Err(format!("不能打包符号链接：{}", p.display()));
-            }
-            if kind.is_dir() {
-                stack.push(p);
-                continue;
-            }
-
-            // zip 里的路径用相对路径，且统一用正斜杠——
-            // Windows 的反斜杠在其他平台上解析不出来
-            if !kind.is_file() {
-                return Err(format!("不能打包特殊文件：{}", p.display()));
-            }
-            let rel = p
-                .strip_prefix(out_dir)
-                .map_err(|e| format!("计算压缩路径失败：{e}"))?;
-            let rel_str = rel
-                .to_str()
-                .ok_or_else(|| format!("文件路径不是有效文本：{}", p.display()))?;
-            let entry_name = rel_str.replace('\\', "/");
-
-            let mut src = std::fs::File::open(&p)
-                .map_err(|e| format!("打开文件失败 {}：{e}", p.display()))?;
-            zw.start_file(&entry_name, options)
-                .map_err(|e| format!("写入压缩包条目失败 {entry_name}：{e}"))?;
-            std::io::copy(&mut src, &mut zw)
-                .map_err(|e| format!("压缩文件失败 {}：{e}", p.display()))?;
-            written += 1;
+        if cancel() {
+            return Err("打包已取消。".into());
         }
-    }
-
-    zw.finish().map_err(|e| format!("完成 zip 失败：{e}"))?;
-    partial.1 = true;
+        zw.finish().map_err(|e| format!("完成 zip 失败：{e}"))?;
+        if cancel() {
+            return Err("打包已取消。".into());
+        }
+        Ok(written)
+    })();
+    let written = match result {
+        Ok(written) => written,
+        Err(error) => return Err(report_zip_failure(&zip_path, &error)),
+    };
 
     tracing::info!(
         zip = %zip_path.display(),
@@ -1368,6 +1412,118 @@ mod tests {
         assert!(pack_zip_named(&staging, &invalid_parent.join("服务端")).is_err());
         assert_eq!(std::fs::read(staging.join("文件.txt")).unwrap(), b"data");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 清理失败时报告残留路径并保留内容() {
+        let root = (0..1000)
+            .map(|n| {
+                std::env::temp_dir().join(format!(
+                    "modtriage_zip_cleanup_{}_{}",
+                    std::process::id(),
+                    n
+                ))
+            })
+            .find(|path| std::fs::create_dir(path).is_ok())
+            .expect("无法创建隔离测试目录");
+        let occupied = root.join("保留.zip");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("用户文件"), b"keep").unwrap();
+        let error = report_zip_failure(&occupied, "打包失败");
+        assert!(error.contains("打包失败"));
+        assert!(error.contains("未能清理"));
+        assert!(error.contains(&occupied.display().to_string()));
+        assert_eq!(std::fs::read(occupied.join("用户文件")).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 普通打包写入输出目录且不打包自身() {
+        let root = (0..1000)
+            .map(|n| {
+                std::env::temp_dir().join(format!(
+                    "modtriage_zip_inside_{}_{}",
+                    std::process::id(),
+                    n
+                ))
+            })
+            .find(|path| std::fs::create_dir(path).is_ok())
+            .expect("无法创建隔离测试目录");
+        let output = root.join("服务端");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("文件.txt"), b"content").unwrap();
+        let zip_path = pack_zip(&output, &|| false).unwrap();
+        assert_eq!(zip_path, output.join("服务端.zip"));
+        let archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.file_names().next().unwrap().unwrap(), "文件.txt");
+        drop(archive);
+        assert!(!root.join("服务端.zip").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 打包过程中取消保留原文件与已有压缩包() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = (0..1000)
+            .map(|n| {
+                std::env::temp_dir().join(format!(
+                    "modtriage_zip_cancel_{}_{}",
+                    std::process::id(),
+                    n
+                ))
+            })
+            .find(|path| std::fs::create_dir(path).is_ok())
+            .expect("无法创建隔离测试目录");
+        let source = root.join("生成目录");
+        std::fs::create_dir(&source).unwrap();
+        let contents = vec![42; 200_000];
+        std::fs::write(source.join("文件"), &contents).unwrap();
+        let old = root.join("服务端.zip");
+        std::fs::write(&old, b"old").unwrap();
+        let calls = AtomicUsize::new(0);
+        let error = pack_zip_named_cancellable(&source, &root.join("服务端"), &|| {
+            calls.fetch_add(1, Ordering::SeqCst) >= 2
+        })
+        .unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        assert_eq!(std::fs::read(source.join("文件")).unwrap(), contents);
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert!(!root.join("服务端 (1).zip").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn java_生产规则有序且展示样本与推断一致() {
+        #[derive(serde::Deserialize)]
+        struct DisplayRule {
+            from: [u32; 2],
+            major: u32,
+            range: String,
+            samples: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct DisplayRules {
+            version_major: u32,
+            rules: Vec<DisplayRule>,
+        }
+        let data: DisplayRules =
+            serde_json::from_str(include_str!("../../src/lib/java-requirements.rules.json"))
+                .unwrap();
+        assert!(!data.rules.is_empty(), "生产规则不能为空");
+        assert_eq!(data.rules.last().unwrap().from, [0, 0]);
+        for pair in data.rules.windows(2) {
+            assert!(pair[0].from > pair[1].from, "阈值必须严格降序");
+        }
+        for rule in data.rules {
+            assert!(!rule.range.is_empty(), "中文展示区间不能为空");
+            assert!(!rule.samples.is_empty(), "展示样本不能为空");
+            let boundary = format!("{}.{}.{}", data.version_major, rule.from[0], rule.from[1]);
+            assert_eq!(required_java_for(&boundary), Some(rule.major), "{boundary}");
+            for sample in rule.samples {
+                assert_eq!(required_java_for(&sample), Some(rule.major), "{sample}");
+            }
+        }
     }
 
     #[test]

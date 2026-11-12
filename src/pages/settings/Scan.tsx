@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   Database,
   FolderOpen,
   RotateCw,
@@ -23,12 +24,9 @@ import {
   Trash2,
 } from "lucide-react";
 import {
-  Badge,
   Button,
   Callout,
   Section,
-  Segmented,
-  Slider,
   SwitchField,
 } from "../../components/ui";
 import { useApp } from "../../store/app";
@@ -37,13 +35,11 @@ import { IN_TAURI, formatUserError } from "../../lib/bridge";
 import type { CacheInfo, ClientListStatus } from "../../lib/types";
 import { t } from "../../i18n";
 import { formatSize } from "../../lib/units";
+import "./scan-controls.css";
 
-/**
- * 缓存保留时长的预设档位。**不提供「永久」**：最长 90 天，避免缓存无限膨胀。
- *
- * 用字符串 id 而不是数字：`Segmented` 的泛型约束是 `T extends string`，
- * 传数字档位编译不过；界面上的标签由 `scan.cache.days` 渲染。
- */
+const RETRY_CHOICES = [0, 1, 2, 3, 4, 5] as const;
+
+/** 缓存保留时长的预设档位。不提供「永久」，自定义秒数保持原值展示。 */
 const TTL_CHOICES = ["3", "7", "30", "90"] as const;
 type TtlId = (typeof TTL_CHOICES)[number];
 
@@ -195,24 +191,35 @@ export function ScanSettings() {
         panel
       >
         <div className="space-y-2 px-4 py-2.5">
-          <div className="flex items-center gap-3">
-            <RotateCw size={14} className="shrink-0 text-ink-faint" />
-            <Slider
-              value={retries}
-              min={0}
-              max={5}
-              onChange={(v) =>
-                void patchConfig((c) => {
-                  c.scan.retries = v;
-                })
-              }
-            />
-            <Badge tone="neutral" mono>
-              {t("scan.retries.count", { count: retries })}
-            </Badge>
-            {retries === 2 && (
-              <Badge tone="keep">{t("common.recommended")}</Badge>
-            )}
+          <div className="scan-controls-row">
+            <div className="scan-retries-summary">
+              <RotateCw size={14} aria-hidden="true" />
+              <span>{t("scan.retries.count", { count: retries })}</span>
+              {retries === 2 && (
+                <span className="scan-controls-recommended">{t("common.recommended")}</span>
+              )}
+            </div>
+            <div className="scan-choice-group" role="group" aria-label={t("scan.retries.title")}>
+              {RETRY_CHOICES.map((count) => {
+                const label = t("scan.retries.count", { count });
+                const selected = retries === count;
+                return (
+                  <button
+                    key={count}
+                    type="button"
+                    className="scan-choice"
+                    aria-label={label}
+                    aria-pressed={selected}
+                    onClick={() => void patchConfig((c) => { c.scan.retries = count; })}
+                  >
+                    <span className="scan-choice-label">{label}</span>
+                    <span className="scan-choice-status" aria-hidden="true">
+                      {selected && <><Check size={12} /><span>{t("scan.controls.selected")}</span></>}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <p className="text-micro leading-relaxed text-ink-faint">
             {t("scan.retries.hint")}
@@ -229,20 +236,34 @@ export function ScanSettings() {
         <div className="divide-y divide-hairline">
           {/* 保留时长 */}
           <div className="space-y-1.5 px-4 py-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-meta font-medium text-ink">
-                <Database size={12} className="text-ink-faint" />
+            <div className="scan-controls-row">
+              <span className="scan-cache-heading">
+                <Database size={12} aria-hidden="true" />
                 {t("scan.cache.ttl")}
                 {ttlValue === "3" && (
-                  <Badge tone="keep">{t("common.recommended")}</Badge>
+                  <span className="scan-controls-recommended">{t("common.recommended")}</span>
                 )}
               </span>
-              <Segmented<TtlId | "custom">
-                size="sm"
-                value={ttlValue}
-                onChange={(v) => { if (v !== "custom") void changeTtl(v); }}
-                options={ttlOptions}
-              />
+              <div className="scan-choice-group" role="group" aria-label={t("scan.cache.ttl")}>
+                {ttlOptions.map(({ id, label }) => {
+                  const selected = ttlValue === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`scan-choice${id === "custom" ? " scan-choice-custom" : ""}`}
+                      aria-label={label}
+                      aria-pressed={selected}
+                      onClick={() => { if (id !== "custom") void changeTtl(id); }}
+                    >
+                      <span className="scan-choice-label">{label}</span>
+                      <span className="scan-choice-status" aria-hidden="true">
+                        {selected && <><Check size={12} /><span>{t("scan.controls.selected")}</span></>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <p className="text-micro leading-relaxed text-ink-faint">
               {t("scan.cache.hint")}

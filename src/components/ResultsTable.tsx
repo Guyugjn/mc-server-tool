@@ -198,6 +198,10 @@ export function ResultsTable({
   scrollToRowRef.current = (index: number) => {
     const box = bodyRef.current;
     if (!box) return;
+    if (windowed) {
+      windowed.scrollToRow(index);
+      return;
+    }
     const rowH = estimateRowHeight(density);
     // 让目标行落在视口中部偏上，而不是紧贴边缘
     const target = Math.max(0, index * rowH - box.clientHeight / 3);
@@ -490,13 +494,15 @@ export function ResultsTable({
                 </tr>
               )}
 
-              {(windowed ? windowed.slice : rows).map((p) => (
+              {(windowed ? windowed.slice : rows).map((p, index) => (
                 <Row
                   key={p.id}
                   profile={p}
                   active={inspectingId === p.id}
                   onToggle={toggleInspect}
                   rowPy={rowPy}
+                  rowIndex={windowed ? windowed.start + index : index}
+                  measureRow={windowed?.measureRow}
                 />
               ))}
 
@@ -533,14 +539,15 @@ const VIRTUAL_OVERSCAN = 8;
  * 估算行高（像素）。真实行高由密度与字号决定，这里给一个接近值，
  * 再由 `measureElement` 校准——所以即使估算偏了，滚动条也不会跳。
  *
- * comfortable：正文 13px 行高约 18 + 上下 7px×2 = 32
- * compact：    正文 13px 行高约 18 + 上下 4px×2 = 26
+ * 显示名与文件名占两行；初始值按当前字号和密度估算，挂载后测量真实行高。
  */
 function estimateRowHeight(density: string): number {
-  return density === "compact" ? 26 : 32;
+  return density === "compact" ? 50 : 56;
 }
 
 type Windowed = {
+  scrollToRow: (index: number) => void;
+  measureRow: (element: HTMLTableRowElement | null) => void;
   /** 本窗口第一个可见行在 `rows` 里的下标 */
   start: number;
   /** 本窗口要渲染的那些行 */
@@ -576,6 +583,7 @@ function useVirtualRows(
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowHeight,
+    measureElement: (element) => element.getBoundingClientRect().height || rowHeight,
     overscan: VIRTUAL_OVERSCAN,
     // 关闭时 `count` 给 0，库就不会订阅任何滚动事件
     enabled,
@@ -601,6 +609,8 @@ function useVirtualRows(
   const end = lastItem.index + 1;
 
   return {
+    scrollToRow: (index) => virtualizer.scrollToIndex(index, { align: "center" }),
+    measureRow: virtualizer.measureElement,
     start,
     slice: rows.slice(start, end),
     padTop: items[0]!.start,
@@ -860,11 +870,15 @@ const Row = memo(function Row({
   active,
   onToggle,
   rowPy,
+  rowIndex,
+  measureRow,
 }: {
   profile: ModProfile;
   active: boolean;
   onToggle: (id: string) => void;
   rowPy: string;
+  rowIndex: number;
+  measureRow?: (element: HTMLTableRowElement | null) => void;
 }) {
   const meta = SIDE_META[profile.verdict.requirement];
   const evidence = primaryEvidence(profile);
@@ -880,6 +894,8 @@ const Row = memo(function Row({
 
   return (
     <tr
+      ref={measureRow}
+      data-index={rowIndex}
       // 保留整行点击给鼠标用户；键盘用户走首列的展开按钮
       onClick={() => onToggle(profile.id)}
       // 当前行两种标记：aria-current 给屏幕阅读器，data-active 供样式选择

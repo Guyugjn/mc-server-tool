@@ -10,6 +10,7 @@
  * 否则同一页里会同时存在两条竖线。现在统一 80px。
  */
 
+import { EnvironmentCheck } from "../../components/EnvironmentCheck";
 import { useEffect, useRef, useState } from "react";
 import { checkPath, confirmPathAction, invalidatePathCheck } from "../../lib/path-check";
 import { AlertTriangle, FolderOpen, Info, RotateCcw, Trash2 } from "lucide-react";
@@ -45,6 +46,7 @@ export function PathsSettings() {
 
   return (
     <div className="module-stack">
+      <EnvironmentCheck />
       <Section
         title={t("paths.remembered.title")}
         description={t("paths.remembered.desc")}

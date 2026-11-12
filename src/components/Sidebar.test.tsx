@@ -25,6 +25,7 @@
 
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
+import * as geometry from "../lib/indicator-geometry";
 import { useApp } from "../store/app";
 import { Sidebar } from "./Sidebar";
 import type { Config } from "../lib/types";
@@ -130,7 +131,7 @@ describe("侧栏：选中态语义", () => {
 
     expect(screen.queryByText("导入整合包")).toBeNull();
     // 设置导航项在
-    expect(screen.getByText("路径")).toBeTruthy();
+    expect(screen.getByText("常规设置")).toBeTruthy();
   });
 
   it("主导航里的指示器容器只渲染一次（不是每项各挂一条）", () => {
@@ -140,11 +141,25 @@ describe("侧栏：选中态语义", () => {
      * 竖线是一个 aria-hidden 的 span，带 `bg-brand` 与固定宽度 3px。
      * 用「同时满足 aria-hidden 与 w-[3px]」来找它。
      *
-     * ⚠ jsdom 里 offsetTop / offsetHeight 全是 0，所以测量结果虽然算出来了
-     * 但位置是 0。这不影响本断言——本断言要的是「只有一条」，
-     * 不是「位置对不对」。位置对不对只能真机看。
+     * jsdom 默认没有真实布局；此处仅验证单指示器结构。
+     * 非零坐标接线由下方回归与几何测试验证，最终位置另做原生核验。
      */
     const 竖线 = container.querySelectorAll('span[aria-hidden][class*="w-[3px]"]');
     expect(竖线).toHaveLength(1);
   });
+});
+
+
+it.each(["classify", "settings"] as const)("%s导航竖线使用外层内容坐标并居中", (module) => {
+  useApp.setState({ module, settingsTab: "appearance" });
+  const measure = vi.spyOn(geometry, "indicatorGeometry").mockReturnValue({ left: 8, top: 48.25, width: 160, height: 36 });
+  try {
+    const { container } = render(<Sidebar />);
+    const root = container.querySelector('nav')!;
+    const active = root.querySelector('[data-nav-active="true"]')!;
+    expect(measure).toHaveBeenCalledWith(root, active);
+    const line = root.querySelector('span.absolute[aria-hidden]') as HTMLElement;
+    expect(line.style.top).toBe("58.25px");
+    expect(line.style.height).toBe("16px");
+  } finally { measure.mockRestore(); }
 });

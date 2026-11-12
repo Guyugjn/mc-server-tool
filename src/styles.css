@@ -1,4 +1,7 @@
 @import "tailwindcss";
+@import "./fonts.css";
+@import "./components/desktop-refinements.css";
+@import "./components/compact-layout.css";
 
 /* ─────────────────────────────────────────────────────────────
    设计令牌
@@ -175,35 +178,25 @@
   --radius-card: 12px;
   --radius-control: 8px;
 
-  --font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC",
-    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace,
     monospace;
 
-  /* ── 字号刻度 ──
-     原先全站是 173 处 text-[Npx] 硬编码、13 个档位，其中 5 个是半像素档
-     （9.5 / 10.5 / 11.5 / 12.5 / 13.5）。相邻档只差 0.5px，在 1x 屏上
-     肉眼无法分辨，等于制造了三套「看起来一样但代码不同」的语义。
-
-     现在收敛为 5 档。命名按用途而非数值，避免下次又按像素随手加档：
-       --text-micro  11px  辅助标注、表格次要列
-       --text-meta   12px  说明文字、Badge
-       --text-body   13px  正文（默认）
-       --text-title  14px  区块标题
-       --text-hero   22px  关键数字
-     16 / 18 两档保留给落地页级的 About 标题，不作为常规正文使用。 */
-  --text-micro: 11px;
-  --text-meta: 12px;
-  --text-body: 13px;
-  --text-title: 14px;
-  --text-hero: 22px;
+  /* 语义字号：辅助 12px、说明 13px、正文 14px、区块标题 15px、关键数字 24px。
+     页面标题使用 --text-page，统计数字使用 --text-stat。 */
+  --text-micro: 12px;
+  --text-meta: 13px;
+  --text-body: 14px;
+  --text-title: 15px;
+  --text-hero: 24px;
   /* 页面级标题（第 9.4 节：「页面标题使用 18–20px，而不是和普通区块标题相同」）。
      原先 TopBar 的 h1 写的是 text-[18px]，是**唯一**一处任意值字号。
      不压成 title(14)：那会让页面标题和区块标题一样大，层级直接消失；
      也不复用 hero(22)：hero 是给关键数字的，两者语义不同。
      ⚠ 新增档位必须同步注册进 src/lib/cn.ts 的 extendTailwindMerge，
      否则 text-page 会被 twMerge 当成文字颜色删掉（memory.md 17.4）。 */
-  --text-page: 18px;
+  --text-page: 20px;
   /* ── 关键数字档（22px）──
      统计卡的数字。历史：原来 30px，是为了让四张卡「一眼看到总量」；
      但 30px 配 14px 内边距与 8px 行距，把卡片撑到约 100px 高，
@@ -458,11 +451,11 @@
   /* 圆角：shadcn 约定用 --radius 作为基准，
      本项目已有 card(14px) 与 control(8px) 两档，这里保留基准值
      并让 sm/md/lg 与既有两档对齐，避免出现第三套半径。 */
-  --radius: 8px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 14px;
-  --radius-xl: 18px;
+  --radius: var(--radius-control);
+  --radius-sm: calc(var(--radius-control) - 2px);
+  --radius-md: var(--radius-control);
+  --radius-lg: var(--radius-card);
+  --radius-xl: var(--radius-panel);
 }
 
 /* ⚠ color-scheme 必须显式声明。
@@ -708,8 +701,7 @@ html[data-material="frosted"],
   --glass-sheen: rgb(255 255 255 / 0.06);
 }
 
-/* 液态玻璃：更强的折射（饱和度 + 亮度）、更亮更锐的边缘高光。
-   模糊略小是为了「看得见背景轮廓」——全糊掉就没有液态感了。 */
+/* 液态材质的静态高光；真实位移只由局部背景伪元素承担。 */
 html[data-material="liquid"],
 .material-preview[data-material="liquid"] {
   --glass-base-blur: 1.5px;
@@ -728,458 +720,475 @@ html.style-refined {
      否则会与上面的 panel-glass 规则争同一属性。 */
 }
 
-/* ══════════════════════════════════════════════════════════════
-   皮肤：八套语义配色
-
-   ── 这一层负责什么 ──
-   每套皮肤给出**一整套**颜色：画布、表面、三档文字、强调色四档、
-   四个语义色、四档边框、弥散光背景。界面里所有组件都只引用
-   `--color-*` / `--bg-*` 这些语义名，所以换皮肤**不需要改组件**。
-
-   ── 为什么用属性选择器而不是类 ──
-   `data-skin` 由 `applyAppearance` 写在 `<html>` 上，与配置字段一一对应，
-   不存在「类名拼错但样式静默失效」那种情况。属性值就是 Rust 侧的
-   序列化值（有测试守着），三端只有一个事实来源。
-
-   ── 明暗与皮肤的关系 ──
-   皮肤自带明暗归属（前五深、后三浅），但 `html.light` 这个类仍然
-   独立存在：它管的是标题栏反色、弹层字色、背景压暗这些**按明暗走**
-   的地方。选浅色皮肤时 `setSkin` 会同时加上 `light` 类。
-
-   ⚠ 所有色值都经过 WCAG 计算：文字三档、强调色、四个语义色
-   压在各自表面色上均 ≥ 4.5:1，白字/深字压主按钮也 ≥ 4.5:1。
-   改任何一个值都必须重新核算，`npm run check:contrast` 会兜住大部分。
-   ══════════════════════════════════════════════════════════════ */
-
-/* ── 石墨：graphite ── */
+/* 五系列深浅皮肤；兼容已有配置标识，材质令牌独立。 */
+/* 石墨 */
 html[data-skin="graphite"] {
   color-scheme: dark;
-  --surface-rgb: 36 38 42;
-  --color-canvas: #1b1d20;
-  --color-surface: #24262a;
-  --color-surface-raised: #2b2d31;
-  --color-surface-hover: #27292d;
-  --color-surface-active: #2a2c30;
-  --color-ink: var(--app-ink, #eef0f4);
-  --color-ink-muted: var(--app-ink-muted, #bdc1c9);
-  --color-ink-faint: var(--app-ink-faint, #a2a7b0);
-  --color-brand: #9d8cf7;
-  --color-brand-solid: #7f69f5;
-  --color-brand-hover: #9481f6;
-  --color-brand-dim: #6a55d8;
-  --color-brand-soft: rgb(157 140 247 / 0.14);
-  --color-brand-ink: #12131a;
-  --color-keep: #63d68a;
-  --color-drop: #7fb3f7;
-  --color-unsure: #f2bd52;
-  --color-danger: #f07a72;
-  --color-line: rgb(255 255 255 / 0.1);
-  --color-line-strong: rgb(255 255 255 / 0.16);
-  --color-hairline: rgb(255 255 255 / 0.05);
-  --color-hairline-strong: rgb(255 255 255 / 0.09);
-  --color-faint: rgb(255 255 255 / 0.06);
-  --color-faint-strong: rgb(255 255 255 / 0.1);
-  --color-sunken: rgb(0 0 0 / 0.18);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #27292d;
-  --bg-active-solid: #2a2c30;
-  --popup-ink: #eef0f4;
-  --popup-ink-muted: #bdc1c9;
-  --popup-ink-faint: #a2a7b0;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(139 124 224 / 0.26), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(47 125 140 / 0.18), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(34 36 42 / 0.55), transparent 76%);
+  --surface-rgb: 34 34 34;
+  --color-canvas: #111111;
+  --color-surface: #222222;
+  --color-surface-raised: #2c2c2c;
+  --color-surface-hover: #303030;
+  --color-surface-active: #383838;
+  --color-ink: #ffffff;
+  --color-ink-muted: #ffffff;
+  --color-ink-faint: #ffffff;
+  --color-brand: #e5e5e5;
+  --color-brand-solid: #343434;
+  --color-brand-hover: #414141;
+  --color-brand-dim: #383838;
+  --color-brand-soft: rgb(229 229 229 / .18);
+  --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1;
+  --color-drop: #a8d8ff;
+  --color-unsure: #ffdc8a;
+  --color-danger: #ffb1aa;
+  --color-line: rgb(255 255 255 / .2);
+  --color-line-strong: rgb(255 255 255 / .32);
+  --color-hairline: rgb(255 255 255 / .09);
+  --color-hairline-strong: rgb(255 255 255 / .16);
+  --color-faint: rgb(255 255 255 / .06);
+  --color-faint-strong: rgb(255 255 255 / .12);
+  --color-sunken: rgb(0 0 0 / .2);
+  --bg-solid: #111111;
+  --bg-chrome-solid: #111111;
+  --bg-card-solid: #222222;
+  --bg-hover-solid: #303030;
+  --bg-active-solid: #383838;
+  --popup-ink: #ffffff;
+  --popup-ink-muted: #ffffff;
+  --popup-ink-faint: #ffffff;
+  --radius-card: 8px;
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --surface-highlight: rgb(255 255 255 / .14);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .24);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(255 255 255 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(255 255 255 / .04), transparent 66%);
 }
 
-/* ── 港湾：harbor ── */
-html[data-skin="harbor"] {
-  color-scheme: dark;
-  --surface-rgb: 32 39 41;
-  --color-canvas: #161c1e;
-  --color-surface: #202729;
-  --color-surface-raised: #272e30;
-  --color-surface-hover: #232a2c;
-  --color-surface-active: #262d2f;
-  --color-ink: var(--app-ink, #e9f1f2);
-  --color-ink-muted: var(--app-ink-muted, #b7c2c3);
-  --color-ink-faint: var(--app-ink-faint, #9ba7a8);
-  --color-brand: #4bd0d6;
-  --color-brand-solid: #218d91;
-  --color-brand-hover: #26a1a6;
-  --color-brand-dim: #1a7478;
-  --color-brand-soft: rgb(75 208 214 / 0.14);
-  --color-brand-ink: #12131a;
-  --color-keep: #63d68a;
-  --color-drop: #7fb3f7;
-  --color-unsure: #f2bd52;
-  --color-danger: #f07a72;
-  --color-line: rgb(255 255 255 / 0.1);
-  --color-line-strong: rgb(255 255 255 / 0.16);
-  --color-hairline: rgb(255 255 255 / 0.05);
-  --color-hairline-strong: rgb(255 255 255 / 0.09);
-  --color-faint: rgb(255 255 255 / 0.06);
-  --color-faint-strong: rgb(255 255 255 / 0.1);
-  --color-sunken: rgb(0 0 0 / 0.18);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #232a2c;
-  --bg-active-solid: #262d2f;
-  --popup-ink: #e9f1f2;
-  --popup-ink-muted: #b7c2c3;
-  --popup-ink-faint: #9ba7a8;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(31 154 162 / 0.26), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(47 111 140 / 0.18), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(30 37 39 / 0.55), transparent 76%);
-}
-
-/* ── 苔原：moss ── */
-html[data-skin="moss"] {
-  color-scheme: dark;
-  --surface-rgb: 34 39 34;
-  --color-canvas: #191d19;
-  --color-surface: #222722;
-  --color-surface-raised: #292e29;
-  --color-surface-hover: #252a25;
-  --color-surface-active: #282d28;
-  --color-ink: var(--app-ink, #eef2ec);
-  --color-ink-muted: var(--app-ink-muted, #bec5bb);
-  --color-ink-faint: var(--app-ink-faint, #a3aa9f);
-  --color-brand: #8fd07a;
-  --color-brand-solid: #4a9033;
-  --color-brand-hover: #53a33a;
-  --color-brand-dim: #3d7829;
-  --color-brand-soft: rgb(143 208 122 / 0.14);
-  --color-brand-ink: #12131a;
-  --color-keep: #63d68a;
-  --color-drop: #7fb3f7;
-  --color-unsure: #f2bd52;
-  --color-danger: #f07a72;
-  --color-line: rgb(255 255 255 / 0.1);
-  --color-line-strong: rgb(255 255 255 / 0.16);
-  --color-hairline: rgb(255 255 255 / 0.05);
-  --color-hairline-strong: rgb(255 255 255 / 0.09);
-  --color-faint: rgb(255 255 255 / 0.06);
-  --color-faint-strong: rgb(255 255 255 / 0.1);
-  --color-sunken: rgb(0 0 0 / 0.18);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #252a25;
-  --bg-active-solid: #282d28;
-  --popup-ink: #eef2ec;
-  --popup-ink-muted: #bec5bb;
-  --popup-ink-faint: #a3aa9f;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(79 154 62 / 0.26), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(47 125 106 / 0.18), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(32 37 31 / 0.55), transparent 76%);
-}
-
-/* ── 陶土：clay ── */
-html[data-skin="clay"] {
-  color-scheme: dark;
-  --surface-rgb: 40 35 32;
-  --color-canvas: #1e1a17;
-  --color-surface: #282320;
-  --color-surface-raised: #2f2a27;
-  --color-surface-hover: #2b2623;
-  --color-surface-active: #2e2926;
-  --color-ink: var(--app-ink, #f4eee9);
-  --color-ink-muted: var(--app-ink-muted, #c6bfb8);
-  --color-ink-faint: var(--app-ink-faint, #aba49d);
-  --color-brand: #e88f60;
-  --color-brand-solid: #d15c1e;
-  --color-brand-hover: #e06829;
-  --color-brand-dim: #b04c16;
-  --color-brand-soft: rgb(232 143 96 / 0.14);
-  --color-brand-ink: #12131a;
-  --color-keep: #63d68a;
-  --color-drop: #7fb3f7;
-  --color-unsure: #e6c65a;
-  --color-danger: #f07a72;
-  --color-line: rgb(255 255 255 / 0.1);
-  --color-line-strong: rgb(255 255 255 / 0.16);
-  --color-hairline: rgb(255 255 255 / 0.05);
-  --color-hairline-strong: rgb(255 255 255 / 0.09);
-  --color-faint: rgb(255 255 255 / 0.06);
-  --color-faint-strong: rgb(255 255 255 / 0.1);
-  --color-sunken: rgb(0 0 0 / 0.18);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #2b2623;
-  --bg-active-solid: #2e2926;
-  --popup-ink: #f4eee9;
-  --popup-ink-muted: #c6bfb8;
-  --popup-ink-faint: #aba49d;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(194 112 63 / 0.26), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(140 90 98 / 0.18), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(38 33 29 / 0.55), transparent 76%);
-}
-
-/* ── 碳黑：carbon ── */
-html[data-skin="carbon"] {
-  color-scheme: dark;
-  --surface-rgb: 27 27 29;
-  --color-canvas: #131314;
-  --color-surface: #1b1b1d;
-  --color-surface-raised: #222224;
-  --color-surface-hover: #1e1e20;
-  --color-surface-active: #212123;
-  --color-ink: var(--app-ink, #eeeff0);
-  --color-ink-muted: var(--app-ink-muted, #bfc0c2);
-  --color-ink-faint: var(--app-ink-faint, #a2a3a5);
-  --color-brand: #8b9ef2;
-  --color-brand-solid: #5b76ed;
-  --color-brand-hover: #7289ef;
-  --color-brand-dim: #4a5fc4;
-  --color-brand-soft: rgb(139 158 242 / 0.14);
-  --color-brand-ink: #12131a;
-  --color-keep: #63d68a;
-  --color-drop: #7fb3f7;
-  --color-unsure: #f2bd52;
-  --color-danger: #f07a72;
-  --color-line: rgb(255 255 255 / 0.1);
-  --color-line-strong: rgb(255 255 255 / 0.16);
-  --color-hairline: rgb(255 255 255 / 0.05);
-  --color-hairline-strong: rgb(255 255 255 / 0.09);
-  --color-faint: rgb(255 255 255 / 0.06);
-  --color-faint-strong: rgb(255 255 255 / 0.1);
-  --color-sunken: rgb(0 0 0 / 0.18);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #1e1e20;
-  --bg-active-solid: #212123;
-  --popup-ink: #eeeff0;
-  --popup-ink-muted: #bfc0c2;
-  --popup-ink-faint: #a2a3a5;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(95 116 200 / 0.26), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(63 111 154 / 0.18), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(25 26 27 / 0.55), transparent 76%);
-}
-
-/* ── 纸白：paper ── */
+/* 纸白 */
 html[data-skin="paper"] {
   color-scheme: light;
-  --surface-rgb: 247 244 238;
-  --color-canvas: #f2eee7;
-  --color-surface: #f7f4ee;
-  --color-surface-raised: #fbf8f2;
-  --color-surface-hover: #f3f0ea;
-  --color-surface-active: #efece6;
-  --color-ink: var(--app-ink, #26251f);
-  --color-ink-muted: var(--app-ink-muted, #4a4842);
-  --color-ink-faint: var(--app-ink-faint, #5d5b54);
-  --color-brand: #2568b8;
-  --color-brand-solid: #2568b8;
-  --color-brand-hover: #1a569b;
-  --color-brand-dim: #7ea8d6;
-  --color-brand-soft: rgb(37 104 184 / 0.14);
-  --color-brand-ink: #ffffff;
-  --color-keep: #07703a;
-  --color-drop: #1f4fd0;
-  --color-unsure: #846000;
-  --color-danger: #b13330;
-  --color-line: rgb(14 13 10 / 0.14);
-  --color-line-strong: rgb(14 13 10 / 0.2);
-  --color-hairline: rgb(14 13 10 / 0.07);
-  --color-hairline-strong: rgb(14 13 10 / 0.12);
-  --color-faint: rgb(14 13 10 / 0.04);
-  --color-faint-strong: rgb(14 13 10 / 0.07);
-  --color-sunken: rgb(14 13 10 / 0.05);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #f3f0ea;
-  --bg-active-solid: #efece6;
-  --popup-ink: #26251f;
-  --popup-ink-muted: #4a4842;
-  --popup-ink-faint: #5d5b54;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(168 200 232 / 0.3), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(232 208 184 / 0.22), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(249 246 241 / 0.62), transparent 76%);
+  --surface-rgb: 250 250 250;
+  --color-canvas: #eeeeee;
+  --color-surface: #fafafa;
+  --color-surface-raised: #ffffff;
+  --color-surface-hover: #e8e8e8;
+  --color-surface-active: #dedede;
+  --color-ink: #000000;
+  --color-ink-muted: #000000;
+  --color-ink-faint: #000000;
+  --color-brand: #222222;
+  --color-brand-solid: #d4d4d4;
+  --color-brand-hover: #bdbdbd;
+  --color-brand-dim: #dedede;
+  --color-brand-soft: rgb(34 34 34 / .12);
+  --color-brand-ink: #000000;
+  --color-keep: #155b2e;
+  --color-drop: #164f8a;
+  --color-unsure: #6b4900;
+  --color-danger: #982b2b;
+  --color-line: rgb(0 0 0 / .2);
+  --color-line-strong: rgb(0 0 0 / .32);
+  --color-hairline: rgb(0 0 0 / .09);
+  --color-hairline-strong: rgb(0 0 0 / .16);
+  --color-faint: rgb(0 0 0 / .06);
+  --color-faint-strong: rgb(0 0 0 / .12);
+  --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #eeeeee;
+  --bg-chrome-solid: #eeeeee;
+  --bg-card-solid: #fafafa;
+  --bg-hover-solid: #e8e8e8;
+  --bg-active-solid: #dedede;
+  --popup-ink: #000000;
+  --popup-ink-muted: #000000;
+  --popup-ink-faint: #000000;
+  --radius-card: 8px;
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --surface-highlight: rgb(255 255 255 / .8);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(0 0 0 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(0 0 0 / .04), transparent 66%);
 }
 
-/* ── 霜白：frost ── */
+/* 深海 */
+html[data-skin="harbor"] {
+  color-scheme: dark;
+  --surface-rgb: 17 45 66;
+  --color-canvas: #071724;
+  --color-surface: #112d42;
+  --color-surface-raised: #193b53;
+  --color-surface-hover: #1c415b;
+  --color-surface-active: #244d68;
+  --color-ink: #ffffff;
+  --color-ink-muted: #ffffff;
+  --color-ink-faint: #ffffff;
+  --color-brand: #8cd5ff;
+  --color-brand-solid: #215574;
+  --color-brand-hover: #2b6686;
+  --color-brand-dim: #244d68;
+  --color-brand-soft: rgb(140 213 255 / .18);
+  --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1;
+  --color-drop: #a8d8ff;
+  --color-unsure: #ffdc8a;
+  --color-danger: #ffb1aa;
+  --color-line: rgb(134 201 240 / .2);
+  --color-line-strong: rgb(134 201 240 / .32);
+  --color-hairline: rgb(134 201 240 / .09);
+  --color-hairline-strong: rgb(134 201 240 / .16);
+  --color-faint: rgb(134 201 240 / .06);
+  --color-faint-strong: rgb(134 201 240 / .12);
+  --color-sunken: rgb(0 0 0 / .2);
+  --bg-solid: #071724;
+  --bg-chrome-solid: #071724;
+  --bg-card-solid: #112d42;
+  --bg-hover-solid: #1c415b;
+  --bg-active-solid: #244d68;
+  --popup-ink: #ffffff;
+  --popup-ink-muted: #ffffff;
+  --popup-ink-faint: #ffffff;
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-panel: 16px;
+  --surface-highlight: rgb(134 201 240 / .14);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .24);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(134 201 240 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(134 201 240 / .12), transparent 66%);
+}
+
+/* 冰湾 */
 html[data-skin="frost"] {
   color-scheme: light;
-  --surface-rgb: 238 243 248;
-  --color-canvas: #e6edf5;
-  --color-surface: #eef3f8;
-  --color-surface-raised: #f2f7fc;
-  --color-surface-hover: #eaeff4;
-  --color-surface-active: #e6ebf0;
-  --color-ink: var(--app-ink, #23262a);
-  --color-ink-muted: var(--app-ink-muted, #474b50);
-  --color-ink-faint: var(--app-ink-faint, #5c6065);
-  --color-brand: #0a66ad;
-  --color-brand-solid: #0a66ad;
-  --color-brand-hover: #055694;
-  --color-brand-dim: #6aa4d2;
-  --color-brand-soft: rgb(10 102 173 / 0.14);
-  --color-brand-ink: #ffffff;
-  --color-keep: #00703a;
-  --color-drop: #1f4fd0;
-  --color-unsure: #7f5c00;
-  --color-danger: #b13330;
-  --color-line: rgb(14 13 10 / 0.14);
-  --color-line-strong: rgb(14 13 10 / 0.2);
-  --color-hairline: rgb(14 13 10 / 0.07);
-  --color-hairline-strong: rgb(14 13 10 / 0.12);
-  --color-faint: rgb(14 13 10 / 0.04);
-  --color-faint-strong: rgb(14 13 10 / 0.07);
-  --color-sunken: rgb(14 13 10 / 0.05);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #eaeff4;
-  --bg-active-solid: #e6ebf0;
-  --popup-ink: #23262a;
-  --popup-ink-muted: #474b50;
-  --popup-ink-faint: #5c6065;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(147 192 232 / 0.3), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(168 212 212 / 0.22), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(242 247 251 / 0.62), transparent 76%);
+  --surface-rgb: 239 248 255;
+  --color-canvas: #deedf7;
+  --color-surface: #eff8ff;
+  --color-surface-raised: #ffffff;
+  --color-surface-hover: #dceefa;
+  --color-surface-active: #cce3f4;
+  --color-ink: #000000;
+  --color-ink-muted: #000000;
+  --color-ink-faint: #000000;
+  --color-brand: #12577f;
+  --color-brand-solid: #b9ddf3;
+  --color-brand-hover: #a2cde7;
+  --color-brand-dim: #cce3f4;
+  --color-brand-soft: rgb(18 87 127 / .12);
+  --color-brand-ink: #000000;
+  --color-keep: #155b2e;
+  --color-drop: #164f8a;
+  --color-unsure: #6b4900;
+  --color-danger: #982b2b;
+  --color-line: rgb(20 81 122 / .2);
+  --color-line-strong: rgb(20 81 122 / .32);
+  --color-hairline: rgb(20 81 122 / .09);
+  --color-hairline-strong: rgb(20 81 122 / .16);
+  --color-faint: rgb(20 81 122 / .06);
+  --color-faint-strong: rgb(20 81 122 / .12);
+  --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #deedf7;
+  --bg-chrome-solid: #deedf7;
+  --bg-card-solid: #eff8ff;
+  --bg-hover-solid: #dceefa;
+  --bg-active-solid: #cce3f4;
+  --popup-ink: #000000;
+  --popup-ink-muted: #000000;
+  --popup-ink-faint: #000000;
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-panel: 16px;
+  --surface-highlight: rgb(255 255 255 / .8);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(20 81 122 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(20 81 122 / .12), transparent 66%);
 }
 
-/* ── 藕粉：blush ── */
+/* 夜苔 */
+html[data-skin="moss"] {
+  color-scheme: dark;
+  --surface-rgb: 34 51 38;
+  --color-canvas: #111b13;
+  --color-surface: #223326;
+  --color-surface-raised: #2c4030;
+  --color-surface-hover: #314835;
+  --color-surface-active: #3b543f;
+  --color-ink: #ffffff;
+  --color-ink-muted: #ffffff;
+  --color-ink-faint: #ffffff;
+  --color-brand: #b2d79a;
+  --color-brand-solid: #3c5e36;
+  --color-brand-hover: #4a7143;
+  --color-brand-dim: #3b543f;
+  --color-brand-soft: rgb(178 215 154 / .18);
+  --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1;
+  --color-drop: #a8d8ff;
+  --color-unsure: #ffdc8a;
+  --color-danger: #ffb1aa;
+  --color-line: rgb(179 210 153 / .2);
+  --color-line-strong: rgb(179 210 153 / .32);
+  --color-hairline: rgb(179 210 153 / .09);
+  --color-hairline-strong: rgb(179 210 153 / .16);
+  --color-faint: rgb(179 210 153 / .06);
+  --color-faint-strong: rgb(179 210 153 / .12);
+  --color-sunken: rgb(0 0 0 / .2);
+  --bg-solid: #111b13;
+  --bg-chrome-solid: #111b13;
+  --bg-card-solid: #223326;
+  --bg-hover-solid: #314835;
+  --bg-active-solid: #3b543f;
+  --popup-ink: #ffffff;
+  --popup-ink-muted: #ffffff;
+  --popup-ink-faint: #ffffff;
+  --radius-card: 16px;
+  --radius-control: 10px;
+  --radius-panel: 18px;
+  --surface-highlight: rgb(179 210 153 / .14);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .24);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(179 210 153 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(179 210 153 / .12), transparent 66%);
+}
+
+/* 晨苔 */
 html[data-skin="blush"] {
   color-scheme: light;
-  --surface-rgb: 251 240 241;
-  --color-canvas: #f7eaec;
-  --color-surface: #fbf0f1;
-  --color-surface-raised: #fff4f5;
-  --color-surface-hover: #f7eced;
-  --color-surface-active: #f3e8e9;
-  --color-ink: var(--app-ink, #282425);
-  --color-ink-muted: var(--app-ink-muted, #4e4949);
-  --color-ink-faint: var(--app-ink-faint, #655f60);
-  --color-brand: #a44a8c;
-  --color-brand-solid: #a44a8c;
-  --color-brand-hover: #8f3a79;
-  --color-brand-dim: #cc93be;
-  --color-brand-soft: rgb(164 74 140 / 0.14);
-  --color-brand-ink: #ffffff;
-  --color-keep: #00702f;
-  --color-drop: #1f4fd0;
-  --color-unsure: #825c00;
-  --color-danger: #b13330;
-  --color-line: rgb(14 13 10 / 0.14);
-  --color-line-strong: rgb(14 13 10 / 0.2);
-  --color-hairline: rgb(14 13 10 / 0.07);
-  --color-hairline-strong: rgb(14 13 10 / 0.12);
-  --color-faint: rgb(14 13 10 / 0.04);
-  --color-faint-strong: rgb(14 13 10 / 0.07);
-  --color-sunken: rgb(14 13 10 / 0.05);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #f7eced;
-  --bg-active-solid: #f3e8e9;
-  --popup-ink: #282425;
-  --popup-ink-muted: #4e4949;
-  --popup-ink-faint: #655f60;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(224 180 212 / 0.3), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(216 192 220 / 0.22), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(253 243 244 / 0.62), transparent 76%);
+  --surface-rgb: 243 247 235;
+  --color-canvas: #e7edde;
+  --color-surface: #f3f7eb;
+  --color-surface-raised: #fbfff6;
+  --color-surface-hover: #e4ecd9;
+  --color-surface-active: #d7e3c8;
+  --color-ink: #000000;
+  --color-ink-muted: #000000;
+  --color-ink-faint: #000000;
+  --color-brand: #3d602e;
+  --color-brand-solid: #c8dbb5;
+  --color-brand-hover: #b4cca0;
+  --color-brand-dim: #d7e3c8;
+  --color-brand-soft: rgb(61 96 46 / .12);
+  --color-brand-ink: #000000;
+  --color-keep: #155b2e;
+  --color-drop: #164f8a;
+  --color-unsure: #6b4900;
+  --color-danger: #982b2b;
+  --color-line: rgb(67 96 44 / .2);
+  --color-line-strong: rgb(67 96 44 / .32);
+  --color-hairline: rgb(67 96 44 / .09);
+  --color-hairline-strong: rgb(67 96 44 / .16);
+  --color-faint: rgb(67 96 44 / .06);
+  --color-faint-strong: rgb(67 96 44 / .12);
+  --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #e7edde;
+  --bg-chrome-solid: #e7edde;
+  --bg-card-solid: #f3f7eb;
+  --bg-hover-solid: #e4ecd9;
+  --bg-active-solid: #d7e3c8;
+  --popup-ink: #000000;
+  --popup-ink-muted: #000000;
+  --popup-ink-faint: #000000;
+  --radius-card: 16px;
+  --radius-control: 10px;
+  --radius-panel: 18px;
+  --surface-highlight: rgb(255 255 255 / .8);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(67 96 44 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(67 96 44 / .12), transparent 66%);
 }
 
+/* 赤陶 */
+html[data-skin="clay"] {
+  color-scheme: dark;
+  --surface-rgb: 59 41 33;
+  --color-canvas: #231612;
+  --color-surface: #3b2921;
+  --color-surface-raised: #48342a;
+  --color-surface-hover: #50392d;
+  --color-surface-active: #5d4436;
+  --color-ink: #ffffff;
+  --color-ink-muted: #ffffff;
+  --color-ink-faint: #ffffff;
+  --color-brand: #efb38b;
+  --color-brand-solid: #75422d;
+  --color-brand-hover: #855039;
+  --color-brand-dim: #5d4436;
+  --color-brand-soft: rgb(239 179 139 / .18);
+  --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1;
+  --color-drop: #a8d8ff;
+  --color-unsure: #ffdc8a;
+  --color-danger: #ffb1aa;
+  --color-line: rgb(238 177 132 / .2);
+  --color-line-strong: rgb(238 177 132 / .32);
+  --color-hairline: rgb(238 177 132 / .09);
+  --color-hairline-strong: rgb(238 177 132 / .16);
+  --color-faint: rgb(238 177 132 / .06);
+  --color-faint-strong: rgb(238 177 132 / .12);
+  --color-sunken: rgb(0 0 0 / .2);
+  --bg-solid: #231612;
+  --bg-chrome-solid: #231612;
+  --bg-card-solid: #3b2921;
+  --bg-hover-solid: #50392d;
+  --bg-active-solid: #5d4436;
+  --popup-ink: #ffffff;
+  --popup-ink-muted: #ffffff;
+  --popup-ink-faint: #ffffff;
+  --radius-card: 10px;
+  --radius-control: 7px;
+  --radius-panel: 14px;
+  --surface-highlight: rgb(238 177 132 / .14);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .24);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(238 177 132 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(238 177 132 / .12), transparent 66%);
+}
 
-/* ── 奶油暖白：cream ── */
+/* 砂岩 */
 html[data-skin="cream"] {
   color-scheme: light;
-  --surface-rgb: 255 248 235;
-  --color-canvas: #f9eedc;
-  --color-surface: #fff8eb;
-  --color-surface-raised: #fffcf5;
-  --color-surface-hover: #faf0df;
-  --color-surface-active: #f4e7d3;
-  --color-ink: var(--app-ink, #2c261f);
-  --color-ink-muted: var(--app-ink-muted, #50473d);
-  --color-ink-faint: var(--app-ink-faint, #63594e);
-  --color-brand: #8a4d22;
-  --color-brand-solid: #8a4d22;
-  --color-brand-hover: #703914;
-  --color-brand-dim: #c99d6e;
-  --color-brand-soft: rgb(138 77 34 / 0.14);
-  --color-brand-ink: #ffffff;
-  --color-keep: #07703a;
-  --color-drop: #1f4fd0;
-  --color-unsure: #846000;
-  --color-danger: #b13330;
-  --color-line: rgb(42 31 20 / 0.14);
-  --color-line-strong: rgb(42 31 20 / 0.2);
-  --color-hairline: rgb(42 31 20 / 0.07);
-  --color-hairline-strong: rgb(42 31 20 / 0.12);
-  --color-faint: rgb(42 31 20 / 0.04);
-  --color-faint-strong: rgb(42 31 20 / 0.07);
-  --color-sunken: rgb(42 31 20 / 0.05);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #faf0df;
-  --bg-active-solid: #f4e7d3;
-  --popup-ink: #2c261f;
-  --popup-ink-muted: #50473d;
-  --popup-ink-faint: #63594e;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(244 201 135 / 0.32), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(235 185 150 / 0.20), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(255 251 239 / 0.65), transparent 76%);
+  --surface-rgb: 250 241 227;
+  --color-canvas: #eee3d3;
+  --color-surface: #faf1e3;
+  --color-surface-raised: #fffaf1;
+  --color-surface-hover: #eedec7;
+  --color-surface-active: #e4cfaf;
+  --color-ink: #000000;
+  --color-ink-muted: #000000;
+  --color-ink-faint: #000000;
+  --color-brand: #7a442b;
+  --color-brand-solid: #e6c4a1;
+  --color-brand-hover: #d9b18a;
+  --color-brand-dim: #e4cfaf;
+  --color-brand-soft: rgb(122 68 43 / .12);
+  --color-brand-ink: #000000;
+  --color-keep: #155b2e;
+  --color-drop: #164f8a;
+  --color-unsure: #6b4900;
+  --color-danger: #982b2b;
+  --color-line: rgb(123 73 39 / .2);
+  --color-line-strong: rgb(123 73 39 / .32);
+  --color-hairline: rgb(123 73 39 / .09);
+  --color-hairline-strong: rgb(123 73 39 / .16);
+  --color-faint: rgb(123 73 39 / .06);
+  --color-faint-strong: rgb(123 73 39 / .12);
+  --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #eee3d3;
+  --bg-chrome-solid: #eee3d3;
+  --bg-card-solid: #faf1e3;
+  --bg-hover-solid: #eedec7;
+  --bg-active-solid: #e4cfaf;
+  --popup-ink: #000000;
+  --popup-ink-muted: #000000;
+  --popup-ink-faint: #000000;
+  --radius-card: 10px;
+  --radius-control: 7px;
+  --radius-panel: 14px;
+  --surface-highlight: rgb(255 255 255 / .8);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(123 73 39 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(123 73 39 / .12), transparent 66%);
 }
 
-/* ── 薰衣草白：lavender ── */
+/* 紫晶 */
+html[data-skin="carbon"] {
+  color-scheme: dark;
+  --surface-rgb: 48 35 63;
+  --color-canvas: #171025;
+  --color-surface: #30233f;
+  --color-surface-raised: #3b2c4d;
+  --color-surface-hover: #443256;
+  --color-surface-active: #503b65;
+  --color-ink: #ffffff;
+  --color-ink-muted: #ffffff;
+  --color-ink-faint: #ffffff;
+  --color-brand: #d5b1ff;
+  --color-brand-solid: #634180;
+  --color-brand-hover: #735091;
+  --color-brand-dim: #503b65;
+  --color-brand-soft: rgb(213 177 255 / .18);
+  --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1;
+  --color-drop: #a8d8ff;
+  --color-unsure: #ffdc8a;
+  --color-danger: #ffb1aa;
+  --color-line: rgb(207 171 255 / .2);
+  --color-line-strong: rgb(207 171 255 / .32);
+  --color-hairline: rgb(207 171 255 / .09);
+  --color-hairline-strong: rgb(207 171 255 / .16);
+  --color-faint: rgb(207 171 255 / .06);
+  --color-faint-strong: rgb(207 171 255 / .12);
+  --color-sunken: rgb(0 0 0 / .2);
+  --bg-solid: #171025;
+  --bg-chrome-solid: #171025;
+  --bg-card-solid: #30233f;
+  --bg-hover-solid: #443256;
+  --bg-active-solid: #503b65;
+  --popup-ink: #ffffff;
+  --popup-ink-muted: #ffffff;
+  --popup-ink-faint: #ffffff;
+  --radius-card: 14px;
+  --radius-control: 9px;
+  --radius-panel: 18px;
+  --surface-highlight: rgb(207 171 255 / .14);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .24);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(207 171 255 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(207 171 255 / .12), transparent 66%);
+}
+
+/* 浅晶 */
 html[data-skin="lavender"] {
   color-scheme: light;
-  --surface-rgb: 248 245 255;
-  --color-canvas: #f0eafa;
-  --color-surface: #f8f5ff;
-  --color-surface-raised: #fcfaff;
-  --color-surface-hover: #f2edf9;
-  --color-surface-active: #eae3f4;
-  --color-ink: var(--app-ink, #292532);
-  --color-ink-muted: var(--app-ink-muted, #4b4555);
-  --color-ink-faint: var(--app-ink-faint, #605969);
-  --color-brand: #68459a;
-  --color-brand-solid: #68459a;
-  --color-brand-hover: #52367f;
-  --color-brand-dim: #a797c9;
-  --color-brand-soft: rgb(104 69 154 / 0.14);
-  --color-brand-ink: #ffffff;
-  --color-keep: #07703a;
-  --color-drop: #1f4fd0;
-  --color-unsure: #7f5c00;
-  --color-danger: #b13330;
-  --color-line: rgb(34 26 45 / 0.14);
-  --color-line-strong: rgb(34 26 45 / 0.2);
-  --color-hairline: rgb(34 26 45 / 0.07);
-  --color-hairline-strong: rgb(34 26 45 / 0.12);
-  --color-faint: rgb(34 26 45 / 0.04);
-  --color-faint-strong: rgb(34 26 45 / 0.07);
-  --color-sunken: rgb(34 26 45 / 0.05);
-  --bg-solid: rgb(var(--surface-rgb));
-  --bg-chrome-solid: rgb(var(--surface-rgb));
-  --bg-card-solid: rgb(var(--surface-rgb));
-  --bg-hover-solid: #f2edf9;
-  --bg-active-solid: #eae3f4;
-  --popup-ink: #292532;
-  --popup-ink-muted: #4b4555;
-  --popup-ink-faint: #605969;
-  --app-glow:
-    radial-gradient(1240px 760px at 82% -18%, rgb(190 174 230 / 0.33), transparent 66%),
-    radial-gradient(860px 640px at 2% 104%, rgb(220 185 220 / 0.20), transparent 62%),
-    radial-gradient(1500px 1000px at 46% 28%, rgb(250 247 255 / 0.65), transparent 76%);
+  --surface-rgb: 248 241 255;
+  --color-canvas: #ece3f6;
+  --color-surface: #f8f1ff;
+  --color-surface-raised: #fffbff;
+  --color-surface-hover: #eaddf6;
+  --color-surface-active: #decaee;
+  --color-ink: #000000;
+  --color-ink-muted: #000000;
+  --color-ink-faint: #000000;
+  --color-brand: #65418b;
+  --color-brand-solid: #d9c3ee;
+  --color-brand-hover: #c9aee4;
+  --color-brand-dim: #decaee;
+  --color-brand-soft: rgb(101 65 139 / .12);
+  --color-brand-ink: #000000;
+  --color-keep: #155b2e;
+  --color-drop: #164f8a;
+  --color-unsure: #6b4900;
+  --color-danger: #982b2b;
+  --color-line: rgb(104 61 146 / .2);
+  --color-line-strong: rgb(104 61 146 / .32);
+  --color-hairline: rgb(104 61 146 / .09);
+  --color-hairline-strong: rgb(104 61 146 / .16);
+  --color-faint: rgb(104 61 146 / .06);
+  --color-faint-strong: rgb(104 61 146 / .12);
+  --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #ece3f6;
+  --bg-chrome-solid: #ece3f6;
+  --bg-card-solid: #f8f1ff;
+  --bg-hover-solid: #eaddf6;
+  --bg-active-solid: #decaee;
+  --popup-ink: #000000;
+  --popup-ink-muted: #000000;
+  --popup-ink-faint: #000000;
+  --radius-card: 14px;
+  --radius-control: 9px;
+  --radius-panel: 18px;
+  --surface-highlight: rgb(255 255 255 / .8);
+  --surface-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(104 61 146 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(104 61 146 / .12), transparent 66%);
 }
 
 /* 光晕层与背景图层：纯装饰，不参与布局、不接收指针事件。
@@ -1208,13 +1217,14 @@ html[data-skin="lavender"] {
        不再靠压低图片存在感。
        ⚠ 0 仍然是合法值（等于关掉背景），滑块允许拖到 0。 */
     opacity: var(--app-bg-opacity, 0.85);
+    background-image: var(--bg-image-dim), var(--app-bg-image, none);
+    background-size: 100% 100%, var(--app-bg-size, cover);
+    background-repeat: no-repeat, var(--app-bg-repeat, no-repeat);
   }
 
-  /* 明色下压暗色改用画布同色系，压暗白底背景图时才不发灰。
-     ⚠ 第十四轮：边缘径向渐隐（原 `::after`）已整体删除，
-     这里只剩「压暗」这一层，见下方 `.bg-layer::before`。 */
-  html.light .bg-layer::before {
-    background: linear-gradient(
+  /* 明色下压暗色保持画布同色系，底图与模糊副本共用同一层渐变。 */
+  html.light .bg-layer {
+    --bg-image-dim: linear-gradient(
       to bottom,
       rgb(244 246 250 / var(--app-bg-dim, 0.05)),
       rgb(238 241 246 / calc(var(--app-bg-dim, 0.05) * 1.6))
@@ -1660,7 +1670,7 @@ html[data-skin="lavender"] {
      *       有背景图 → 用 `rgb(--surface-rgb / --app-card-opacity)` 半透明，
      *       壁纸从面板下透出来，可读性由「卡片浓度」滑块控制。
      */
-    background: var(--bg-solid);
+    background: var(--color-canvas);
     /* ⚠ 归零：圆角由 `.app-frame` 统一裁。见上方说明。 */
     border-radius: 0;
     /* ⚠⚠ 第十四轮：**投影已删除**。 ⚠⚠
@@ -1686,7 +1696,7 @@ html[data-skin="lavender"] {
 
   html.panel-glass:not(.has-bg) .surface-chrome,
   html.panel-glass:not(.has-bg) .titlebar-brand {
-    background: transparent;
+    background: var(--bg-chrome-solid);
   }
 }
 
@@ -1732,6 +1742,7 @@ html[data-skin="lavender"] {
      ⚠ 圆角**不在这里写**。组件自己带 `rounded-panel` / `rounded-[var(--radius-card)]`。 */
   .surface-card {
     background: var(--bg-card-solid);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong), var(--shadow-card-strong);
     --color-ink: var(--popup-ink);
     --color-ink-muted: var(--popup-ink-muted);
     --color-ink-faint: var(--popup-ink-faint);
@@ -1771,7 +1782,7 @@ html[data-skin="lavender"] {
 
        ⚠ 表面同色之后，这条发丝线是**模块边界唯一的信号**，
        不要再把它调成 0 或换成更淡的值。 */
-    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong), inset 0 1px 0 var(--surface-highlight), var(--shadow-card);
   }
 
   /* ── 玻璃模式下卡片**不再铺膜、不再糊** ──
@@ -1857,7 +1868,7 @@ html[data-skin="lavender"] {
      没有底色差可用，必须靠这道内描边才看得出边界。 */
 
   html.light .surface-card {
-    box-shadow: 0 0 0 1px var(--color-hairline);
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong), var(--shadow-card-strong);
   }
 }
 
@@ -2229,7 +2240,7 @@ html[data-skin="lavender"] {
      ⚠ 本轮把字重从 500 降到 400，并额外压一档透明度——
      表头是「说明」，不该和内容争注意力。 */
   .table-flat th {
-    font-weight: 400;
+    font-weight: 500;
     color: var(--color-ink-faint);
   }
 
@@ -2271,56 +2282,29 @@ html[data-skin="lavender"] {
      把整层 opacity 调低会让**所有东西一起变淡**——背景变淡的同时，
      压暗也跟着变淡，最后文字坐在一张灰蒙蒙的图上，既看不清又没质感。
 
-     ⚠ 关于 `filter: blur()` 与负 `inset`：
-     历史教训——负 inset 会改盒模型尺寸，与 `background-size: cover`
-     的裁切基准耦合，图会被拉伸而不是「放大后裁掉」。
-     改用 `transform: scale()`：不参与布局，只做视觉放大，
-     把模糊糊出来的软边推出可视区。 */
+     背景图定位盒与视口一致，原图托住模糊副本的透明采样边缘。 */
   .bg-layer {
+    --bg-image-dim: linear-gradient(
+      to bottom,
+      rgb(8 8 10 / var(--app-bg-dim, 0.05)),
+      rgb(6 6 8 / calc(var(--app-bg-dim, 0.05) * 1.6))
+    );
     position: fixed;
     inset: 0;
     z-index: 0;
     pointer-events: none;
     opacity: 0;
-    transition: opacity 0.5s ease;
+    transition: opacity 0.22s ease;
     /* 背景图本体。⚠ 现在它只是**弥散光之上的一层**：
        没有壁纸时这一层为空，弥散光仍然可见。 */
     background-image: var(--app-bg-image, none);
     background-size: var(--app-bg-size, cover);
     background-position: center;
     background-repeat: var(--app-bg-repeat, no-repeat);
-    /* 背景和额外磨砂均由用户控制；材质基础值不强制模糊整张图片。 */
-    filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)));
-    /*
-     * ⚠⚠ 第十五轮：**壁纸层必须自己圆角，否则它会填满窗口的四个直角。** ⚠⚠
-     *
-     * 这一层是 `position: fixed; inset: 0`——它相对**视口**铺满，
-     * 完全不受 `.app-frame` 的 `overflow: hidden` 约束（它是兄弟节点，
-     * 不是子元素）。于是即使 `.app-frame` 裁出了圆弧，壁纸仍会从
-     * 圆弧外侧那四个小三角里透出来，把圆角「补」成方角。
-     *
-     * 用户描述得非常准确：**「外面是灰色的直角，里面是圆」**——
-     * 里面是 `.app-frame` 裁出的弧，外面是这一层漏出的壁纸方角。
-     *
-     * ⚠ 半径要**与 `--window-radius` 同值**，否则两层弧不同心，
-     * 四角会出现一圈月牙形的错位。
-     * ⚠ 用 `clip-path` 而不是 `border-radius`：`filter: blur()` 会创建
-     * 合成层，`border-radius` 在合成层里的裁切行为不稳定；
-     * `clip-path` 是硬裁切，一定生效。
-     */
+    /* 原图不滤镜，模糊只应用于同位置的背景副本。 */
+    filter: none;
+    /* 壁纸与桌面隔离层共用同一条窗口圆弧，不改变图片的定位和缩放。 */
     clip-path: inset(0 round var(--window-radius));
-    /*
-     * ⚠⚠ 这里**不能有 `transform: scale()`**。 ⚠⚠
-     *
-     * 原来写的是 `transform: scale(1.06)`，目的是「把 blur 糊出来的
-     * 软边推出可视区」。但它会把整个元素（**包括圆角**）一起放大并外移：
-     * 放大 6% 后，元素的左上角跑到 `(-3%, -3%)`，圆角也随之跑到窗口外，
-     * 窗口内看到的反而是圆角**内侧**的实心部分——四角仍然是方的。
-     *
-     * 去掉 scale 之后，blur 的软边改由 `clip-path` 直接切掉，
-     * 效果等价而且圆角位置正确。
-     */
-    transform-origin: center;
   }
 
   /* ── 弥散光底（皮肤自带）──
@@ -2367,60 +2351,16 @@ html[data-skin="lavender"] {
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(
-      to bottom,
-      rgb(8 8 10 / var(--app-bg-dim, 0.05)),
-      rgb(6 6 8 / calc(var(--app-bg-dim, 0.05) * 1.6))
-    );
+    background: var(--bg-image-dim);
   }
 
-  /* ── 文字局部 scrim ──
-     当背景人物/亮部正好落在某组控件后方时，给**那一组控件**铺一层
-     低透明度实色底，让文字坐在「小桌面」上。
-
-     ⚠ 这是刻意的局部手段，**不是**继续调高全局遮罩的理由：
-     全局遮罩一调高，整屏都变灰，背景图等于白选。
-     局部 scrim 只影响那一个区域，其他地方的通透感不受影响。
-
-     用法：给容器加 `.text-scrim`，它会得到一层 `rgba(18,18,20,0.75)`
-     的实色底 + 圆角，正好贴合控件组的边界。 */
-  .text-scrim {
-    background: rgb(18 18 20 / 0.75);
-    border-radius: var(--radius-control);
-    /* 轻微内缩，避免 scrim 边缘与控件边缘严丝合缝显得生硬 */
-    padding: 10px 12px;
+  /* 副本与底图先各自合成同一压暗渐变，再由父层统一应用图片不透明度。 */
+  html.has-bg .bg-layer::before {
+    background: inherit;
+    filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)));
   }
 
-  /* 文字兜底：当文字不可避免地落在亮区上方时，给它一圈极淡的暗色辉光。
-     ⚠ 这是**最后一道**手段，优先级低于「加局部 scrim」，
-     更低于「把背景压暗」。它只解决「个别字在亮斑上发飘」，
-     解决不了「整段文字看不清」。 */
-  .text-on-image {
-    text-shadow: 0 0 6px rgb(0 0 0 / 0.7);
-  }
 
-  /* ── 拖动性能 ──
-     在 144Hz 屏幕上拖动窗口时，`backdrop-filter` 会强制每帧重新合成
-     整个模糊层，掉帧表现为面板内容「跟不上窗口」。
-
-     做法：拖动开始时给 `<html>` 挂 `is-dragging`，把所有磨砂临时关掉；
-     拖动结束移除。用户拖动时注意力在窗口位置上，看不出磨砂消失，
-     但帧率是实打实的。
-
-     ⚠ 只关磨砂，不动不透明度与底色——否则拖动时面板会「闪一下变透明」，
-     比掉帧更刺眼。 */
-  html.is-dragging .app-shell,
-  html.is-dragging .surface-card,
-  html.is-dragging .surface-chrome,
-  html.is-dragging .results-toolbar {
-    backdrop-filter: none;
-    transition: none;
-  }
-
-  /* 拖动时不再需要关窗口投影：
-     第十五轮已把 `.app-frame` 的 `filter: drop-shadow` 换成 `box-shadow`
-     （原因见 `.app-frame` 那条注释——filter 会破坏圆角裁切）。
-     `box-shadow` 不创建合成层，拖动时没有额外开销，因此这里不留规则。 */
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -2530,14 +2470,14 @@ html[data-skin="lavender"] {
    ⚠ 不要以「保留兜底」为理由把它加回来。要兜底应该在组件里写
    `initial/animate`，而不是在 CSS 里再铺一层。 */
 
-/* 列表项逐个浮现。delay 由 style 传入，越靠后越晚 */
+/* 数据行更新保持稳定，不逐行重播入场。 */
 .anim-row {
-  animation: fade-in 0.18s ease both;
+  animation: none;
 }
 
 /* 详情从滑入改成弹出：它现在是居中模态，不再从右侧滑进来 */
 .anim-panel {
-  animation: scale-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: scale-in 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* 弹层 */
@@ -3092,6 +3032,19 @@ html[data-booting] *::after {
 
   .app-page-header {
     position: relative;
+    min-width: 0;
+  }
+
+  .page-heading-actions {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 1099px) {
+    .page-heading { column-gap: 10px; row-gap: 8px; }
+    .app-navigation nav { padding-inline: 6px; }
+    .skin-option-body,
+    .material-option-body { padding: 9px; gap: 7px; }
   }
 
   .build-workspace-track {
@@ -3312,9 +3265,6 @@ html.light:not([data-skin]) {
     box-shadow: inset 0 1px 0 var(--glass-edge);
   }
 
-  html.is-dragging .bg-layer {
-    filter: blur(var(--app-bg-blur, 0px));
-  }
 
   .surface-data {
     background: var(--card-tint);
@@ -3370,10 +3320,10 @@ html.light:not([data-skin]) {
   }
 
   @media (min-width: 1100px) {
-    .skin-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .skin-options { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   }
 
-  .skin-option { cursor: pointer; min-width: 0; }
+  .skin-option { position: relative; cursor: pointer; min-width: 0; }
 
   .skin-option-body {
     display: flex;
@@ -3384,11 +3334,18 @@ html.light:not([data-skin]) {
     border: 1px solid var(--color-line);
     border-radius: var(--radius-control);
     background: var(--color-faint);
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: border-color 120ms ease, background-color 120ms ease,
+      transform 220ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 220ms ease;
   }
 
   .skin-option:hover .skin-option-body {
     border-color: var(--color-line-strong);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-card);
+  }
+
+  .skin-option:active .skin-option-body {
+    transform: translateY(0) scale(0.985);
   }
 
   .skin-option input:checked + .skin-option-body {
@@ -3413,7 +3370,7 @@ html.light:not([data-skin]) {
 
   .skin-option-check { color: var(--color-brand); opacity: 0; flex-shrink: 0; }
   .skin-option input:checked + span .skin-option-check { opacity: 1; }
-  .skin-option-desc { color: var(--color-ink-muted); font-size: 11px; line-height: 1.65; }
+  .skin-option-desc { color: var(--color-ink-muted); font-size: var(--text-micro); line-height: 1.7; }
 
   /* 缩略图外壳：一块该皮肤的「桌面」，用弥散光当背景 */
   .skin-preview {
@@ -3423,7 +3380,7 @@ html.light:not([data-skin]) {
     height: 62px;
     padding: 6px;
     overflow: hidden;
-    border-radius: calc(var(--radius-control) - 3px);
+    border-radius: var(--skin-preview-radius, 5px);
     background: var(--skin-preview-glow, var(--color-canvas));
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
   }
@@ -3466,79 +3423,91 @@ html.light:not([data-skin]) {
      ⚠ 只覆盖缩略图需要的四个变量，不重复整份令牌表——
      那是「第二份配色来源」，改一处漏一处。 */
   .skin-preview[data-skin-preview="graphite"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(139 124 224 / 0.55), transparent 64%), #1b1d20;
-    --skin-preview-chrome: #1e2023;
-    --skin-preview-surface: #24262a;
-    --skin-preview-ink: #eef0f4;
-    --skin-preview-brand: #9d8cf7;
+    --skin-preview-glow: #111111;
+    --skin-preview-chrome: #111111;
+    --skin-preview-surface: #222222;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #e5e5e5;
+    --skin-preview-radius: 6px;
   }
   .skin-preview[data-skin-preview="harbor"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(31 154 162 / 0.55), transparent 64%), #161c1e;
-    --skin-preview-chrome: #192224;
-    --skin-preview-surface: #202729;
-    --skin-preview-ink: #e9f1f2;
-    --skin-preview-brand: #4bd0d6;
+    --skin-preview-glow: #071724;
+    --skin-preview-chrome: #071724;
+    --skin-preview-surface: #112d42;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #8cd5ff;
+    --skin-preview-radius: 8px;
   }
   .skin-preview[data-skin-preview="moss"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(79 154 62 / 0.55), transparent 64%), #191d19;
-    --skin-preview-chrome: #1c211c;
-    --skin-preview-surface: #222722;
-    --skin-preview-ink: #eef2ec;
-    --skin-preview-brand: #8fd07a;
+    --skin-preview-glow: #111b13;
+    --skin-preview-chrome: #111b13;
+    --skin-preview-surface: #223326;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #b2d79a;
+    --skin-preview-radius: 10px;
   }
   .skin-preview[data-skin-preview="clay"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(194 112 63 / 0.55), transparent 64%), #1e1a17;
-    --skin-preview-chrome: #231e1a;
-    --skin-preview-surface: #282320;
-    --skin-preview-ink: #f4eee9;
-    --skin-preview-brand: #e88f60;
+    --skin-preview-glow: #231612;
+    --skin-preview-chrome: #231612;
+    --skin-preview-surface: #3b2921;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #efb38b;
+    --skin-preview-radius: 7px;
   }
   .skin-preview[data-skin-preview="carbon"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(95 116 200 / 0.42), transparent 64%), #131314;
-    --skin-preview-chrome: #171718;
-    --skin-preview-surface: #1b1b1d;
-    --skin-preview-ink: #eeeff0;
-    --skin-preview-brand: #8b9ef2;
+    --skin-preview-glow: #171025;
+    --skin-preview-chrome: #171025;
+    --skin-preview-surface: #30233f;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #d5b1ff;
+    --skin-preview-radius: 9px;
   }
   .skin-preview[data-skin-preview="paper"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(168 200 232 / 0.55), transparent 64%), #f2eee7;
-    --skin-preview-chrome: #f0ece4;
-    --skin-preview-surface: #f7f4ee;
-    --skin-preview-ink: #26251f;
-    --skin-preview-brand: #2568b8;
+    --skin-preview-glow: #eeeeee;
+    --skin-preview-chrome: #eeeeee;
+    --skin-preview-surface: #fafafa;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #222222;
+    --skin-preview-radius: 6px;
   }
   .skin-preview[data-skin-preview="frost"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(147 192 232 / 0.55), transparent 64%), #e6edf5;
-    --skin-preview-chrome: #e9eff7;
-    --skin-preview-surface: #eef3f8;
-    --skin-preview-ink: #23262a;
-    --skin-preview-brand: #0a66ad;
+    --skin-preview-glow: #deedf7;
+    --skin-preview-chrome: #deedf7;
+    --skin-preview-surface: #eff8ff;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #12577f;
+    --skin-preview-radius: 8px;
   }
   .skin-preview[data-skin-preview="blush"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(224 180 212 / 0.55), transparent 64%), #f7eaec;
-    --skin-preview-chrome: #f6e7ea;
-    --skin-preview-surface: #fbf0f1;
-    --skin-preview-ink: #282425;
-    --skin-preview-brand: #a44a8c;
+    --skin-preview-glow: #e7edde;
+    --skin-preview-chrome: #e7edde;
+    --skin-preview-surface: #f3f7eb;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #3d602e;
+    --skin-preview-radius: 10px;
   }
 
   .skin-preview[data-skin-preview="cream"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(244 201 135 / 0.55), transparent 64%), #f9eedc;
-    --skin-preview-chrome: #faf0df;
-    --skin-preview-surface: #fff8eb;
-    --skin-preview-ink: #2c261f;
-    --skin-preview-brand: #8a4d22;
+    --skin-preview-glow: #eee3d3;
+    --skin-preview-chrome: #eee3d3;
+    --skin-preview-surface: #faf1e3;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #7a442b;
+    --skin-preview-radius: 7px;
   }
   .skin-preview[data-skin-preview="lavender"] {
-    --skin-preview-glow: radial-gradient(circle at 82% 0%, rgb(190 174 230 / 0.55), transparent 64%), #f0eafa;
-    --skin-preview-chrome: #f2edf9;
-    --skin-preview-surface: #f8f5ff;
-    --skin-preview-ink: #292532;
-    --skin-preview-brand: #68459a;
+    --skin-preview-glow: #ece3f6;
+    --skin-preview-chrome: #ece3f6;
+    --skin-preview-surface: #f8f1ff;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #65418b;
+    --skin-preview-radius: 9px;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .skin-option-body { transition: none; }
+    .skin-option:hover .skin-option-body,
+    .skin-option:active .skin-option-body { transform: none; }
   }
 
   @media (forced-colors: active) {
@@ -3546,7 +3515,7 @@ html.light:not([data-skin]) {
     .skin-option-check { color: Highlight; }
   }
 
-  .material-option { cursor: pointer; min-width: 0; }
+  .material-option { position: relative; cursor: pointer; min-width: 0; }
 
   .material-option-body {
     display: flex;
@@ -3557,11 +3526,18 @@ html.light:not([data-skin]) {
     border: 1px solid var(--color-line);
     border-radius: var(--radius-control);
     background: var(--color-faint);
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: border-color 120ms ease, background-color 120ms ease,
+      transform 220ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 220ms ease;
   }
 
   .material-option:hover .material-option-body {
     border-color: var(--color-line-strong);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-card);
+  }
+
+  .material-option:active .material-option-body {
+    transform: translateY(0) scale(0.985);
   }
 
   .material-option input:checked + .material-option-body {
@@ -3586,7 +3562,7 @@ html.light:not([data-skin]) {
 
   .material-option-check { color: var(--color-brand); opacity: 0; flex-shrink: 0; }
   .material-option input:checked + span .material-option-check { opacity: 1; }
-  .material-option-desc { color: var(--color-ink-muted); font-size: 11px; line-height: 1.65; }
+  .material-option-desc { color: var(--color-ink-muted); font-size: var(--text-micro); line-height: 1.7; }
 
   .material-preview {
     position: relative;
@@ -3627,11 +3603,13 @@ html.light:not([data-skin]) {
   }
 
   @media (min-width: 1100px) {
-    .material-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .material-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .material-option-body { transition: none; }
+    .material-option:hover .material-option-body,
+    .material-option:active .material-option-body { transform: none; }
   }
 
   @media (forced-colors: active) {
@@ -3690,6 +3668,51 @@ html.light:not([data-skin]) {
 
 html.panel-glass.has-bg .build-step-item .build-step-number {
   background-color: color-mix(in srgb, var(--card-tint) 35%, transparent);
+}
+
+/* 局部液态背景与内容分层；不支持位移时保留静态液态高光。 */
+.app-navigation .button-group-surface,
+.app-page-header .button-group-surface {
+  position: relative;
+  isolation: isolate;
+}
+
+html.panel-glass[data-material="liquid"] .app-navigation .button-group-surface::before,
+html.panel-glass[data-material="liquid"] .app-page-header .button-group-surface::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(135deg, var(--glass-sheen), transparent 48%, var(--glass-inner-edge));
+  box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 -1px 0 var(--glass-inner-edge);
+}
+
+@supports (backdrop-filter: url("#liquid-refraction")) {
+  html.panel-glass[data-material="liquid"]:not([data-lightweight="true"]) .app-navigation .button-group-surface::before,
+  html.panel-glass[data-material="liquid"]:not([data-lightweight="true"]) .app-page-header .button-group-surface::before {
+    backdrop-filter: url("#liquid-refraction");
+  }
+}
+
+/* 轻量模式保留壁纸、透明度与色彩，只关闭模糊和位移合成。 */
+html[data-lightweight="true"] *,
+html[data-lightweight="true"] *::before,
+html[data-lightweight="true"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-lightweight="true"] .bg-layer,
+html[data-lightweight="true"] .bg-layer::before,
+html[data-lightweight="true"] .bg-layer::after { filter: none !important; }
+
+/* 不可见窗口冻结视觉，不改变任务或内容状态。 */
+html[data-visual-paused="true"] *,
+html[data-visual-paused="true"] *::before,
+html[data-visual-paused="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
 }
 
 /* 相邻操作共用表面，按钮仍各自处理焦点、选中和悬停。 */

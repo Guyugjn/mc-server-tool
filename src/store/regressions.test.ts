@@ -71,6 +71,7 @@ vi.mock("../lib/bridge", () => {
 
 import * as api from "../lib/bridge";
 import { useApp } from "./app";
+import { SCAN_ROW_BATCH_MS } from "../lib/scan-row-batch";
 
 /** 一份最小可用配置。字段与 `Config` 逐字对应 */
 function baseConfig() {
@@ -208,15 +209,22 @@ describe("扫描行更新与进度", () => {
     const scan = useApp.getState().runScan();
     await vi.waitFor(() => expect(onRow).toBeDefined());
     await vi.waitFor(() => expect(finish).toBeDefined());
-    onProgress?.({ run_id: 1, stage: { kind: "querying-source", provider_label: "测试", done: 1, total: 3 } } as never);
-    onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
-    onRow?.({ run_id: 1, index: 0, total: 3, profile: makeProfile("a") } as never);
-    onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
-    expect(useApp.getState().scanTask.done).toBe(1);
-    expect(useApp.getState().scanTask.total).toBe(3);
-    expect(useApp.getState().live[2]?.id).toBe("c");
-    finish({ run_id: 1, profiles: [], summary: { total: 0 }, cancelled: false } as never);
-    await scan;
+    vi.useFakeTimers();
+    try {
+      onProgress?.({ run_id: 1, stage: { kind: "querying-source", provider_label: "测试", done: 1, total: 3 } } as never);
+      onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
+      onRow?.({ run_id: 1, index: 0, total: 3, profile: makeProfile("a") } as never);
+      onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
+      vi.advanceTimersByTime(SCAN_ROW_BATCH_MS);
+      expect(useApp.getState().scanTask.done).toBe(1);
+      expect(useApp.getState().scanTask.total).toBe(3);
+      expect(useApp.getState().live[2]?.id).toBe("c");
+      expect(useApp.getState().live[0]?.id).toBe("a");
+    } finally {
+      finish({ run_id: 1, profiles: [], summary: { total: 0 }, cancelled: false } as never);
+      await scan;
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -629,7 +637,7 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
       config: baseConfig() as never, building: false, scanning: false,
       selectedDir: "D:/实例A/mods", live: profiles as never,
       clientInstance: { root: "D:/实例A", loader: "fabric", game_version: "1.20.1" } as never,
-      result: { profiles, directory: "D:/实例A/mods", cancelled: false } as never,
+      result: { profiles, directory: "D:/实例A/mods", cancelled: false, run_id: 9, finished_at: "完整扫描" } as never,
     });
     vi.mocked(api.startBuild).mockReset().mockResolvedValue({ copied_mods: 1, run_id: 1 } as never);
   });
@@ -673,8 +681,62 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
     await useApp.getState().startBuild({ ...params, acceptUnresolved: true });
     expect(api.startBuild).toHaveBeenCalledTimes(1);
     expect(vi.mocked(api.startBuild).mock.calls[0]![0]).toMatchObject({
-      server_mods: [], server_mods_resolved: true,
+      server_mods: ["a.jar"], server_mods_resolved: true, include_unresolved: true,
+      classification_run_id: 9, classification_finished_at: "完整扫描",
     });
+  });
+
+  it("实时名单为空也不能漏掉完整结果中的待确认门槛", async () => {
+    const profiles = [{ ...makeProfile("待确认"), verdict: { requirement: "unresolved" } }];
+    useApp.setState({ live: [], result: { ...useApp.getState().result!, profiles: profiles as never } });
+    await useApp.getState().startBuild(params);
+    expect(api.startBuild).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("局部重扫取消=%s后生成使用实际保存的完整分类标识", async (cancelled) => {
+    const profiles = [
+      makeProfile("两端"),
+      { ...makeProfile("待确认"), verdict: { requirement: "unresolved", supporting: [], dissenting: [], inconclusive: [] } },
+      { ...makeProfile("仅客户端"), verdict: { requirement: "display-only", supporting: [], dissenting: [], inconclusive: [] } },
+    ];
+    const summary = { total: 3, both_sides: 1, display_only: 1, unresolved: 1, contested: 0, damaged: 0, elapsed_ms: 1 };
+    useApp.setState({
+      live: profiles as never,
+      result: { ...useApp.getState().result!, profiles: profiles as never, summary },
+    });
+    vi.mocked(api.startScan).mockResolvedValueOnce({
+      run_id: 10, finished_at: "局部重扫", directory: "D:/实例A/mods",
+      profiles: [profiles[1]], summary, cancelled, partial: true,
+    } as never);
+
+    await useApp.getState().recheckPending();
+    const expected = cancelled
+      ? { run_id: 9, finished_at: "完整扫描" }
+      : { run_id: 10, finished_at: "局部重扫" };
+    expect(useApp.getState().result).toMatchObject({ ...expected, summary });
+    expect(useApp.getState().result?.profiles).toHaveLength(3);
+    await useApp.getState().startBuild({ ...params, acceptUnresolved: true });
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
+      classification_run_id: expected.run_id,
+      classification_finished_at: expected.finished_at,
+      server_mods: ["两端.jar", "待确认.jar"], include_unresolved: true,
+    }));
+  });
+
+  it("确认后同时传递两端和待确认项但仍排除仅客户端且保留证据", async () => {
+    const profiles = [
+      makeProfile("两端"),
+      { ...makeProfile("待确认"), verdict: { requirement: "unresolved", supporting: [], dissenting: [{ provider: "冲突源" }], inconclusive: [] } },
+      { ...makeProfile("仅客户端"), verdict: { requirement: "display-only" } },
+    ];
+    useApp.setState({ live: profiles as never, result: { ...useApp.getState().result!, profiles: profiles as never } });
+    const before = JSON.stringify(useApp.getState().result);
+    await useApp.getState().startBuild({ ...params, acceptUnresolved: true });
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
+      server_mods: ["两端.jar", "待确认.jar"], include_unresolved: true,
+      classification_run_id: 9, classification_finished_at: "完整扫描",
+    }));
+    expect(JSON.stringify(useApp.getState().result)).toBe(before);
   });
 });
 

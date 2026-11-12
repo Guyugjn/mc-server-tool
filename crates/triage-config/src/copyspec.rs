@@ -211,15 +211,28 @@ pub fn validate_all(specs: &[CopySpec]) -> Result<(), String> {
             .map_err(|e| format!("第 {} 条规格有问题：{e}", i + 1))?;
     }
 
+    // 按跨平台路径组件保守比较，不依赖当前系统的分隔符或大小写规则。
+    let targets: Vec<Vec<String>> = specs
+        .iter()
+        .map(|spec| {
+            spec.target()
+                .trim()
+                .split(['/', '\\'])
+                .map(|component| component.trim_end_matches([' ', '.']))
+                .filter(|component| !component.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        })
+        .collect();
     for i in 0..specs.len() {
         for j in (i + 1)..specs.len() {
-            let a = specs[i].target().trim().replace('\\', "/");
-            let b = specs[j].target().trim().replace('\\', "/");
-            if a == b {
+            if targets[i].starts_with(&targets[j]) || targets[j].starts_with(&targets[i]) {
                 return Err(format!(
-                    "第 {} 条与第 {} 条规格写到同一个落点 `{a}`，会互相覆盖。",
+                    "第 {} 条与第 {} 条规格的落点 `{}` 和 `{}` 重叠，会互相覆盖。",
                     i + 1,
-                    j + 1
+                    j + 1,
+                    specs[i].target(),
+                    specs[j].target()
                 ));
             }
         }
@@ -377,6 +390,60 @@ mod tests {
         ];
         let err = validate_all(&specs).unwrap_err();
         assert!(err.contains("互相覆盖"), "{err}");
+    }
+
+    #[test]
+    fn 嵌套或等价的落点必须拒绝() {
+        for (a, b) in [
+            ("config", "config/sub"),
+            ("config/sub", "config"),
+            ("config/", "config//./sub"),
+            ("Config\\Sub", "config/sub/file"),
+            ("config/./sub/", "CONFIG\\sub"),
+            ("config. /sub", "config/sub/file"),
+            (".", "config"),
+            ("", "config"),
+        ] {
+            let make = |target: &str| CopySpec {
+                source: target.into(),
+                include: vec!["文件".into()],
+                ..CopySpec::from_dir_name(target)
+            };
+            let err = validate_all(&[make(a), make(b)]).unwrap_err();
+            assert!(err.contains("互相覆盖"), "{a:?}, {b:?}: {err}");
+            assert!(err.contains("第 1 条") && err.contains("第 2 条"), "{err}");
+        }
+    }
+
+    #[test]
+    fn 显式落点重叠即使过滤不同也拒绝() {
+        let a = CopySpec {
+            destination: "config".into(),
+            include: vec!["toml".into()],
+            recursive: false,
+            ..CopySpec::from_dir_name("源甲")
+        };
+        let b = CopySpec {
+            destination: "config/sub".into(),
+            include: vec!["json".into()],
+            ..CopySpec::from_dir_name("源乙")
+        };
+        let err = validate_all(&[a, b]).unwrap_err();
+        assert!(err.contains("互相覆盖"), "{err}");
+    }
+
+    #[test]
+    fn 路径组件相似但不嵌套时允许() {
+        for (a, b) in [
+            ("config", "configs"),
+            ("config/a", "config/ab"),
+            ("配置/甲", "配置/乙"),
+        ] {
+            assert!(
+                validate_all(&[CopySpec::from_dir_name(a), CopySpec::from_dir_name(b)]).is_ok(),
+                "{a:?} 与 {b:?} 不重叠"
+            );
+        }
     }
 
     #[test]

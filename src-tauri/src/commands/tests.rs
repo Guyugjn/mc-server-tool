@@ -11,6 +11,316 @@ use std::path::PathBuf;
 use triage_core::{ScanSummary, SideRequirement, rules::RuleSet};
 
 #[test]
+fn 配置复制取消必须返回中断而非成功计数() {
+    let root = 临时目录("config_cancel_contract");
+    let client = root.join("client");
+    let source = client.join("config");
+    let output = root.join("out");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::write(source.join("a.toml"), b"a=1").unwrap();
+    let spec = triage_config::copyspec::from_dir_names(&["config".to_owned()]).remove(0);
+    let result = copy_spec_tree(
+        &source,
+        &output.join("config"),
+        &spec,
+        &|| true,
+        &client,
+        &output,
+    );
+    assert!(result.is_err(), "取消不能被解释成复制完成：{result:?}");
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert!(!output.join("config/a.toml").exists());
+    assert_eq!(std::fs::read(source.join("a.toml")).unwrap(), b"a=1");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn 受控安装器(
+    request: crate::installer::InstallRequest<'_>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+    Box::pin(async move {
+        let mode = request.loader_version.unwrap_or("healthy");
+        let mode = mode.strip_suffix("_zip").unwrap_or(mode);
+        std::fs::write(
+            request.out_dir.join("fabric-server-launch.jar"),
+            b"controlled",
+        )
+        .unwrap();
+        std::fs::write(request.out_dir.join("mode"), mode).unwrap();
+        if mode == "bad_log" {
+            std::fs::create_dir(request.out_dir.join("启动验证日志.txt")).unwrap();
+        }
+        if mode == "preexisting" {
+            std::fs::write(request.out_dir.join("eula.txt"), "# 保留注释\neula=true\n").unwrap();
+            std::fs::write(
+                request.out_dir.join("server.properties"),
+                "spawn-protection=31\ncustom-setting=keep\nserver-port=1\n",
+            )
+            .unwrap();
+            std::fs::write(request.out_dir.join("user_jvm_args.txt"), "-Xmx1234M\n").unwrap();
+            std::fs::write(request.out_dir.join("variables.txt"), "XMX=1234M\n").unwrap();
+        }
+        Ok(())
+    })
+}
+
+async fn 运行受控构建(
+    mode: &str,
+    cancel_stage: Option<&str>,
+    verify: bool,
+    check: bool,
+) -> (Result<BuildResult, String>, Vec<String>, PathBuf) {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let root = 临时目录(&format!(
+        "controlled_build_{mode}_{verify}_{check}_{}",
+        cancel_stage.unwrap_or("none")
+    ));
+    let client = root.join("client");
+    std::fs::create_dir_all(client.join("config")).unwrap();
+    std::fs::create_dir_all(client.join("mods")).unwrap();
+    std::fs::write(client.join("config/a.toml"), b"keep=1").unwrap();
+    let out = root.join("out");
+    let mut json = 构建请求_json();
+    json["client_root"] = serde_json::json!(client);
+    json["out_dir"] = serde_json::json!(out);
+    json["java_path"] = serde_json::json!(crate::launch::controlled_process::java());
+    json["game_version"] = serde_json::json!("1.20.1");
+    json["loader_version"] = serde_json::json!(mode);
+    json["copy_dirs"] = serde_json::json!(["config"]);
+    json["copy_dirs_resolved"] = serde_json::json!(true);
+    json["accept_eula"] = serde_json::json!(true);
+    json["verify_launch"] = serde_json::json!(verify);
+    json["check_launch"] = serde_json::json!(check);
+    json["zip_after"] = serde_json::json!(mode.ends_with("_zip"));
+    json["properties"]["port"] = serde_json::json!(25577);
+    let mut request: BuildRequest = serde_json::from_value(json).unwrap();
+    request.jar_digests = Some(std::collections::BTreeMap::new());
+    request.server_mods_resolved = true;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_flag = cancelled.clone();
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let events = stages.clone();
+    let cancel_stage = cancel_stage.map(str::to_owned);
+    let emit = move |stage: BuildStage| {
+        let kind = serde_json::to_value(stage).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if cancel_stage.as_deref() == Some(kind.as_str()) {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        events.lock().unwrap().push(kind);
+    };
+    let result = build_server_inner_with_services(
+        request,
+        emit,
+        Arc::new(|_| {}),
+        1,
+        Arc::new(move || cancel_flag.load(Ordering::SeqCst)),
+        None,
+        BuildServices {
+            install: 受控安装器,
+            launch_budget: Some(if mode == "timeout" {
+                std::time::Duration::from_millis(700)
+            } else {
+                std::time::Duration::from_secs(10)
+            }),
+        },
+    )
+    .await;
+    let recorded = stages.lock().unwrap().clone();
+    (result, recorded, root)
+}
+
+#[tokio::test]
+async fn 生产编排_预建配置保留且首次默认补齐后仍做二次验证() {
+    for mode in ["healthy", "preexisting"] {
+        let (result, stages, root) = 运行受控构建(mode, None, true, false).await;
+        let result = result.unwrap_or_else(|e| panic!("生产编排失败：{e}"));
+        assert!(result.launch_verified);
+        assert!(!result.launch_failed);
+        assert!(result.diagnosis.is_none(), "健康启动不能生成失败诊断");
+        let out = root.join("out");
+        assert_eq!(
+            std::fs::read_to_string(out.join("runs")).unwrap(),
+            "2",
+            "不能将二次启动退化为无验证"
+        );
+        for n in [1, 2] {
+            assert!(
+                out.join(format!("stopped-{n}")).is_file(),
+                "两次启动都必须优雅stop"
+            );
+        }
+        let second = std::fs::read_to_string(out.join("properties-2")).unwrap();
+        assert!(second.contains("server-port=25577"));
+        assert!(second.contains(if mode == "healthy" {
+            "spawn-protection=16"
+        } else {
+            "spawn-protection=31"
+        }));
+        if mode == "preexisting" {
+            assert!(second.contains("custom-setting=keep"));
+            assert_eq!(
+                std::fs::read_to_string(out.join("eula.txt")).unwrap(),
+                "# 保留注释\neula=true\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("user_jvm_args.txt")).unwrap(),
+                "-Xmx1234M\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("variables.txt")).unwrap(),
+                "XMX=1234M\n"
+            );
+        }
+        assert_eq!(stages.last().map(String::as_str), Some("done"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn 生产编排_首轮次轮失败和超时均返回诊断而非完成() {
+    for (mode, verify, check) in [
+        ("fail", true, false),
+        ("fail_second", false, true),
+        ("timeout", true, false),
+    ] {
+        let (result, stages, root) = 运行受控构建(mode, None, verify, check).await;
+        let result = result.unwrap_or_else(|e| panic!("业务失败应返回诊断：{e}"));
+        assert!(result.launch_failed);
+        assert!(!result.launch_verified);
+        let diagnosis = result.diagnosis.unwrap();
+        assert_ne!(diagnosis.log_text, "", "失败诊断必须保留实际日志");
+        assert!(std::path::Path::new(result.launch_log.as_ref().unwrap()).is_file());
+        if mode == "timeout" {
+            assert!(diagnosis.summary.contains("没有报告就绪"));
+        } else {
+            assert_eq!(diagnosis.kind, "MissingDependency");
+            assert!(diagnosis.log_text.contains("examplelib"));
+        }
+        assert!(stages.iter().any(|s| s == "failed"));
+        assert!(!stages.iter().any(|s| s == "done"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/runs")).unwrap(),
+            if mode == "fail_second" { "2" } else { "1" }
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn 生产编排_配置复制中取消不会写后续脚本清单或完成() {
+    let (result, stages, root) = 运行受控构建("healthy", Some("copy-configs"), false, false).await;
+    assert!(result.is_err());
+    assert!(result.err().unwrap().contains("取消"));
+    for kind in [
+        "write-scripts",
+        "first-launch",
+        "verify-launch",
+        "packaging",
+        "done",
+    ] {
+        assert!(!stages.iter().any(|s| s == kind), "取消后不可继续{kind}");
+    }
+    for name in [
+        "eula.txt",
+        "server.properties",
+        "manifest.json",
+        crate::scripts::BAT_NAME,
+    ] {
+        assert!(!root.join("out").join(name).exists(), "取消后不再写{name}");
+    }
+    assert_eq!(
+        std::fs::read(root.join("client/config/a.toml")).unwrap(),
+        b"keep=1"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn 生产编排_日志基础设施失败与启动取消仍返回错误() {
+    for (mode, cancel_stage) in [
+        ("bad_log", None),
+        ("healthy", Some("first-launch")),
+        ("healthy", Some("verify-launch")),
+    ] {
+        let (result, stages, root) = 运行受控构建(mode, cancel_stage, true, false).await;
+        let error = result
+            .err()
+            .expect("基础设施错误和用户取消不得转为成功结果");
+        assert!(
+            error.contains(if mode == "bad_log" {
+                "日志"
+            } else {
+                "取消"
+            }),
+            "实际：{error}"
+        );
+        assert!(!stages.iter().any(|stage| stage == "done"));
+        assert_eq!(stages.last().map(String::as_str), Some("failed"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn 生产编排_失败打包后压缩包收尾保留可打开的日志诊断() {
+    let (result, stages, root) = 运行受控构建("fail_zip", None, true, false).await;
+    let mut result = result.unwrap();
+    assert!(result.launch_failed);
+    assert!(std::path::Path::new(result.zip_path.as_ref().unwrap()).is_file());
+    let staging = root.join("out");
+    let output = root.join("delivery");
+    finalize_zip_only_result(&mut result, &staging, &output).unwrap();
+    let log = result.launch_log.as_ref().unwrap();
+    assert!(std::path::Path::new(log).is_file());
+    assert_eq!(&result.diagnosis.as_ref().unwrap().log_path, log);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("临时文件保留"))
+    );
+    assert_eq!(stages.last().map(String::as_str), Some("failed"));
+    assert!(!stages.iter().any(|stage| stage == "done"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn 生产编排_首轮次轮零码无就绪均不能被后续启动掩盖() {
+    for mode in ["zero_first", "zero_second"] {
+        let (result, stages, root) = 运行受控构建(mode, None, true, false).await;
+        let result = result.unwrap();
+        assert!(result.launch_failed, "{mode}零码退出但无Done仍必须失败");
+        assert!(!result.launch_verified);
+        let diagnosis = result.diagnosis.unwrap();
+        assert!(diagnosis.summary.contains("退出码 0"));
+        assert!(
+            diagnosis
+                .log_text
+                .contains("startup ended before readiness")
+        );
+        assert!(std::path::Path::new(result.launch_log.as_ref().unwrap()).is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/runs")).unwrap(),
+            if mode == "zero_first" { "1" } else { "2" }
+        );
+        if mode == "zero_first" {
+            assert!(
+                !stages.iter().any(|stage| stage == "verify-launch"),
+                "首轮失败后不可再启动第二轮"
+            );
+        }
+        assert_eq!(stages.last().map(String::as_str), Some("failed"));
+        assert!(!stages.iter().any(|stage| stage == "done"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn 出厂重置包含学习名单且保留日志() {
     let files = reset_data_files();
     assert!(files.contains(&crate::clientlist::LIST_FILE_NAME));
@@ -114,13 +424,278 @@ fn 临时目录(tag: &str) -> PathBuf {
 
 fn 构建请求_json() -> serde_json::Value {
     serde_json::json!({
-        "client_root": "D:\\客户端",
-        "out_dir": "D:\\服务端",
+        "client_root": std::env::temp_dir().join("modtriage_测试客户端").to_string_lossy(),
+        "out_dir": std::env::temp_dir().join("modtriage_测试服务端").to_string_lossy(),
         "loader": triage_core::Loader::Fabric,
         "java_path": "D:\\运行时\\bin\\java.exe",
         "jvm": triage_config::JvmConfig::default(),
         "properties": triage_config::ServerPropertiesDefaults::default(),
     })
+}
+
+#[test]
+fn 构建前模组文件变化必须重新分类() {
+    let root = 临时目录("build_snapshot");
+    let mods = root.join("mods");
+    std::fs::create_dir(&mods).unwrap();
+    let first = mods.join("两端.jar");
+    let second = mods.join("待确认.jar");
+    std::fs::write(&first, b"a").unwrap();
+    std::fs::write(&second, b"b").unwrap();
+    let profiles = vec![
+        构建确认档案("两端", SideRequirement::BothSides),
+        构建确认档案("待确认", SideRequirement::Unresolved),
+    ];
+    assert!(validate_scanned_mods(&mods, &profiles).is_ok());
+    let extra = mods.join("新增.jar");
+    std::fs::write(&extra, b"c").unwrap();
+    assert!(validate_scanned_mods(&mods, &profiles).is_err());
+    std::fs::remove_file(&extra).unwrap();
+    std::fs::remove_file(&second).unwrap();
+    assert!(validate_scanned_mods(&mods, &profiles).is_err());
+    std::fs::write(&second, b"bb").unwrap();
+    assert!(validate_scanned_mods(&mods, &profiles).is_err());
+    assert!(validate_scanned_mods(&root.join("不存在"), &profiles).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 内容身份拒绝等长替换与预检后变化() {
+    let root = 临时目录("content_identity");
+    let mods = root.join("mods");
+    std::fs::create_dir(&mods).unwrap();
+    let jar = mods.join("测试.jar");
+    let dest = root.join("输出.jar");
+    std::fs::write(&jar, b"abcd").unwrap();
+    let identity = crate::scanner::jar_snapshot(&mods, &|| false).unwrap();
+    validate_snapshot(&mods, &identity, &|| false).unwrap();
+    std::fs::write(&jar, b"wxyz").unwrap();
+    assert!(
+        validate_snapshot(&mods, &identity, &|| false)
+            .unwrap_err()
+            .contains("已变化")
+    );
+    let error = copy_verified_mod(&jar, &dest, &identity["测试.jar"], &|| false).unwrap_err();
+    assert!(error.contains("已变化"));
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(&jar).unwrap(), b"wxyz");
+    std::fs::write(&dest, "旧内容".as_bytes()).unwrap();
+    assert!(
+        existing_mod_matches(&dest, &identity["测试.jar"], &|| false)
+            .unwrap_err()
+            .contains("不同")
+    );
+    assert!(copy_verified_mod(&jar, &dest, &identity["测试.jar"], &|| true).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), "旧内容".as_bytes());
+    std::fs::write(&jar, b"abcd").unwrap();
+    assert!(copy_verified_mod(&jar, &dest, &identity["测试.jar"], &|| false).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), "旧内容".as_bytes());
+    let fresh = root.join("新输出.jar");
+    copy_verified_mod(&jar, &fresh, &identity["测试.jar"], &|| false).unwrap();
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"abcd");
+    assert!(existing_mod_matches(&fresh, &identity["测试.jar"], &|| false).unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 复制中途取消不会发布目标或更改已有文件() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = 临时目录("copy_midstream_cancel");
+    let src = root.join("源.jar");
+    let target = root.join("目标.jar");
+    let other = root.join("用户.jar");
+    std::fs::write(&src, vec![42; 200_000]).unwrap();
+    std::fs::write(&other, b"external").unwrap();
+    let digest = crate::scanner::digest_file(&src, &|| false).unwrap();
+    let checks = AtomicUsize::new(0);
+    let error = copy_verified_mod(&src, &target, &digest, &|| {
+        checks.fetch_add(1, Ordering::SeqCst) >= 1
+    })
+    .unwrap_err();
+    assert!(error.contains("取消"));
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"external");
+    assert_eq!(std::fs::read(&src).unwrap(), vec![42; 200_000]);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 旧清单仅文件名和损坏清单均保留原文件() {
+    let dir = 临时目录("legacy_ledger_safety");
+    let ledger = dir.join(".modtriage-mods.json");
+    let jar = dir.join("旧.jar");
+    std::fs::write(&jar, "用户后来替换的内容".as_bytes()).unwrap();
+    for (contents, message) in [
+        (r#"["旧.jar"]"#.as_bytes().to_vec(), "只记录文件名"),
+        (b"[invalid".to_vec(), "格式无法确认"),
+        (vec![b'x'; 1_048_577], "超过大小限制"),
+    ] {
+        std::fs::write(&ledger, &contents).unwrap();
+        let result = preserve_existing_mods(&dir);
+        assert_eq!(result.removed, 0);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(message))
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), contents);
+        assert_eq!(
+            std::fs::read(&jar).unwrap(),
+            "用户后来替换的内容".as_bytes()
+        );
+    }
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    let result = preserve_existing_mods(&dir);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("不是普通文件"))
+    );
+    assert!(ledger.is_dir());
+    assert_eq!(
+        std::fs::read(&jar).unwrap(),
+        "用户后来替换的内容".as_bytes()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn 构建启动事件在哈希前发送且不是完成事件() {
+    let source = include_str!("build.rs");
+    let start = source.find("pub async fn start_build(").unwrap();
+    let end = source[start..]
+        .find("pub struct BuildProgressPayload")
+        .unwrap()
+        + start;
+    let body = &source[start..end];
+    let reset = body.find("state.build_cancel().store(false").unwrap();
+    let event = body.find("emit(BuildStage::Precheck {").unwrap();
+    let hash = body.find("validate_snapshot(&mods_dir").unwrap();
+    assert!(reset < event && event < hash);
+    assert!(!body[event..hash].contains("BuildStage::Done"));
+}
+
+#[test]
+fn 空模组目录不提示旧模组警告() {
+    let dir = create_zip_staging(&std::env::temp_dir(), 8725, None).unwrap();
+    let result = preserve_existing_mods(&dir);
+    assert_eq!(result.removed, 0);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    std::fs::write(dir.join(".modtriage-mods.json"), b"[]").unwrap();
+    let result = preserve_existing_mods(&dir);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn 保守构建不清理旧模组并给出警告() {
+    let dir = 临时目录("preserve_old_mods");
+    let old = dir.join("旧.jar");
+    std::fs::write(&old, "旧内容").unwrap();
+    let result = preserve_existing_mods(&dir);
+    assert_eq!(result.removed, 0);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("手动处理"))
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), "旧内容".as_bytes());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn 局部重扫不升级旧身份() {
+    let req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+    let mut result = 构建确认结果(&req);
+    let current = std::collections::BTreeMap::from([("a.jar".to_owned(), "摘要".to_owned())]);
+    super::scan::preserve_partial_identity(&mut result, Some(&current));
+    assert!(result.jar_digests.is_none());
+    result.jar_digests = Some(current.clone());
+    super::scan::preserve_partial_identity(&mut result, Some(&current));
+    assert_eq!(result.jar_digests, Some(current));
+    super::scan::preserve_partial_identity(&mut result, Some(&std::collections::BTreeMap::new()));
+    assert!(result.jar_digests.is_none());
+}
+
+#[test]
+fn 旧结果没有身份仍可读取() {
+    let req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+    let result = 构建确认结果(&req);
+    let mut value = serde_json::to_value(result).unwrap();
+    value.as_object_mut().unwrap().remove("jar_digests");
+    let old: SavedResult = serde_json::from_value(value).unwrap();
+    assert!(old.jar_digests.is_none());
+    assert!(saved_digests(&old).unwrap_err().contains("重新完整分类"));
+}
+
+#[test]
+fn 构建或扫描期间不能修改分类() {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let build = crate::ScanRunningGuard::try_acquire(&flag).unwrap();
+    assert!(super::overrides::lock_override_change(&flag).is_err());
+    drop(build);
+    let change = super::overrides::lock_override_change(&flag).unwrap();
+    assert!(crate::ScanRunningGuard::try_acquire(&flag).is_none());
+    drop(change);
+    assert!(crate::ScanRunningGuard::try_acquire(&flag).is_some());
+}
+
+#[test]
+fn eula_读取失败保留原始字节并报告错误() {
+    let root = 临时目录("eula_invalid_utf8");
+    let path = root.join("eula.txt");
+    let original = b"# \xff\xfe\neula=false\n";
+    std::fs::write(&path, original).unwrap();
+    let error = accept_eula(&path).unwrap_err();
+    assert!(error.contains("读取 eula.txt 失败"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn eula_硬链接更新不改动原文件() {
+    let root = 临时目录("eula_hard_link");
+    let original = root.join("客户端原文件.txt");
+    let output = root.join("eula.txt");
+    std::fs::write(&original, b"eula=false\n").unwrap();
+    std::fs::hard_link(&original, &output).unwrap();
+    accept_eula(&output).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), b"eula=false\n");
+    assert!(
+        std::fs::read_to_string(&output)
+            .unwrap()
+            .contains("eula=true")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn eula_缺失时创建且已同意时保留原内容() {
+    let root = 临时目录("eula_success");
+    let path = root.join("eula.txt");
+    accept_eula(&path).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("eula=true")
+    );
+    let original = "# 用户注释\n eula=true \n";
+    std::fs::write(&path, original).unwrap();
+    accept_eula(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    std::fs::write(&path, "eula=false\n").unwrap();
+    accept_eula(&path).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("eula=true")
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -251,6 +826,28 @@ fn 复制目录明确选择与旧请求兼容() {
 }
 
 #[test]
+fn 复制规格不得写入模组目录及其子目录() {
+    let root = 临时目录("mods_copy_guard");
+    let output = root.join("输出");
+    std::fs::create_dir_all(output.join("mods")).unwrap();
+    let allowed = triage_config::CopySpec::from_dir_name("config");
+    assert!(validate_mods_copy_specs(std::slice::from_ref(&allowed), &output).is_ok());
+    for target in ["mods", "mods/子目录", "MODS/子目录"] {
+        let mut spec = allowed.clone();
+        spec.destination = target.into();
+        if target.starts_with("MODS") && !cfg!(windows) {
+            continue;
+        }
+        assert!(
+            validate_mods_copy_specs(&[spec], &output)
+                .unwrap_err()
+                .contains("mods")
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn 明确不复制目录不会生成配置文件() {
     let root = 临时目录("empty_copy_dirs");
     let client = root.join("客户端");
@@ -270,6 +867,7 @@ fn 明确不复制目录不会生成配置文件() {
             &spec,
             &|| false,
             &client,
+            &output,
         )
         .unwrap();
     }
@@ -282,9 +880,9 @@ fn 明确不复制目录不会生成配置文件() {
 #[test]
 fn 仅压缩包临时目录碰撞和清理() {
     let root = 临时目录("zip_only");
-    let first = create_zip_staging(&root, 17).unwrap();
+    let first = create_zip_staging(&root, 17, None).unwrap();
     std::fs::write(first.join("文件"), b"data").unwrap();
-    let second = create_zip_staging(&root, 17).unwrap();
+    let second = create_zip_staging(&root, 17, None).unwrap();
     assert_ne!(first, second);
     let error = cleanup_zip_staging(&first, None).unwrap_err();
     assert!(error.contains("临时文件保留"));
@@ -295,6 +893,58 @@ fn 仅压缩包临时目录碰撞和清理() {
     );
     assert!(!second.exists());
     assert!(first.join("文件").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 取消后目录准备不会创建输出() {
+    let root = create_zip_staging(&std::env::temp_dir(), 8723, None).unwrap();
+    let output = root.join("输出");
+    let error = prepare_build_directories(&output, &|| true).unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+    assert!(!output.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 临时目录不能落入客户端实例() {
+    let root = create_zip_staging(&std::env::temp_dir(), 8724, None).unwrap();
+    let client = root.join("客户端");
+    let temp = client.join("临时");
+    std::fs::create_dir_all(&temp).unwrap();
+    let error = validate_zip_staging_base(&temp, &client).unwrap_err();
+    assert!(error.contains("临时目录"), "{error}");
+    let error = create_zip_staging(&temp, 31, Some(&client)).unwrap_err();
+    assert!(error.contains("重叠"), "{error}");
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+    assert!(validate_zip_staging_base(&root, &client).is_ok());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn 仅压缩包生产预检失败不创建输出目录() {
+    let root = create_zip_staging(&std::env::temp_dir(), 8721, None).unwrap();
+    let client = root.join("客户端");
+    let output = root.join("输出");
+    let java = root.join("java.exe");
+    std::fs::create_dir(&client).unwrap();
+    std::fs::write(&java, b"not java").unwrap();
+    let mut input = 构建请求_json();
+    input["client_root"] = client.to_string_lossy().as_ref().into();
+    input["out_dir"] = output.to_string_lossy().as_ref().into();
+    input["java_path"] = java.to_string_lossy().as_ref().into();
+    input["zip_only"] = true.into();
+    let mut req: BuildRequest = serde_json::from_value(input).unwrap();
+    let cancel: crate::scanner::CancelFn = std::sync::Arc::new(|| false);
+    let error = preflight_zip_only(&req, cancel.clone()).await.unwrap_err();
+    assert!(error.contains("游戏版本"), "{error}");
+    assert!(!output.exists());
+    req.game_version = Some("1.20.1".into());
+    req.loader = triage_core::Loader::Quilt;
+    let error = preflight_zip_only(&req, cancel).await.unwrap_err();
+    assert!(error.contains("Quilt"), "{error}");
+    assert!(!output.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -329,7 +979,7 @@ fn 已保存结果推导为空仍是明确空名单() {
     let mut req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
     let saved = SavedResult {
         run_id: 1,
-        profiles: vec![],
+        profiles: vec![构建确认档案("仅客户端", SideRequirement::DisplayOnly)],
         summary: ScanSummary::default(),
         cancelled: false,
         finished_at: "现在".into(),
@@ -337,8 +987,15 @@ fn 已保存结果推导为空仍是明确空名单() {
             .join("mods")
             .display()
             .to_string(),
+        jar_digests: None,
     };
-    resolve_saved_build_mods(&mut req, &saved);
+    resolve_saved_build_mods(
+        &mut req,
+        &saved,
+        &triage_config::OverrideTable::default(),
+        1,
+    )
+    .unwrap();
     assert!(req.server_mods_resolved);
     assert_eq!(req.server_mods, [] as [String; 0]);
     assert_eq!(
@@ -351,6 +1008,153 @@ fn 已保存结果推导为空仍是明确空名单() {
         0,
         "仅客户端模组不该进入服务端包"
     );
+}
+
+fn 构建确认档案(id: &str, requirement: SideRequirement) -> triage_core::ModProfile {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "file_name": format!("{id}.jar"), "file_path": format!("mods/{id}.jar"),
+        "file_size": 1, "loader": "forge", "metadata_origin": null,
+        "mod_id": id, "display_name": id, "description": "", "version": "1",
+        "declared_environment": null, "entrypoints": [], "dependency_sides": [],
+        "readable": true, "read_error": null,
+        "verdict": {"requirement": requirement, "supporting": [], "dissenting": [], "inconclusive": []}
+    })).unwrap()
+}
+
+fn 构建确认结果(req: &BuildRequest) -> SavedResult {
+    let profiles = vec![
+        构建确认档案("两端", SideRequirement::BothSides),
+        构建确认档案("待确认", SideRequirement::Unresolved),
+        构建确认档案("仅客户端", SideRequirement::DisplayOnly),
+    ];
+    SavedResult {
+        run_id: 9,
+        summary: ScanSummary::tally(&profiles, 0),
+        profiles,
+        cancelled: false,
+        finished_at: "本轮扫描".into(),
+        directory: PathBuf::from(&req.client_root)
+            .join("mods")
+            .display()
+            .to_string(),
+        jar_digests: None,
+    }
+}
+
+#[test]
+fn 构建确认旧请求默认不接受待确认() {
+    let req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+    assert!(!req.include_unresolved);
+    assert_eq!(req.classification_run_id, None);
+    assert_eq!(req.classification_finished_at, None);
+}
+
+#[test]
+fn 构建确认不能用显式名单或零名单绕过() {
+    for wanted in [
+        vec![],
+        vec!["两端.jar".to_string()],
+        vec!["待确认.jar".to_string()],
+    ] {
+        let mut req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+        req.server_mods = wanted;
+        req.server_mods_resolved = true;
+        let saved = 构建确认结果(&req);
+        let error = resolve_saved_build_mods(
+            &mut req,
+            &saved,
+            &triage_config::OverrideTable::default(),
+            9,
+        )
+        .unwrap_err();
+        assert!(error.contains("明确确认保留"));
+    }
+}
+
+#[test]
+fn 构建确认保留待确认且不改标签证据并排除仅客户端() {
+    let mut req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+    let mut saved = 构建确认结果(&req);
+    saved.profiles[1]
+        .verdict
+        .dissenting
+        .push(triage_core::Evidence::new(
+            "来源",
+            "来源",
+            Some(SideRequirement::DisplayOnly),
+            triage_core::Confidence::Certain,
+            "冲突依据",
+        ));
+    let before = serde_json::to_value(&saved).unwrap();
+    req.include_unresolved = true;
+    req.classification_run_id = Some(saved.run_id);
+    req.classification_finished_at = Some(saved.finished_at.clone());
+    req.server_mods = vec!["仅客户端.jar".into()];
+    resolve_saved_build_mods(
+        &mut req,
+        &saved,
+        &triage_config::OverrideTable::default(),
+        9,
+    )
+    .unwrap();
+    assert_eq!(req.server_mods, ["两端.jar", "待确认.jar"]);
+    assert!(req.server_mods_resolved);
+    assert_eq!(serde_json::to_value(&saved).unwrap(), before);
+    let selected = select_build_mods(
+        vec![
+            PathBuf::from("两端.jar"),
+            PathBuf::from("待确认.jar"),
+            PathBuf::from("仅客户端.jar"),
+        ],
+        &req.server_mods,
+        req.server_mods_resolved,
+    );
+    assert_eq!(
+        selected,
+        [PathBuf::from("两端.jar"), PathBuf::from("待确认.jar")]
+    );
+}
+
+#[test]
+fn 构建确认在重扫取消重启换目录及过期标识时均失效() {
+    for reason in [
+        "重扫",
+        "重启",
+        "取消",
+        "换目录",
+        "旧标识",
+        "旧时刻",
+        "空结果",
+    ] {
+        let mut req: BuildRequest = serde_json::from_value(构建请求_json()).unwrap();
+        let mut saved = 构建确认结果(&req);
+        req.include_unresolved = true;
+        req.classification_run_id = Some(saved.run_id);
+        req.classification_finished_at = Some(saved.finished_at.clone());
+        let latest = match reason {
+            "重扫" => 10,
+            "重启" => 0,
+            _ => 9,
+        };
+        match reason {
+            "取消" => saved.cancelled = true,
+            "换目录" => saved.directory = "其他实例/mods".into(),
+            "旧标识" => req.classification_run_id = Some(8),
+            "旧时刻" => req.classification_finished_at = Some("上轮扫描".into()),
+            "空结果" => saved.profiles.clear(),
+            _ => {}
+        }
+        assert!(
+            resolve_saved_build_mods(
+                &mut req,
+                &saved,
+                &triage_config::OverrideTable::default(),
+                latest
+            )
+            .is_err(),
+            "{reason}不能复用确认"
+        );
+    }
 }
 
 #[test]
@@ -732,6 +1536,16 @@ fn unknown_加载器被阻断且文案给出下一步() {
 }
 
 /* ─────────── B：Java 版本阻断与逃生舱 ─────────── */
+
+#[test]
+fn java_32位必须确认风险且保留警告() {
+    assert!(
+        matches!(judge_java_architecture(false), JavaCheck::Blocked(message) if message.contains("32 位") && message.contains("64 位 JDK"))
+    );
+    assert!(
+        matches!(judge_java_architecture(true), JavaCheck::Warn(message) if message.contains("32 位") && message.contains("确认"))
+    );
+}
 
 #[test]
 fn java_低于要求时阻断() {

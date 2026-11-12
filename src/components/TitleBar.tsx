@@ -46,6 +46,7 @@ import { useApp } from "../store/app";
 import { IN_TAURI } from "../lib/bridge";
 import { getTitlebarTone, type TitlebarTone } from "../lib/bridge";
 import { t } from "../i18n";
+import { isVisualPaused, useVisualPaused } from "../lib/visual-lifecycle";
 
 /** 窗口边框手柄的厚度。与 Windows 默认的可拖拽边一致 */
 const RESIZE_EDGE = 5;
@@ -63,6 +64,7 @@ type Edge =
 
 export function TitleBar() {
   const appInfo = useApp((s) => s.appInfo);
+  const visualPaused = useVisualPaused();
   const backgroundUrl = useApp((s) => s.backgroundUrl);
   /**
    * 是否启用玻璃。玻璃模式下壁纸会透上来一档，纯色模式下完全被隔绝。
@@ -125,6 +127,7 @@ export function TitleBar() {
    * 但**合成色会随滑杆变**，所以那四个参数必须进依赖（见 `toneKey` 的说明）。
    */
   useEffect(() => {
+    if (visualPaused) return;
     if (!backgroundUrl || !glass) {
       setTone(null);
       return;
@@ -147,21 +150,24 @@ export function TitleBar() {
        */
       // 材质与主题先更新界面，再合并写盘；采样必须等待后端配置同步。
       await useApp.getState().flushConfig();
-      if (cancelled) return;
+      if (cancelled || isVisualPaused()) return;
       const next = await getTitlebarTone();
-      if (!cancelled) setTone(next);
-    })();
+      if (!cancelled && !isVisualPaused()) setTone(next);
+    })().catch((error: unknown) => {
+      if (!cancelled) console.warn("[标题栏] 视觉采样失败：", error);
+    });
     return () => {
       cancelled = true;
     };
-  }, [backgroundUrl, glass, toneKey]);
+  }, [backgroundUrl, glass, toneKey, visualPaused]);
 
   /** 窗口是否最大化。拿不到窗口（浏览器预览）时恒为 false */
   const syncMaximized = useCallback(async () => {
-    if (!IN_TAURI) return;
+    if (!IN_TAURI || isVisualPaused()) return;
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       const isMax = await getCurrentWindow().isMaximized();
+      if (isVisualPaused()) return;
       setMaximized(isMax);
       /*
        * 把最大化状态同步到 `<html>` 上。
@@ -189,6 +195,7 @@ export function TitleBar() {
     let unlistenResize: (() => void) | undefined;
     let unlistenFocus: (() => void) | undefined;
     let disposed = false;
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
     void (async () => {
       try {
@@ -196,6 +203,7 @@ export function TitleBar() {
         const win = getCurrentWindow();
 
         await syncMaximized();
+        if (disposed) return;
 
         /*
          * 尺寸变化后重新判定最大化状态。
@@ -213,11 +221,14 @@ export function TitleBar() {
          */
         const unResize = await win.onResized(() => {
           void syncMaximized();
-          // 动画结束后复查一次。定时器随窗口销毁而失效，不需要清理。
-          setTimeout(() => {
+          // 动画结束后复查一次；合并连续尺寸事件并在卸载时回收。
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(() => {
             if (!disposed) void syncMaximized();
           }, 200);
         });
+        if (disposed) { unResize(); return; }
+        unlistenResize = unResize;
         // 失焦时标题栏要变暗一档，这是桌面应用的通用语汇：
         // 用户一眼能看出「这个窗口现在收不到键盘输入」。
         const unFocus = await win.onFocusChanged(({ payload }) => {
@@ -226,13 +237,8 @@ export function TitleBar() {
           if (payload) void syncMaximized();
         });
 
-        if (disposed) {
-          unResize();
-          unFocus();
-        } else {
-          unlistenResize = unResize;
-          unlistenFocus = unFocus;
-        }
+        if (disposed) unFocus();
+        else unlistenFocus = unFocus;
       } catch {
         // 浏览器预览：没有窗口 API，静态外观即可
       }
@@ -240,10 +246,15 @@ export function TitleBar() {
 
     return () => {
       disposed = true;
+      clearTimeout(resizeTimer);
       unlistenResize?.();
       unlistenFocus?.();
     };
   }, [syncMaximized]);
+
+  useEffect(() => {
+    if (!visualPaused) void syncMaximized();
+  }, [visualPaused, syncMaximized]);
 
   const minimize = () => {
     void (async () => {

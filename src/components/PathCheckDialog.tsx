@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { answerPathPrompt, getPathPrompt, subscribePathPrompt } from "../lib/path-check";
 import { Button } from "./ui";
 import { t } from "../i18n";
+import { useApp } from "../store/app";
 
 export function PathCheckDialog() {
   const current = useSyncExternalStore(subscribePathPrompt, getPathPrompt, getPathPrompt);
@@ -12,6 +13,7 @@ export function PathCheckDialog() {
     const dialog = dialogRef.current;
     dialog?.querySelector<HTMLButtonElement>("button")?.focus();
     const onKey = (event: KeyboardEvent) => {
+      if (useApp.getState().taskWarnings.length > 0) return;
       if (event.key === "Escape") { event.preventDefault(); answerPathPrompt(false); return; }
       if (event.key !== "Tab" || !dialog) return;
       const buttons = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));

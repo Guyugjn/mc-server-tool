@@ -129,7 +129,8 @@ export function Button({
       disabled={isDisabled}
       title={showReason ? disabledReason : title}
       aria-describedby={showReason ? reasonId : rest["aria-describedby"]}
-      className={cn(buttonVariants({ variant, size }), full && "w-full", className)}
+      data-variant={variant}
+      className={cn("ui-button", buttonVariants({ variant, size }), full && "w-full", className)}
     >
       {/*
         加载态**不能改变按钮宽度**。
@@ -693,7 +694,7 @@ export function Section({
   inset?: boolean;
 }) {
   return (
-    <section className={cn("space-y-2.5", className)}>
+    <section className={cn("ui-section space-y-2.5", className)}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
@@ -854,7 +855,7 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "anim-page flex flex-col items-center justify-center text-center",
+        "ui-empty-state anim-page flex flex-col items-center justify-center text-center",
         compact ? "gap-2 px-4 py-8" : "gap-3 px-6 py-16",
       )}
     >

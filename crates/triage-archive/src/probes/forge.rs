@@ -61,6 +61,13 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
         ..Default::default()
     };
 
+    // Forge 的根字段作用于整个 JAR；条目内同名字段不是正式声明。
+    if loader == Loader::Forge
+        && doc.get("clientSideOnly").and_then(toml::Value::as_bool) == Some(true)
+    {
+        meta.flags.push("clientSideOnly".into());
+    }
+
     // [[mods]] 数组的第一项是主模组
     if let Some(mods) = doc.get("mods").and_then(|m| m.as_array())
         && let Some(first) = mods.first()
@@ -88,25 +95,12 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
         {
             meta.display_test = Some(display_test);
         }
-
-        if mods
-            .iter()
-            .all(|entry| entry.get("clientSideOnly").and_then(toml::Value::as_bool) == Some(true))
-        {
-            meta.flags.push("clientSideOnly".into());
-        }
     }
 
     // dependencies 是「以模组 ID 为键」的表，每个键对应一个数组表。
     //
-    // ⚠ 这里必须区分两种 side：
-    // - `modId` 是平台自身（forge / neoforge / minecraft）时，它的 side
-    //   才是「本模组要求平台在哪一侧」，也就是本模组的属性；
-    // - 其它依赖的 side 只说明「被依赖方要在哪侧」，只记录、不参与判定。
-    //
-    // 混在一起判会把一个服务端必需的模组判成「仅客户端」：只要它顺带
-    // 声明了一个 `side = "CLIENT"` 的客户端可选依赖，就会命中
-    // `dep-side-client` 规则并以 Certain 置信度落成 DisplayOnly。
+    // 所有依赖（包括平台）的 side 都只描述被依赖方，不表示自身侧别。
+    // 平台侧别子集仍保留用于展示，但不送入裁决。
     if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_table()) {
         for (_, blocks) in deps {
             let Some(list) = blocks.as_array() else {
@@ -247,9 +241,37 @@ description = "查看配方"
 
     #[test]
     fn 识别_client_side_only() {
-        let raw = "[[mods]]\nmodId = \"x\"\nclientSideOnly = true\n";
+        let raw = "clientSideOnly = true\n[[mods]]\nmodId = \"x\"\n";
         let m = ForgeProbe::forge().parse(raw).unwrap();
         assert!(m.flags.contains(&"clientSideOnly".to_string()));
+    }
+
+    #[test]
+    fn 根字段适用于整个多模组包且条目不能覆盖它() {
+        for raw in [
+            "clientSideOnly=true\n[[mods]]\nmodId=\"a\"\n[[mods]]\nmodId=\"b\"\nclientSideOnly=false\n",
+            "clientSideOnly=true\n[[mods]]\nmodId=\"a\"\nclientSideOnly=false\n",
+        ] {
+            let meta = ForgeProbe::forge().parse(raw).unwrap();
+            assert!(meta.flags.iter().any(|flag| flag == "clientSideOnly"));
+        }
+    }
+
+    #[test]
+    fn 条目字段不能冒充根声明且不扩展到_neoforge() {
+        for raw in [
+            "[[mods]]\nmodId=\"a\"\nclientSideOnly=true\n",
+            "clientSideOnly=false\n[[mods]]\nmodId=\"a\"\nclientSideOnly=true\n",
+            "clientSideOnly=\"true\"\n[[mods]]\nmodId=\"a\"\n",
+            "[[mods]]\nmodId=\"a\"\nclientSideOnly=true\n[[mods]]\nmodId=\"b\"\nclientSideOnly=true\n",
+        ] {
+            let meta = ForgeProbe::forge().parse(raw).unwrap();
+            assert!(!meta.flags.iter().any(|flag| flag == "clientSideOnly"));
+        }
+        let meta = ForgeProbe::neoforge()
+            .parse("clientSideOnly=true\n[[mods]]\nmodId=\"a\"\n")
+            .unwrap();
+        assert!(!meta.flags.iter().any(|flag| flag == "clientSideOnly"));
     }
 
     #[test]

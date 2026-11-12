@@ -89,6 +89,31 @@ pub(crate) fn contains_path(parent: &Path, child: &Path) -> bool {
     }
 }
 
+pub(crate) fn validate_empty_server_output(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("请选择绝对输出路径。".into());
+    }
+    crate::builder::reject_world_link_ancestors(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("无法检查输出目录 {}：{e}", path.display())),
+        Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
+            Err("输出路径不是安全的普通目录，请选择其他目录。".into())
+        }
+        Ok(_) => match std::fs::read_dir(path)
+            .map_err(|e| format!("无法检查输出目录 {}：{e}", path.display()))?
+            .next()
+        {
+            None => Ok(()),
+            Some(Ok(_)) => Err(format!(
+                "输出目录不是空的：{}。为保护现有文件，请选择空目录或新目录。",
+                path.display()
+            )),
+            Some(Err(e)) => Err(format!("无法检查输出目录 {}：{e}", path.display())),
+        },
+    }
+}
+
 fn inspect_dir(path: &Path) -> Result<(bool, bool), String> {
     let entries =
         std::fs::read_dir(path).map_err(|e| format!("无法读取目录 {}：{e}", path.display()))?;
@@ -161,23 +186,10 @@ fn probe_inner(path: &str, kind: &str, source: Option<&str>) -> PathProbe {
                 );
             }
         }
-        if kind == "server-output" && path.is_dir() {
-            match std::fs::read_dir(path) {
-                Ok(mut entries) => match entries.next() {
-                    Some(Ok(_)) => {
-                        return response(
-                            "warning",
-                            "输出目录不是空的，生成过程可能更新启动脚本、服务端配置及已有文件；请确认后继续。",
-                            None,
-                        );
-                    }
-                    Some(Err(e)) => {
-                        return response("error", format!("无法检查输出目录：{e}"), None);
-                    }
-                    None => {}
-                },
-                Err(e) => return response("error", format!("无法检查输出目录：{e}"), None),
-            }
+        if kind == "server-output"
+            && let Err(e) = validate_empty_server_output(path)
+        {
+            return response("error", e, None);
         }
         return if path.exists() {
             response("ok", "输出目录可用。", None)
@@ -399,7 +411,7 @@ mod tests {
         );
     }
     #[test]
-    fn 服务端非空目录提示且普通输出不提示() {
+    fn 服务端非空目录阻断且普通输出不受影响() {
         let root = root();
         let output = root.path().join("服务端");
         let client = root.path().join("客户端");
@@ -413,9 +425,10 @@ mod tests {
             "ok"
         );
         std::fs::write(output.join("existing.txt"), "现有内容").unwrap();
-        let warning = check(&output, "server-output");
-        assert_eq!(warning.severity, "warning");
-        assert!(warning.can_continue);
+        let blocked = check(&output, "server-output");
+        assert_eq!(blocked.severity, "error");
+        assert!(!blocked.can_continue);
+        assert!(blocked.message.contains("不是空的"));
         assert_eq!(check(&output, "output").severity, "ok");
         assert!(!check(&client.join("子目录"), "server-output").can_continue);
         assert_eq!(
@@ -423,6 +436,47 @@ mod tests {
             "现有内容"
         );
     }
+    #[test]
+    fn 输出目录校验不创建或修改任何文件() {
+        let root = root();
+        let absent = root.path().join("新目录");
+        assert!(validate_empty_server_output(&absent).is_ok());
+        assert!(!absent.exists());
+        std::fs::create_dir(&absent).unwrap();
+        assert!(validate_empty_server_output(&absent).is_ok());
+        std::fs::create_dir(absent.join("空子目录")).unwrap();
+        assert!(
+            validate_empty_server_output(&absent)
+                .unwrap_err()
+                .contains("不是空的")
+        );
+        assert!(absent.join("空子目录").is_dir());
+        let file = root.path().join("普通文件");
+        std::fs::write(&file, "保留".as_bytes()).unwrap();
+        assert!(
+            validate_empty_server_output(&file)
+                .unwrap_err()
+                .contains("普通目录")
+        );
+        assert_eq!(std::fs::read(file).unwrap(), "保留".as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 输出目录拒绝符号链接祖先() {
+        let root = root();
+        let real = root.path().join("实际目录");
+        let link = root.path().join("链接");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            validate_empty_server_output(&link.join("新目录"))
+                .unwrap_err()
+                .contains("符号链接")
+        );
+        assert!(!real.join("新目录").exists());
+    }
+
     #[test]
     fn 拖放按照真实类型而不是扩展名判断() {
         let dir = root();

@@ -107,7 +107,7 @@ export interface FlowInput {
   hasOutDir: boolean;
   /** 是否已经生成过服务端 */
   hasBuildResult: boolean;
-  /** 用户是否已明确「忽略待确认项继续生成」 */
+  /** 用户是否已明确「保留待确认项继续生成」 */
   acceptUnresolved: boolean;
 }
 
@@ -219,7 +219,7 @@ export function nextStep(flow: FlowId, input: FlowInput): FlowStep | null {
  *
  * 返回 `true` 表示「可以生成」：
  * - 没有待确认项，或
- * - 用户已明确勾选「忽略这 N 个待确认项」。
+ * - 用户已明确勾选「保留这 N 个待确认项并生成」。
  *
  * ⚠ 这个逃生舱是必要的。待确认项来自「所有数据源都没给出结论」，
  * 有些模组永远查不清；没有出口的话，这类整合包就**永远**生成不了服务端，
