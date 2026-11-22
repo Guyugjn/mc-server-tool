@@ -255,7 +255,11 @@ jobs:
   windows-smoke:
     name: Windows 发行形态首屏与只读 IPC
     runs-on: windows-latest
-    timeout-minutes: 30
+    # 冷缓存下这条链路（npm ci + 完整 Tauri release 构建 + 真实 WebView2 冒烟）
+    # 实测约 30 分钟，30 分钟的上限会把「构建慢」误报成「冒烟失败」。
+    # 上限放到 60：冒烟自身有 TimeoutSeconds 兜底，卡死会在 60~100 秒内失败，
+    # 这个上限只用来兜住构建阶段。
+    timeout-minutes: 60
     steps:
       - name: 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签

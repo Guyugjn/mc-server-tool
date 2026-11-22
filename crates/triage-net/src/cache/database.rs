@@ -51,6 +51,28 @@ fn other(message: &str) -> Error {
     io::Error::other(message).into()
 }
 
+/// 并发创建同一个查询库时的重试上限与间隔。
+///
+/// 冲突窗口只有「对方发布文件、让出句柄」这一段，正常在毫秒级；上限 8 次 × 20ms
+/// 足够覆盖磁盘抖动，又不会把真正的权限问题拖成十几秒的卡顿。
+const ATTACH_RETRIES: u32 = 8;
+const ATTACH_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// Windows 的共享冲突（32）与锁定冲突（33）。
+///
+/// 同一份文件正被另一个句柄占用时会报这两个码，而 Unix 上 32/33 分别是 EPIPE 与 EDOM，
+/// 语义完全不同，所以只在 Windows 上把它们当作可重试的瞬时冲突。
+fn transient_sharing(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn transient_attach_conflict(error: &Error) -> bool {
+    match error {
+        Error::Io(error) | Error::Database(redb::Error::Io(error)) => transient_sharing(error),
+        Error::Database(_) => false,
+    }
+}
+
 fn stamp(time: SystemTime) -> Option<Timestamp> {
     let delta = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     Some((delta.as_secs(), delta.subsec_nanos()))
@@ -190,8 +212,8 @@ impl Store {
 
     fn in_folder(folder: Folder, create: bool) -> Result<Option<Self>> {
         let name = OsStr::new(QUERY_DATABASE_FILE);
-        let mut file = match folder.file(name, Access::Database) {
-            Ok((file, _)) => file,
+        match folder.file(name, Access::Database) {
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
                 let stage = folder.stage()?;
                 let db = builder()
@@ -207,13 +229,41 @@ impl Store {
                 match stage.persist_noclobber(folder.database_path(name)) {
                     Ok(file) => drop(file),
                     Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+                    // 并发发布同一个目标时，Windows 可能返回共享/锁定冲突而不是「已存在」：
+                    // 对方已经把这个文件放到位置上，按竞争失败处理，下面重新打开它。
+                    Err(error)
+                        if transient_sharing(&error.error)
+                            && folder.database_path(name).is_file() => {}
                     Err(error) => return Err(error.error.into()),
                 }
-                folder.file(name, Access::Database)?.0
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
-        };
+        }
+        // 另一个实例可能刚发布完库文件、句柄还没完全让出来。这类瞬时占用冲突只重试有限次，
+        // 真正的损坏或权限问题仍会在重试用尽后原样报出。
+        let mut attempts = 0;
+        loop {
+            match Self::attach(&folder, name) {
+                Ok((database, file)) => {
+                    return Ok(Some(Self {
+                        database,
+                        file,
+                        folder,
+                    }));
+                }
+                Err(error) if attempts < ATTACH_RETRIES && transient_attach_conflict(&error) => {
+                    attempts += 1;
+                    std::thread::sleep(ATTACH_RETRY_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// 打开已发布的库文件、核对魔数与表结构，交给 redb 接管。
+    fn attach(folder: &Folder, name: &OsStr) -> Result<(Database, File)> {
+        let mut file = folder.file(name, Access::Database)?.0;
         let mut header = [0; MAGIC.len()];
         file.read_exact(&mut header)?;
         if header != MAGIC {
@@ -248,11 +298,7 @@ impl Store {
             tx.open_table(AGE).map_err(redb::Error::from)?;
             tx.open_table(LEGACY_SEEN).map_err(redb::Error::from)?;
         }
-        Ok(Some(Self {
-            database,
-            file,
-            folder,
-        }))
+        Ok((database, file))
     }
 
     pub(super) fn prepare(path: &Path, ttl: Duration) -> Result<Option<Self>> {
