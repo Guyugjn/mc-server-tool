@@ -66,6 +66,15 @@ pub struct ModTransaction {
     attempted: bool,
 }
 
+fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.as_ref().len() * 2);
+    for byte in bytes.as_ref() {
+        write!(&mut text, "{byte:02x}").expect("写入字符串不会失败");
+    }
+    text
+}
+
 fn reject(message: impl Into<String>) -> TransactionError {
     TransactionError::Rejected(message.into())
 }
@@ -142,7 +151,7 @@ fn verify_existing(path: &Path, expected: &str) -> Result<(), TransactionError> 
     let mut file = File::open(path)?.take(MAX_JAR_BYTES + 1);
     let mut hasher = Sha256::new();
     let mut total = 0_u64;
-    let mut buffer = [0_u8; 65536];
+    let mut buffer = vec![0_u8; 65536];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -154,7 +163,7 @@ fn verify_existing(path: &Path, expected: &str) -> Result<(), TransactionError> 
         }
         hasher.update(&buffer[..count]);
     }
-    if format!("{:x}", hasher.finalize()) != expected {
+    if digest_hex(hasher.finalize()) != expected {
         return Err(reject(format!("账本文件摘要不匹配：{}", path.display())));
     }
     Ok(())
@@ -220,10 +229,10 @@ impl ModTransaction {
         let mut folded = BTreeMap::new();
         for name in previous.keys().chain(desired.keys()) {
             let key = name.to_lowercase();
-            if let Some(old) = folded.insert(key, name) {
-                if old != name {
-                    return Err(reject("模组名称存在大小写别名"));
-                }
+            if let Some(old) = folded.insert(key, name)
+                && old != name
+            {
+                return Err(reject("模组名称存在大小写别名"));
             }
         }
         for (name, hash) in previous {
@@ -300,7 +309,7 @@ impl ModTransaction {
                 .open(self.staging.join(name))?;
             let mut hasher = Sha256::new();
             let mut total = 0_u64;
-            let mut buffer = [0_u8; 65536];
+            let mut buffer = vec![0_u8; 65536];
             loop {
                 let n = input.read(&mut buffer)?;
                 if n == 0 {
@@ -314,7 +323,7 @@ impl ModTransaction {
                 hasher.update(&buffer[..n]);
             }
             output.sync_all()?;
-            let digest = format!("{:x}", hasher.finalize());
+            let digest = digest_hex(hasher.finalize());
             if self.planned.get(name) != Some(&digest) {
                 return Err(reject(format!("模组摘要不匹配：{name}")));
             }
@@ -359,7 +368,7 @@ mod tests {
         }
     }
     fn hash(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        digest_hex(Sha256::digest(bytes))
     }
     fn map(name: &str, data: &[u8]) -> BTreeMap<String, String> {
         BTreeMap::from([(name.to_owned(), hash(data))])

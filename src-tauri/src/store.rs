@@ -8,11 +8,14 @@
 //! 不该在用户没要求的时候发生。用户看到的是上次的结论加上
 //! 「这份结果是几号跑的」这个提示，自己决定要不要重扫。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use triage_core::{ModProfile, ScanSummary};
+use sha2::{Digest, Sha256};
+use triage_config::OverrideTable;
+use triage_core::{ModProfile, ScanSummary, SideRequirement, Verdict};
 
 /// 一次扫描的结果，连同产生它的上下文一起存。
 ///
@@ -27,8 +30,17 @@ pub struct SavedResult {
     /// 产生时刻，ISO 8601
     pub finished_at: String,
     pub directory: String,
+    /// 完整分类时确认的内容摘要。局部分类可沿用它，生成前仍必须逐文件复核。
     #[serde(default)]
     pub jar_digests: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// 历史及改判的界面视图。可信度提示不写入历史，也不参与生成凭据。
+#[derive(Debug, Serialize)]
+pub struct EffectiveSavedResult {
+    #[serde(flatten)]
+    pub result: SavedResult,
+    pub warnings: Vec<String>,
 }
 
 /// 自动基线不进入扫描返回契约，旧结果文件没有此字段时保持兼容。
@@ -38,6 +50,25 @@ struct PersistedResult {
     result: SavedResult,
     #[serde(default)]
     automatic_profiles: Vec<ModProfile>,
+    #[serde(default)]
+    raw_automatic_baseline: bool,
+}
+
+/// 局部扫描开始时捕获的完整历史及其内容版本。
+pub(crate) struct PartialBaseline {
+    pub result: SavedResult,
+    automatic_profiles: Vec<ModProfile>,
+    revision: sha2::digest::Output<Sha256>,
+}
+
+fn has_rescue_verdict(profile: &ModProfile) -> bool {
+    profile
+        .verdict
+        .supporting
+        .iter()
+        .chain(&profile.verdict.dissenting)
+        .chain(&profile.verdict.inconclusive)
+        .any(|item| item.provider == "dependency-rescue")
 }
 
 fn has_manual_verdict(profile: &ModProfile) -> bool {
@@ -65,10 +96,103 @@ fn normalized_path(path: &str) -> String {
 fn same_profile_snapshot(left: &ModProfile, right: &ModProfile) -> bool {
     left.id == right.id
         && left.mod_id == right.mod_id
+        && left.file_name == right.file_name
         && normalized_path(&left.file_path) == normalized_path(&right.file_path)
         && left.file_size == right.file_size
         && left.version == right.version
         && left.loader == right.loader
+        && left.file_sha256 == right.file_sha256
+}
+
+fn apply_current_verdicts(result: &mut SavedResult, overrides: &OverrideTable) {
+    for profile in &mut result.profiles {
+        crate::scanner::apply_override(profile, overrides);
+    }
+    let no_event: crate::scanner::RowFn = Arc::new(|_, _, _| {});
+    crate::scanner::Scanner::rescue_dependencies(&mut result.profiles, &no_event);
+    result.summary = ScanSummary::tally(&result.profiles, result.summary.elapsed_ms);
+}
+
+impl PersistedResult {
+    fn has_raw_baseline(&self) -> bool {
+        self.raw_automatic_baseline
+            && self.automatic_profiles.len() == self.result.profiles.len()
+            && self
+                .automatic_profiles
+                .iter()
+                .zip(&self.result.profiles)
+                .all(|(base, displayed)| {
+                    !has_manual_verdict(base)
+                        && !has_rescue_verdict(base)
+                        && same_profile_snapshot(base, displayed)
+                })
+    }
+
+    fn effective_view(self, overrides: &OverrideTable) -> EffectiveSavedResult {
+        let valid_baseline = self.has_raw_baseline();
+        let result = self.effective(overrides);
+        let mut warnings = Vec::new();
+        if !valid_baseline {
+            warnings.push("上次分类没有可信自动基线，请重新完整分类后再复筛。".into());
+        }
+        if result.jar_digests.is_none() {
+            warnings.push("上次分类缺少可信文件摘要，请重新完整分类后再生成。".into());
+        }
+        EffectiveSavedResult { result, warnings }
+    }
+
+    fn effective(mut self, overrides: &OverrideTable) -> SavedResult {
+        if self.has_raw_baseline() {
+            self.result.profiles = self.automatic_profiles;
+        } else {
+            // 旧依赖救援记录没有原始裁决，不能作为供生成使用的完整基线。
+            let legacy_rescue = self.result.profiles.iter().any(has_rescue_verdict);
+            if legacy_rescue || self.raw_automatic_baseline {
+                self.result.jar_digests = None;
+            }
+            let prior: std::collections::HashMap<_, _> = self
+                .automatic_profiles
+                .into_iter()
+                .filter(|base| !has_manual_verdict(base) && !has_rescue_verdict(base))
+                .map(|base| (base.id.clone(), base))
+                .collect();
+            for profile in &mut self.result.profiles {
+                if has_rescue_verdict(profile) || has_manual_verdict(profile) {
+                    profile.verdict = prior
+                        .get(&profile.id)
+                        .filter(|base| {
+                            self.result.jar_digests.as_ref().is_some_and(|digests| {
+                                digests.get(&profile.file_name).is_some_and(|digest| {
+                                    Some(digest.as_str()) == profile.file_sha256.as_deref()
+                                })
+                            }) && same_profile_snapshot(profile, base)
+                        })
+                        .map_or_else(
+                            || Verdict {
+                                requirement: SideRequirement::Unresolved,
+                                supporting: Vec::new(),
+                                dissenting: Vec::new(),
+                                inconclusive: Vec::new(),
+                            },
+                            |base| base.verdict.clone(),
+                        );
+                    profile.overridden = false;
+                }
+            }
+        }
+        apply_current_verdicts(&mut self.result, overrides);
+        self.result
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn effective_test_result(result: SavedResult, overrides: &OverrideTable) -> SavedResult {
+    PersistedResult {
+        result,
+        automatic_profiles: Vec::new(),
+        raw_automatic_baseline: false,
+    }
+    .effective(overrides)
 }
 
 /// 结果存储。
@@ -89,122 +213,138 @@ impl Store {
         &self.result_path
     }
 
-    /// 读取上次结果。
-    ///
-    /// 文件不存在、损坏、或者结构对不上（程序升级后字段变了）时返回 `None`。
-    /// 不报错——上次结果读不出来只是少了个便利，不该阻止程序启动。
-    pub fn load_result(&self) -> Option<SavedResult> {
-        let _guard = self.result_lock.lock().ok()?;
-        self.load_persisted().map(|saved| saved.result)
+    fn load_persisted(&self) -> Result<Option<(PersistedResult, Vec<u8>)>, StoreError> {
+        let bytes = match std::fs::read(&self.result_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let stored = serde_json::from_slice(&bytes).map_err(StoreError::Parse)?;
+        Ok(Some((stored, bytes)))
     }
 
-    fn load_persisted(&self) -> Option<PersistedResult> {
-        let text = std::fs::read_to_string(&self.result_path).ok()?;
-        match serde_json::from_str::<PersistedResult>(&text) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!(
-                    path = %self.result_path.display(),
-                    error = %e,
-                    "上次结果解析失败，当作没有结果"
-                );
-                None
-            }
-        }
-    }
-
-    /// 保存结果。
-    ///
-    /// 先写临时文件再改名。几百个模组的结果文件可能有几 MB，
-    /// 直接覆盖写到一半断电会留下半个 JSON，下次启动就读不出来了。
-    pub fn save_result(&self, result: &SavedResult) -> Result<(), StoreError> {
+    /// 历史文件保持只读；当前改判和依赖救援始终重新投影。
+    pub(crate) fn load_effective_result(
+        &self,
+        overrides: &OverrideTable,
+    ) -> Result<Option<SavedResult>, StoreError> {
         let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
-        let previous = self.load_persisted().filter(|saved| {
-            normalized_path(&saved.result.directory) == normalized_path(&result.directory)
-        });
-        let old_digests = previous
-            .as_ref()
-            .and_then(|saved| saved.result.jar_digests.clone());
-        let mut old = previous.map_or_else(Vec::new, |saved| {
-            saved
-                .automatic_profiles
-                .into_iter()
-                .chain(
-                    saved
-                        .result
-                        .profiles
-                        .into_iter()
-                        .filter(|profile| !has_manual_verdict(profile)),
-                )
-                .collect()
-        });
-        old.retain(|profile| !has_manual_verdict(profile));
-        let automatic_profiles = result
-            .profiles
-            .iter()
-            .filter_map(|profile| {
-                if !has_manual_verdict(profile) {
-                    return Some(profile.clone());
-                }
-                let old_digest = old_digests.as_ref()?.get(&profile.file_name)?;
-                let new_digest = result.jar_digests.as_ref()?.get(&profile.file_name)?;
-                if old_digest != new_digest {
-                    return None;
-                }
-                old.iter()
-                    .find(|automatic| same_profile_snapshot(profile, automatic))
-                    .cloned()
-            })
-            .collect();
+        Ok(self
+            .load_persisted()?
+            .map(|(saved, _)| saved.effective(overrides)))
+    }
+
+    pub(crate) fn load_effective_view(
+        &self,
+        overrides: &OverrideTable,
+    ) -> Result<Option<EffectiveSavedResult>, StoreError> {
+        let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
+        Ok(self
+            .load_persisted()?
+            .map(|(saved, _)| saved.effective_view(overrides)))
+    }
+
+    /// 在同一历史读锁内准备权威结果，再提交唯一持久状态（改判配置）。
+    pub(crate) fn change_overrides<T>(
+        &self,
+        change: impl FnOnce(Option<&SavedResult>) -> Result<(T, OverrideTable), String>,
+        commit: impl FnOnce(OverrideTable) -> Result<(), String>,
+    ) -> Result<(T, Option<EffectiveSavedResult>), String> {
+        let _guard = self
+            .result_lock
+            .lock()
+            .map_err(|_| StoreError::Lock.to_string())?;
+        let stored = self
+            .load_persisted()
+            .map_err(|error| error.to_string())?
+            .map(|(saved, _)| saved);
+        let (value, next) = change(stored.as_ref().map(|saved| &saved.result))?;
+        let effective = stored.map(|saved| saved.effective_view(&next));
+        commit(next)?;
+        Ok((value, effective))
+    }
+
+    pub(crate) fn capture_partial_baseline(
+        &self,
+        overrides: &OverrideTable,
+    ) -> Result<Option<PartialBaseline>, StoreError> {
+        let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
+        let Some((stored, bytes)) = self.load_persisted()? else {
+            return Ok(None);
+        };
+        if !stored.has_raw_baseline() || stored.result.cancelled {
+            return Err(StoreError::IncompleteBaseline);
+        }
+        Ok(Some(PartialBaseline {
+            result: PersistedResult {
+                result: stored.result,
+                automatic_profiles: stored.automatic_profiles.clone(),
+                raw_automatic_baseline: true,
+            }
+            .effective(overrides),
+            automatic_profiles: stored.automatic_profiles,
+            revision: Sha256::digest(&bytes),
+        }))
+    }
+
+    pub(crate) fn save_scan(
+        &self,
+        result: SavedResult,
+        automatic_profiles: Vec<ModProfile>,
+    ) -> Result<(), StoreError> {
+        let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
         self.write_persisted(&PersistedResult {
-            result: result.clone(),
+            result,
             automatic_profiles,
+            raw_automatic_baseline: true,
         })
     }
 
-    /// 撤销时在同一把锁内读取、恢复并落盘，不能把旧扫描快照回填到新扫描上。
-    pub fn restore_automatic_verdicts(&self, mod_ids: Option<&[String]>) -> Result<(), StoreError> {
+    pub(crate) fn commit_partial(
+        &self,
+        baseline: PartialBaseline,
+        mut update: SavedResult,
+        fresh: Vec<ModProfile>,
+        overrides: &OverrideTable,
+    ) -> Result<SavedResult, StoreError> {
         let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
-        let Some(mut saved) = self.load_persisted() else {
-            return Ok(());
-        };
-        for profile in &mut saved.result.profiles {
-            if !has_manual_verdict(profile)
-                || mod_ids.is_some_and(|ids| !ids.contains(&profile.mod_id))
-            {
-                continue;
-            }
-            if let Some(automatic) = saved.automatic_profiles.iter().find(|automatic| {
-                saved
-                    .result
-                    .jar_digests
-                    .as_ref()
-                    .is_some_and(|digests| digests.contains_key(&profile.file_name))
-                    && !has_manual_verdict(automatic)
-                    && same_profile_snapshot(profile, automatic)
-            }) {
-                profile.verdict = automatic.verdict.clone();
+        let current_bytes = std::fs::read(&self.result_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StoreError::ChangedBaseline
             } else {
-                profile.verdict = triage_core::Verdict {
-                    requirement: triage_core::SideRequirement::Unresolved,
-                    supporting: Vec::new(),
-                    dissenting: Vec::new(),
-                    inconclusive: profile
-                        .verdict
-                        .supporting
-                        .iter()
-                        .chain(&profile.verdict.dissenting)
-                        .chain(&profile.verdict.inconclusive)
-                        .filter(|evidence| evidence.provider != "manual")
-                        .cloned()
-                        .collect(),
-                };
+                StoreError::Io(error)
             }
-            profile.overridden = false;
+        })?;
+        if Sha256::digest(&current_bytes) != baseline.revision {
+            return Err(StoreError::ChangedBaseline);
         }
-        saved.result.summary =
-            ScanSummary::tally(&saved.result.profiles, saved.result.summary.elapsed_ms);
-        self.write_persisted(&saved)
+        let mut automatic_profiles = baseline.automatic_profiles;
+        let mut fresh: std::collections::HashMap<_, _> = fresh
+            .into_iter()
+            .map(|p| (p.file_name.clone(), p))
+            .collect();
+        for previous in &mut automatic_profiles {
+            if let Some(profile) = fresh.remove(&previous.file_name) {
+                if !same_profile_snapshot(previous, &profile) {
+                    return Err(StoreError::ChangedBaseline);
+                }
+                *previous = profile;
+            }
+        }
+        if !fresh.is_empty() {
+            return Err(StoreError::ChangedBaseline);
+        }
+        update.directory = baseline.result.directory;
+        update.jar_digests = baseline.result.jar_digests;
+        update.profiles.clone_from(&automatic_profiles);
+        apply_current_verdicts(&mut update, overrides);
+        let persisted = PersistedResult {
+            result: update,
+            automatic_profiles,
+            raw_automatic_baseline: true,
+        };
+        self.write_persisted(&persisted)?;
+        Ok(persisted.result)
     }
 
     fn write_persisted(&self, saved: &PersistedResult) -> Result<(), StoreError> {
@@ -212,11 +352,18 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
 
-        let text = serde_json::to_string(saved)?;
-        let tmp = self.result_path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.result_path)?;
-        Ok(())
+        let bytes = serde_json::to_vec(saved)?;
+        let (temporary, mut file) = crate::output::open_unique_temp(&self.result_path)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &self.result_path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.map_err(StoreError::Io)
     }
 
     /// 清空上次结果。
@@ -238,6 +385,15 @@ pub enum StoreError {
 
     #[error("读写结果文件失败：{0}")]
     Io(#[from] std::io::Error),
+
+    #[error("上次分类记录无法解析，原件已保留：{0}")]
+    Parse(serde_json::Error),
+
+    #[error("上次分类缺少可信完整基线，请重新完整分类。")]
+    IncompleteBaseline,
+
+    #[error("局部重扫期间上次分类记录或文件身份发生变化，请重新完整分类。")]
+    ChangedBaseline,
 
     #[error("序列化结果失败：{0}")]
     Serialize(#[from] serde_json::Error),
@@ -275,6 +431,9 @@ mod tests {
             dependency_sides: vec![],
             depends_on: vec![],
             provides: vec![],
+            dependency_details: Vec::new(),
+            bundled_mods: Vec::new(),
+            file_sha256: None,
             nested_jars: 0,
             readable: true,
             read_error: None,
@@ -301,219 +460,261 @@ mod tests {
         }
     }
 
-    fn manual_result(mut result: SavedResult) -> SavedResult {
-        result.run_id += 1;
-        result.profiles[0].overridden = true;
-        result.profiles[0].verdict = Verdict {
-            requirement: SideRequirement::DisplayOnly,
-            supporting: vec![triage_core::Evidence::new(
-                "manual",
-                "人工",
-                Some(SideRequirement::DisplayOnly),
-                triage_core::Confidence::Certain,
-                "人工改判",
-            )],
-            dissenting: vec![],
-            inconclusive: vec![],
-        };
-        result.summary = ScanSummary::tally(&result.profiles, 0);
+    fn graph() -> SavedResult {
+        let mut result = sample();
+        let sample = result.profiles.remove(0);
+        let mut identities = std::collections::BTreeMap::new();
+        for (id, verdict, deps, hash) in [
+            ("a", SideRequirement::Unresolved, &["b"][..], "a".repeat(64)),
+            (
+                "b",
+                SideRequirement::DisplayOnly,
+                &["c"][..],
+                "b".repeat(64),
+            ),
+            ("c", SideRequirement::DisplayOnly, &[][..], "c".repeat(64)),
+            ("x", SideRequirement::BothSides, &["y"][..], "d".repeat(64)),
+            ("y", SideRequirement::DisplayOnly, &[][..], "e".repeat(64)),
+        ] {
+            let mut profile = sample.clone();
+            profile.id = id.into();
+            profile.mod_id = id.into();
+            profile.file_name = format!("{id}.jar");
+            profile.file_path = format!("C:/mods/{id}.jar");
+            profile.file_sha256 = Some(hash.clone());
+            profile.depends_on = deps.iter().map(|id| (*id).into()).collect();
+            profile.verdict.requirement = verdict;
+            identities.insert(profile.file_name.clone(), hash);
+            result.profiles.push(profile);
+        }
+        result.jar_digests = Some(identities);
+        result.summary = ScanSummary::tally(&result.profiles, 1234);
         result
     }
 
-    #[test]
-    fn 同目录跨扫描撤销改判恢复自动基线且重启可读() {
-        for all in [false, true] {
-            let dir = temp_dir(if all { "restore_all" } else { "restore_one" });
-            let store = Store::new(&dir);
-            let automatic = sample();
-            store.save_result(&automatic).unwrap();
-            let manual = manual_result(automatic);
-            store.save_result(&manual).unwrap();
-            let reopened = Store::new(&dir);
-            let ids = vec!["jei".to_string()];
-            reopened
-                .restore_automatic_verdicts(if all { None } else { Some(&ids) })
-                .unwrap();
-            let restored = reopened.load_result().unwrap();
-            assert_eq!(restored.run_id, manual.run_id);
-            assert_eq!(
-                restored.profiles[0].verdict.requirement,
-                SideRequirement::BothSides
-            );
-            assert!(!has_manual_verdict(&restored.profiles[0]));
-            assert_eq!(restored.summary.unresolved, 0);
-            assert_eq!(restored.summary.both_sides, 1);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
+    fn manual_host() -> OverrideTable {
+        vec![triage_config::OverrideEntry {
+            mod_id: "a".into(),
+            requirement: SideRequirement::BothSides,
+            scope: triage_config::OverrideScope::All,
+            mod_version: None,
+            loader: None,
+            file_sha256: None,
+            note: "测试".into(),
+            created_at: String::new(),
+            last_used_at: None,
+        }]
+        .into()
+    }
+
+    fn scan_with_host(store: &Store) -> SavedResult {
+        let mut displayed = graph();
+        let automatic = displayed.profiles.clone();
+        apply_current_verdicts(&mut displayed, &manual_host());
+        store.save_scan(displayed.clone(), automatic).unwrap();
+        displayed
     }
 
     #[test]
-    fn 自动基线不能跨目录或文件属性复用且新自动结果优先() {
-        for change in ["目录", "大小", "版本", "新自动"] {
-            let dir = temp_dir(change);
-            let store = Store::new(&dir);
-            store.save_result(&sample()).unwrap();
-            let mut next = sample();
-            match change {
-                "目录" => next.directory = "D:/其他/mods".into(),
-                "大小" => next.profiles[0].file_size += 1,
-                "版本" => next.profiles[0].version = "2".into(),
-                "新自动" => {
-                    next.profiles[0].verdict.requirement = SideRequirement::DisplayOnly;
-                    store.save_result(&next).unwrap();
-                }
-                _ => unreachable!(),
-            }
-            store.save_result(&manual_result(next)).unwrap();
-            store.restore_automatic_verdicts(None).unwrap();
-            let restored = store.load_result().unwrap();
-            assert_eq!(
-                restored.profiles[0].verdict.requirement,
-                if change == "新自动" {
-                    SideRequirement::DisplayOnly
-                } else {
-                    SideRequirement::Unresolved
-                }
-            );
-            assert!(!has_manual_verdict(&restored.profiles[0]));
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    #[test]
-    fn 等长替换与缺失身份不得沿用自动基线() {
-        for case in ["替换", "旧结果", "新结果"] {
-            let dir = temp_dir(case);
-            let store = Store::new(&dir);
-            let mut original = sample();
-            if case == "旧结果" {
-                original.jar_digests = None;
-            }
-            store.save_result(&original).unwrap();
-            let mut changed = manual_result(sample());
-            if case == "替换" {
-                changed
-                    .jar_digests
-                    .as_mut()
-                    .unwrap()
-                    .insert("jei-1.0.jar".into(), "新摘要".into());
-            } else if case == "新结果" {
-                changed.jar_digests = None;
-            }
-            store.save_result(&changed).unwrap();
-            store.restore_automatic_verdicts(None).unwrap();
-            assert_eq!(
-                store.load_result().unwrap().profiles[0].verdict.requirement,
-                SideRequirement::Unresolved,
-                "{case}"
-            );
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    #[test]
-    fn 旧结果没有自动基线时撤销不捏造自动结论() {
-        let dir = temp_dir("old_manual");
+    fn 撤销后重算完整依赖图且不改写历史() {
+        let dir = temp_dir("override-graph");
         let store = Store::new(&dir);
-        let manual = manual_result(sample());
-        std::fs::write(store.result_path(), serde_json::to_vec(&manual).unwrap()).unwrap();
-        store.restore_automatic_verdicts(None).unwrap();
-        let restored = store.load_result().unwrap();
+        assert_eq!(scan_with_host(&store).summary.both_sides, 5);
+        let bytes = std::fs::read(store.result_path()).unwrap();
+        let ((), changed) = store
+            .change_overrides(|_| Ok(((), OverrideTable::default())), |_| Ok(()))
+            .unwrap();
+        let changed = changed.unwrap();
+        assert_eq!(changed.warnings, Vec::<String>::new());
+        let changed = changed.result;
+        assert_eq!(changed.summary.both_sides, 2);
         assert_eq!(
-            restored.profiles[0].verdict.requirement,
+            changed.profiles[0].verdict.requirement,
             SideRequirement::Unresolved
         );
-        assert!(!has_manual_verdict(&restored.profiles[0]));
-        assert_eq!(restored.summary.unresolved, 1);
+        assert_eq!(
+            changed.profiles[1].verdict.requirement,
+            SideRequirement::DisplayOnly
+        );
+        assert_eq!(
+            changed.profiles[2].verdict.requirement,
+            SideRequirement::DisplayOnly
+        );
+        assert!(!has_rescue_verdict(&changed.profiles[1]));
+        assert!(has_rescue_verdict(&changed.profiles[4]));
+        assert_eq!(std::fs::read(store.result_path()).unwrap(), bytes);
+        let reopened = Store::new(&dir)
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.summary.both_sides, changed.summary.both_sides);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn 保存后可读回() {
-        let dir = temp_dir("roundtrip");
+    fn 配置提交失败或历史不可读不会产生半提交() {
+        let dir = temp_dir("override-failure");
         let store = Store::new(&dir);
-
-        store.save_result(&sample()).unwrap();
-        let back = store.load_result().expect("应能读回");
-
-        assert_eq!(back.run_id, 7);
-        assert_eq!(back.profiles.len(), 1);
-        assert_eq!(back.profiles[0].mod_id, "jei");
-        assert_eq!(back.directory, "C:/mods");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 没有文件时返回_none() {
-        let dir = temp_dir("none");
-        let store = Store::new(&dir);
-        assert!(store.load_result().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 损坏文件返回_none_而不报错() {
-        let dir = temp_dir("bad");
-        let store = Store::new(&dir);
-        std::fs::write(store.result_path(), "{ 这不是 json".as_bytes()).unwrap();
-
-        assert!(
-            store.load_result().is_none(),
-            "损坏的结果应被忽略而不是让程序起不来"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 清空后读不到() {
-        let dir = temp_dir("clear");
-        let store = Store::new(&dir);
-        store.save_result(&sample()).unwrap();
-        assert!(store.load_result().is_some());
-
-        store.clear_result().unwrap();
-        assert!(store.load_result().is_none());
-
-        // 再清一次不应报错
-        store.clear_result().unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 覆盖保存只留最新() {
-        let dir = temp_dir("overwrite");
-        let store = Store::new(&dir);
-
-        let mut first = sample();
-        first.run_id = 1;
-        store.save_result(&first).unwrap();
-
-        let mut second = sample();
-        second.run_id = 2;
-        store.save_result(&second).unwrap();
-
-        assert_eq!(store.load_result().unwrap().run_id, 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 中文路径可正常保存() {
-        let dir = temp_dir("中文路径");
-        let store = Store::new(&dir);
-
-        let mut r = sample();
-        r.directory = "D:/我的世界/整合包/mods".into();
-        store.save_result(&r).unwrap();
-
+        scan_with_host(&store);
+        let bytes = std::fs::read(store.result_path()).unwrap();
+        let error = store
+            .change_overrides(
+                |_| Ok(((), OverrideTable::default())),
+                |_| Err("配置不可写".into()),
+            )
+            .unwrap_err();
+        assert_eq!(error, "配置不可写");
+        assert_eq!(std::fs::read(store.result_path()).unwrap(), bytes);
         assert_eq!(
-            store.load_result().unwrap().directory,
-            "D:/我的世界/整合包/mods"
+            store
+                .load_effective_result(&manual_host())
+                .unwrap()
+                .unwrap()
+                .summary
+                .both_sides,
+            5
         );
+        std::fs::write(store.result_path(), "损坏记录").unwrap();
+        let commit_called = std::cell::Cell::new(false);
+        assert!(
+            store
+                .change_overrides(
+                    |_| Ok(((), OverrideTable::default())),
+                    |_| {
+                        commit_called.set(true);
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
+        assert!(!commit_called.get());
+        assert_eq!(
+            std::fs::read_to_string(store.result_path()).unwrap(),
+            "损坏记录"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn 局部提交重新推导旧救援并保留独立依赖链() {
+        let dir = temp_dir("partial-graph");
+        let store = Store::new(&dir);
+        let mut update = scan_with_host(&store);
+        let captured = store
+            .capture_partial_baseline(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        update.run_id += 1;
+        let mut updated = graph().profiles.remove(0);
+        updated.verdict.requirement = SideRequirement::DisplayOnly;
+        let after = store
+            .commit_partial(captured, update, vec![updated], &OverrideTable::default())
+            .unwrap();
+        assert_eq!(after.summary.total, 5);
+        assert_eq!(after.summary.display_only, 3);
+        assert_eq!(after.summary.both_sides, 2);
+        assert!(!has_rescue_verdict(&after.profiles[1]));
+        assert!(!has_rescue_verdict(&after.profiles[2]));
+        assert!(has_rescue_verdict(&after.profiles[4]));
+        assert_eq!(after.jar_digests, graph().jar_digests);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 局部期间历史消失损坏或同轮标识被替换均拒绝覆盖() {
+        for scenario in ["消失", "损坏", "替换"] {
+            let dir = temp_dir(scenario);
+            let store = Store::new(&dir);
+            let update = scan_with_host(&store);
+            let captured = store
+                .capture_partial_baseline(&OverrideTable::default())
+                .unwrap()
+                .unwrap();
+            match scenario {
+                "消失" => std::fs::remove_file(store.result_path()).unwrap(),
+                "损坏" => std::fs::write(store.result_path(), "保留损坏原件").unwrap(),
+                "替换" => {
+                    let replacement = graph();
+                    assert_eq!(replacement.run_id, update.run_id);
+                    store
+                        .save_scan(replacement.clone(), replacement.profiles)
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let expected = std::fs::read(store.result_path()).ok();
+            assert!(
+                store
+                    .commit_partial(
+                        captured,
+                        update,
+                        vec![graph().profiles.remove(0)],
+                        &OverrideTable::default()
+                    )
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(store.result_path()).ok(), expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn 旧派生结果失效且没有原始裁决不当根() {
+        let dir = temp_dir("legacy-derived");
+        let store = Store::new(&dir);
+        let old = scan_with_host(&store);
+        std::fs::write(store.result_path(), serde_json::to_vec(&old).unwrap()).unwrap();
+        let view = store
+            .load_effective_view(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        let response = serde_json::to_value(&view).unwrap();
+        assert_eq!(response["run_id"], old.run_id);
+        assert!(response.get("result").is_none());
+        assert_eq!(view.warnings.len(), 2);
+        let effective = view.result;
+        assert!(effective.jar_digests.is_none());
+        for profile in &effective.profiles[..3] {
+            assert_eq!(profile.verdict.requirement, SideRequirement::Unresolved);
+        }
+        assert!(matches!(
+            store.capture_partial_baseline(&OverrideTable::default()),
+            Err(StoreError::IncompleteBaseline)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 历史缺失和解析失败分别处理且显式清除可恢复() {
+        let dir = temp_dir("history-error");
+        let store = Store::new(&dir);
+        assert!(
+            store
+                .load_effective_result(&OverrideTable::default())
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(store.result_path(), "坏记录").unwrap();
+        assert!(matches!(
+            store.load_effective_result(&OverrideTable::default()),
+            Err(StoreError::Parse(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(store.result_path()).unwrap(),
+            "坏记录"
+        );
+        store.clear_result().unwrap();
+        store.clear_result().unwrap();
+        let mut replacement = graph();
+        replacement.directory = "D:/我的世界/整合包/mods".into();
+        store
+            .save_scan(replacement.clone(), replacement.profiles)
+            .unwrap();
+        let restored = store
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.directory, "D:/我的世界/整合包/mods");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

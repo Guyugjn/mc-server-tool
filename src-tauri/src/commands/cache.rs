@@ -15,7 +15,7 @@ pub struct CacheInfo {
     pub dir: String,
     /// 磁盘占用字节数
     pub bytes: u64,
-    /// cache 目录下的文件数
+    /// 磁盘上的已知缓存文件数
     pub entries: u64,
     /// 当前内存缓存条目数，与磁盘文件数分别展示。
     pub memory_entries: usize,
@@ -58,32 +58,34 @@ pub async fn cache_info(state: State<'_, AppState>) -> Result<CacheInfo, String>
     })
 }
 
-/// 统计一个目录下的文件数与总字节数。
-///
-/// 不递归：缓存目录是**平铺**的（`Cache::with_disk` 只往里写 `<hash>.json`
-/// 与同级的 `.json.tmp`），递归只会让「条目数」这个指标变得没有意义。
-/// 目录不存在时返回 `(0, 0)`——还没扫过就没有缓存，这不是错误。
+/// 只统计已知的普通缓存文件，不跟随目录重解析点或文件链接。
 pub(super) fn measure_dir(dir: &std::path::Path) -> (u64, u64) {
+    if crate::builder::reject_world_link_ancestors(dir).is_err() {
+        return (0, 0);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
     };
-
-    let mut bytes = 0u64;
-    let mut count = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata()
+    entries.flatten().fold((0, 0), |(bytes, count), entry| {
+        let path = entry.path();
+        let known = entry.file_name() == triage_net::cache::QUERY_DATABASE_FILE
+            || triage_net::cache::is_legacy_cache_file(&path)
+            || crate::scanner::decision_memory::owns_file(&path);
+        if known
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
             && meta.is_file()
+            && !crate::builder::world_is_link(&meta)
         {
-            bytes += meta.len();
-            count += 1;
+            (bytes.saturating_add(meta.len()), count.saturating_add(1))
+        } else {
+            (bytes, count)
         }
-    }
-    (bytes, count)
+    })
 }
 
 /// 清空查询缓存，返回删掉的文件数。
 ///
-/// **只删 `cache/` 目录的内容**，不删配置、不删上次结果——
+/// **只清理受管理缓存**，不删配置、不删上次结果——
 /// 那两样是用户的数据，清缓存不该连带清掉。
 ///
 /// **扫描进行中必须拒绝**。判断依据是 `scan_running` 而不是 `scan_cancel`：
@@ -102,6 +104,7 @@ pub struct CacheClearResult {
     pub memory_entries: usize,
     pub disk_files: u64,
     pub disk_bytes: u64,
+    pub disk_entries: u64,
 }
 
 pub(super) async fn clear_cache_state(state: &AppState) -> Result<CacheClearResult, String> {
@@ -109,7 +112,7 @@ pub(super) async fn clear_cache_state(state: &AppState) -> Result<CacheClearResu
     clear_cache_layers(http.as_ref().map(|http| http.cache()), state.cache_dir()).await
 }
 
-/// 先保留共享缓存的清除屏障，降级或未初始化时再清理配置中的磁盘目录。
+/// 共享实例及回退路径走同一数据库清除契约；判定记忆另用自己的进程间锁。
 async fn clear_cache_layers(
     cache: Option<&triage_net::Cache>,
     configured_dir: std::path::PathBuf,
@@ -117,123 +120,34 @@ async fn clear_cache_layers(
     let mut report = if let Some(cache) = cache {
         cache.clear().await
     } else {
-        triage_net::cache::CacheClearReport::default()
+        triage_net::Cache::clear_configured_disk(configured_dir.clone()).await
     };
     if report.failed_files > 0 {
         return Err(format!(
-            "已清除 {} 条内存缓存及 {} 个磁盘文件，但仍有 {} 个文件或目录操作失败。请检查占用和权限后重试。",
-            report.memory_entries, report.disk_files, report.failed_files
+            "清空缓存失败：已清理 {} 条内存缓存、{} 条库内记录和 {} 个旧文件，但仍有 {} 个磁盘操作失败。请关闭其他程序副本、检查权限后重试。",
+            report.memory_entries, report.disk_entries, report.disk_files, report.failed_files
         ));
     }
-    if cache.is_none_or(|cache| cache.disk_dir().is_none()) {
-        let result = tokio::task::spawn_blocking(move || clear_dir_files_counted(&configured_dir))
-            .await
-            .map_err(|e| format!("清空缓存任务失败：{e}"))?
-            .map_err(|e| format!("清空缓存失败：{e}"))?;
-        report.disk_bytes = result.bytes;
-        report.disk_files = result.files;
-    }
+    let (files, bytes) = tokio::task::spawn_blocking(move || {
+        crate::scanner::decision_memory::clear(&configured_dir)
+    })
+    .await
+    .map_err(|e| format!("清空判定缓存任务失败：{e}"))?
+    .map_err(|e| format!("查询缓存已清理，但清空判定缓存失败：{e}"))?;
+    report.disk_bytes += bytes;
+    report.disk_files += files;
     tracing::info!(
         memory_entries = report.memory_entries,
+        disk_entries = report.disk_entries,
         disk_files = report.disk_files,
-        "已清空两层查询缓存"
+        "已清理查询缓存和本地判定记忆"
     );
     Ok(CacheClearResult {
         memory_entries: report.memory_entries,
         disk_files: report.disk_files,
         disk_bytes: report.disk_bytes,
+        disk_entries: report.disk_entries,
     })
-}
-
-/// 兼容已有计数契约；清除实现同时统计真正删除的文件字节。
-#[cfg(test)]
-pub(super) fn clear_dir_files(dir: &std::path::Path) -> std::io::Result<u64> {
-    clear_dir_files_counted(dir).map(|report| report.files)
-}
-
-#[derive(Default)]
-struct RemovedFiles {
-    files: u64,
-    bytes: u64,
-}
-
-/// 不递归真实目录；符号链接仅删链接本身，不读取链接目标。
-fn clear_dir_files_counted(dir: &std::path::Path) -> std::io::Result<RemovedFiles> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(std::io::Error::other(
-                "缓存根目录是链接，为避免清除外部目录已停止。",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RemovedFiles::default());
-        }
-        Err(error) => return Err(error),
-        Ok(_) => {}
-    }
-    let entries = std::fs::read_dir(dir)?;
-    clear_file_entries(entries.map(|entry| entry.map(|entry| entry.path())))
-}
-
-fn clear_file_entries(
-    entries: impl IntoIterator<Item = std::io::Result<std::path::PathBuf>>,
-) -> std::io::Result<RemovedFiles> {
-    let mut report = RemovedFiles::default();
-    let mut failed = 0u64;
-    for entry in entries {
-        let path = match entry {
-            Ok(path) => path,
-            Err(error) => {
-                failed += 1;
-                tracing::warn!(%error, "枚举缓存条目失败");
-                continue;
-            }
-        };
-        // 同一次不跟随链接的元数据查询提供类型与大小，失败不能当成非文件跳过。
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                failed += 1;
-                tracing::warn!(path = %path.display(), %error, "读取缓存条目元数据失败");
-                continue;
-            }
-        };
-        let kind = metadata.file_type();
-        if !kind.is_file() && !kind.is_symlink() {
-            continue;
-        }
-        match remove_cache_file(&path, kind) {
-            Ok(()) => {
-                report.files += 1;
-                // 链接只报告自身元数据长度，不把目标文件字节算成已删除。
-                report.bytes += metadata.len();
-            }
-            Err(error) => {
-                failed += 1;
-                tracing::warn!(path = %path.display(), %error, "缓存条目删除失败");
-            }
-        }
-    }
-    if failed > 0 {
-        return Err(std::io::Error::other(format!(
-            "已清除 {} 个缓存文件，但仍有 {failed} 个条目读取或删除失败。请检查文件占用和权限后重试。",
-            report.files
-        )));
-    }
-    Ok(report)
-}
-
-fn remove_cache_file(path: &std::path::Path, kind: std::fs::FileType) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if kind.is_symlink_dir() {
-            return std::fs::remove_dir(path);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = kind;
-    std::fs::remove_file(path)
 }
 
 /// 改缓存保留天数，返回落盘后的实际秒数。
@@ -296,8 +210,8 @@ mod tests {
         let dir = root.join("cache");
         std::fs::write(&dir, "暂时不是目录").unwrap();
         let cache = Cache::with_disk(Duration::from_mins(10), &dir);
-        assert!(cache.disk_dir().is_none());
         cache.put(CacheKey::new("p", "内存条目"), "值".into()).await;
+        assert!(cache.disk_dir().is_none());
         std::fs::remove_file(&dir).unwrap();
         let key = CacheKey::new("p", "磁盘旧条目");
         {
@@ -306,8 +220,7 @@ mod tests {
         }
         let report = clear_cache_layers(Some(&cache), dir.clone()).await.unwrap();
         assert_eq!(report.memory_entries, 1);
-        assert_eq!(report.disk_files, 1);
-        assert_eq!(report.disk_bytes, "旧结果".len() as u64);
+        assert_eq!(report.disk_entries, 1);
         assert!(cache.is_empty().await);
         assert!(dir.is_dir());
         assert!(
@@ -316,6 +229,7 @@ mod tests {
                 .await
                 .is_none()
         );
+        drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -329,7 +243,7 @@ mod tests {
         cache.put(key.clone(), "旧结果".into()).await;
         let report = clear_cache_layers(Some(&cache), dir.clone()).await.unwrap();
         assert_eq!(report.memory_entries, 1);
-        assert_eq!(report.disk_files, 1);
+        assert_eq!(report.disk_entries, 1);
         assert!(dir.is_dir());
         assert!(clone.get(&key).await.is_none());
         clone.put(key.clone(), "新结果".into()).await;
@@ -340,15 +254,43 @@ mod tests {
                 .as_deref(),
             Some("新结果")
         );
+        drop(clone);
+        drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
-    async fn 未初始化客户端也清除磁盘文件但不递归目录() {
+    async fn 正常磁盘清理同时移除判定记忆并按实际字节计数() {
+        let root = 临时目录("decision_memory");
+        let dir = root.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Cache::with_disk(Duration::from_mins(10), &dir);
+        std::fs::write(dir.join("local-decisions-v1.json"), "abc").unwrap();
+        std::fs::write(dir.join("local-decisions-v1.tmp"), "ab").unwrap();
+        cache.put(CacheKey::new("p", "结果"), "a".into()).await;
+        let (before_bytes, before_files) = measure_dir(&dir);
+        assert!(before_bytes > 5);
+        assert_eq!(before_files, 3);
+        let report = clear_cache_layers(Some(&cache), dir.clone()).await.unwrap();
+        assert!(report.disk_bytes >= 5);
+        assert_eq!(report.disk_files, 2);
+        assert_eq!(report.disk_entries, 1);
+        assert_eq!(report.memory_entries, 1);
+        assert!(!dir.join("local-decisions-v1.json").exists());
+        assert!(!dir.join("local-decisions-v1.tmp").exists());
+        assert!(measure_dir(&dir).1 <= 1);
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 未初始化客户端也清除旧格式但保留未知文件和子目录() {
         let root = 临时目录("no_client");
         let dir = root.join("cache");
         std::fs::create_dir_all(dir.join("保留子目录")).unwrap();
-        std::fs::write(dir.join("旧文件.json"), "旧结果").unwrap();
+        std::fs::write(dir.join("v2-fnv1a64-0123456789abcdef.json"), "旧结果").unwrap();
+        std::fs::write(dir.join("用户文件.json"), "保留").unwrap();
         std::fs::write(root.join("config.json"), "用户配置").unwrap();
         let report = clear_cache_layers(None, dir.clone()).await.unwrap();
         assert_eq!(report.memory_entries, 0);
@@ -356,6 +298,7 @@ mod tests {
         assert_eq!(report.disk_bytes, "旧结果".len() as u64);
         assert!(dir.join("保留子目录").is_dir());
         assert!(root.join("config.json").is_file());
+        assert!(dir.join("用户文件.json").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -376,106 +319,10 @@ mod tests {
     async fn 无缓存目录视为空且不会新建目录() {
         let root = 临时目录("absent");
         let dir = root.join("cache");
-        let cache = Cache::new(Duration::from_mins(10));
-        let report = clear_cache_layers(Some(&cache), dir.clone()).await.unwrap();
+        let report = clear_cache_layers(None, dir.clone()).await.unwrap();
         assert_eq!(report.disk_files, 0);
         assert_eq!(report.disk_bytes, 0);
         assert!(!dir.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn 枚举错误不吞掉且仍清理其余条目() {
-        let root = 临时目录("entry_error");
-        let valid = root.join("正常.json");
-        std::fs::write(&valid, "值").unwrap();
-        let error = clear_file_entries([
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "模拟枚举失败",
-            )),
-            Ok(valid.clone()),
-        ])
-        .err()
-        .unwrap();
-        assert!(error.to_string().contains("1 个条目读取或删除失败"));
-        assert!(error.to_string().contains("已清除 1 个"));
-        assert!(!valid.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn 元数据读取失败不冒充清除成功() {
-        let root = 临时目录("metadata_error");
-        let missing = root.join("已经不存在.json");
-        let kept = root.join("真实子目录");
-        std::fs::create_dir(&kept).unwrap();
-        let error = clear_file_entries([Ok(missing), Ok(kept.clone())])
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("1 个条目读取或删除失败"));
-        assert!(kept.is_dir());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn 文件部分删除成功仍因被占用条目拒绝成功() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = 临时目录("partial_delete");
-        let locked = root.join("被占用.json");
-        let valid = root.join("正常.json");
-        std::fs::write(&locked, "保留").unwrap();
-        std::fs::write(&valid, "删除").unwrap();
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&locked)
-            .unwrap();
-        let error = clear_dir_files_counted(&root).err().unwrap();
-        assert!(error.to_string().contains("1 个条目读取或删除失败"));
-        assert!(locked.exists());
-        assert!(!valid.exists());
-        drop(handle);
-        let report = clear_dir_files_counted(&root).unwrap();
-        assert_eq!(report.files, 1);
-        assert_eq!(report.bytes, "保留".len() as u64);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(any(windows, unix))]
-    #[test]
-    fn 清理链接不跟随外部文件且保留真实目录() {
-        let root = 临时目录("link_boundary");
-        let dir = root.join("cache");
-        std::fs::create_dir(&dir).unwrap();
-        let outside = root.join("外部文件.json");
-        let link = dir.join("链接.json");
-        std::fs::write(&outside, "不得删除的外部内容").unwrap();
-        #[cfg(windows)]
-        let created = std::os::windows::fs::symlink_file(&outside, &link);
-        #[cfg(unix)]
-        let created = std::os::unix::fs::symlink(&outside, &link);
-        if let Err(error) = created {
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::PermissionDenied,
-                "只允许因系统缺少符号链接权限跳过验证"
-            );
-            eprintln!("系统未授予符号链接创建权限，跳过链接实物验证：{error}");
-            std::fs::remove_dir_all(root).unwrap();
-            return;
-        }
-        let link_bytes = std::fs::symlink_metadata(&link).unwrap().len();
-        let report = clear_dir_files_counted(&dir).unwrap();
-        assert_eq!(report.files, 1);
-        assert_eq!(report.bytes, link_bytes);
-        assert!(std::fs::symlink_metadata(&link).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&outside).unwrap(),
-            "不得删除的外部内容"
-        );
-        assert!(dir.is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

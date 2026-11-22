@@ -30,7 +30,7 @@ export function EnvironmentCheck() {
               {item.ok ? (
                 <CheckCircle2 size={14} className="mt-px shrink-0 text-keep" />
               ) : (
-                <XCircle size={14} className="mt-px shrink-0 text-destructive" />
+                <XCircle size={14} className="mt-px shrink-0 text-danger" />
               )}
               <div className="min-w-0 flex-1">
                 {/* label 由后端按实际启用的来源动态生成，前端不拼站点名 */}
@@ -38,7 +38,7 @@ export function EnvironmentCheck() {
                 <p
                   className={clsx(
                     "mt-0.5 text-micro leading-relaxed",
-                    item.ok ? "text-muted-foreground" : "text-destructive",
+                    item.ok ? "text-ink-muted" : "text-danger",
                   )}
                 >
                   {item.detail}
@@ -54,7 +54,7 @@ export function EnvironmentCheck() {
 
           {!selfCheck && (
             <div className="px-4 py-6 text-center">
-              <p className="text-meta text-muted-foreground">
+              <p className="text-meta text-ink-muted">
                 {t("ap.check.never")}
               </p>
               <Button

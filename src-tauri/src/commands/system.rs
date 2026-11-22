@@ -91,36 +91,104 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
 /// 用户主动打开自己电脑上的某个文件本来就是这个功能该做的事；
 /// 白名单挡不住恶意，只会挡住正常使用。详见 `validate` 模块头。
 #[tauri::command]
-pub fn open_path(path: String) -> Result<(), String> {
-    let path = crate::validate::openable_path(&path).map_err(|e| e.message())?;
+pub async fn open_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_with_default_handler(&path))
+        .await
+        .map_err(|e| format!("打开任务未完成：{e}"))?
+}
+
+/// 打开便携数据下的总输出目录，尚未有产物时建立该目录。
+#[tauri::command]
+pub async fn open_output_root(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    let data = state.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::data_dir::output_root(&data)?;
+        open_with_default_handler(&root.to_string_lossy())
+    })
+    .await
+    .map_err(|e| format!("打开输出目录的任务未完成：{e}"))?
+}
+
+fn open_with_default_handler(raw: &str) -> Result<(), String> {
+    let path = crate::validate::openable_path(raw).map_err(|e| e.message())?;
+    let url = web_url(&path)?;
+    let target = url.as_ref().map_or(path.as_str(), reqwest::Url::as_str);
+    if url.is_none() && !std::path::Path::new(target).exists() {
+        return Err(format!("这个位置不存在了：{path}"));
+    }
 
     #[cfg(target_os = "windows")]
     {
-        // 网址不需要存在性检查，交给默认浏览器
-        let is_url = path.starts_with("http://") || path.starts_with("https://");
-        if !is_url && !std::path::Path::new(&path).exists() {
-            return Err(format!("这个位置不存在了：{path}"));
+        if url.is_some() {
+            open_windows_web_url(target)?;
+        } else {
+            crate::proc::hidden("explorer")
+                .arg(target)
+                .spawn()
+                .map_err(|e| format!("无法打开：{e}"))?;
         }
-        crate::proc::hidden_output("explorer")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("无法打开：{e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
         crate::proc::hidden_output("open")
-            .arg(&path)
+            .arg(target)
             .spawn()
             .map_err(|e| format!("无法打开：{e}"))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         crate::proc::hidden_output("xdg-open")
-            .arg(&path)
+            .arg(target)
             .spawn()
             .map_err(|e| format!("无法打开：{e}"))?;
     }
     Ok(())
+}
+
+fn web_url(path: &str) -> Result<Option<reqwest::Url>, String> {
+    if !path.starts_with("https://") && !path.starts_with("http://") {
+        return Ok(None);
+    }
+    if path.chars().any(char::is_control) || path.contains('\\') {
+        return Err("网址包含无法使用的字符。".into());
+    }
+    reqwest::Url::parse(path)
+        .ok()
+        .filter(|url| url.host_str().is_some())
+        .map(Some)
+        .ok_or_else(|| "无法打开：网址格式不正确。".into())
+}
+
+#[cfg(target_os = "windows")]
+fn open_windows_web_url(url: &str) -> Result<(), String> {
+    let status = crate::proc::hidden("powershell.exe")
+        .args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; $target = New-Object System.Diagnostics.ProcessStartInfo; $target.FileName = $env:MODTRIAGE_OPEN_URL; $target.UseShellExecute = $true; [void][System.Diagnostics.Process]::Start($target)",
+        ])
+        .env("MODTRIAGE_OPEN_URL", url)
+        .status()
+        .map_err(|e| format!("无法调用系统默认浏览器：{e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Windows 未能打开网址，请检查默认浏览器设置。".into())
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn 百科链接保留表单查询且拒绝畸形网址() {
+        let url = web_url("https://search.mcmod.cn/s?key=Randomly+TP%2B%26")
+            .unwrap()
+            .unwrap();
+        assert_eq!(url.query_pairs().next().unwrap().1, "Randomly TP+&");
+        assert!(web_url("https://").is_err());
+        assert!(web_url("https://example.com/\npage").is_err());
+    }
 }
 
 /// 把文本放进剪贴板。

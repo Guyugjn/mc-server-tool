@@ -14,6 +14,8 @@
 //! - **缺项与格式错都不该让脚本崩**：脚本读不到某个键就用默认值，
 //!   而不是停下来报错。用户手改文本打错一个字符就开不了服，是不可接受的。
 
+pub(crate) const LEGACY_EXTRA_WARNING: &str = "variables.txt 中的旧 EXTRA_JVM_ARGS 已不执行；请迁移到 UTF-8 的 user_jvm_args.txt，每行一个 Java 编码参数。原文件已保留。";
+
 /// 一个服务端脚本需要知道的可调项。
 ///
 /// `Java` 用 `Option<String>` 而不是空串：`None` 与「写了但留空」
@@ -26,8 +28,6 @@ pub struct LaunchVariables {
     pub xms: String,
     /// 最大堆，如 `8G`
     pub xmx: String,
-    /// 额外 JVM 参数，已按空格拼好
-    pub extra_args: Vec<String>,
     /// 服务端端口，仅用于提示（真正的端口在 server.properties 里）
     pub port: u16,
     /// 服务端在异常退出后是否自动重启
@@ -50,7 +50,10 @@ const HEADER: &str = "\
 #   - 每行一项，格式是 名称=值，等号两边不要留空格
 #   - 以 # 开头的行是注释，不会生效
 #   - 值留空 = 用程序生成时记下的默认值
-#   - 改错了不会崩：读不到或格式不对的项会退回默认值
+#   - 内存留空或格式无效时，保留 user_jvm_args.txt 原有值并提示
+#   - 额外 JVM 参数只在 UTF-8 的 user_jvm_args.txt 中修改，每行一个 Java 编码参数
+#   - 含空格、#、引号或反斜杠时整项使用双引号；反斜杠和双引号分别写成 \\\\ 和 \\\"
+#   - 参数顺序：user_jvm_args.txt → XMS/XMX → 应用入口
 # ============================================================
 ";
 
@@ -70,16 +73,12 @@ pub fn render(vars: &LaunchVariables) -> String {
 
     out.push_str(
         "\n# 内存。按自己机器的物理内存调：一般不超过物理内存的一半。\n\
-         # 8G 内存的机器写 XMX=4G 比较稳。\n",
+         # 8G 内存的机器写 XMX=4G 比较稳。\n\
+         # 格式：正整数加 M 或 G（大小写均可），最大 512G 或 524288M。\n\
+         # 合法值覆盖前面的 JVM 参数；无效值只忽略本项并提示。\n",
     );
     out.push_str(&format!("XMS={}\n", vars.xms));
     out.push_str(&format!("XMX={}\n", vars.xmx));
-
-    out.push_str(
-        "\n# 额外 JVM 参数，空格分隔。没有就留空。\n\
-         # 例：-XX:+UseG1GC -Dfile.encoding=UTF-8\n",
-    );
-    out.push_str(&format!("EXTRA_JVM_ARGS={}\n", vars.extra_args.join(" ")));
 
     out.push_str(
         "\n# 服务端异常退出后是否自动重启（1 = 是，0 = 否）。\n\
@@ -124,7 +123,13 @@ pub fn read_key(text: &str, key: &str) -> Option<String> {
         if k.trim().to_lowercase() != want {
             continue;
         }
-        let value = v.trim().trim_matches(['"', '\'']).trim().to_string();
+        let raw = v.trim();
+        let value = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw)
+            .trim()
+            .to_string();
         // 空值等于「没设」，交给默认值
         if value.is_empty() {
             return None;
@@ -155,9 +160,13 @@ pub fn normalize_memory(raw: &str) -> Option<String> {
     if !matches!(unit, 'M' | 'G') {
         return None;
     }
-    let n: u32 = num.parse().ok()?;
-    // 上限是防呆：写 99999G 会让 JVM 直接起不来，而错误信息不可读
-    if n == 0 || n > 512 {
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = num.trim_start_matches('0').parse().ok()?;
+    // M 与 G 使用同一个 512GiB 上限。
+    let limit = if unit == 'G' { 512 } else { 524_288 };
+    if n == 0 || n > limit {
         return None;
     }
     Some(format!("{n}{unit}"))
@@ -172,7 +181,6 @@ mod tests {
             default_java: "C:/Java/jdk21/bin/java.exe".into(),
             xms: "2G".into(),
             xmx: "8G".into(),
-            extra_args: vec!["-XX:+UseG1GC".into(), "-Dfile.encoding=UTF-8".into()],
             port: 25565,
             auto_restart: true,
             motd: "我的服务器".into(),
@@ -182,14 +190,7 @@ mod tests {
     #[test]
     fn 生成的文本包含全部可调项() {
         let text = render(&sample());
-        for key in [
-            "SERVER_JAVA=",
-            "XMS=",
-            "XMX=",
-            "EXTRA_JVM_ARGS=",
-            "AUTO_RESTART=",
-            "MOTD=",
-        ] {
+        for key in ["SERVER_JAVA=", "XMS=", "XMX=", "AUTO_RESTART=", "MOTD="] {
             assert!(text.contains(key), "缺少 {key}");
         }
     }
@@ -215,10 +216,8 @@ mod tests {
         assert_eq!(read_key(&text, "XMX").as_deref(), Some("8G"));
         assert_eq!(read_key(&text, "xms").as_deref(), Some("2G"));
         assert_eq!(read_key(&text, "MOTD").as_deref(), Some("我的服务器"));
-        assert_eq!(
-            read_key(&text, "EXTRA_JVM_ARGS").as_deref(),
-            Some("-XX:+UseG1GC -Dfile.encoding=UTF-8")
-        );
+        assert!(read_key(&text, "EXTRA_JVM_ARGS").is_none());
+        assert!(!text.contains("EXTRA_JVM_ARGS="));
     }
 
     #[test]
@@ -326,6 +325,33 @@ mod tests {
             normalize_memory("8G\u{3000}").as_deref(),
             Some("8G"),
             "全角空格也是空白，应当被 trim 掉"
+        );
+    }
+
+    #[test]
+    fn 内存单位共享容量上限并拒绝非数字前缀() {
+        for (raw, expected) in [
+            ("1024m", Some("1024M")),
+            ("524288M", Some("524288M")),
+            ("512G", Some("512G")),
+            ("00064m", Some("64M")),
+            ("524289M", None),
+            ("513G", None),
+            ("+4G", None),
+            ("-4G", None),
+            ("4G内存", None),
+            ("64M & echo 标记", None),
+        ] {
+            assert_eq!(normalize_memory(raw).as_deref(), expected, "输入：{raw}");
+        }
+    }
+
+    #[test]
+    fn java_单引号属于路径本身而不是配置引号() {
+        let value = "中文/Java'; Write-Output '标记'; #/java";
+        assert_eq!(
+            read_key(&format!("SERVER_JAVA={value}\n"), "SERVER_JAVA").as_deref(),
+            Some(value)
         );
     }
 

@@ -1,21 +1,5 @@
-//! 内置客户端模组名单：按名字快速认出「这个模组只在客户端用」。
-//!
-//! 价值是零网络开销、对已知模组极准；代价是要维护，而且按名字匹配会误伤。
-//! 所以这份名单**只产 Hint 置信度的证据**，让它落进 `inconclusive`
-//! 而不是直接下 `DisplayOnly` 结论——帮你缩小搜索范围，不替你做决定。
-//! 这与项目「宁可多留，不可漏装」的取向一致。
-//!
-//! 相比一个纯文件名前缀表，这里做了三件事：
-//!
-//! 1. **多字段匹配**：文件名前缀、模组 ID、`provides` 别名、显示名都看。
-//!    只看文件名会漏掉「文件名是 `sodium-fabric-0.5.8.jar`、模组 ID 是
-//!    `sodium`」这种正常情况，而 ID 匹配比文件名匹配准得多。
-//! 2. **本地学习**：用户手动改判过的条目反哺回来，下次直接命中。
-//!    这是唯一不靠人工维护就能变准的途径。
-//! 3. **反向例外**：某个模组被误伤过就标一条，永不命中。
-//!    没有这个出口，一次误判会让用户永久失去这份名单的信任。
-//!
-//! 名单是**可更新、可关闭的数据文件**，不硬编码进二进制。
+//! 内置客户端名单：仅内置条目精确命中模组 ID 或 `provides` 别名可参与裁决。
+//! 文件名、显示名、子串命中与个人学习只作提示，标记为例外的条目不参与匹配。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -77,27 +61,81 @@ pub struct Hit {
     pub key: String,
     /// 命中方式：`file-name` / `mod-id` / `provides` / `display-name`
     pub via: String,
+    /// 内置表中的键与归档身份精确匹配。
+    pub exact_builtin_identity: bool,
     /// 人读的理由
     pub rationale: String,
 }
 
-impl ClientModList {
-    /// 从数据目录读名单。文件不存在或读不懂时返回空名单。
-    ///
-    /// **返回空名单而不是报错**：这份名单是「锦上添花」的提示来源，
-    /// 它读不出来不该阻断扫描。
-    pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join(LIST_FILE_NAME);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%error, path = %path.display(), "客户端模组名单读取失败，按空名单处理");
-                }
-                return Self::empty();
-            }
+impl Hit {
+    fn new(entry: &Entry, via: &str, exact_builtin_identity: bool) -> Self {
+        let label = match entry.source.as_str() {
+            "builtin" => "内置名单",
+            "learned" => "个人学习名单",
+            _ => "个性化名单",
         };
-        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        let mut rationale = format!("命中{label}（按 {via} 匹配「{}」）", entry.key);
+        if !entry.note.trim().is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(rationale, "：{}", entry.note);
+        }
+        Self {
+            key: entry.key.clone(),
+            via: via.into(),
+            exact_builtin_identity,
+            rationale,
+        }
+    }
+}
+
+pub(crate) struct EffectiveClientList {
+    pub list: ClientModList,
+    pub source: &'static str,
+    pub warning: Option<String>,
+}
+
+impl ClientModList {
+    fn load(data_dir: &Path) -> std::io::Result<Option<Self>> {
+        let bytes = match std::fs::read(data_dir.join(LIST_FILE_NAME)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    pub(crate) fn load_effective(data_dir: &Path) -> EffectiveClientList {
+        let (list, source, warning) = match Self::load(data_dir) {
+            Ok(Some(list)) => (list, "custom", None),
+            Ok(None) => (Self::builtin(), "builtin", None),
+            Err(error) => (
+                Self::builtin(),
+                "builtin",
+                Some(format!(
+                    "个性化客户端名单不可用，当前使用内置名单。原文件保留：{error}。请修复原文件或确认恢复内置名单。"
+                )),
+            ),
+        };
+        EffectiveClientList {
+            list,
+            source,
+            warning,
+        }
+    }
+
+    pub(crate) fn load_for_update(data_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self::load(data_dir)?.unwrap_or_else(Self::builtin))
+    }
+
+    /// 显式恢复前备份损坏的内容；无权读取时不覆盖原件。
+    pub(crate) fn reset_to_builtin(data_dir: &Path) -> std::io::Result<()> {
+        if let Err(error) = Self::load(data_dir) {
+            if error.kind() != std::io::ErrorKind::InvalidData {
+                return Err(error);
+            }
+            let path = data_dir.join(LIST_FILE_NAME);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
@@ -105,12 +143,15 @@ impl ClientModList {
                 "{LIST_FILE_NAME}.corrupt-{stamp}-{}",
                 std::process::id()
             ));
-            match std::fs::rename(&path, &backup) {
-                Ok(()) => tracing::warn!(%error, path = %path.display(), backup = %backup.display(), "客户端模组名单损坏，已保留原文件并按空名单处理"),
-                Err(backup_error) => tracing::warn!(%error, %backup_error, path = %path.display(), "客户端模组名单损坏且备份失败，原文件保留在原处"),
-            }
-            Self::empty()
-        })
+            let mut source = std::fs::File::open(path)?;
+            let mut target = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(backup)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.sync_all()?;
+        }
+        Self::builtin().save(data_dir).map(|_| ())
     }
 
     /// 落盘。
@@ -133,6 +174,7 @@ impl ClientModList {
         Ok(path)
     }
 
+    #[cfg(test)]
     fn empty() -> Self {
         Self {
             version: default_version(),
@@ -143,9 +185,7 @@ impl ClientModList {
 
     /// 匹配一个模组。
     ///
-    /// 四个字段依次尝试，**任一命中即返回**。顺序即优先级：
-    /// 模组 ID 与 provides 比文件名准（文件名可能带版本号、加载器后缀），
-    /// 所以先试它们。
+    /// 先找内置键的归档身份精确命中，再按模组 ID、别名、文件名、显示名找提示。
     ///
     /// `excepted` 的条目永不命中——这是误伤的出口。
     pub fn match_mod(
@@ -155,11 +195,32 @@ impl ClientModList {
         display_name: &str,
         file_name: &str,
     ) -> Option<Hit> {
-        if !self.enabled || self.entries.is_empty() {
+        if !self.enabled
+            || self.entries.is_empty()
+            || (!mod_id.trim().is_empty()
+                && self.entries.iter().any(|entry| {
+                    entry.excepted && entry.key.trim().eq_ignore_ascii_case(mod_id.trim())
+                }))
+        {
             return None;
         }
 
-        // 候选：(命中方式, 原文)。顺序就是优先级
+        for (via, identity) in std::iter::once(("mod-id", mod_id))
+            .chain(provides.iter().map(|alias| ("provides", alias.as_str())))
+        {
+            if let Some(entry) = self.entries.iter().find(|entry| {
+                !entry.excepted
+                    && entry.source == "builtin"
+                    && entry.key.trim().eq_ignore_ascii_case(identity.trim())
+                    && BUILTIN_ENTRIES
+                        .iter()
+                        .any(|(key, _)| key.eq_ignore_ascii_case(entry.key.trim()))
+            }) {
+                return Some(Hit::new(entry, via, true));
+            }
+        }
+
+        // 候选顺序只用于决定展示哪一条提示。
         let mut candidates: Vec<(&str, String)> = Vec::new();
         if !mod_id.trim().is_empty() {
             candidates.push(("mod-id", mod_id.trim().to_lowercase()));
@@ -184,19 +245,7 @@ impl ClientModList {
                 if !haystack.contains(&entry.key.trim().to_lowercase()) {
                     continue;
                 }
-                let rationale = if entry.note.trim().is_empty() {
-                    format!("命中内置名单（按 {via} 匹配「{}」）", entry.key)
-                } else {
-                    format!(
-                        "命中内置名单（按 {via} 匹配「{}」）：{}",
-                        entry.key, entry.note
-                    )
-                };
-                return Some(Hit {
-                    key: entry.key.clone(),
-                    via: via.to_string(),
-                    rationale,
-                });
+                return Some(Hit::new(entry, via, false));
             }
         }
 
@@ -264,39 +313,12 @@ impl ClientModList {
 
     /// 内置名单：只收**公认只在客户端起作用**的模组。
     ///
-    /// 刻意做得短。这份表的每一条都是「命中了也不敢直接下结论」的推测，
-    /// 所以宁可漏（漏了还有别的证据），不可多（多了会误伤服务端模组）。
+    /// 只在归档身份精确命中时作为侧别证据。
     pub fn builtin() -> Self {
-        let items: &[(&str, &str)] = &[
-            ("sodium", "渲染优化，服务端无渲染"),
-            ("iris", "光影，纯客户端"),
-            ("optifine", "渲染优化，纯客户端"),
-            ("embeddium", "渲染优化，纯客户端"),
-            ("rubidium", "渲染优化，纯客户端"),
-            ("oculus", "光影，纯客户端"),
-            ("jei", "物品查看界面，服务端无界面"),
-            ("rei", "配方查看界面，纯客户端"),
-            ("emi", "配方查看界面，纯客户端"),
-            ("wthit", "信息显示，纯客户端"),
-            ("jade", "信息显示，纯客户端"),
-            ("journeymap", "小地图，纯客户端"),
-            ("xaeros", "小地图，纯客户端"),
-            ("minimap", "小地图，纯客户端"),
-            ("modmenu", "模组菜单，纯客户端"),
-            ("cloth-config", "配置界面库，服务端通常不需要"),
-            ("controlling", "按键绑定界面，纯客户端"),
-            ("appleskin", "饥饿值显示，纯客户端"),
-            ("betterf3", "调试界面，纯客户端"),
-            ("zoomify", "缩放，纯客户端"),
-            ("sodium-extra", "渲染附加，纯客户端"),
-            ("entityculling", "渲染剔除，纯客户端"),
-            ("no-telemetry", "关闭遥测，纯客户端"),
-        ];
-
         Self {
             version: default_version(),
             enabled: true,
-            entries: items
+            entries: BUILTIN_ENTRIES
                 .iter()
                 .map(|(key, note)| Entry {
                     key: (*key).to_string(),
@@ -308,10 +330,7 @@ impl ClientModList {
         }
     }
 
-    /// 按关键词去重合并：把 `other` 里本名单没有的条目并进来。
-    ///
-    /// 用于「从远端更新名单」。**已存在的条目一律不动**——
-    /// 用户改过的 note、标的例外都在本地，远端不该覆盖它们。
+    /// 按关键词去重合并，只添加本名单没有的条目，不改动说明和例外。
     pub fn merge_missing(&mut self, other: &ClientModList) -> usize {
         let mut existing: std::collections::BTreeSet<String> =
             self.entries.iter().map(|e| e.key.clone()).collect();
@@ -327,6 +346,32 @@ impl ClientModList {
         added
     }
 }
+
+const BUILTIN_ENTRIES: &[(&str, &str)] = &[
+    ("sodium", "渲染优化，服务端无渲染"),
+    ("iris", "光影，纯客户端"),
+    ("optifine", "渲染优化，纯客户端"),
+    ("embeddium", "渲染优化，纯客户端"),
+    ("rubidium", "渲染优化，纯客户端"),
+    ("oculus", "光影，纯客户端"),
+    ("jei", "物品查看界面，服务端无界面"),
+    ("rei", "配方查看界面，纯客户端"),
+    ("emi", "配方查看界面，纯客户端"),
+    ("wthit", "信息显示，纯客户端"),
+    ("jade", "信息显示，纯客户端"),
+    ("journeymap", "小地图，纯客户端"),
+    ("xaeros", "小地图，纯客户端"),
+    ("minimap", "小地图，纯客户端"),
+    ("modmenu", "模组菜单，纯客户端"),
+    ("cloth-config", "配置界面库，服务端通常不需要"),
+    ("controlling", "按键绑定界面，纯客户端"),
+    ("appleskin", "饥饿值显示，纯客户端"),
+    ("betterf3", "调试界面，纯客户端"),
+    ("zoomify", "缩放，纯客户端"),
+    ("sodium-extra", "渲染附加，纯客户端"),
+    ("entityculling", "渲染剔除，纯客户端"),
+    ("no-telemetry", "关闭遥测，纯客户端"),
+];
 
 #[cfg(test)]
 mod tests {
@@ -379,6 +424,50 @@ mod tests {
         let list = ClientModList::builtin();
         let hit = list.match_mod("", &[], "JourneyMap", "").expect("应当命中");
         assert_eq!(hit.via, "display-name");
+    }
+
+    #[test]
+    fn 只有已知内置键的精确模组身份能升档() {
+        let mut list = ClientModList::builtin();
+        list.learn("learned", "已学习模组");
+        list.entries.push(Entry {
+            key: "custom".into(),
+            source: "builtin".into(),
+            note: String::new(),
+            excepted: false,
+        });
+        for (id, aliases, name, file, expected) in [
+            (" APPLESKIN ", vec![], "", "", true),
+            ("learned", vec!["appleskin".into()], "", "", true),
+            ("appleskin-addon", vec![], "", "", false),
+            ("other", vec!["appleskin-addon".into()], "", "", false),
+            ("other", vec![], "AppleSkin", "", false),
+            ("other", vec![], "", "appleskin-neoforge.jar", false),
+            ("learned", vec![], "", "", false),
+            ("custom", vec![], "", "", false),
+        ] {
+            let hit = list
+                .match_mod(id, &aliases, name, file)
+                .expect("存在可展示的名单证据");
+            assert_eq!(hit.exact_builtin_identity, expected, "{id} {name} {file}");
+        }
+        list.except("other");
+        assert!(
+            list.match_mod("other", &["appleskin".into()], "AppleSkin", "appleskin.jar")
+                .is_none()
+        );
+        list.except("appleskin");
+        assert!(
+            list.match_mod("appleskin", &[], "AppleSkin", "appleskin.jar")
+                .is_none()
+        );
+        list.learn("appleskin", "AppleSkin");
+        assert!(
+            !list
+                .match_mod("appleskin", &[], "", "")
+                .unwrap()
+                .exact_builtin_identity
+        );
     }
 
     #[test]
@@ -502,7 +591,7 @@ mod tests {
         list.except("iris");
         list.save(&dir).unwrap();
 
-        let back = ClientModList::load(&dir);
+        let back = ClientModList::load(&dir).unwrap().unwrap();
         assert!(back.enabled);
         assert_eq!(back.entries.len(), list.entries.len());
         assert!(
@@ -518,16 +607,25 @@ mod tests {
     }
 
     #[test]
-    fn 文件不存在时返回空名单而不报错() {
+    fn 首次缺失使用内置而自定义空名单不回退() {
         let dir = temp_dir("missing");
-        let list = ClientModList::load(&dir);
-        assert_eq!(list.entries.len(), 0, "缺失文件时应返回空名单");
-        assert!(list.enabled, "默认应当是启用的，否则用户永远看不到这份提示");
-        let _ = std::fs::remove_dir_all(&dir);
+        let loaded = ClientModList::load_effective(&dir);
+        assert_eq!(loaded.source, "builtin");
+        assert_eq!(
+            loaded.list.entries.len(),
+            ClientModList::builtin().entries.len()
+        );
+        assert!(loaded.warning.is_none());
+        ClientModList::empty().save(&dir).unwrap();
+        let loaded = ClientModList::load_effective(&dir);
+        assert_eq!(loaded.source, "custom");
+        assert_eq!(loaded.list.entries.len(), 0);
+        assert!(loaded.warning.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn 文件损坏时保留原始备份并返回空名单() {
+    fn 名单损坏持续提示并在明确重置时备份原件() {
         for (tag, bytes) in [
             ("broken", b"{ broken json".as_slice()),
             ("invalid_utf8", b"\xff\xfe".as_slice()),
@@ -535,30 +633,27 @@ mod tests {
             let dir = temp_dir(tag);
             let path = dir.join(LIST_FILE_NAME);
             std::fs::write(&path, bytes).unwrap();
-            let list = ClientModList::load(&dir);
-            assert_eq!(list.entries.len(), 0, "缺失文件时应返回空名单");
-            assert!(list.enabled);
-            assert!(!path.exists());
-            let files: Vec<_> = std::fs::read_dir(&dir)
+            for _ in 0..2 {
+                let loaded = ClientModList::load_effective(&dir);
+                assert_eq!(loaded.source, "builtin");
+                assert!(loaded.warning.unwrap().contains("原文件保留"));
+            }
+            assert!(ClientModList::load_for_update(&dir).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            ClientModList::reset_to_builtin(&dir).unwrap();
+            assert!(ClientModList::load_effective(&dir).warning.is_none());
+            let backup = std::fs::read_dir(&dir)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(files.len(), 1);
-            assert!(
-                files[0]
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("client-mods.json.corrupt-")
-            );
-            assert_eq!(std::fs::read(&files[0]).unwrap(), bytes);
-            ClientModList::builtin().save(&dir).unwrap();
-            assert_eq!(
-                std::fs::read(&files[0]).unwrap(),
-                bytes,
-                "后续保存不能破坏损坏备份"
-            );
-            let _ = std::fs::remove_dir_all(&dir);
+                .find(|name| {
+                    name.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("client-mods.json.corrupt-")
+                })
+                .unwrap();
+            assert_eq!(std::fs::read(backup).unwrap(), bytes);
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
@@ -571,6 +666,8 @@ mod tests {
         list.save(&dir).unwrap();
         assert!(
             ClientModList::load(&dir)
+                .unwrap()
+                .unwrap()
                 .match_mod("new-client", &[], "", "")
                 .is_some()
         );

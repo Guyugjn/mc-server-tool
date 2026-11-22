@@ -1,7 +1,7 @@
 //! Quilt 格式：`quilt.mod.json`。
 //!
-//! 与 Fabric 的差别在于字段嵌在 `quilt_loader` 下，且 environment
-//! 挂在 `minecraft` 里。两者语义基本一致，所以复用 Fabric 的取值工具。
+//! 加载器字段嵌在 `quilt_loader` 下；环境声明位于顶层
+//! `minecraft.environment`。字符串提取复用 Fabric 的取值工具。
 
 use triage_core::Loader;
 
@@ -54,9 +54,9 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
         meta.display_name = id;
     }
 
-    // environment 在 minecraft 节点下
-    if let Some(env) = loader_node
-        .and_then(|n| n.get("minecraft"))
+    // 正式环境声明位于顶层，加载器内的同名自定义字段不参与判定。
+    if let Some(env) = json
+        .get("minecraft")
         .and_then(|m| m.get("environment"))
         .and_then(|e| e.as_str())
     {
@@ -78,40 +78,137 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
         meta.provides = str_array(node, "provides");
     }
 
-    // 依赖表：`depends` 是硬依赖，`breaks` 是冲突声明（不是依赖，不收）。
+    // `depends` 允许声明可选或有条件的依赖。
     if let Some(depends) = loader_node
         .and_then(|n| n.get("depends"))
         .and_then(|v| v.as_array())
     {
         for entry in depends {
             let Some(dep_id) = entry.get("id").and_then(|v| v.as_str()) else {
+                meta.dependency_details
+                    .push(triage_core::dependency::DependencyDetail {
+                        mod_id: "（复杂依赖声明）".into(),
+                        owner_mod_id: Some(meta.mod_id.clone()),
+                        relation: triage_core::dependency::DependencyRelation::Unknown,
+                        requirement: triage_core::dependency::VersionRequirement::Unknown(
+                            entry.to_string(),
+                        ),
+                        dialect: triage_core::dependency::VersionDialect::Quilt,
+                        side: None,
+                    });
                 continue;
             };
             let dep_id = dep_id.trim();
             if dep_id.is_empty() {
                 continue;
             }
-            let mandatory = entry
-                .get("optional")
-                .and_then(serde_json::Value::as_bool)
-                .is_none_or(|optional| !optional);
-            let dep = crate::Dependency {
-                mod_id: dep_id.to_string(),
-                mandatory,
-                side: None,
+            use triage_core::dependency::{
+                DependencyDetail, DependencyRelation, VersionDialect, VersionRequirement,
             };
-            if !meta.dependencies.contains(&dep) {
-                meta.dependencies.push(dep);
-            }
+            let (relation, requirement) = if entry.get("unless").is_some() {
+                (
+                    DependencyRelation::Unknown,
+                    VersionRequirement::Unknown(entry.to_string()),
+                )
+            } else {
+                let relation =
+                    if entry.get("optional").and_then(serde_json::Value::as_bool) == Some(true) {
+                        DependencyRelation::Suggested
+                    } else {
+                        DependencyRelation::Required
+                    };
+                let requirement = entry
+                    .get("versions")
+                    .map_or(VersionRequirement::Any, |value| {
+                        VersionRequirement::Unknown(value.to_string())
+                    });
+                (relation, requirement)
+            };
+            meta.dependency_details.push(DependencyDetail {
+                mod_id: dep_id.to_string(),
+                owner_mod_id: Some(meta.mod_id.clone()),
+                relation,
+                requirement,
+                dialect: VersionDialect::Quilt,
+                side: None,
+            });
         }
     }
 
+    // 冲突声明保留原文，不进入正向依赖救援。
+    if let Some(breaks) = loader_node
+        .and_then(|n| n.get("breaks"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in breaks {
+            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                meta.dependency_details
+                    .push(triage_core::dependency::DependencyDetail {
+                        mod_id: id.to_string(),
+                        owner_mod_id: Some(meta.mod_id.clone()),
+                        relation: triage_core::dependency::DependencyRelation::Breaks,
+                        requirement: triage_core::dependency::VersionRequirement::Unknown(
+                            entry.to_string(),
+                        ),
+                        dialect: triage_core::dependency::VersionDialect::Quilt,
+                        side: None,
+                    });
+            }
+        }
+    }
     meta
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quilt原始结构只保留不冒充fabric要求() {
+        use triage_core::dependency::{VersionDialect, VersionRequirement};
+        let raw = r#"{"quilt_loader":{"id":"host","depends":[{"id":"lib","versions":{"any":[">=2","1.x"]}},[{"id":"choice"}]],"breaks":[{"id":"bad","versions":"*"}]}}"#;
+        let meta = QuiltProbe.parse(raw).unwrap();
+        assert_eq!(meta.dependency_details.len(), 3);
+        assert_eq!(meta.dependency_details[0].dialect, VersionDialect::Quilt);
+        assert!(matches!(
+            meta.dependency_details[0].requirement,
+            VersionRequirement::Unknown(_)
+        ));
+        assert_eq!(
+            triage_core::dependency::rescue_dependency_ids(&meta.dependency_details)
+                .collect::<Vec<_>>(),
+            ["lib"]
+        );
+    }
+
+    #[test]
+    fn 条件依赖保留完整表达式且不假装确定关系() {
+        use triage_core::dependency::{DependencyRelation, VersionDialect, VersionRequirement};
+
+        for unless in [
+            serde_json::json!("fallback"),
+            serde_json::json!({"id":"fallback","versions":">=2"}),
+            serde_json::json!(["fallback", {"id":"alternative","versions":"2.x"}]),
+            serde_json::Value::Null,
+        ] {
+            let dependency = serde_json::json!({"id":"primary","versions":">=1","unless":unless});
+            let raw = serde_json::json!({"quilt_loader":{"id":"host","depends":[dependency]}});
+            let meta = QuiltProbe
+                .parse(&raw.to_string())
+                .expect("读取 Quilt 描述符");
+            let [detail] = meta.dependency_details.as_slice() else {
+                panic!("必须保留一条完整的条件依赖");
+            };
+            assert_eq!(detail.mod_id, "primary");
+            assert_eq!(detail.owner_mod_id.as_deref(), Some("host"));
+            assert_eq!(detail.relation, DependencyRelation::Unknown);
+            assert_eq!(detail.dialect, VersionDialect::Quilt);
+            assert_eq!(
+                detail.requirement,
+                VersionRequirement::Unknown(dependency.to_string())
+            );
+        }
+    }
 
     #[test]
     fn 解析_quilt_loader_结构() {
@@ -125,9 +222,9 @@ mod tests {
                     "name": "Example Mod",
                     "description": "一个示例"
                 },
-                "minecraft": { "environment": "client" },
                 "entrypoints": { "client": ["com.example.Client"] }
-            }
+            },
+            "minecraft": { "environment": "client" }
         }"#;
         let m = QuiltProbe.parse(raw).unwrap();
         assert_eq!(m.loader, Loader::Quilt);
@@ -150,6 +247,29 @@ mod tests {
         let raw = r#"{"quilt_loader":{"id":"x"}}"#;
         let m = QuiltProbe.parse(raw).unwrap();
         assert!(m.environment.is_none());
+    }
+
+    #[test]
+    fn 顶层正式环境保留原值且忽略错误嵌套声明() {
+        for (raw, expected) in [
+            (
+                r#"{"quilt_loader":{"id":"测试","minecraft":{"environment":"client"}}}"#,
+                None,
+            ),
+            (
+                r#"{"quilt_loader":{"id":"测试"},"minecraft":{"environment":"dedicated_server"}}"#,
+                Some("dedicated_server"),
+            ),
+            (
+                r#"{"quilt_loader":{"id":"测试","minecraft":{"environment":"client"}},"minecraft":{"environment":"dedicated_server"}}"#,
+                Some("dedicated_server"),
+            ),
+        ] {
+            assert_eq!(
+                QuiltProbe.parse(raw).unwrap().environment.as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

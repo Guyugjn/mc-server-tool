@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { Sidebar } from "./Sidebar";
-import { TopBar } from "./TopBar";
 import { useApp } from "../store/app";
 
 beforeEach(() => {
@@ -76,32 +75,4 @@ describe("导航共享背景分组", () => {
     expect(screen.getByRole("button", { name: "外观" }).getAttribute("aria-current")).toBe("page");
   });
 
-  it("顶部标签共用一组而设置按钮独立，标签切换保留语义", () => {
-    render(<TopBar />);
-    const 标签组 = screen.getByRole("tablist");
-    const 标签 = within(标签组).getAllByRole("tab");
-    expect(标签).toHaveLength(4);
-    expect(标签.map((项) => 项.textContent)).toEqual(["分类结果", "分类日志", "复制到目录", "判定说明"]);
-    expect(标签[0]!.parentElement?.classList.contains("button-group-surface")).toBe(true);
-    expect(标签.every((项) => 项.parentElement === 标签[0]!.parentElement)).toBe(true);
-    expect(标签[0]!.getAttribute("aria-selected")).toBe("true");
-    fireEvent.click(标签[1]!);
-    expect(标签[1]!.getAttribute("aria-selected")).toBe("true");
-    expect(within(标签组).getByRole("button").parentElement).not.toBe(标签[0]!.parentElement);
-  });
-
-  it("目录与清除按钮保持常驻，不因扫描状态变更伸缩工具行", () => {
-    const { container } = render(<TopBar />);
-    const 目录 = screen.getByRole("button", { name: /选择一个.*目录/ });
-    const 清除 = screen.getByRole("button", { name: "清空结果" }) as HTMLButtonElement;
-    const 工具行 = container.querySelector(".classify-path-row");
-    expect(清除.disabled).toBe(true);
-    act(() => useApp.setState({ result: { summary: { total: 1, unresolved: 0 }, finished_at: "2026-01-01T00:00:00Z" } as never }));
-    expect(清除.disabled).toBe(false);
-    expect(目录.parentElement).toBe(工具行);
-    act(() => useApp.setState({ scanning: true }));
-    expect(screen.getByRole("button", { name: "清空结果" })).toBe(清除);
-    expect(清除.disabled).toBe(true);
-    expect(工具行?.querySelectorAll(":scope > button")).toHaveLength(2);
-  });
 });

@@ -17,7 +17,7 @@
  * 用户明确的划分：
  *
  *   功能一「分类模组」：**只**分类，不生成服务端。
- *       选 mods 目录 → 扫描 → 看结果（可导出、可复制到目录）
+ *       选择目录 → 扫描模组 → 分类结果（成功后自动保存副本）
  *
  *   功能二「生成服务端」：**内部也做分类**，但最终产出服务端。
  *       选客户端实例 → 分类 → 选 Java → 配选项 → 生成
@@ -55,8 +55,8 @@ export interface FlowStep {
   id: string;
   /** 这一步对应的模块（点「下一步」时跳到这里） */
   module: Module;
-  /** 分类模块内还要切二级标签时用 */
-  classifyTab?: "results" | "output";
+  /** 分类步骤对应的工作区路由 */
+  classifyTab?: "pick" | "scan" | "results";
 }
 
 /** 流程定义。数组顺序就是线性顺序。 */
@@ -64,9 +64,9 @@ export const FLOWS: Record<FlowId, { label: string; steps: FlowStep[] }> = {
   classify: {
     label: "分类模组",
     steps: [
-      { id: "pick", module: "classify", classifyTab: "results" },
-      { id: "scan", module: "classify", classifyTab: "results" },
-      { id: "review", module: "classify", classifyTab: "results" },
+      { id: "pick", module: "classify", classifyTab: "pick" },
+      { id: "scan", module: "classify", classifyTab: "scan" },
+      { id: "results", module: "classify", classifyTab: "results" },
     ],
   },
   build: {
@@ -90,21 +90,23 @@ export const FLOWS: Record<FlowId, { label: string; steps: FlowStep[] }> = {
  * 显式列出而不是直接传整个 store：这样测试里造一份最小输入就能断言，
  * 不必去构造一个完整的 AppState。
  */
-export interface FlowInput {
+export interface ClassifyFlowInput {
   /** 已选的 mods 目录（空串表示还没选） */
   selectedDir: string;
-  /** 是否正在扫描 */
   scanning: boolean;
-  /** 是否已有扫描结果（本次会话或恢复的上次结果） */
+  /** 当前目录已有完整有效结果。 */
   hasResult: boolean;
+}
+
+export interface FlowInput extends ClassifyFlowInput {
   /** 待确认的条目数 */
   unresolved: number;
   /** 是否已选客户端实例 */
   hasInstance: boolean;
   /** 是否已选 Java */
   hasJava: boolean;
-  /** 输出目录是否已填 */
-  hasOutDir: boolean;
+  /** 是否已从生成选项进入执行步骤。 */
+  optionsReviewed: boolean;
   /** 是否已经生成过服务端 */
   hasBuildResult: boolean;
   /** 用户是否已明确「保留待确认项继续生成」 */
@@ -114,6 +116,21 @@ export interface FlowInput {
 /** 单步状态。 */
 export type StepState = "done" | "current" | "pending";
 
+function isClassifyStepDone(stepId: string, input: ClassifyFlowInput): boolean {
+  switch (stepId) {
+    case "pick": return input.selectedDir.trim().length > 0;
+    case "scan":
+    case "results": return input.hasResult && !input.scanning;
+    default: return false;
+  }
+}
+
+export function classifyStepStates(input: ClassifyFlowInput): StepState[] {
+  const steps = FLOWS.classify.steps;
+  const firstIncomplete = steps.findIndex(({ id }) => !isClassifyStepDone(id, input));
+  return markStepStates(steps, firstIncomplete < 0 ? steps.length : firstIncomplete);
+}
+
 /**
  * 某一步是否已经做完（**不考虑前置**）。
  *
@@ -121,18 +138,7 @@ export type StepState = "done" | "current" | "pending";
  * 用 `stepStates` / `flowProgress`——它们会额外要求前面的步骤都已完成。
  */
 export function isStepDone(flow: FlowId, stepId: string, input: FlowInput): boolean {
-  if (flow === "classify") {
-    switch (stepId) {
-      case "pick":
-        return input.selectedDir.trim().length > 0;
-      case "scan":
-        return input.hasResult && !input.scanning;
-      case "review":
-        return input.hasResult && !input.scanning && input.unresolved === 0;
-      default:
-        return false;
-    }
-  }
+  if (flow === "classify") return isClassifyStepDone(stepId, input);
 
   switch (stepId) {
     case "instance":
@@ -142,7 +148,7 @@ export function isStepDone(flow: FlowId, stepId: string, input: FlowInput): bool
     case "java":
       return input.hasJava;
     case "options":
-      return input.hasOutDir;
+      return input.optionsReviewed;
     case "generate":
       return input.hasBuildResult;
     default:
@@ -185,8 +191,13 @@ export function completedPrefix(flow: FlowId, input: FlowInput): number {
  * 线性流程的全部意义就在于此。
  */
 export function stepStates(flow: FlowId, input: FlowInput): StepState[] {
-  const done = completedPrefix(flow, input);
-  return FLOWS[flow].steps.map((_, i) => {
+  return flow === "classify"
+    ? classifyStepStates(input)
+    : markStepStates(FLOWS[flow].steps, completedPrefix(flow, input));
+}
+
+function markStepStates(steps: FlowStep[], done: number): StepState[] {
+  return steps.map((_, i) => {
     if (i < done) return "done";
     if (i === done) return "current";
     return "pending";

@@ -13,6 +13,10 @@ export function BuildWorkspace({
   reachableStep,
   onSelect,
   blockedReason,
+  navigationLabel,
+  stageIdPrefix,
+  fillContent = false,
+  showFooter = true,
   context,
   children,
 }: {
@@ -21,6 +25,10 @@ export function BuildWorkspace({
   reachableStep: number;
   onSelect: (step: number) => void;
   blockedReason: string;
+  navigationLabel?: string;
+  stageIdPrefix?: string;
+  fillContent?: boolean;
+  showFooter?: boolean;
   context?: ReactNode;
   children: ReactNode;
 }) {
@@ -32,19 +40,22 @@ export function BuildWorkspace({
   }, [activeStep]);
 
   return (
-    <div className="build-workspace-root flex min-h-0 flex-1 flex-col">
+    <div className="build-workspace-root build-launcher-workspace flex min-h-0 flex-1 flex-col">
       <BuildSteps
         steps={steps}
         activeStep={activeStep}
         reachableStep={reachableStep}
         onSelect={onSelect}
         blockedReason={blockedReason}
+        navigationLabel={navigationLabel}
+        stageIdPrefix={stageIdPrefix}
       />
 
       <div className="build-workspace-body">
           <div className="build-workspace-main">
-            <div ref={scrollArea} className="build-workspace-scroll">
-              <details className="build-context-bar mb-3">
+            {fillContent ? children : <div ref={scrollArea} className="build-workspace-scroll">
+              {children}
+              <details className="build-context-bar">
                 <summary className="flex cursor-pointer items-center gap-2 text-meta font-medium text-ink-muted">
                   <Info size={14} aria-hidden />
                   {t("build.workspace.helpTitle")}
@@ -55,9 +66,8 @@ export function BuildWorkspace({
                   {context}
                 </div>
               </details>
-              {children}
-            </div>
-            <footer className="build-workspace-footer flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-4">
+            </div>}
+            {showFooter && <footer className="build-workspace-footer flex flex-wrap items-center justify-between gap-3">
               <Button
                 variant="ghost"
                 icon={<ChevronLeft size={14} />}
@@ -78,7 +88,7 @@ export function BuildWorkspace({
                   {t("build.workspace.next", { step: next.title })}
                 </Button>
               )}
-            </footer>
+            </footer>}
           </div>
       </div>
     </div>

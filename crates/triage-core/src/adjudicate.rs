@@ -12,12 +12,7 @@ use crate::model::{Confidence, Evidence, SideRequirement, Verdict};
 /// `Some(Unresolved)` 与 `None` 都不指向具体分类，不参与投票，
 /// 并归入 `inconclusive`。
 fn points_to_requirement(supports: Option<SideRequirement>) -> Option<SideRequirement> {
-    match supports {
-        Some(SideRequirement::BothSides) => Some(SideRequirement::BothSides),
-        Some(SideRequirement::DisplayOnly) => Some(SideRequirement::DisplayOnly),
-        // 「没查清」与「无所指」在裁决里等价：都不指向任何分类
-        Some(SideRequirement::Unresolved) | None => None,
-    }
+    supports.filter(|side| *side != SideRequirement::Unresolved)
 }
 
 /// 把证据集合裁决成结论。
@@ -93,25 +88,28 @@ fn pick_by_confidence(evidence: &[Evidence]) -> Option<SideRequirement> {
         .filter(|e| e.confidence != Confidence::Hint && points_to_requirement(e.supports).is_some())
         .map(|e| e.confidence)
         .max()?;
-    let mut providers: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+    // 同一来源在最高档给出多种结论时弃权，不能拆成多票。
+    let mut providers: BTreeMap<&str, Option<SideRequirement>> = BTreeMap::new();
     for e in evidence.iter().filter(|e| e.confidence == highest) {
-        let Some(side) = points_to_requirement(e.supports) else {
-            continue;
-        };
-        let vote = providers.entry(e.provider.as_str()).or_default();
-        match side {
-            SideRequirement::BothSides => vote.0 = true,
-            SideRequirement::DisplayOnly => vote.1 = true,
-            SideRequirement::Unresolved => {}
+        if let Some(side) = points_to_requirement(e.supports) {
+            providers
+                .entry(&e.provider)
+                .and_modify(|vote| {
+                    if *vote != Some(side) {
+                        *vote = None;
+                    }
+                })
+                .or_insert(Some(side));
         }
     }
-    let both = providers.values().filter(|(a, b)| *a && !*b).count();
-    let client = providers.values().filter(|(a, b)| *b && !*a).count();
-    match both.cmp(&client) {
-        std::cmp::Ordering::Greater => Some(SideRequirement::BothSides),
-        std::cmp::Ordering::Less => Some(SideRequirement::DisplayOnly),
-        std::cmp::Ordering::Equal => None,
+    let mut counts = std::collections::HashMap::<SideRequirement, usize>::new();
+    for side in providers.into_values().flatten() {
+        *counts.entry(side).or_default() += 1;
     }
+    let high = *counts.values().max()?;
+    let mut winners = counts.into_iter().filter(|(_, count)| *count == high);
+    let (first, _) = winners.next()?;
+    winners.next().is_none().then_some(first)
 }
 
 /// 是否需要二次筛查。
@@ -136,6 +134,25 @@ mod tests {
     }
 
     #[test]
+    fn 可选有独立选票且三方平票不自动剔除() {
+        use SideRequirement::{BothSides, DisplayOnly, ServerOptional, Unresolved};
+        let vote = |provider, side| from(provider, side, Confidence::Verified);
+        let mut evidence = vec![
+            vote("甲", ServerOptional),
+            vote("乙", BothSides),
+            vote("丙", DisplayOnly),
+        ];
+        assert_eq!(adjudicate(evidence.clone()).requirement, Unresolved);
+        evidence.push(vote("丁", ServerOptional));
+        assert_eq!(adjudicate(evidence.clone()).requirement, ServerOptional);
+        evidence.push(vote("丁", DisplayOnly));
+        evidence.push(vote("丁", ServerOptional));
+        assert_eq!(adjudicate(evidence).requirement, Unresolved);
+        assert!(ServerOptional.default_checked());
+        assert!(!Unresolved.default_checked());
+    }
+
+    #[test]
     fn 独立来源多数胜出且重复来源只算一票() {
         let evidence = vec![
             from("甲", SideRequirement::BothSides, Confidence::Probable),
@@ -147,6 +164,30 @@ mod tests {
         assert_eq!(verdict.requirement, SideRequirement::DisplayOnly);
         assert_eq!(verdict.supporting.len(), 2);
         assert_eq!(verdict.dissenting.len(), 2);
+    }
+
+    #[test]
+    fn 内置名单与麦块同档且平台明确及本地声明逐档优先() {
+        use Confidence::{Certain, Curated, Probable, Verified};
+        use SideRequirement::{BothSides, DisplayOnly, Unresolved};
+        let weak = from("项目聚合", BothSides, Probable);
+        let builtin = from("名单", DisplayOnly, Curated);
+        let minekuai = from("麦块", BothSides, Curated);
+        let platform = from("平台", BothSides, Verified);
+        let local = from("本地", DisplayOnly, Certain);
+        for (evidence, expected) in [
+            (vec![weak.clone(), builtin.clone()], DisplayOnly),
+            (
+                vec![weak.clone(), builtin.clone(), minekuai.clone()],
+                Unresolved,
+            ),
+            (vec![builtin.clone(), platform.clone()], BothSides),
+            (vec![weak, builtin, minekuai, platform, local], DisplayOnly),
+        ] {
+            let reversed = evidence.iter().rev().cloned().collect();
+            assert_eq!(adjudicate(evidence).requirement, expected);
+            assert_eq!(adjudicate(reversed).requirement, expected);
+        }
     }
 
     #[test]

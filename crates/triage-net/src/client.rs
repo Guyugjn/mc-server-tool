@@ -5,12 +5,15 @@
 //! 内容不存在这三种情况的后续处理完全不同，混成一个错误会让上层没法
 //! 决定该重试还是该放弃。
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use reqwest::{StatusCode, Url, header};
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 
 use crate::{
     cache::{Cache, CacheKey},
+    destination::{DestinationPolicy, VerifiedDns},
     throttle::{InflightLimiter, InflightPermit, InflightTicket, Permit, SiteLimiter},
 };
 
@@ -40,7 +43,38 @@ pub enum FetchError {
 
     #[error("响应内容无法解析：{0}")]
     Decode(String),
+
+    #[error("连接目标已拒绝：{0}")]
+    Destination(&'static str),
 }
+
+/// 统一展示站点退避，秒数向上取整，避免提示过早重试。
+pub fn rate_limit_reason(retry_after: Option<Duration>) -> String {
+    match retry_after {
+        Some(delay) => {
+            let seconds = delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() != 0));
+            format!("站点限流，本轮停止查询；请至少等待 {seconds} 秒后重试")
+        }
+        None => "站点限流，本轮停止查询；请稍后重试".into(),
+    }
+}
+
+#[derive(Debug)]
+enum PendingRequest {
+    Cancelled,
+    Deadline,
+}
+
+enum ResponseOutcome {
+    Received(reqwest::Response, InflightPermit, Permit),
+    Unsent(PendingRequest),
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_QUEUE_BUDGET: Duration = Duration::from_secs(8);
+const MAX_REDIRECTS: usize = 5;
 
 /// 单个响应的体积上限。
 ///
@@ -49,9 +83,11 @@ pub enum FetchError {
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-enum ResponseKind {
+enum ResponseKind<'a> {
     Json,
     Text,
+    /// 固定官方文件查询，不允许携凭据跳转，也不读写响应缓存。
+    CurseForgeFingerprint(&'a header::HeaderValue),
 }
 
 fn json_cache_key(provider: &str, url: &str, version: &str) -> CacheKey {
@@ -104,6 +140,9 @@ fn is_mcmod_soft_limit(site: &str, body: &str) -> bool {
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
+    destination: DestinationPolicy,
+    #[cfg(any(test, feature = "test-support"))]
+    fingerprint_fixture_port: Option<u16>,
     limiter: SiteLimiter,
     cache: Cache,
     /// 全局在途上限。与 `limiter` 是**两层**：这一层保护本机，那一层保护站点。
@@ -142,10 +181,45 @@ const TCP_KEEPALIVE: Duration = Duration::from_mins(1);
 
 impl HttpClient {
     pub fn new(limiter: SiteLimiter, cache: Cache) -> Result<Self, FetchError> {
-        let inner = reqwest::Client::builder()
+        Self::build(limiter, cache, DestinationPolicy::Sources)
+    }
+
+    /// 供正常本机协议夹具使用；普通构造器始终使用生产来源策略。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_loopback_fixture(limiter: SiteLimiter, cache: Cache) -> Result<Self, FetchError> {
+        Self::build(limiter, cache, DestinationPolicy::LoopbackFixture)
+    }
+
+    /// 离线假服务只能监听本机；不修改普通构造器和生产端点。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_fingerprint_fixture(port: u16) -> Result<Self, FetchError> {
+        let mut client = Self::new_loopback_fixture(
+            SiteLimiter::new(crate::ThrottleConfig::api()),
+            Cache::with_default_ttl(),
+        )?;
+        client.fingerprint_fixture_port = Some(port);
+        Ok(client)
+    }
+
+    fn build(
+        limiter: SiteLimiter,
+        cache: Cache,
+        destination: DestinationPolicy,
+    ) -> Result<Self, FetchError> {
+        let builder = reqwest::Client::builder()
             .user_agent(user_agent())
-            .timeout(Duration::from_secs(20))
+            .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .dns_resolver(Arc::new(VerifiedDns));
+        #[cfg(any(test, feature = "test-support"))]
+        let builder = if matches!(destination, DestinationPolicy::LoopbackFixture) {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let inner = builder
             // ── 连接池：这几个参数必须显式写 ──
             //
             // reqwest 的默认值对「一次性的脚本」是合理的，对「长时间运行、
@@ -164,6 +238,9 @@ impl HttpClient {
 
         Ok(Self {
             inner,
+            destination,
+            #[cfg(any(test, feature = "test-support"))]
+            fingerprint_fixture_port: None,
             limiter,
             cache,
             inflight: InflightLimiter::with_default(),
@@ -186,6 +263,11 @@ impl HttpClient {
     /// 在下一轮扫描开始前更新空闲来源的并发上限。
     pub fn set_site_concurrency_if_idle(&self, site: &str, concurrency: usize) -> bool {
         self.limiter.set_concurrency_if_idle(site, concurrency)
+    }
+
+    /// 返回与发送许可一致的站点并发配置，供上层调度限制等待中的来源任务。
+    pub fn site_concurrency(&self, site: &str) -> usize {
+        self.limiter.concurrency(site)
     }
 
     pub fn cache(&self) -> &Cache {
@@ -211,39 +293,227 @@ impl HttpClient {
             // 站点采用最大截止时间，与扫描层重试等待并行，不叠加整段延迟。
             self.limiter.defer(site, Duration::from_secs(1));
         }
-        FetchError::Transport(error.to_string())
+        FetchError::Transport(
+            if error.is_timeout() {
+                "连接或响应超时"
+            } else if error.is_connect() {
+                "无法连接受信来源，请检查网络或代理配置"
+            } else {
+                "未能完整接收来源响应"
+            }
+            .into(),
+        )
     }
 
+    #[cfg(test)]
     async fn acquire_request(
         &self,
         site: &str,
         ticket: &InflightTicket,
-    ) -> Option<(Permit, InflightPermit)> {
-        let site_permit = tokio::select! {
+    ) -> Result<(Permit, InflightPermit), PendingRequest> {
+        self.acquire_before(site, ticket, Instant::now() + REQUEST_QUEUE_BUDGET)
+            .await
+    }
+
+    async fn acquire_before(
+        &self,
+        site: &str,
+        ticket: &InflightTicket,
+        deadline: Instant,
+    ) -> Result<(Permit, InflightPermit), PendingRequest> {
+        tokio::select! {
             biased;
-            () = ticket.cancelled() => return None,
-            permit = self.limiter.acquire_slot(site) => permit,
-        };
-        loop {
-            let inflight = tokio::select! {
-                biased;
-                () = ticket.cancelled() => return None,
-                permit = ticket.acquire() => permit?,
+            () = ticket.cancelled() => Err(PendingRequest::Cancelled),
+            () = tokio::time::sleep_until(deadline) => Err(PendingRequest::Deadline),
+            result = async {
+                if self.limiter.backoff_remaining(site) >= deadline.saturating_duration_since(Instant::now()) {
+                    return Err(PendingRequest::Deadline);
+                }
+                let site_permit = self.limiter.acquire_slot(site).await;
+                loop {
+                    let inflight = ticket.acquire().await.ok_or(PendingRequest::Cancelled)?;
+                    if ticket.is_closed() {
+                        return Err(PendingRequest::Cancelled);
+                    }
+                    let wait = site_permit.wait_to_start_before(Some(deadline))
+                        .ok_or(PendingRequest::Deadline)?;
+                    if wait.is_zero() {
+                        return Ok((site_permit, inflight));
+                    }
+                    // 站点间隔等待期间归还全局额度，其他站点可以继续。
+                    drop(inflight);
+                    tokio::time::sleep(wait).await;
+                }
+            } => result,
+        }
+    }
+
+    fn request_not_sent<T>(&self, site: &str, reason: PendingRequest) -> FetchOutcome<T> {
+        match reason {
+            PendingRequest::Cancelled => FetchOutcome::Failed("本次扫描已取消".into()),
+            PendingRequest::Deadline => {
+                let backoff = self.limiter.backoff_remaining(site);
+                tracing::warn!(
+                    site,
+                    backoff_secs = backoff.as_secs(),
+                    "等待发送预算已用尽，未发送请求"
+                );
+                if backoff.is_zero() {
+                    FetchOutcome::Failed("等待请求许可超时，本次请求未发出".into())
+                } else {
+                    FetchOutcome::RateLimited {
+                        retry_after: Some(backoff),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn request_response(
+        &self,
+        site: &str,
+        mut url: Url,
+        mut body: Option<&str>,
+        kind: ResponseKind<'_>,
+        ticket: &InflightTicket,
+        timeout: Duration,
+    ) -> Result<ResponseOutcome, FetchError> {
+        // 排队和网络分别计时，跳转不能重置任何一种预算。
+        let mut waiting_budget = REQUEST_QUEUE_BUDGET;
+        let mut network_budget = timeout;
+        for hop in 0..=MAX_REDIRECTS {
+            if network_budget.is_zero() {
+                return Err(FetchError::Transport("来源跳转链超过网络时限".into()));
+            }
+            let queued_at = Instant::now();
+            let (site_permit, inflight) = match self
+                .acquire_before(site, ticket, queued_at + waiting_budget)
+                .await
+            {
+                Ok(permits) => permits,
+                Err(reason) => return Ok(ResponseOutcome::Unsent(reason)),
             };
-            if ticket.is_closed() {
-                return None;
+            waiting_budget = waiting_budget.saturating_sub(queued_at.elapsed());
+            let request = match body {
+                Some(body) => self
+                    .inner
+                    .post(url.clone())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body.to_owned()),
+                None => self.inner.get(url.clone()),
             }
-            let wait = site_permit.wait_to_start();
-            if wait.is_zero() {
-                return Some((site_permit, inflight));
-            }
-            // 站点间隔等待期间归还全局额度，其他站点可以继续。
-            drop(inflight);
-            tokio::select! {
+            .timeout(network_budget)
+            .header(
+                header::ACCEPT,
+                "application/json, text/html;q=0.9, */*;q=0.8",
+            );
+            let request = match kind {
+                ResponseKind::CurseForgeFingerprint(key) => request.header("x-api-key", key),
+                _ => request,
+            };
+            let sent_at = Instant::now();
+            let response = tokio::select! {
                 biased;
-                () = ticket.cancelled() => return None,
-                () = tokio::time::sleep(wait) => {},
+                () = ticket.cancelled() => return Ok(ResponseOutcome::Unsent(PendingRequest::Cancelled)),
+                response = request.send() => response.map_err(|error| self.transport_failure(site, &inflight, &error))?,
+            };
+            network_budget = network_budget.saturating_sub(sent_at.elapsed());
+            let status = response.status();
+            if !matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    // 在释放许可前发布退避。没有有效秒数时保留原有保守默认值。
+                    let delay = response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| {
+                            let value = value.trim();
+                            (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+                                .then(|| Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
+                        })
+                        .unwrap_or(Duration::from_secs(5));
+                    self.limiter.defer(site, delay);
+                }
+                return Ok(ResponseOutcome::Received(response, inflight, site_permit));
             }
+            if matches!(kind, ResponseKind::CurseForgeFingerprint(_)) {
+                return Err(FetchError::Destination("带凭据的文件指纹请求不允许跳转"));
+            }
+            if hop == MAX_REDIRECTS {
+                return Err(FetchError::Destination("来源跳转次数超过上限"));
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(FetchError::Destination("跳转响应缺少有效地址"))?;
+            let next = self.destination.redirect(site, &url, location)?;
+            if body.is_some() {
+                if matches!(
+                    status,
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                ) {
+                    body = None;
+                } else if url.origin() != next.origin() {
+                    return Err(FetchError::Destination(
+                        "批量查询正文不能随跳转发送至其他主机",
+                    ));
+                }
+            }
+            url = next;
+        }
+        Err(FetchError::Destination("来源跳转次数超过上限"))
+    }
+
+    /// 使用相同的目标校验、逐跳限制及站点退避探测响应状态，不读正文、不读写缓存。
+    pub async fn check_endpoint(&self, site: &str, url: &str) -> (bool, String) {
+        let result = async {
+            let url = self.destination.parse(site, url)?;
+            // 自检与扫描共享站点限额，取消扫描不会影响用户主动发起的只读自检。
+            let ticket = InflightLimiter::new(1).ticket();
+            self.request_response(
+                site,
+                url,
+                None,
+                ResponseKind::Text,
+                &ticket,
+                Duration::from_secs(8),
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(ResponseOutcome::Received(response, _, _)) if response.status().is_success() => {
+                (true, format!("响应正常（{}）", response.status()))
+            }
+            Ok(ResponseOutcome::Received(response, _, _))
+                if response.status() == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                (
+                    false,
+                    rate_limit_reason(Some(self.limiter.backoff_remaining(site))),
+                )
+            }
+            Ok(ResponseOutcome::Received(response, _, _)) => {
+                (false, format!("返回状态码 {}", response.status()))
+            }
+            Ok(ResponseOutcome::Unsent(reason)) => {
+                match self.request_not_sent::<()>(site, reason) {
+                    FetchOutcome::RateLimited { retry_after } => {
+                        (false, rate_limit_reason(retry_after))
+                    }
+                    FetchOutcome::Failed(reason) => (false, reason),
+                    _ => (false, "没有发送自检请求".into()),
+                }
+            }
+            Err(error) => (false, error.to_string()),
         }
     }
 
@@ -294,9 +564,95 @@ impl HttpClient {
             site,
             json_cache_key(provider, url, version),
             url,
-            (ResponseKind::Json, |body| {
+            (ResponseKind::Json, None, |body| {
                 serde_json::from_str(body).map_err(|error| FetchError::Decode(error.to_string()))
             }),
+            |_, value| FetchOutcome::Ok(value),
+            ticket,
+        )
+        .await
+    }
+
+    /// 只读 JSON POST 查询；请求正文参与缓存身份，复用 GET 的限流与取消票据。
+    /// 解码器在缓存与网络两条路径均执行，禁止把不合契约的响应固化。
+    pub async fn post_json_versioned_with_ticket<T: DeserializeOwned>(
+        &self,
+        site: &str,
+        provider: &str,
+        url: &str,
+        body: &str,
+        ticket: &InflightTicket,
+    ) -> Result<FetchOutcome<T>, FetchError> {
+        const MAX_QUERY_BYTES: usize = 64 * 1024;
+        if body.len() > MAX_QUERY_BYTES {
+            return Err(FetchError::Decode("批量查询正文超过上限".into()));
+        }
+        // CacheKey 会折叠大小写；正文编码成十六进制，保留 JSON 字符串的大小写身份。
+        let mut body_key = String::with_capacity(body.len() * 2);
+        for byte in body.bytes() {
+            use std::fmt::Write as _;
+            write!(&mut body_key, "{byte:02x}").expect("写入字符串不会失败");
+        }
+        self.get_validated(
+            site,
+            json_cache_key(provider, &format!("POST:{url}\\0{body_key}"), ""),
+            url,
+            (ResponseKind::Json, Some(body), |text| {
+                serde_json::from_str(text).map_err(|error| FetchError::Decode(error.to_string()))
+            }),
+            |_, value| FetchOutcome::Ok(value),
+            ticket,
+        )
+        .await
+    }
+
+    /// 查询 Minecraft 的官方文件指纹。调用方不能选择目标或传入任意请求正文。
+    pub async fn curseforge_fingerprints<T: DeserializeOwned>(
+        &self,
+        fingerprints: &[u32],
+        key: &str,
+        ticket: &InflightTicket,
+    ) -> Result<FetchOutcome<T>, FetchError> {
+        let url = "https://api.curseforge.com/v1/fingerprints/432";
+        #[cfg(any(test, feature = "test-support"))]
+        let fixture = self
+            .fingerprint_fixture_port
+            .map(|port| format!("http://127.0.0.1:{port}/v1/fingerprints/432"));
+        #[cfg(any(test, feature = "test-support"))]
+        let url = fixture.as_deref().unwrap_or(url);
+        self.curseforge_fingerprints_at(url, fingerprints, key, ticket)
+            .await
+    }
+
+    async fn curseforge_fingerprints_at<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        fingerprints: &[u32],
+        key: &str,
+        ticket: &InflightTicket,
+    ) -> Result<FetchOutcome<T>, FetchError> {
+        if fingerprints.is_empty() || fingerprints.len() > 64 {
+            return Err(FetchError::Decode("文件指纹批次须含 1 至 64 项".into()));
+        }
+        if !(16..=4096).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(FetchError::Destination("官方凭据格式无效"));
+        }
+        let mut header = header::HeaderValue::from_str(key)
+            .map_err(|_| FetchError::Destination("官方凭据格式无效"))?;
+        header.set_sensitive(true);
+        let body = serde_json::json!({"fingerprints": fingerprints}).to_string();
+        self.get_validated(
+            "curseforge",
+            json_cache_key("curseforge-fingerprint", url, ""),
+            url,
+            (
+                ResponseKind::CurseForgeFingerprint(&header),
+                Some(&body),
+                |text| {
+                    serde_json::from_str(text)
+                        .map_err(|_| FetchError::Decode("官方文件匹配响应不符合协议".into()))
+                },
+            ),
             |_, value| FetchOutcome::Ok(value),
             ticket,
         )
@@ -335,7 +691,7 @@ impl HttpClient {
             site,
             CacheKey::with_version(provider, url, version),
             url,
-            (ResponseKind::Text, |body| Ok(body.to_owned())),
+            (ResponseKind::Text, None, |body| Ok(body.to_owned())),
             |body, _| FetchOutcome::FromCache(body),
             &ticket,
         )
@@ -349,12 +705,38 @@ impl HttpClient {
         site: &str,
         key: CacheKey,
         url: &str,
-        (kind, decode): (ResponseKind, impl Fn(&str) -> Result<T, FetchError>),
+        (kind, request_body, decode): (
+            ResponseKind<'_>,
+            Option<&str>,
+            impl Fn(&str) -> Result<T, FetchError>,
+        ),
         cached: impl FnOnce(String, T) -> FetchOutcome<T>,
         ticket: &InflightTicket,
     ) -> Result<FetchOutcome<T>, FetchError> {
+        let private_query = matches!(kind, ResponseKind::CurseForgeFingerprint(_));
+        let target = self.destination.parse(
+            if private_query {
+                "curseforge-fingerprint"
+            } else {
+                site
+            },
+            url,
+        )?;
+        if ticket.is_closed() {
+            return Ok(self.request_not_sent(site, PendingRequest::Cancelled));
+        }
+        // 旧磁盘条目未经过逐跳验证，不作为新版可信证据复用。
+        let key = if matches!(self.destination, DestinationPolicy::Sources) {
+            CacheKey {
+                provider: format!("https-vetted-v1:{}", key.provider),
+                ..key
+            }
+        } else {
+            key
+        };
         let generation = self.cache.generation().await;
-        if let Some(hit) = self.cache.get(&key).await
+        if !private_query
+            && let Some(hit) = self.cache.get(&key).await
             && !is_mcmod_soft_limit(site, &hit)
         {
             match decode(&hit) {
@@ -367,38 +749,21 @@ impl HttpClient {
             }
         }
 
-        let Some((_permit, inflight)) = self.acquire_request(site, ticket).await else {
-            return Ok(FetchOutcome::Failed("本次扫描已取消，请求未发出".into()));
+        let (mut response, inflight, site_permit) = match self
+            .request_response(site, target, request_body, kind, ticket, REQUEST_TIMEOUT)
+            .await?
+        {
+            ResponseOutcome::Received(response, inflight, permit) => (response, inflight, permit),
+            ResponseOutcome::Unsent(reason) => return Ok(self.request_not_sent(site, reason)),
         };
-
-        // 必须是 `mut`：下面用 `chunk()` 流式读取，它要可变借用
-        let mut response = self
-            .inner
-            .get(url)
-            .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
-            .send()
-            .await
-            .map_err(|error| self.transport_failure(site, &inflight, &error))?;
-
         let status = response.status();
-
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == StatusCode::NOT_FOUND {
             return Ok(FetchOutcome::NotFound);
         }
-
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            // 优先读 Retry-After，没有就给一个保守的默认值
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .or(Some(Duration::from_secs(5)));
-            if let Some(delay) = retry_after {
-                self.limiter.defer(site, delay);
-            }
-            return Ok(FetchOutcome::RateLimited { retry_after });
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Ok(FetchOutcome::RateLimited {
+                retry_after: Some(self.limiter.backoff_remaining(site)),
+            });
         }
 
         if !status.is_success() {
@@ -435,11 +800,11 @@ impl HttpClient {
         }
 
         let mut body_bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| self.transport_failure(site, &inflight, &error))?
-        {
+        while let Some(chunk) = tokio::select! {
+            biased;
+            () = ticket.cancelled() => return Ok(FetchOutcome::Failed("本次扫描已取消".into())),
+            chunk = response.chunk() => chunk.map_err(|error| self.transport_failure(site, &inflight, &error))?,
+        } {
             if body_bytes.len() as u64 + chunk.len() as u64 > MAX_BODY_BYTES {
                 return Err(FetchError::Decode(format!(
                     "响应体超过 {MAX_BODY_BYTES} 字节上限，已中止读取"
@@ -447,9 +812,10 @@ impl HttpClient {
             }
             body_bytes.extend_from_slice(&chunk);
         }
+        drop(response);
 
         let body = match kind {
-            ResponseKind::Json => {
+            ResponseKind::Json | ResponseKind::CurseForgeFingerprint(_) => {
                 let mut body = String::from_utf8(body_bytes)
                     .map_err(|error| FetchError::Decode(error.to_string()))?;
                 if body.starts_with('\u{feff}') {
@@ -477,9 +843,11 @@ impl HttpClient {
         if soft_limited {
             self.limiter.defer(site, Duration::from_millis(1500));
         }
+        // 完整接收并处理限流后，后续解码和缓存等待不占网络许可。
+        drop((inflight, site_permit));
         // JSON 必须同时满足语法及调用方必填字段约束，不能把一次坏响应固化。
         let value = decode(&body)?;
-        if !soft_limited && !looks_like_block_page(&body) {
+        if !private_query && !soft_limited && !looks_like_block_page(&body) {
             self.cache.put_if_current(key, body, generation).await;
         }
 
@@ -503,6 +871,44 @@ mod tests {
     #[derive(Debug, serde::Deserialize)]
     struct 必填响应 {
         required: String,
+    }
+
+    #[tokio::test]
+    async fn 官方指纹携凭据时拒绝同源跳转且不缓存回显() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            HttpClient::new_fingerprint_fixture(listener.local_addr().unwrap().port()).unwrap();
+        let task = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue".to_owned(),
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    let mut buf = [0; 1024]; let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0 && request.len() < 8192);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                assert!(request.starts_with(b"POST /v1/fingerprints/432 HTTP/1.1\r\n"));
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let ticket = client.inflight.ticket();
+        let attempt =
+            || client.curseforge_fingerprints::<bool>(&[123], "offline-fixture-only", &ticket);
+        assert!(matches!(attempt().await, Err(FetchError::Destination(_))));
+        assert!(matches!(attempt().await, Ok(FetchOutcome::Ok(true))));
+        assert!(matches!(
+            attempt().await,
+            Err(FetchError::Status { status: 401 })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// 只接受预定次数的本机 GET；多发请求会因监听关闭而使调用失败。
@@ -558,6 +964,115 @@ mod tests {
             .build()
             .unwrap();
         client
+    }
+
+    #[tokio::test]
+    async fn 同源正常跳转由自检逐跳发送并返回最终状态() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (path, response) in [
+                (
+                    "/status",
+                    "HTTP/1.1 302 Found\r\nLocation: /status/ready\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "/status/ready",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let len = stream.read(&mut request).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&request[..len])
+                        .starts_with(&format!("GET {path} HTTP/1.1\r\n"))
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let result = 本机客户端().check_endpoint("mcmod", &url).await;
+        assert_eq!(result, (true, "响应正常（200 OK）".into()));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 一小时退避跨扫描保留且预算内不再发送() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let response = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await.unwrap();
+        };
+        let client = 本机客户端();
+        let (first, ()) = tokio::join!(client.get_text("mcmod", "测试", &url), response);
+        assert!(
+            matches!(first.unwrap(), FetchOutcome::RateLimited { retry_after: Some(delay) } if delay > Duration::from_secs(3599))
+        );
+        client.inflight.close();
+        assert!(client.inflight.rebuild_if_closed());
+        let started = Instant::now();
+        let second = client.get_text("mcmod", "测试", &url).await.unwrap();
+        let FetchOutcome::RateLimited {
+            retry_after: Some(delay),
+        } = second
+        else {
+            panic!("下一轮应报告仍在站点退避");
+        };
+        assert!(delay > Duration::from_secs(3599));
+        assert!(rate_limit_reason(Some(delay)).contains("3600 秒"));
+        assert!(started.elapsed() < REQUEST_QUEUE_BUDGET);
+        assert_eq!(client.inflight.available_permits(), 2);
+        assert!(
+            client
+                .acquire_request("另一来源", &client.inflight.ticket())
+                .await
+                .is_ok()
+        );
+        let no_request = tokio::time::timeout(REQUEST_QUEUE_BUDGET, listener.accept()).await;
+        assert!(no_request.is_err(), "仍处于站点退避时不得连接");
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(
+            client
+                .acquire_request("mcmod", &client.inflight.ticket())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 全局排队到期不预占站点后续请求时刻() {
+        let client = 测试客户端(1, Duration::from_secs(5), 1);
+        let held = client.inflight.acquire().await.unwrap();
+        let start = Instant::now();
+        let result = client
+            .acquire_request("麦块", &client.inflight.ticket())
+            .await;
+        assert!(matches!(result, Err(PendingRequest::Deadline)));
+        assert!(start.elapsed() >= REQUEST_QUEUE_BUDGET);
+        drop(held);
+        let now = Instant::now();
+        assert!(
+            client
+                .acquire_request("麦块", &client.inflight.ticket())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            now.elapsed(),
+            Duration::ZERO,
+            "到期未发送的请求不得预占下一次时刻"
+        );
     }
 
     #[tokio::test]
@@ -650,6 +1165,9 @@ mod tests {
             fresh.get(&key).await.as_deref(),
             Some(r#"{"required":"磁盘新结果"}"#)
         );
+        drop(fresh);
+        drop(client);
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1017,7 +1535,7 @@ mod tests {
             concurrency,
             min_interval: interval,
         });
-        HttpClient::new(limiter, Cache::with_default_ttl())
+        HttpClient::new_loopback_fixture(limiter, Cache::with_default_ttl())
             .expect("测试客户端应能构造")
             .with_inflight(InflightLimiter::new(inflight))
     }
@@ -1123,7 +1641,7 @@ mod tests {
             client
                 .acquire_request("新站", &client.inflight.ticket())
                 .await
-                .is_some(),
+                .is_ok(),
             "重建后新请求可获取许可"
         );
     }

@@ -7,8 +7,10 @@
 #![warn(missing_docs)]
 
 pub mod adjudicate;
+pub mod dependency;
 pub mod fingerprint;
 pub mod model;
+pub mod preflight;
 pub mod rescue;
 pub mod rules;
 pub mod text;

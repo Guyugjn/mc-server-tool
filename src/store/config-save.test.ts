@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/bridge", () => ({
+  IN_TAURI: false,
   saveConfig: vi.fn(async () => {}),
   formatUserError: (e: unknown) => e instanceof Error ? e.message : String(e),
 }));
@@ -90,6 +91,63 @@ describe("配置保存队列", () => {
     expect(useApp.getState().config?.ui.theme).toBe("dark");
     expect(useApp.getState().configError).toBeNull();
     expect(pendingSaveState().error).toBeNull();
+  });
+
+  it("失败后明确重试会重新提交原修改，成功前不清除错误", async () => {
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
+    const patch = patchTheme("dark");
+    await useApp.getState().flushConfig(); await patch;
+    const disk = deferred();
+    vi.mocked(api.saveConfig).mockReturnValueOnce(disk.promise);
+    const retry = useApp.getState().retryConfigSave();
+    await Promise.resolve();
+    expect(api.saveConfig).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.saveConfig).mock.calls[1]![0].ui.theme).toBe("dark");
+    expect(pendingSaveState().error).toBe("磁盘不可写");
+    disk.resolve(); await retry;
+    expect(pendingSaveState().error).toBeNull();
+    expect(useApp.getState().config?.ui.theme).toBe("dark");
+  });
+
+  it("失败后新修改优先，未再次编辑的失败字段仍保留并与新改判合并", async () => {
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
+    const first = patchTheme("dark");
+    await useApp.getState().flushConfig(); await first;
+    useApp.setState((s) => ({ config: { ...s.config!, overrides: [{ mod_id: "新改判" }] as never } }));
+    const second = useApp.getState().patchConfig((c) => { c.ui.density = "compact"; });
+    await useApp.getState().flushConfig(); await second;
+    expect(vi.mocked(api.saveConfig).mock.calls[1]![0]).toMatchObject({ ui: { theme: "dark", density: "compact" }, overrides: [{ mod_id: "新改判" }] });
+    const third = patchTheme("light");
+    await useApp.getState().flushConfig(); await third;
+    expect(vi.mocked(api.saveConfig).mock.calls[2]![0].ui.theme).toBe("light");
+  });
+
+  it("重试在途时新修改不会被失败快照覆盖", async () => {
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
+    const first = patchTheme("dark");
+    await useApp.getState().flushConfig(); await first;
+    const disk = deferred();
+    vi.mocked(api.saveConfig).mockReturnValueOnce(disk.promise);
+    const retry = useApp.getState().retryConfigSave();
+    await Promise.resolve();
+    const newer = patchTheme("light");
+    disk.resolve(); await Promise.all([retry, newer]);
+    expect(vi.mocked(api.saveConfig).mock.calls.at(-1)![0].ui.theme).toBe("light");
+    expect(useApp.getState().config?.ui.theme).toBe("light");
+  });
+
+  it("新编辑明确选回原值时覆盖先前失败值，重试再次失败也不假报成功", async () => {
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("首次失败"));
+    const first = patchTheme("dark");
+    await useApp.getState().flushConfig(); await first;
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("第二次失败"));
+    const newer = patchTheme("light");
+    await useApp.getState().flushConfig(); await newer;
+    expect(vi.mocked(api.saveConfig).mock.calls[1]![0].ui.theme).toBe("light");
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("仍不可写"));
+    await useApp.getState().retryConfigSave();
+    expect(pendingSaveState().error).toBe("仍不可写");
+    expect(api.saveConfig).toHaveBeenCalledTimes(3);
   });
 
   it("没有后续修改时，保存失败仍回滚并保留可见错误", async () => {

@@ -145,6 +145,10 @@ pub fn inspect(java_exe: &Path, source: &str) -> Option<JavaRuntime> {
     }
     let output = child.wait_with_output().ok()?;
 
+    if !output.status.success() {
+        return None;
+    }
+
     let text = if output.stderr.is_empty() {
         String::from_utf8_lossy(&output.stdout).to_string()
     } else {
@@ -199,8 +203,6 @@ fn candidate_paths() -> Vec<(PathBuf, &'static str)> {
 
 #[cfg(windows)]
 fn windows_candidates() -> Vec<(PathBuf, &'static str)> {
-    use std::sync::OnceLock;
-
     // 常见安装根目录
     let roots = [
         r"C:\Program Files\Java",
@@ -216,8 +218,7 @@ fn windows_candidates() -> Vec<(PathBuf, &'static str)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
 
     // 注册表里登记的 JDK
-    static REGISTRY_CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    let reg = REGISTRY_CACHE.get_or_init(registry_java_homes);
+    let reg = registry_java_homes();
 
     let mut out: Vec<(PathBuf, &'static str)> = reg
         .iter()
@@ -313,24 +314,33 @@ fn registry_java_homes() -> Vec<PathBuf> {
 /// 同一路径只保留一条，同一主版本只保留一个（避免列出十几个
 /// 打不开的重复项）。
 ///
-/// **进程内只扫一次。** 探测要跑十几次 `java -version`，每次几十到几百毫秒，
+/// **普通发现复用缓存。** 探测要跑十几次 `java -version`，每次几十到几百毫秒，
 /// 而且用户每次切进「生成服务端」页都会触发一次。缓存之后第二次是纯内存读取。
 /// 用户主动点「重新扫描」时走 `discover_fresh`。
 pub fn discover() -> Vec<JavaRuntime> {
-    use std::sync::OnceLock;
-
-    static CACHE: OnceLock<Vec<JavaRuntime>> = OnceLock::new();
-    CACHE.get_or_init(scan_all).clone()
+    cached_discovery(&JAVA_CACHE, false, scan_all)
 }
 
-/// 强制重新扫描，绕过缓存。
-///
-/// 用户刚装完一个 Java 时会用到——这时缓存里是旧结果。
-/// 注意：这个函数**不会**更新 `discover` 的缓存，因为 OnceLock 装进去就改不了。
-/// 结果是「重新扫描」看到新的，而下次进页面又回到旧的那份。
-/// 为了不制造这种前后不一致，调用方应把新结果自己存到状态里用。
+/// 重新探测并替换同一份缓存，之后的自动选择能看到新安装或卸载的 Java。
 pub fn discover_fresh() -> Vec<JavaRuntime> {
-    scan_all()
+    cached_discovery(&JAVA_CACHE, true, scan_all)
+}
+
+type DiscoveryCache = std::sync::Mutex<Option<Vec<JavaRuntime>>>;
+static JAVA_CACHE: DiscoveryCache = std::sync::Mutex::new(None);
+
+fn cached_discovery(
+    cache: &DiscoveryCache,
+    force: bool,
+    scan: impl FnOnce() -> Vec<JavaRuntime>,
+) -> Vec<JavaRuntime> {
+    let mut value = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if force || value.is_none() {
+        *value = Some(scan());
+    }
+    value.as_deref().unwrap_or_default().to_vec()
 }
 
 /// 实际执行探测。
@@ -353,10 +363,15 @@ fn scan_all() -> Vec<JavaRuntime> {
     }
 
     // 按主版本降序；同版本优先 64 位
+    let arch_rank = |arch: &str| match arch {
+        "64" => 0,
+        "32" => 1,
+        _ => 2,
+    };
     found.sort_by(|a, b| {
         b.major
             .cmp(&a.major)
-            .then_with(|| b.arch.cmp(&a.arch))
+            .then_with(|| arch_rank(&a.arch).cmp(&arch_rank(&b.arch)))
             .then_with(|| a.path.cmp(&b.path))
     });
 
@@ -392,6 +407,27 @@ pub fn pick_for(major: u32, runtimes: &[JavaRuntime]) -> Option<&JavaRuntime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 强制发现后自动选择使用新结果且空集也能替换旧值() {
+        let cache = DiscoveryCache::default();
+        let scan = |major: u32| {
+            vec![JavaRuntime {
+                path: "示例".into(),
+                version: major.to_string(),
+                major,
+                arch: "64".into(),
+                vendor: "测试".into(),
+                source: "path".into(),
+            }]
+        };
+        assert_eq!(cached_discovery(&cache, false, || scan(17))[0].major, 17);
+        assert_eq!(cached_discovery(&cache, true, || scan(25))[0].major, 25);
+        let current = cached_discovery(&cache, false, || panic!("普通发现不应再次执行"));
+        assert_eq!(pick_for(25, &current).unwrap().major, 25);
+        assert!(cached_discovery(&cache, true, Vec::new).is_empty());
+        assert!(cached_discovery(&cache, false, || panic!("空集也是有效缓存")).is_empty());
+    }
 
     #[test]
     fn 解析新版版号() {

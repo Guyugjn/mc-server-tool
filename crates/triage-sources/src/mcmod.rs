@@ -22,6 +22,7 @@
 //! 额外的重型依赖。接口已经预留（见 [`McModSource::prerequisite`]）。
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequirement, text};
 use triage_net::{FetchOutcome, HttpClient};
 
@@ -93,8 +94,8 @@ enum SearchPage {
     Html(String),
     /// 站点软限流：「搜索太频繁，请稍后再试」（重试一次仍是它才算数）
     TooFrequent,
-    /// HTTP 429
-    RateLimited,
+    /// HTTP 429 或仍在等待已记录的退避
+    RateLimited(Option<std::time::Duration>),
     /// 404
     NotFound,
     /// 其他失败
@@ -118,7 +119,7 @@ async fn fetch_search_page(http: &HttpClient, url: &str, version: &str) -> Searc
                     SearchPage::Html(h)
                 }
             }
-            Ok(FetchOutcome::RateLimited { .. }) => SearchPage::RateLimited,
+            Ok(FetchOutcome::RateLimited { retry_after }) => SearchPage::RateLimited(retry_after),
             Ok(FetchOutcome::NotFound) => SearchPage::NotFound,
             Ok(FetchOutcome::Failed(msg)) => SearchPage::Failed(format!("搜索失败：{msg}")),
             Err(e) => SearchPage::Failed(format!("请求异常：{e}")),
@@ -164,11 +165,34 @@ impl RemoteSource for McModSource {
 
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut tried: Vec<(&str, AttemptOutcome)> = Vec::new();
+        let identity = SearchIdentity {
+            display_name: &profile.display_name,
+            mod_id: &profile.mod_id,
+            descriptor_read: profile.descriptor_read,
+            file_name: &profile.file_name,
+        };
         for query in queries.iter().take(QUERY_ATTEMPTS) {
-            let search_url = format!("{SEARCH_BASE}?key={}&filter=1&mold=0", urlencode(query));
+            if query.chars().count() <= 2
+                && !exact_name(identity.display_name, query)
+                && !exact_name(identity.mod_id, query)
+                && candidates.iter().any(|candidate| {
+                    candidate_rank(&candidate.title, identity) == Some(CandidateVerification::Exact)
+                })
+            {
+                continue;
+            }
+            let search_url = format!("{SEARCH_BASE}?key={}&filter=1&mold=0", percent_query(query));
             let html = match fetch_search_page(http, &search_url, &profile.version).await {
                 SearchPage::Html(h) => h,
-                SearchPage::TooFrequent | SearchPage::RateLimited => {
+                SearchPage::RateLimited(retry_after) => {
+                    return vec![inconclusive_kind(
+                        SITE,
+                        "MC百科",
+                        EvidenceKind::RateLimited,
+                        triage_net::rate_limit_reason(retry_after),
+                    )];
+                }
+                SearchPage::TooFrequent => {
                     return vec![inconclusive_kind(
                         "mcmod",
                         "MC百科",
@@ -213,13 +237,7 @@ impl RemoteSource for McModSource {
             }
         }
 
-        let ranked = rank_candidates(
-            &candidates,
-            &queries,
-            &profile.display_name,
-            &profile.mod_id,
-        );
-        let selected = match unique_exact_candidate(&ranked) {
+        let selected = match select_candidate(&candidates, identity) {
             Ok(selected) => selected,
             Err(count) => {
                 return vec![inconclusive(
@@ -229,7 +247,7 @@ impl RemoteSource for McModSource {
                 )];
             }
         };
-        let Some(idx) = selected else {
+        let Some((candidate, verification)) = selected else {
             let detail = if candidates.is_empty() {
                 tried
                     .iter()
@@ -249,17 +267,9 @@ impl RemoteSource for McModSource {
                 },
             )];
         };
-        let candidate = &candidates[idx];
-        let Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) = http
-            .get_text_versioned(SITE, "mcmod-page", &candidate.url, &profile.version)
-            .await
-        else {
-            return vec![inconclusive_kind(
-                "mcmod",
-                "MC百科",
-                EvidenceKind::NetworkError,
-                "找到条目但详情页读取失败",
-            )];
+        let page = match fetch_detail_page(http, &candidate.url, &profile.version).await {
+            Ok(page) => page,
+            Err(evidence) => return vec![evidence],
         };
         if looks_like_captcha(&page) || looks_like_too_frequent(&page) {
             return vec![inconclusive_kind(
@@ -269,13 +279,43 @@ impl RemoteSource for McModSource {
                 "条目页面需要验证或访问受限",
             )];
         }
-        vec![extract_environment_evidence(
+        vec![candidate_environment_evidence(
             &page,
-            &candidate.url,
-            &candidate.title,
-            text::NameMatch::Exact,
+            candidate,
+            verification,
+            identity,
         )]
     }
+}
+
+async fn fetch_detail_page(
+    http: &HttpClient,
+    url: &str,
+    version: &str,
+) -> Result<String, Evidence> {
+    let (kind, reason) = match http
+        .get_text_versioned(SITE, "mcmod-page", url, version)
+        .await
+    {
+        Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) => return Ok(page),
+        Ok(FetchOutcome::RateLimited { retry_after }) => (
+            EvidenceKind::RateLimited,
+            format!("条目详情页：{}", triage_net::rate_limit_reason(retry_after)),
+        ),
+        Ok(FetchOutcome::NotFound) => (
+            EvidenceKind::NotFound,
+            "找到条目但详情页已不存在".to_owned(),
+        ),
+        Ok(FetchOutcome::Failed(reason)) => (
+            EvidenceKind::NetworkError,
+            format!("条目详情页读取失败：{reason}"),
+        ),
+        Err(error) => (
+            EvidenceKind::NetworkError,
+            format!("条目详情页请求异常：{error}"),
+        ),
+    };
+    Err(inconclusive_kind("mcmod", "MC百科", kind, reason))
 }
 
 /// 一条搜索结果。
@@ -347,10 +387,9 @@ pub fn find_class_candidates(html: &str, limit: usize) -> Vec<Candidate> {
         let href = &region[abs..abs + end_rel];
         cursor = abs + end_rel;
 
-        if !is_class_link(href) {
+        let Some(url) = canonical_class_url(href) else {
             continue;
-        }
-        let url = absolute_url(href);
+        };
         if out.iter().any(|c| c.url == url) {
             continue;
         }
@@ -411,40 +450,28 @@ fn extract_anchor_text(after_href: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 判断是不是模组详情页链接。
-fn is_class_link(href: &str) -> bool {
-    let path = href
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.mcmod.cn");
-
-    let Some(rest) = path.strip_prefix("/class/") else {
-        return false;
-    };
-    let Some(num) = rest.strip_suffix(".html") else {
-        return false;
-    };
-    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
-}
-
-fn absolute_url(href: &str) -> String {
-    if href.starts_with("http") {
-        href.to_string()
-    } else if href.starts_with("//") {
-        format!("https:{href}")
-    } else {
-        format!("{PAGE_BASE}{href}")
+/// 只提取条目 ID，详情地址由固定的 HTTPS 源构造。
+fn canonical_class_url(href: &str) -> Option<String> {
+    let path = [
+        "https://www.mcmod.cn/",
+        "http://www.mcmod.cn/",
+        "//www.mcmod.cn/",
+        "/",
+    ]
+    .into_iter()
+    .find_map(|prefix| href.strip_prefix(prefix))?;
+    let id = path.strip_prefix("class/")?.strip_suffix(".html")?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    Some(format!("{PAGE_BASE}/class/{id}.html"))
 }
 
-/// 按名字关系给候选排序，返回 `(关系, 下标)`，最强的在前。
+/// 按名字关系给候选排序，返回 `(关系, 下标)`。
 ///
-/// 强度先是 `NameMatch`（Exact > Fuzzy），再看**命中位置**：
-/// 整个标题就叫这个名字，比「括号里的别名正好叫这个名字」更强。
-/// 例：候选「更好的F3 StationAPI (Better F3)」与「BetterF3」，
-/// 后者的标题本身就是查询词，前者只是括号里提到——必须选后者。
-///
-/// 同分时保持搜索顺序（站点相关度本身就是一条证据）。
+/// 整个标题的命中排在同档别名命中之前；同分保留搜索顺序。
+/// 排序不打破精确命中的歧义，多个精确候选仍不能选取。
+#[cfg(test)]
 fn rank_candidates(
     candidates: &[Candidate],
     _queries: &[String],
@@ -492,17 +519,294 @@ fn rank_candidates(
     ranked.into_iter().map(|(rel, _, idx)| (rel, idx)).collect()
 }
 
-fn unique_exact_candidate(ranked: &[(text::NameMatch, usize)]) -> Result<Option<usize>, usize> {
-    let mut matches = ranked
-        .iter()
-        .filter_map(|(relation, idx)| (*relation == text::NameMatch::Exact).then_some(*idx));
-    let first = matches.next();
-    let remaining = matches.count();
-    if remaining > 0 {
-        Err(remaining + 1)
-    } else {
-        Ok(first)
+#[derive(Clone, Copy)]
+struct SearchIdentity<'a> {
+    display_name: &'a str,
+    mod_id: &'a str,
+    descriptor_read: bool,
+    file_name: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CandidateVerification {
+    LinkedRename,
+    LinkedAlias,
+    ExactId,
+    FormalTitle,
+    Exact,
+}
+
+fn select_candidate<'a>(
+    candidates: &'a [Candidate],
+    identity: SearchIdentity<'_>,
+) -> Result<Option<(&'a Candidate, CandidateVerification)>, usize> {
+    let mut best = None;
+    let mut ties = 0;
+    for candidate in candidates {
+        let Some(rank) = candidate_rank(&candidate.title, identity) else {
+            continue;
+        };
+        match best {
+            Some((_, current)) if current > rank => (),
+            Some((_, current)) if current == rank => ties += 1,
+            _ => {
+                best = Some((candidate, rank));
+                ties = 1;
+            }
+        }
     }
+    if ties > 1 { Err(ties) } else { Ok(best) }
+}
+
+fn exact_name(name: &str, other: &str) -> bool {
+    text::is_searchable(name) && text::name_relation(name, other) == text::NameMatch::Exact
+}
+
+fn candidate_rank(title: &str, identity: SearchIdentity<'_>) -> Option<CandidateVerification> {
+    use CandidateVerification as Rank;
+    let names = title_variants(title);
+    if names
+        .iter()
+        .any(|name| exact_name(identity.display_name, name))
+    {
+        return Some(Rank::Exact);
+    }
+    if identity.descriptor_read
+        && abbreviated_title(title).is_some_and(|rest| {
+            title_variants(rest)
+                .iter()
+                .any(|name| exact_name(identity.display_name, name))
+        })
+    {
+        return Some(Rank::FormalTitle);
+    }
+    if names.iter().any(|name| exact_name(identity.mod_id, name)) {
+        return Some(Rank::ExactId);
+    }
+    if !identity.descriptor_read || !is_project_slug(identity.mod_id) {
+        return None;
+    }
+    if search_composite_alias(title)
+        .is_some_and(|names| has_exact_alias(&names, identity.display_name))
+    {
+        return Some(Rank::LinkedAlias);
+    }
+    if names
+        .iter()
+        .any(|name| matches_rename(name, identity.display_name))
+    {
+        return Some(Rank::LinkedRename);
+    }
+    None
+}
+
+fn abbreviated_title(title: &str) -> Option<&str> {
+    let (short, rest) = title.trim_start().strip_prefix('[')?.split_once(']')?;
+    (!short.is_empty()
+        && short.len() <= 12
+        && short
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && rest.starts_with(char::is_whitespace))
+    .then(|| rest.trim())
+}
+
+fn matches_rename(name: &str, local_name: &str) -> bool {
+    let website = text::fold(name);
+    let local = text::fold(local_name);
+    if !text::is_searchable(&local) || local.chars().count() < 4 {
+        return false;
+    }
+    local
+        .strip_suffix(" mod")
+        .is_some_and(|base| exact_name(base, &website))
+        || website.split_once("s ").is_some_and(|(owner, base)| {
+            owner.len() >= 3
+                && owner.bytes().all(|c| c.is_ascii_alphabetic())
+                && name
+                    .split_once(['\'', '’'])
+                    .is_some_and(|(_, suffix)| suffix.starts_with("s "))
+                && exact_name(&local, base)
+        })
+}
+
+/// 只识别标题末尾单一、配平的圆括号内的组合名。
+fn search_composite_alias(title: &str) -> Option<String> {
+    let folded = text::fold(title);
+    let (primary, alias) = folded.strip_suffix(')')?.split_once('(')?;
+    if primary.trim().is_empty()
+        || primary.contains([')', '[', ']', '【', '】'])
+        || alias.contains(['(', ')', '[', ']', '【', '】'])
+    {
+        return None;
+    }
+    Some(alias.trim().to_owned())
+}
+
+fn has_exact_alias(composite: &str, name: &str) -> bool {
+    if !composite.contains('/') || !text::is_searchable(name) || text::is_too_generic(name) {
+        return false;
+    }
+    let mut found = false;
+    for alias in composite.split('/') {
+        let alias = alias.trim();
+        if !text::is_searchable(alias) || text::is_too_generic(alias) {
+            return false;
+        }
+        found |= text::name_relation(alias, name) == text::NameMatch::Exact;
+    }
+    found
+}
+
+fn candidate_environment_evidence(
+    page: &str,
+    candidate: &Candidate,
+    verification: CandidateVerification,
+    identity: SearchIdentity<'_>,
+) -> Evidence {
+    let confirmed = match verification {
+        CandidateVerification::Exact | CandidateVerification::ExactId => true,
+        CandidateVerification::FormalTitle => {
+            formal_titles(page).any(|title| exact_name(identity.display_name, title.trim()))
+        }
+        CandidateVerification::LinkedAlias => {
+            confirms_linked_alias(page, &candidate.title, identity)
+        }
+        CandidateVerification::LinkedRename => {
+            confirms_linked_rename(page, &candidate.title, identity)
+        }
+    };
+    if !confirmed {
+        return inconclusive(
+            SITE,
+            "MC百科",
+            "条目详情未证实正式标题或项目标识与本地模组一致",
+        )
+        .with_reference(candidate.url.clone());
+    }
+    extract_environment_evidence(
+        page,
+        &candidate.url,
+        &candidate.title,
+        text::NameMatch::Exact,
+    )
+}
+
+fn formal_titles(html: &str) -> impl Iterator<Item = &str> {
+    let block = html
+        .split_once(r#"<div class="class-title">"#)
+        .and_then(|(_, rest)| rest.split_once(r#"<div class="class-text-top"#))
+        .map_or("", |(title, _)| title);
+    [("<h3>", "</h3>"), ("<h4>", "</h4>")]
+        .into_iter()
+        .filter_map(move |(open, close)| {
+            let (_, rest) = block.split_once(open)?;
+            let (title, _) = rest.split_once(close)?;
+            (!title.contains('<')).then_some(title)
+        })
+}
+
+fn confirms_linked_rename(html: &str, search_title: &str, identity: SearchIdentity<'_>) -> bool {
+    let local_file = text::name_from_filename(identity.file_name);
+    formal_titles(html).any(|formal| {
+        matches_rename(formal, identity.display_name)
+            && title_variants(search_title)
+                .iter()
+                .any(|name| exact_name(formal, name))
+    }) && curseforge_links(html).is_some_and(|links| {
+        let mut links = links;
+        let matches = |attrs| {
+            curseforge_link_from_attrs(attrs).is_some_and(|slug| {
+                exact_name(&local_file, &slug)
+                    && (exact_name(identity.mod_id, &slug)
+                        || text::fold(identity.display_name).ends_with(" mod")
+                            && identity
+                                .mod_id
+                                .strip_suffix("mod")
+                                .is_some_and(|base| exact_name(base, &slug)))
+            })
+        };
+        links.next().is_some_and(matches) && links.all(matches)
+    })
+}
+
+fn confirms_linked_alias(html: &str, search_title: &str, identity: SearchIdentity<'_>) -> bool {
+    let Some(formal) =
+        formal_titles(html).find(|title| has_exact_alias(title, identity.display_name))
+    else {
+        return false;
+    };
+    if search_composite_alias(search_title)
+        .is_none_or(|composite| text::name_relation(&composite, formal) != text::NameMatch::Exact)
+    {
+        return false;
+    }
+
+    let expected = identity.mod_id.to_ascii_lowercase().replace('_', "-");
+    curseforge_links(html).is_some_and(|mut links| {
+        let matches =
+            |attrs| curseforge_link_from_attrs(attrs).is_some_and(|slug| slug == expected);
+        links.next().is_some_and(matches) && links.all(matches)
+    })
+}
+
+fn curseforge_links(html: &str) -> Option<impl Iterator<Item = &str>> {
+    let links = html
+        .split_once(r#"<ul class="common-link-icon-frame "#)
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once("</ul>"))
+        .map(|(links, _)| links)?;
+    Some(links.split("<a ").skip(1).filter_map(|anchor| {
+        let (attrs, _) = anchor.split_once('>')?;
+        attrs
+            .split_once(r#"data-original-title="CurseForge"#)
+            .filter(|(before, after)| {
+                (before.is_empty() || before.ends_with(char::is_whitespace))
+                    && after.split_once('"').is_some_and(|(suffix, rest)| {
+                        (suffix.is_empty() || suffix.starts_with(char::is_whitespace))
+                            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    })
+            })
+            .map(|_| attrs)
+    }))
+}
+
+fn curseforge_link_from_attrs(attrs: &str) -> Option<String> {
+    attrs
+        .split_once(r#" href=""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .and_then(|(href, _)| curseforge_project_slug(href))
+}
+
+/// 外部项目链接只用作字符串身份校验，不发送请求。
+fn curseforge_project_slug(href: &str) -> Option<String> {
+    let decoded;
+    let target = if let Some(payload) = href
+        .strip_prefix("//link.mcmod.cn/target/")
+        .or_else(|| href.strip_prefix("https://link.mcmod.cn/target/"))
+    {
+        if payload.len() > 512 {
+            return None;
+        }
+        decoded = STANDARD.decode(payload).ok()?;
+        std::str::from_utf8(&decoded).ok()?
+    } else {
+        href
+    };
+    let slug = target
+        .strip_prefix("https://www.curseforge.com/minecraft/mc-mods/")
+        .or_else(|| target.strip_prefix("https://curseforge.com/minecraft/mc-mods/"))?;
+    let slug = slug.strip_suffix('/').unwrap_or(slug);
+    is_project_slug(slug).then(|| slug.to_ascii_lowercase())
+}
+
+fn is_project_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// 把「中文名 (English Name)」拆成若干可比较的名字。
@@ -580,35 +884,23 @@ pub fn extract_environment_evidence(
         .with_reference(url.to_string());
     };
 
-    let requirement = env.requirement();
+    let requirement = (relation == text::NameMatch::Exact)
+        .then(|| env.requirement())
+        .flatten();
     let shown = truncate(title, 30);
 
-    let mut e = Evidence::new(
+    Evidence::new(
         "mcmod",
         "MC百科",
         requirement,
-        if relation == text::NameMatch::Exact {
-            Confidence::Probable
+        if relation == text::NameMatch::Exact && requirement.is_some() {
+            Confidence::Verified
         } else {
             Confidence::Hint
         },
         format!("MC百科「{shown}」运行环境：{}", env.raw),
     )
-    .with_reference(url.to_string());
-
-    // 置信度分档：
-    // - 名字完全一致 + 字段明确 → 确定。这是本项目最可信的一条证据。
-    // - 名字只是相近 → 仅供展示，不参与裁决；
-    // - 名字一致但字段是「可选」→ 较可信，留给其它来源反驳的余地。
-    let decisive = matches!(
-        requirement,
-        Some(SideRequirement::BothSides | SideRequirement::DisplayOnly)
-    );
-    if relation == text::NameMatch::Exact && decisive && env.is_unambiguous() {
-        e.confidence = Confidence::Certain;
-    }
-
-    e
+    .with_reference(url.to_string())
 }
 
 /// 从页面里读出结构化的「运行环境」字段。
@@ -697,44 +989,26 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// 这个字段是否给出了**不需要额外解释**的结论。
-    ///
-    /// 「可选」不算：它意味着装了有额外功能、不装也不会崩，两种处理
-    /// 都说得过去。这里交给裁决层按保守取向处理，但置信度不升到确定。
-    fn is_unambiguous(&self) -> bool {
-        matches!(self.server, Some(SideTag::Required | SideTag::Unsupported))
-    }
-
-    /// 翻译成三分类。
+    /// 翻译成服务端装配要求。
     ///
     /// 映射规则与麦块 / Modrinth 保持一致，理由也一样：
     ///
     /// - 服务端**需装** → 两端都要（漏装会崩，这是本项目最怕的方向）；
     /// - 服务端**无效** → 仅客户端（作者明确说服务端装了没用）；
-    /// - 服务端**可选** → 两端都要。装了有额外功能、不装也不崩，
-    ///   按「宁可多留不可漏装」的取向保留；
-    /// - 没读到服务端一侧 → 不给结论。
+    /// - 服务端可选 → 服务端可选；未声明服务端 → 不给结论。
     pub fn requirement(&self) -> Option<SideRequirement> {
         match self.server {
-            Some(SideTag::Required | SideTag::Optional) => Some(SideRequirement::BothSides),
-            Some(SideTag::Unsupported) => Some(SideRequirement::DisplayOnly),
-            None => None,
+            Some(SideTag::Required) => Some(SideRequirement::BothSides),
+            Some(SideTag::Optional) => Some(SideRequirement::ServerOptional),
+            Some(SideTag::Unsupported) if self.client != Some(SideTag::Unsupported) => {
+                Some(SideRequirement::DisplayOnly)
+            }
+            _ => None,
         }
     }
 }
 
-fn urlencode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+use crate::url_encoding::percent_query;
 
 fn truncate(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -751,11 +1025,20 @@ mod tests {
 
     #[test]
     fn 识别模组链接格式() {
-        assert!(is_class_link("/class/12345.html"));
-        assert!(is_class_link("https://www.mcmod.cn/class/1.html"));
-        assert!(!is_class_link("/class/abc.html"));
-        assert!(!is_class_link("/post/123.html"));
-        assert!(!is_class_link("/class/123.html?x=1"));
+        for link in [
+            "/class/12345.html",
+            "https://www.mcmod.cn/class/12345.html",
+            "http://www.mcmod.cn/class/12345.html",
+            "//www.mcmod.cn/class/12345.html",
+        ] {
+            assert_eq!(
+                canonical_class_url(link).as_deref(),
+                Some("https://www.mcmod.cn/class/12345.html")
+            );
+        }
+        assert!(canonical_class_url("/class/abc.html").is_none());
+        assert!(canonical_class_url("/post/123.html").is_none());
+        assert!(canonical_class_url("/class/123.html?x=1").is_none());
     }
 
     #[test]
@@ -899,7 +1182,7 @@ mod tests {
     }
 
     fn 搜索测试客户端() -> HttpClient {
-        HttpClient::new(
+        HttpClient::new_loopback_fixture(
             triage_net::SiteLimiter::new(triage_net::ThrottleConfig {
                 concurrency: 1,
                 min_interval: std::time::Duration::ZERO,
@@ -907,6 +1190,46 @@ mod tests {
             triage_net::Cache::with_default_ttl(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn 精确搜索命中后详情429保持来源阻断性质() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let details = format!("{base}/class/1.html");
+        let html = "<div class=\"search-result-list\"><a href=\"/class/1.html\">Fixture</a></div>";
+        let candidates = find_class_candidates(html, MAX_CANDIDATES);
+        let identity = SearchIdentity {
+            display_name: "Fixture",
+            mod_id: "fixture",
+            descriptor_read: true,
+            file_name: "样本.jar",
+        };
+        assert_eq!(
+            select_candidate(&candidates, identity),
+            Ok(Some((&candidates[0], CandidateVerification::Exact)))
+        );
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 8192];
+            let count = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /class/1.html"));
+            write!(
+                stream,
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let evidence = fetch_detail_page(&搜索测试客户端(), &details, "1")
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(evidence.kind, EvidenceKind::RateLimited);
+        assert!(evidence.kind.is_source_blocking());
     }
 
     #[tokio::test]
@@ -1045,12 +1368,11 @@ mod tests {
     }
 
     #[test]
-    fn 服务端可选保守归为两端都要() {
+    fn 服务端可选不等同客户端专用() {
         let html = "<li>运行环境: 客户端需装, 服务端可选</li>";
         let env = parse_environment(html).unwrap();
         assert_eq!(env.server, Some(SideTag::Optional));
-        assert_eq!(env.requirement(), Some(SideRequirement::BothSides));
-        assert!(!env.is_unambiguous(), "「可选」不该升到确定置信度");
+        assert_eq!(env.requirement(), Some(SideRequirement::ServerOptional));
     }
 
     #[test]
@@ -1263,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn 名字一致且字段明确才升到确定() {
+    fn 名字一致且字段明确才升到平台明确档() {
         let html = "<li>运行环境: 客户端需装, 服务端无效</li>";
         let e = extract_environment_evidence(
             html,
@@ -1272,7 +1594,7 @@ mod tests {
             text::NameMatch::Exact,
         );
         assert_eq!(e.supports, Some(SideRequirement::DisplayOnly));
-        assert_eq!(e.confidence, Confidence::Certain);
+        assert_eq!(e.confidence, Confidence::Verified);
         assert!(e.reference.is_some());
 
         // 名字只是相近 → 只作提示
@@ -1286,11 +1608,15 @@ mod tests {
     }
 
     #[test]
-    fn 字段是可选时不升到确定() {
+    fn 可选只在身份精确时投票并保留原文() {
         let html = "<li>运行环境: 客户端需装, 服务端可选</li>";
         let e = extract_environment_evidence(html, "u", "AppleSkin", text::NameMatch::Exact);
-        assert_eq!(e.supports, Some(SideRequirement::BothSides));
-        assert_eq!(e.confidence, Confidence::Probable);
+        assert_eq!(e.supports, Some(SideRequirement::ServerOptional));
+        assert_eq!(e.confidence, Confidence::Verified);
+        assert!(e.rationale.contains("服务端可选"));
+        let near = extract_environment_evidence(html, "u", "苹果皮附属", text::NameMatch::Fuzzy);
+        assert_eq!(near.supports, None);
+        assert_eq!(near.confidence, Confidence::Hint);
     }
 
     #[test]
@@ -1314,6 +1640,189 @@ mod tests {
         assert_eq!(ranked.len(), 0, "生成的搜索词不该被当成身份命中");
     }
 
+    const 随意传送搜索结果: &str = r#"<div class="search-result-list">
+        <div class="result-item"><div class="head">
+            <a target="_blank" href="https://www.mcmod.cn/class/18987.html">随意传送 (Freely/<em>Randomly</em><em>TP</em>)</a>
+        </div><div class="foot"><a href="https://www.mcmod.cn/class/18987.html">www.mcmod.cn/class/18987.html</a></div></div>
+        <div class="result-item"><a href="/class/21504.html">Random<em>TP</em></a></div>
+        <div class="result-item"><a href="/class/11350.html">FastR<em>TP</em></a></div>
+    </div>"#;
+
+    const 随意传送身份: SearchIdentity<'_> = SearchIdentity {
+        display_name: "Randomly TP",
+        mod_id: "randomly_tp",
+        descriptor_read: true,
+        file_name: "randomly_tp-1.0.jar",
+    };
+    const 随意传送详情: &str = r#"<div class="class-title"><div class="class-status status-3">停更</div><h3>随意传送</h3><h4>Freely/Randomly TP</h4></div>
+        <div class="class-text-top"><li class="col-lg-4">运行环境: 客户端可选, 服务端需装</li>
+        <ul class="common-link-icon-frame common-link-icon-frame-style-3"><li><a data-original-title="CurseForge" target="_blank" href="//link.mcmod.cn/target/aHR0cHM6Ly93d3cuY3Vyc2Vmb3JnZS5jb20vbWluZWNyYWZ0L21jLW1vZHMvcmFuZG9tbHktdHA="><svg></svg></a><span class="name">CurseForge</span></li></ul></div>"#;
+
+    #[test]
+    fn 随意传送的搜索标题和详情共同确认别名() {
+        let candidates = find_class_candidates(随意传送搜索结果, MAX_CANDIDATES);
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].title, "随意传送 (Freely/RandomlyTP)");
+
+        let (candidate, verification) = select_candidate(&candidates, 随意传送身份)
+            .unwrap()
+            .expect("完整别名应唯一进入详情核验");
+        assert_eq!(verification, CandidateVerification::LinkedAlias);
+        assert_eq!(candidate.url, "https://www.mcmod.cn/class/18987.html");
+        let evidence =
+            candidate_environment_evidence(随意传送详情, candidate, verification, 随意传送身份);
+        assert_eq!(evidence.supports, Some(SideRequirement::BothSides));
+        assert_eq!(evidence.confidence, Confidence::Verified);
+    }
+
+    #[tokio::test]
+    async fn 随意传送离线探测用真实页面结构和描述符身份() {
+        let profile: ModProfile = serde_json::from_value(serde_json::json!({
+            "id": "测试档案", "file_name": "[随意传送] randomly_tp-1.20.1-forge-1.0.jar",
+            "file_path": "夹具.jar", "file_size": 1, "loader": "forge",
+            "mod_id": 随意传送身份.mod_id, "display_name": 随意传送身份.display_name,
+            "descriptor_read": true, "metadata_origin": "META-INF/mods.toml",
+            "description": "", "version": "1.0", "entrypoints": [], "dependency_sides": [],
+            "readable": true, "verdict": {"requirement": "unresolved", "supporting": [],
+                "dissenting": [], "inconclusive": []}
+        }))
+        .unwrap();
+        let limiter = triage_net::SiteLimiter::new(triage_net::ThrottleConfig::api());
+        limiter.defer(SITE, std::time::Duration::from_mins(10));
+        let client = HttpClient::new(limiter, triage_net::Cache::with_default_ttl()).unwrap();
+        for query in text::query_candidates(
+            &profile.display_name,
+            &profile.mod_id,
+            &profile.file_name,
+            &[],
+        )
+        .iter()
+        .take(QUERY_ATTEMPTS)
+        {
+            let search_url = format!("{SEARCH_BASE}?key={}&filter=1&mold=0", percent_query(query));
+            client
+                .cache()
+                .put(
+                    triage_net::CacheKey::with_version(
+                        "https-vetted-v1:mcmod-search",
+                        search_url,
+                        &profile.version,
+                    ),
+                    if query == "Randomly TP" {
+                        随意传送搜索结果
+                    } else {
+                        "没有找到与查询词有关的内容"
+                    }
+                    .into(),
+                )
+                .await;
+        }
+        let url = "https://www.mcmod.cn/class/18987.html";
+        client
+            .cache()
+            .put(
+                triage_net::CacheKey::with_version(
+                    "https-vetted-v1:mcmod-page",
+                    url,
+                    &profile.version,
+                ),
+                随意传送详情.into(),
+            )
+            .await;
+        let evidence = McModSource.probe(&profile, &client).await;
+        let [evidence] = evidence.as_slice() else {
+            panic!("应当只返回一条证据：{evidence:?}");
+        };
+        assert_eq!(evidence.reference.as_deref(), Some(url));
+        assert_eq!(evidence.supports, Some(SideRequirement::BothSides));
+        assert_eq!(evidence.confidence, Confidence::Verified);
+    }
+
+    #[test]
+    fn 随意传送别名与另一精确候选并存时不选详情页() {
+        let mut candidates = find_class_candidates(随意传送搜索结果, MAX_CANDIDATES);
+        for title in ["Randomly TP", "另一项目 (A Name/Randomly TP)"] {
+            candidates.push(Candidate {
+                url: "https://www.mcmod.cn/class/1.html".into(),
+                title: title.into(),
+            });
+            if title == "Randomly TP" {
+                assert_eq!(
+                    select_candidate(&candidates, 随意传送身份),
+                    Ok(Some((
+                        candidates.last().unwrap(),
+                        CandidateVerification::Exact
+                    )))
+                );
+            } else {
+                assert_eq!(select_candidate(&candidates, 随意传送身份), Err(2));
+            }
+            candidates.pop();
+        }
+    }
+
+    #[test]
+    fn 组合别名缺失正式名称或精确项目标识不投票() {
+        let candidates = find_class_candidates(随意传送搜索结果, MAX_CANDIDATES);
+        let (candidate, verification) = select_candidate(&candidates, 随意传送身份)
+            .unwrap()
+            .expect("需要先进入详情核验");
+        for html in [
+            随意传送详情.replace("Freely/Randomly TP", "Freely/Randomly TP Extra"),
+            随意传送详情.replace("class-title", "unrelated-title"),
+            随意传送详情.replace("common-link-icon-frame ", "unrelated-links "),
+            随意传送详情.replace("data-original-title=\"CurseForge\"", "title=\"CurseForge\""),
+            随意传送详情.replace("//link.mcmod.cn", "//other.example"),
+            随意传送详情.replace("cmFuZG9tbHktdHA=", "cmFuZG9tLXRw"),
+            随意传送详情.replace("cmFuZG9tbHktdHA=", "!"),
+        ] {
+            let evidence =
+                candidate_environment_evidence(&html, candidate, verification, 随意传送身份);
+            assert_eq!(evidence.supports, None, "{html}");
+            assert_eq!(evidence.confidence, Confidence::Hint, "{html}");
+        }
+        let unrelated_id = SearchIdentity {
+            mod_id: "randomtp",
+            ..随意传送身份
+        };
+        assert_eq!(
+            candidate_environment_evidence(随意传送详情, candidate, verification, unrelated_id)
+                .supports,
+            None
+        );
+    }
+
+    #[test]
+    fn 无本地真实描述符不尝试核验组合别名() {
+        let candidates = find_class_candidates(随意传送搜索结果, MAX_CANDIDATES);
+        let filename_only = SearchIdentity {
+            descriptor_read: false,
+            ..随意传送身份
+        };
+        assert_eq!(select_candidate(&candidates, filename_only), Ok(None));
+    }
+
+    #[test]
+    fn 斜杠正文不被拆成精确别名() {
+        for title in [
+            "Freely/Randomly TP",
+            "随意传送 (Freely/Randomly TP) 扩展",
+            "随意传送 (Freely/(Randomly TP) Extra)",
+            "随意传送 (Freely/Randomly TP Extra)",
+            "随意传送 (Freely/Randomly TP/)",
+        ] {
+            let candidates = [Candidate {
+                url: "https://www.mcmod.cn/class/1.html".into(),
+                title: title.into(),
+            }];
+            assert_eq!(
+                select_candidate(&candidates, 随意传送身份),
+                Ok(None),
+                "{title}"
+            );
+        }
+    }
+
     #[test]
     fn 真实名称与别名的多个精确候选均视为歧义() {
         let candidates = vec![
@@ -1330,13 +1839,132 @@ mod tests {
                 title: "另一个版本 (BetterF3)".into(),
             },
         ];
-        let ranked = rank_candidates(&candidates, &[], "BetterF3", "betterf3");
-        assert_eq!(unique_exact_candidate(&ranked), Err(3));
-        assert_eq!(unique_exact_candidate(&ranked[..1]), Ok(Some(ranked[0].1)));
+        let identity = SearchIdentity {
+            display_name: "BetterF3",
+            mod_id: "betterf3",
+            descriptor_read: true,
+            file_name: "样本.jar",
+        };
+        assert_eq!(select_candidate(&candidates, identity), Err(3));
         assert_eq!(
-            unique_exact_candidate(&[(text::NameMatch::Fuzzy, 0)]),
-            Ok(None)
+            select_candidate(&candidates[..1], identity),
+            Ok(Some((&candidates[0], CandidateVerification::Exact)))
         );
+    }
+
+    #[test]
+    fn 名称强证据压过泛标识和组合别名且不打破同档并列() {
+        for (name, id, primary, weak) in [
+            ("Advanced XRay", "xray", "高级透视 (AdvancedXRay)", "XRay"),
+            (
+                "FTB Chunks",
+                "ftbchunks",
+                "[FTBC] FTB 区块 (FTBChunks)",
+                "Don't Claim our Structures ! (FTB Chunks/OPaC)",
+            ),
+        ] {
+            let identity = SearchIdentity {
+                display_name: name,
+                mod_id: id,
+                descriptor_read: true,
+                file_name: "样本.jar",
+            };
+            let mut candidates = vec![
+                Candidate {
+                    url: "weak".into(),
+                    title: weak.into(),
+                },
+                Candidate {
+                    url: "main".into(),
+                    title: primary.into(),
+                },
+            ];
+            assert_eq!(
+                select_candidate(&candidates, identity)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .url,
+                "main"
+            );
+            candidates.push(Candidate {
+                url: "another".into(),
+                title: primary.into(),
+            });
+            assert_eq!(select_candidate(&candidates, identity), Err(2));
+        }
+    }
+
+    #[test]
+    fn 缩写和项目改名须由详情及本地标识核实() {
+        for (name, id, file, title, formal, links, side) in [
+            (
+                "FTB Essentials",
+                "ftbessentials",
+                "ftb-essentials-forge-2001.2.4.jar",
+                "[FTBE] FTB Essentials",
+                "FTB Essentials",
+                "",
+                SideRequirement::BothSides,
+            ),
+            (
+                "RuOK Mod",
+                "ruokmod",
+                "RuOK-1.6.1_Forge-1.20.1.jar",
+                "钌 (RuOK)",
+                "RuOK",
+                "https://curseforge.com/minecraft/mc-mods/ruok",
+                SideRequirement::DisplayOnly,
+            ),
+            (
+                "Sky Arena",
+                "skyarena",
+                "SkyArena-1.3.3.jar",
+                "Demi's SkyArena",
+                "Demi's Sky Arena",
+                "https://www.curseforge.com/minecraft/mc-mods/sky-arena",
+                SideRequirement::BothSides,
+            ),
+        ] {
+            let identity = SearchIdentity {
+                display_name: name,
+                mod_id: id,
+                descriptor_read: true,
+                file_name: file,
+            };
+            let candidates = [Candidate {
+                url: "u".into(),
+                title: title.into(),
+            }];
+            let (candidate, rank) = select_candidate(&candidates, identity).unwrap().unwrap();
+            let server = if side == SideRequirement::DisplayOnly {
+                "无效"
+            } else {
+                "需装"
+            };
+            let page = format!(
+                r#"<div class="class-title"><h3>{formal}</h3></div><div class="class-text-top"><li>运行环境: 客户端需装, 服务端{server}</li><ul class="common-link-icon-frame style"><li><a data-original-title="CurseForge" href="{links}">链接</a></li></ul></div>"#
+            );
+            let evidence = candidate_environment_evidence(&page, candidate, rank, identity);
+            assert_eq!(evidence.supports, Some(side), "{name}: {evidence:?}");
+            let unrelated = page.replace(formal, "另一个项目");
+            assert!(
+                candidate_environment_evidence(&unrelated, candidate, rank, identity)
+                    .supports
+                    .is_none()
+            );
+            if !links.is_empty() {
+                let unrelated = page.replace(
+                    links,
+                    "https://www.curseforge.com/minecraft/mc-mods/unrelated",
+                );
+                assert!(
+                    candidate_environment_evidence(&unrelated, candidate, rank, identity)
+                        .supports
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]

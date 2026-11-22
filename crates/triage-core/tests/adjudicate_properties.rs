@@ -8,11 +8,14 @@ fn any_evidence_set() -> impl Strategy<Value = Vec<Evidence>> {
         Just(None),
         Just(Some(SideRequirement::BothSides)),
         Just(Some(SideRequirement::DisplayOnly)),
+        Just(Some(SideRequirement::ServerOptional)),
         Just(Some(SideRequirement::Unresolved)),
     ];
     let confidence = prop_oneof![
         Just(Confidence::Hint),
         Just(Confidence::Probable),
+        Just(Confidence::Curated),
+        Just(Confidence::Verified),
         Just(Confidence::Certain),
     ];
     proptest::collection::vec((supports, confidence), 0..8).prop_map(|rows| {
@@ -81,7 +84,7 @@ proptest! {
             prop_assert_ne!(item.confidence, Confidence::Hint);
         }
         for item in &verdict.dissenting {
-            prop_assert!(matches!(item.supports, Some(SideRequirement::BothSides | SideRequirement::DisplayOnly)));
+            prop_assert!(matches!(item.supports, Some(SideRequirement::BothSides | SideRequirement::DisplayOnly | SideRequirement::ServerOptional)));
             prop_assert_ne!(item.supports, Some(verdict.requirement));
             prop_assert_ne!(item.confidence, Confidence::Hint);
         }
@@ -111,7 +114,7 @@ proptest! {
     fn 裁决取到最高有效置信度(evidence in any_evidence_set()) {
         let ceiling = evidence.iter().filter(|item| {
             item.confidence != Confidence::Hint
-                && matches!(item.supports, Some(SideRequirement::BothSides | SideRequirement::DisplayOnly))
+                && matches!(item.supports, Some(SideRequirement::BothSides | SideRequirement::DisplayOnly | SideRequirement::ServerOptional))
         }).map(|item| item.confidence).max();
         let verdict = adjudicate(evidence);
         if verdict.requirement != SideRequirement::Unresolved {

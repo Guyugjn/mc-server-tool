@@ -304,7 +304,7 @@ export function TitleBar() {
     <>
       <header
         className={clsx(
-          "titlebar relative z-30 flex h-9 shrink-0 items-center",
+          "relative flex h-9 shrink-0 items-center",
           /*
            * ── 第十三轮：标题栏回到面板内部，恢复 L 形骨架 ──
            *
@@ -358,7 +358,7 @@ export function TitleBar() {
             而中文 + 版本号 + 图标这三样东西的宽度不受我们控制。 */}
         <div
           className={clsx(
-            "titlebar-brand flex h-full shrink-0 items-center gap-2 px-3",
+            "titlebar-brand relative flex h-full shrink-0 items-center gap-2 px-3",
             "min-w-[var(--sidebar-w,200px)]",
             "adaptive-ink",
           )}
@@ -399,7 +399,7 @@ export function TitleBar() {
          * 横跨整个窗口中部。在深色底上它就是一条会发光的横线，
          * 既不属于品牌也不属于内容，纯粹是视觉噪音，已删除。
          */}
-        <div className="flex-1" />
+        <div className="titlebar-drag relative h-full flex-1" />
 
         {/*
          * 窗口控制。三个按钮各自 46×36，与 Windows 原生热区同尺寸。
@@ -408,7 +408,7 @@ export function TitleBar() {
          * 不需要 11.10 那版为「壁纸露到顶」加的横向暗晕渐变。
          * 悬停只提亮图标；关闭键保留红色——那是 Windows 用户的肌肉记忆。
          */}
-        <div className="flex h-full shrink-0 items-stretch">
+        <div className="titlebar-controls relative flex h-full shrink-0 items-stretch">
           <WindowButton label={t("titlebar.minimize")} onClick={minimize}>
             {/*
              * ⚠⚠ 图标尺寸与线宽是**可读性参数**，不是装饰。 ⚠⚠

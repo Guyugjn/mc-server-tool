@@ -1,10 +1,7 @@
 /**
  * 应用入口。
  *
- * 布局是固定侧栏 + 顶部工具/标签栏 + 内容区。内容区自己管滚动，
- * 这样表格的表头能 sticky 住，而外层不会整体滚动。
- *
- * 模块切换在侧栏，模块内的视角切换在顶部标签栏，两级导航各管一件事。
+ * 布局是固定侧栏、顶部标题区和工作区。侧栏负责模块导航，工作区内保留独立步骤和滚动位置。
  *
  * 这里还承担三件「全应用只有一处能做对」的事：
  * 1. 配置的一次性初始化（必须只跑一次，StrictMode 下会跑两遍）；
@@ -15,7 +12,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { RotateCcw } from "lucide-react";
-import { GlassRefraction } from "./components/GlassRefraction";
 import { startVisualLifecycle } from "./lib/visual-lifecycle";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -26,13 +22,15 @@ import { checkPath, invalidatePathCheck } from "./lib/path-check";
 import { decideDroppedPaths } from "./lib/drop-path";
 import { DataLocationNotice } from "./components/DataLocationNotice";
 import { WorkspaceHost } from "./components/WorkspaceHost";
-import { Results } from "./pages/Results";
 import { ClassifyWorkspace } from "./components/ClassifyWorkspace";
 import { 时长, 缓动 } from "./lib/motion";
 import { clearConfigSaveError, pendingSaveState, useApp } from "./store/app";
-import { Button, Callout, NoticeStack } from "./components/ui";
+import { Button, Callout } from "./components/ui";
+import { AppNotices } from "./components/AppNotices";
 import { IN_TAURI, formatUserError, initStatus, retryInit, probePath } from "./lib/bridge";
 import { t } from "./i18n";
+import { waitForBuildShutdown } from "./lib/build-shutdown";
+import { setAppClosing } from "./lib/task-admission";
 
 const Build = lazy(() => import("./pages/Build").then((module) => ({ default: module.Build })));
 const Settings = lazy(() => import("./pages/Settings").then((module) => ({ default: module.Settings })));
@@ -86,7 +84,6 @@ export default function App() {
   return (
     <>
       <PathCheckDialog />
-      <GlassRefraction />
       {/* 背景图层：固定在最底下，不进任何布局。没有背景时整层不可见。
           z 轴顺序（自下而上）：
             .bg-layer  0  图片本体 + 压暗（唯一的遮罩）
@@ -175,29 +172,17 @@ export default function App() {
                 {showInitialLoading ? (
                   <LoadingSkeleton />
                 ) : (
-                  /* ── 视图切换淡入 ──
-                     `key` 变化时整块重新挂载，触发时长.fast 的 opacity 过渡。
-                     标题栏与左侧栏在这个 div **之外**，所以它们保持静止——
-                     切换模块时只有右侧内容区淡入，整窗不会抖。
-
-                     ⚠ 为什么不用 `.anim-page`（它带 translateY）：
-                     那个是「同一屏里换内容」用的（设置子页、标签切换）。
-                     模块切换如果带位移，静止的标题栏与移动的内容区
-                     会在视觉上打架，看起来像整窗在抖一下。 */
+                  /* 分类、生成保持挂载；设置分区只对进入的内容做短淡入。 */
                   <>
                     <WorkspaceHost active={module === "build"}>
                       <Suspense fallback={<LoadingSkeleton />}><Build /></Suspense>
                     </WorkspaceHost>
-                    {module !== "build" && (
-                      <ViewFade
-                        viewKey={`${module}:${module === "settings" ? settingsTab : ""}`}
-                      >
-                        {module === "classify" && (
-                          <ClassifyWorkspace tab={classifyTab}>
-                            <Results />
-                          </ClassifyWorkspace>
-                        )}
-                        {module === "settings" && <Suspense fallback={<LoadingSkeleton />}><Settings /></Suspense>}
+                    <WorkspaceHost active={module === "classify"}>
+                      <ClassifyWorkspace tab={classifyTab} />
+                    </WorkspaceHost>
+                    {module === "settings" && (
+                      <ViewFade viewKey={`${module}:${settingsTab}`}>
+                        <Suspense fallback={<LoadingSkeleton />}><Settings /></Suspense>
                       </ViewFade>
                     )}
                   </>
@@ -215,7 +200,7 @@ export default function App() {
 
             {/* 通知条：右下角。挂在这里而不是各页面里，
                 这样切模块时已有的通知不会被连带卸载 */}
-            <NoticeStack />
+            <AppNotices />
 
             {/* 拖放覆盖层：拖文件夹进窗口时显示的那一圈虚线框。
                 由 `useDragDrop()` 返回，必须在这里渲染。 */}
@@ -241,8 +226,9 @@ export function TaskWarningDialog() {
   useEffect(() => {
     if (!warning) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    focusButton();
+    if (!document.querySelector("[data-close-guard]")) focusButton();
     const onKey = (event: KeyboardEvent) => {
+      if (document.querySelector("[data-close-guard]")) return;
       if (event.key === "Escape" || event.key === "Tab") {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -250,6 +236,7 @@ export function TaskWarningDialog() {
       }
     };
     const onFocus = (event: FocusEvent) => {
+      if (document.querySelector("[data-close-guard]")) return;
       if (!dialogRef.current?.contains(event.target as Node)) focusButton();
     };
     document.addEventListener("keydown", onKey, true);
@@ -257,7 +244,7 @@ export function TaskWarningDialog() {
     return () => {
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("focusin", onFocus, true);
-      previous?.focus();
+      if (!document.querySelector("[data-close-guard]")) previous?.focus();
     };
   }, [warning]);
   if (!warning) return null;
@@ -344,7 +331,9 @@ function useInitStatus() {
           label: t("common.retry"),
           run: async () => {
             try {
-              const ok = await retryInit();
+              const ok = status.stage === "读取配置"
+                ? await useApp.getState().recoverConfig()
+                : await retryInit();
               if (ok) {
                 notify.success(t("notice.initRetried"));
               } else {
@@ -385,9 +374,18 @@ function useInitStatus() {
  * 失败时**不静默关闭**：把选择权交给用户（重试 / 不保存直接关）。
  * 悄悄关掉等于让他以为存好了，下次打开发现全没了。
  */
+function scanFinishing(): boolean {
+  const { scanning, stage } = useApp.getState();
+  return scanning && stage?.kind === "finalizing";
+}
+
 function useCloseGuard() {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  const [buildClose, setBuildClose] = useState<"confirm" | "stopping" | "failed" | null>(null);
+  const [buildCloseError, setBuildCloseError] = useState<string | null>(null);
+  const buildCloseRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
   const reduce = useReducedMotion();
 
@@ -395,14 +393,66 @@ function useCloseGuard() {
 
   /** 真正关闭窗口。调用前会先把 closingRef 置位，让拦截逻辑放行 */
   const reallyClose = useCallback(async () => {
+    if (useApp.getState().building) {
+      setBuildCloseError(null);
+      setBuildClose("confirm");
+      return;
+    }
+    if (useApp.getState().importBusy) {
+      useApp.getState().notify.warning(t("packImport.closeBusy"));
+      setAppClosing(false);
+      setSaving(false);
+      return;
+    }
+    if (scanFinishing()) {
+      useApp.getState().notify.warning(t("classify.closeSaving"));
+      setAppClosing(false);
+      setSaving(false);
+      return;
+    }
     closingRef.current = true;
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().close();
-    } catch {
-      // 浏览器预览没有窗口 API。`beforeunload` 那条兜底仍然生效。
+    } catch (error) {
+      closingRef.current = false;
+      setSaving(false);
+      setFailed(formatUserError(error));
     }
   }, []);
+
+  const saveAndClose = useCallback(async () => {
+    setAppClosing(true);
+    setSaving(true);
+    setFailed(null);
+    try {
+      await flushConfig();
+      const after = pendingSaveState();
+      if (after.error) throw new Error(after.error);
+      await reallyClose();
+    } catch (error) {
+      setFailed(formatUserError(error));
+      setSaving(false);
+    }
+  }, [flushConfig, reallyClose]);
+
+  const stopBuildAndClose = async () => {
+    if (buildCloseRef.current) return;
+    buildCloseRef.current = true;
+    setBuildClose("stopping");
+    setBuildCloseError(null);
+    try {
+      const stopping = useApp.getState().cancelBuild();
+      await waitForBuildShutdown(60000, stopping);
+      setBuildClose(null);
+      await saveAndClose();
+    } catch (error) {
+      setBuildCloseError(formatUserError(error));
+      setBuildClose("failed");
+    } finally {
+      buildCloseRef.current = false;
+    }
+  };
 
   useEffect(() => {
     if (!IN_TAURI) return;
@@ -421,6 +471,24 @@ function useCloseGuard() {
 
           event.preventDefault();
 
+          if (useApp.getState().importBusy) {
+            useApp.getState().notify.warning(t("packImport.closeBusy"));
+            return;
+          }
+
+          if (scanFinishing()) {
+            useApp.getState().notify.warning(t("classify.closeSaving"));
+            return;
+          }
+
+          setAppClosing(true);
+          if (buildCloseRef.current) return;
+          if (useApp.getState().building) {
+            setBuildCloseError(null);
+            setBuildClose("confirm");
+            return;
+          }
+
           // 没有待写内容、也没有未解决的失败：直接关，不给用户看白等
           const state = pendingSaveState();
           if (!state.hasPending && !state.error) {
@@ -428,22 +496,7 @@ function useCloseGuard() {
             return;
           }
 
-          setSaving(true);
-          setFailed(null);
-          try {
-            await flushConfig();
-            const after = pendingSaveState();
-            if (after.error) {
-              // 写盘失败：停下来让用户决定，不要替他放弃修改
-              setFailed(after.error);
-              setSaving(false);
-              return;
-            }
-            await reallyClose();
-          } catch (e) {
-            setFailed(e instanceof Error ? e.message : String(e));
-            setSaving(false);
-          }
+          await saveAndClose();
         });
 
         if (disposed) un();
@@ -457,8 +510,31 @@ function useCloseGuard() {
     return () => {
       disposed = true;
       unlisten?.();
+      setAppClosing(false);
     };
-  }, [flushConfig, reallyClose]);
+  }, [saveAndClose, reallyClose]);
+
+  const show = saving || Boolean(failed) || buildClose !== null;
+  useEffect(() => {
+    if (!show) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusFirst = () => (dialogRef.current?.querySelector<HTMLElement>("button:not(:disabled)") ?? dialogRef.current)?.focus();
+    focusFirst();
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (!first) { event.preventDefault(); dialogRef.current?.focus(); return; }
+      if (event.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) {
+        event.preventDefault(); last?.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) {
+        event.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener("keydown", key, true);
+    return () => { document.removeEventListener("keydown", key, true); if (previous?.isConnected) previous.focus(); };
+  }, [show, buildClose, failed]);
 
   /*
    * ⚠ **不要在这里写 `if (!saving && !failed) return null`。**
@@ -472,14 +548,15 @@ function useCloseGuard() {
    * 注意它**没有外层容器包裹**（返回的是 Fragment 里的 AnimatePresence），
    * 所以不会多出一层影响 `fixed` 定位的 div。
    */
-  const show = saving || Boolean(failed);
-
   return (
     <AnimatePresence>
       {show && (
       <motion.div
         key="close-guard"
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 px-6"
+        ref={dialogRef}
+        data-close-guard
+        tabIndex={-1}
+        className="fixed inset-0 z-[120] flex items-center justify-center bg-black/45 px-6"
         role="dialog"
         aria-modal="true"
         aria-labelledby="close-guard-title"
@@ -499,17 +576,23 @@ function useCloseGuard() {
             id="close-guard-title"
             className="text-title font-semibold text-ink"
           >
-            {failed ? t("close.failedTitle") : t("close.saving")}
+            {buildClose ? t(buildClose === "confirm" ? "close.buildConfirmTitle" : buildClose === "stopping" ? "close.buildStopping" : "close.buildStopFailed") : failed ? t("close.failedTitle") : t("close.saving")}
           </h2>
 
-          {failed && (
-            <p className="mt-1.5 text-meta leading-relaxed text-muted-foreground selectable">
+          {buildClose && <p className="mt-2 text-meta text-ink-muted">{buildCloseError ?? t(buildClose === "confirm" ? "close.buildConfirmMessage" : "close.buildWaitMessage")}</p>}
+          {!buildClose && failed && (
+            <p className="mt-1.5 text-meta leading-relaxed text-ink-muted selectable">
               {t("close.failed", { detail: failed })}
             </p>
           )}
 
           <div className="mt-3.5 flex justify-end gap-2">
-            {failed ? (
+            {buildClose ? (
+              buildClose === "stopping" ? <span role="status" className="text-meta text-ink-muted">{t("close.buildStopping")}</span> : <>
+                <Button size="sm" variant="ghost" onClick={() => { setAppClosing(false); setBuildClose(null); setBuildCloseError(null); }}>{t("close.keepOpen")}</Button>
+                <Button size="sm" variant="primary" onClick={() => void stopBuildAndClose()}>{t(buildClose === "confirm" ? "close.cancelBuildAndClose" : "close.retryBuildStop")}</Button>
+              </>
+            ) : failed ? (
               <>
                 <Button
                   size="sm"
@@ -529,7 +612,7 @@ function useCloseGuard() {
                   onClick={() => {
                     setFailed(null);
                     setSaving(true);
-                    void flushConfig().then(() => {
+                    void useApp.getState().retryConfigSave().then(() => {
                       const after = pendingSaveState();
                       if (after.error) {
                         setFailed(after.error);
@@ -537,6 +620,9 @@ function useCloseGuard() {
                         return;
                       }
                       void reallyClose();
+                    }).catch((error: unknown) => {
+                      setFailed(formatUserError(error));
+                      setSaving(false);
                     });
                   }}
                 >
@@ -571,10 +657,15 @@ function useDragDrop() {
   const notify = useApp((s) => s.notify);
   const allow = useApp((s) => s.config?.ui.allow_drag_drop ?? true);
   const [dragging, setDragging] = useState(false);
+  const warned = useRef(false);
   const reduce = useReducedMotion();
 
   useEffect(() => {
-    if (!IN_TAURI) return;
+    if (!IN_TAURI || !allow) {
+      setDragging(false);
+      warned.current = false;
+      return;
+    }
 
     let unlisten: (() => void) | undefined;
     let disposed = false;
@@ -597,10 +688,9 @@ function useDragDrop() {
           // type === "drop"
           setDragging(false);
 
-          // 用户关掉了拖放：静默忽略是刻意的——他自己关的，
-          // 每次拖都弹一条提示反而是骚扰。
-          if (!allow) return;
-          if (useApp.getState().scanning) { notify.warning(t("task.warning.scanBusy")); return; }
+          const tasks = useApp.getState();
+          if (tasks.importBusy || tasks.building || tasks.applyTask.status === "running" || tasks.applyTask.status === "cancelling") { notify.warning(t("packImport.locked")); return; }
+          if (tasks.scanning) { notify.warning(t("task.warning.scanBusy")); return; }
 
           const paths = event.payload.paths ?? [];
           if (paths.length === 0) return;
@@ -614,7 +704,12 @@ function useDragDrop() {
               if (disposed || sequence !== dropSequence || useApp.getState().module !== moduleAtDrop) return;
               const decision = decideDroppedPaths(entries, moduleAtDrop);
               if (decision.kind === "ignore") return;
-              if (decision.kind === "pack") { notify.warning(t("build.packDropHint")); return; }
+              if (decision.kind === "pack") {
+                 const packs = entries.filter(({ path, probe }) => probe.entry_type === "file" && /\.(?:zip|mrpack)$/i.test(path));
+                 if (packs.length !== 1 || entries.length !== 1) { notify.warning(t("drop.onePack")); return; }
+                 await useApp.getState().importPack(packs[0]!.path);
+                 return;
+               }
               if (decision.kind === "multiple") { notify.warning(t("drop.oneDirectory")); return; }
               if (decision.kind === "missing") { notify.warning(t("drop.notDir")); return; }
               const dir = decision.path;
@@ -629,9 +724,16 @@ function useDragDrop() {
         });
 
         if (disposed) un();
-        else unlisten = un;
-      } catch {
-        // 没有 webview API（浏览器预览），拖放不可用，不影响其它功能
+        else {
+          unlisten = un;
+          warned.current = false;
+        }
+      } catch (error) {
+        if (!disposed && !warned.current) {
+          warned.current = true;
+          console.warn("系统拖放监听未能注册", error);
+          notify.warning(t("drop.unavailable"));
+        }
       }
     })();
 
@@ -676,7 +778,7 @@ function LoadingSkeleton() {
       <div className="skeleton h-8 w-full shrink-0 rounded-[var(--radius-control)]" />
       <div className="min-h-0 flex-1 space-y-1.5 overflow-hidden">
         {[0, 1, 2, 3, 4, 5].map((i) => (
-          <div key={i} className="skeleton h-8 rounded-md" />
+          <div key={i} className="skeleton h-8 rounded-[var(--radius-control)]" />
         ))}
       </div>
     </div>

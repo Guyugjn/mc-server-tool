@@ -3,7 +3,7 @@ import { IN_TAURI } from "../lib/bridge";
 import { useApp } from "../store/app";
 import { t } from "../i18n";
 
-/** 整合包必须先通过启动器安装；此处只检查文件名。 */
+/** 桌面真路径由 App 全局拖放路由导入；浏览器拖放不能伪造本机路径。 */
 export function PackDropHint() {
   const notify = useApp((s) => s.notify);
   const allow = useApp((s) => s.config?.ui?.allow_drag_drop ?? true);
@@ -12,7 +12,11 @@ export function PackDropHint() {
     let disposed = false;
     const isPack = (name: string) => /\.(?:zip|mrpack)$/i.test(name);
     const show = (names: readonly string[]) => {
-      if (!disposed && allow && useApp.getState().module === "build" && names.some(isPack)) notify.warning(t("build.packDropHint"));
+      const current = useApp.getState();
+      if (disposed || !allow || current.module !== "build" || !names.some(isPack)) return;
+      const locked = current.building || current.scanning || current.importBusy ||
+        current.applyTask.status === "running" || current.applyTask.status === "cancelling";
+      notify.warning(t(locked ? "packImport.locked" : "packImport.browserDrop"));
     };
     const dragOver = (event: DragEvent) => {
       if (Array.from(event.dataTransfer?.types ?? []).includes("Files")) event.preventDefault();

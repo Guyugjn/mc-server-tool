@@ -56,6 +56,33 @@ fn classify(path: &Path) -> (triage_archive::RawMetadata, SideRequirement) {
 }
 
 #[test]
+fn 损坏的显示名称回退但保留模组身份和依赖() {
+    let dir = temp_dir("bad_metadata_encoding");
+    let path = dir.join("乱码.jar");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    zip.start_file(
+        "META-INF/mods.toml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"[[mods]]\nmodId='example_mod'\nversion='1.0'\ndisplayName='???\xa8\xa8????'\ndescription='a\xffb'\n[[dependencies.example_mod]]\nmodId='lib'\nmandatory=true\n").unwrap();
+    zip.finish().unwrap();
+    let parsed = read_jar(&path, &default_probes()).unwrap();
+    assert_eq!(parsed.metadata.display_name, "example_mod");
+    assert_eq!(parsed.metadata.mod_id, "example_mod");
+    assert_eq!(parsed.metadata.version, "1.0");
+    assert_eq!(parsed.metadata.dependency_details[0].mod_id, "lib");
+    assert_eq!(parsed.metadata.description, "");
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|message| message.contains("UTF-8"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn forge_正式根字段控制整个多模组包而非条目字段() {
     let dir = temp_dir("forge_root_flag");
     for (index, raw, expected) in [
@@ -111,7 +138,7 @@ fn quilt_非标准旗标不能推翻正式服务端环境() {
         "quilt.jar",
         &[(
             "quilt.mod.json",
-            r#"{"clientSideOnly":true,"quilt_loader":{"id":"example","clientSideOnly":true,"minecraft":{"environment":"server"}}}"#,
+            r#"{"clientSideOnly":true,"quilt_loader":{"id":"example","clientSideOnly":true},"minecraft":{"environment":"dedicated_server"}}"#,
         )],
     );
     let (meta, requirement) = classify(&jar);
@@ -255,9 +282,9 @@ fn quilt_格式被正确识别() {
             r#"{
                 "quilt_loader": {
                     "id": "quilt_test",
-                    "metadata": {"name": "Quilt 测试"},
-                    "minecraft": {"environment": "client"}
-                }
+                    "metadata": {"name": "Quilt 测试"}
+                },
+                "minecraft": {"environment": "client"}
             }"#,
         )],
     );
@@ -268,6 +295,176 @@ fn quilt_格式被正确识别() {
     assert_eq!(requirement, SideRequirement::DisplayOnly);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quilt_环境正式值与适配边界() {
+    let dir = temp_dir("quilt_environment");
+    for (index, raw, environment, expected) in [
+        (
+            0,
+            r#"{"quilt_loader":{"id":"测试"},"minecraft":{"environment":"client"}}"#,
+            Some("client"),
+            SideRequirement::DisplayOnly,
+        ),
+        (
+            1,
+            r#"{"quilt_loader":{"id":"测试"},"minecraft":{"environment":"dedicated_server"}}"#,
+            Some("dedicated_server"),
+            SideRequirement::BothSides,
+        ),
+        (
+            2,
+            r#"{"quilt_loader":{"id":"测试"},"minecraft":{"environment":"*"}}"#,
+            Some("*"),
+            SideRequirement::Unresolved,
+        ),
+        (
+            3,
+            r#"{"quilt_loader":{"id":"测试"}}"#,
+            None,
+            SideRequirement::Unresolved,
+        ),
+        (
+            4,
+            r#"{"quilt_loader":{"id":"测试","minecraft":{"environment":"client"}}}"#,
+            None,
+            SideRequirement::Unresolved,
+        ),
+    ] {
+        let jar = make_jar(
+            &dir,
+            &format!("quilt-{index}.jar"),
+            &[("quilt.mod.json", raw)],
+        );
+        let (metadata, requirement) = classify(&jar);
+        assert_eq!(metadata.environment.as_deref(), environment);
+        assert_eq!(requirement, expected);
+    }
+    let fabric = make_jar(
+        &dir,
+        "fabric.jar",
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"测试","environment":"dedicated_server"}"#,
+        )],
+    );
+    let (metadata, requirement) = classify(&fabric);
+    assert_eq!(
+        metadata.to_local_input().environment.as_deref(),
+        Some("dedicated_server")
+    );
+    assert_eq!(requirement, SideRequirement::Unresolved);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quilt_专用服务端适配沿用用户环境规则() {
+    use triage_core::{
+        Loader,
+        rules::{Rule, Trigger},
+    };
+    let metadata = triage_archive::RawMetadata {
+        loader: Loader::Quilt,
+        environment: Some("dedicated_server".into()),
+        ..Default::default()
+    };
+    let rules = RuleSet {
+        rules: vec![Rule {
+            id: "用户服务端规则".into(),
+            description: "正式服务端环境".into(),
+            when: Trigger::EnvironmentEquals {
+                value: "server".into(),
+            },
+            verdict: SideRequirement::BothSides,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate(&metadata.to_local_input(), &rules)
+            .evidence
+            .supports,
+        Some(SideRequirement::BothSides)
+    );
+    assert_eq!(metadata.environment.as_deref(), Some("dedicated_server"));
+}
+
+#[test]
+fn quilt_条件依赖不会把仅客户端模组错误救回() {
+    use triage_core::{
+        RescueCandidate,
+        dependency::{VersionRequirement, profile_rescue_dependencies},
+        preflight::{PreflightKind, preflight},
+        rescue_dependents,
+    };
+
+    let dir = temp_dir("quilt_conditional_dependency");
+    let mut profiles = Vec::new();
+    const CONDITIONAL: &str = r#"{"id":"client_lib","unless":"server_alt"}"#;
+    for (id, environment, dependencies) in [
+        (
+            "host",
+            "dedicated_server",
+            format!(r#"[{CONDITIONAL},{{"id":"required_lib"}}]"#),
+        ),
+        ("server_alt", "dedicated_server", "[]".into()),
+        ("client_lib", "client", "[]".into()),
+        ("required_lib", "client", "[]".into()),
+    ] {
+        let raw = format!(
+            r#"{{"schema_version":1,"quilt_loader":{{"group":"org.example","id":"{id}","version":"1.0.0","intermediate_mappings":"net.fabricmc:intermediary","depends":{dependencies}}},"minecraft":{{"environment":"{environment}"}}}}"#
+        );
+        let jar = make_jar(&dir, &format!("{id}.jar"), &[("quilt.mod.json", &raw)]);
+        profiles.push(read_profile(&jar));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    let kept: Vec<_> = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| profile.verdict.requirement == SideRequirement::BothSides)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(kept, [0, 1]);
+    assert_eq!(
+        profiles[2].verdict.requirement,
+        SideRequirement::DisplayOnly
+    );
+    assert_eq!(
+        profiles[3].verdict.requirement,
+        SideRequirement::DisplayOnly
+    );
+    let candidates: Vec<_> = profiles
+        .iter()
+        .map(|profile| RescueCandidate {
+            identities: vec![profile.mod_id.clone()],
+            display_name: profile.display_name.clone(),
+            depends_on: profile_rescue_dependencies(profile)
+                .map(str::to_owned)
+                .collect(),
+        })
+        .collect();
+    assert_eq!(
+        rescue_dependents(&kept, &candidates).rescued,
+        [3],
+        "只救回无条件依赖，不把声明了 unless 的目标当成必需项"
+    );
+
+    let report = preflight(&[
+        profiles[0].clone(),
+        profiles[1].clone(),
+        profiles[3].clone(),
+    ]);
+    let [finding] = report.findings.as_slice() else {
+        panic!("预检必须保留一条条件依赖的待核对项：{report:?}");
+    };
+    assert_eq!(finding.kind, PreflightKind::NeedsReview);
+    assert_eq!(finding.mod_id, "host");
+    assert_eq!(finding.dependency_id, "client_lib");
+    assert_eq!(
+        finding.requirement,
+        Some(VersionRequirement::Unknown(CONDITIONAL.into()))
+    );
 }
 
 #[test]
@@ -351,17 +548,28 @@ fn 报告能从真实结果导出() {
         )],
     );
 
-    let probes = default_probes();
-    let parsed = read_jar(&jar, &probes).unwrap();
-    let rules = RuleSet::default();
-    let outcome = evaluate(&parsed.metadata.to_local_input(), &rules);
-    let verdict = adjudicate(vec![outcome.evidence]);
+    let profile = read_profile(&jar);
+    let summary = triage_core::ScanSummary::tally(std::slice::from_ref(&profile), 42);
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.display_only, 1);
 
-    let profile = triage_core::ModProfile {
-        id: "test".into(),
-        file_name: "jei-1.20.1.jar".into(),
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_profile(jar: &Path) -> triage_core::ModProfile {
+    let parsed = read_jar(jar, &default_probes()).expect("读取合成 JAR");
+    let outcome = evaluate(&parsed.metadata.to_local_input(), &RuleSet::default());
+    let verdict = adjudicate(vec![outcome.evidence]);
+    let file_name = jar.file_name().unwrap().to_str().unwrap().to_owned();
+
+    triage_core::ModProfile {
+        id: file_name.clone(),
+        file_name,
         file_path: jar.display().to_string(),
-        file_size: 100,
+        file_size: std::fs::metadata(jar).unwrap().len(),
+        file_sha256: None,
+        dependency_details: parsed.metadata.dependency_details.clone(),
+        bundled_mods: parsed.metadata.bundled_mods.clone(),
         loader: parsed.metadata.loader,
         descriptor_read: parsed.metadata.origin.is_some(),
         warnings: parsed.warnings.clone(),
@@ -373,26 +581,18 @@ fn 报告能从真实结果导出() {
         declared_environment: parsed.metadata.environment.clone(),
         entrypoints: parsed.metadata.entrypoints.clone(),
         dependency_sides: parsed.metadata.dependency_sides.clone(),
-        depends_on: parsed
-            .metadata
-            .dependencies
-            .iter()
-            .map(|d| d.mod_id.clone())
-            .filter(|id| !triage_archive::is_platform_mod(id))
-            .collect(),
+        depends_on: triage_core::dependency::rescue_dependency_ids(
+            &parsed.metadata.dependency_details,
+        )
+        .map(str::to_owned)
+        .collect(),
         provides: parsed.metadata.provides.clone(),
         nested_jars: parsed.metadata.nested_jars,
         readable: true,
         read_error: None,
         overridden: false,
         verdict,
-    };
-
-    let summary = triage_core::ScanSummary::tally(std::slice::from_ref(&profile), 42);
-    assert_eq!(summary.total, 1);
-    assert_eq!(summary.display_only, 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// P0-2：必须能区分「读不到描述符」与「读到了但没声明任何东西」。
@@ -452,7 +652,7 @@ fn 有描述符的_jar_不带降级警告() {
 
 /// P3-13：嵌套模组只计数，不展开判定。
 #[test]
-fn 统计_meta_inf_jars_下的嵌套模组数量() {
+fn 统计任意路径嵌套jar以保守预检依赖() {
     let dir = temp_dir("nested");
     let jar = make_jar(
         &dir,
@@ -461,15 +661,15 @@ fn 统计_meta_inf_jars_下的嵌套模组数量() {
             ("fabric.mod.json", r#"{"id":"host"}"#),
             ("META-INF/jars/lib-a.jar", "inner a"),
             ("META-INF/jars/lib-b.jar", "inner b"),
-            // 不在 jars 目录下的，不该被计入
-            ("assets/other.jar", "not nested"),
+            // 未展开时无法判断用途，任意路径 JAR 都保守视为可能的内嵌提供者。
+            ("assets/other.jar", "not parsed"),
         ],
     );
 
     let parsed = read_jar(&jar, &default_probes()).expect("jar 能打开");
     assert_eq!(
-        parsed.metadata.nested_jars, 2,
-        "只数 META-INF/jars/ 下的，且不展开内部内容"
+        parsed.metadata.nested_jars, 3,
+        "保守统计任意路径 JAR，且不展开内部内容"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

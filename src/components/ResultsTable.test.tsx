@@ -19,7 +19,7 @@
  */
 
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ResultsTable, DetailPanel } from "./ResultsTable";
 import { useApp } from "../store/app";
 import type { ModProfile, ScanResult } from "../lib/types";
@@ -64,7 +64,8 @@ function makeProfile(over: Partial<ModProfile> & { id: string }): ModProfile {
   };
 }
 
-const ONE = makeProfile({ id: "jei", display_name: "Just Enough Items" });
+const 示例 = makeProfile({ id: "jei", display_name: "Just Enough Items" });
+const ONE = { ...示例, verdict: { ...示例.verdict, requirement: "both-sides" as const } };
 const TWO = makeProfile({
   id: "sodium",
   display_name: "Sodium",
@@ -123,6 +124,28 @@ afterEach(() => {
   cleanup();
 });
 
+it("分类标签及搜索可叠加筛选，工具栏不显示重复的可见数量区", () => {
+  const { container } = render(<ResultsTable />);
+  const search = screen.getByRole("textbox", { name: "搜索文件名、模组 ID 或判定依据" });
+  const client = screen.getByRole("tab", { name: /仅客户端/ });
+  const expectNoCount = () => {
+    expect(container.querySelector(".results-visible-count")).toBeNull();
+    expect(screen.queryByText(/^当前显示/)).toBeNull();
+  };
+
+  expectNoCount();
+  fireEvent.click(client);
+  expect(client.getAttribute("aria-selected")).toBe("true");
+  expect(screen.queryByText("Just Enough Items")).toBeNull();
+  expect(screen.getByText("Sodium")).toBeTruthy();
+  expectNoCount();
+
+  fireEvent.change(search, { target: { value: "jei" } });
+  expect(screen.queryByText("Sodium")).toBeNull();
+  expect(screen.getByText(/没有找到.*jei/)).toBeTruthy();
+  expectNoCount();
+});
+
 describe("PRF-39A30：扫描期结果排序", () => {
   it("扫描中保留到达顺序，结束后才按分类与名称排序", () => {
     const zeta = makeProfile({ id: "zeta", display_name: "斑马" });
@@ -142,6 +165,7 @@ describe("PRF-39A30：扫描期结果排序", () => {
       makeProfile({ id: "zeta", display_name: "测试斑马" }),
       makeProfile({ id: "client", display_name: "测试客户端", verdict: verdict("display-only") }),
       makeProfile({ id: "alpha", display_name: "测试阿尔法" }),
+      makeProfile({ id: "optional", display_name: "测试可选", verdict: verdict("server-optional") }),
       makeProfile({ id: "both", display_name: "测试两端", verdict: verdict("both-sides") }),
     ];
     useApp.setState({ scanning: true, result: null, live: profiles, search: "测试", filter: "unresolved" });
@@ -149,9 +173,40 @@ describe("PRF-39A30：扫描期结果排序", () => {
     const ids = () => Array.from(container.querySelectorAll("[data-expand-for]")).map((button) => button.getAttribute("data-expand-for"));
     expect(ids()).toEqual(["zeta", "alpha"]);
     act(() => { useApp.setState({ filter: "all" }); });
-    expect(ids()).toEqual(["zeta", "client", "alpha", "both"]);
+    expect(ids()).toEqual(["zeta", "client", "alpha", "optional", "both"]);
     act(() => { useApp.setState({ scanning: false, result: { ...RESULT, profiles } }); });
-    expect(ids()).toEqual(["alpha", "zeta", "both", "client"]);
+    expect(ids()).toEqual(["alpha", "zeta", "both", "optional", "client"]);
+    fireEvent.click(screen.getByRole("tab", { name: /服务端可选.*1/ }));
+    expect(ids()).toEqual(["optional"]);
+  });
+});
+
+describe("分类结果表：列结构", () => {
+  it("列定义、表头和数据对齐，加载器与来源档位不另占列", () => {
+    render(<ResultsTable />);
+    const table = screen.getByRole("table");
+    const headings = within(table).getAllByRole("columnheader");
+    expect(headings.map((heading) => heading.textContent)).toEqual(["展开", "模组", "分类", "判定依据", "来源"]);
+    expect(headings.every((heading) => heading.getAttribute("scope") === "col")).toBe(true);
+    expect(table.querySelectorAll("colgroup col")).toHaveLength(headings.length);
+    const row = screen.getByText(ONE.display_name).closest("tr")!;
+    const cells = within(row).getAllByRole("cell");
+    expect(cells).toHaveLength(headings.length);
+    expect(cells[1]?.textContent).toContain("Fabric");
+    expect(cells[3]?.textContent).toBe("作者声明两端都需要");
+    expect(cells[4]?.textContent).toBe("Modrinth确定");
+  });
+
+  it("完整中文名称、文件名和依据不因视觉省略丢失，无结果横跨全部列", () => {
+    const display_name = "带中文和 English 的长模组名称".repeat(9);
+    const file_name = `${"中文组件-a-long-neoforge-name-".repeat(8)}1.21.jar`;
+    useApp.setState({ result: { ...RESULT, profiles: [{ ...ONE, display_name, file_name }] } });
+    render(<ResultsTable />);
+    expect(screen.getByTitle(display_name).textContent).toBe(display_name);
+    expect(screen.getByTitle(file_name).textContent).toBe(file_name);
+    expect(screen.getByTitle("作者声明两端都需要").textContent).toBe("作者声明两端都需要");
+    act(() => useApp.setState({ search: "不存在的模组" }));
+    expect(screen.getByRole("cell").getAttribute("colspan")).toBe("5");
   });
 });
 
@@ -242,7 +297,40 @@ describe("结果表：键盘可展开", () => {
   });
 });
 
-describe("冲突待确认的说明", () => {
+describe("待确认的原因说明", () => {
+  it("用结构化证据显示打包和网络原因，不靠关键字猜测", () => {
+    const hint = { provider: "其他来源", provider_label: "其他来源", supports: null, confidence: "hint" as const, rationale: "查验细节", elapsed_ms: 0 };
+    const profile = makeProfile({
+      id: "多模组",
+      verdict: { requirement: "unresolved", supporting: [], dissenting: [], inconclusive: [
+        { ...hint, provider: "multi-mod-archive" },
+        { ...hint, kind: "rate-limited" },
+      ] },
+    });
+    useApp.setState({ result: { ...RESULT, profiles: [profile] } });
+    const table = render(<ResultsTable />);
+    expect(screen.getByText("多模组打包，无法对整个文件定论")).toBeTruthy();
+    table.unmount();
+    render(<DetailPanel profile={profile} onClose={() => {}} />);
+    expect(screen.getByRole("heading", { name: "待确认原因" })).toBeTruthy();
+    expect(screen.getByText("多模组打包，无法对整个文件定论")).toBeTruthy();
+    expect(screen.getByText("部分来源查询失败、被限流或需要验证")).toBeTruthy();
+  });
+
+  it("扫描进行中不把未查完当成缺证据，旧存档不从文案推测网络失败", () => {
+    const profile = makeProfile({
+      id: "旧档案",
+      verdict: { requirement: "unresolved", supporting: [], dissenting: [], inconclusive: [
+        { provider: "其他来源", provider_label: "其他来源", supports: null, confidence: "hint", rationale: "网络请求失败", elapsed_ms: 0 },
+      ] },
+    });
+    useApp.setState({ live: [profile], result: { ...RESULT, profiles: [profile] }, scanning: true });
+    render(<ResultsTable />);
+    expect(screen.getByText("暂未确定，分类仍在进行")).toBeTruthy();
+    act(() => useApp.setState({ scanning: false }));
+    expect(screen.getByText("现有依据不足以判断服务端是否需要")).toBeTruthy();
+    expect(screen.queryByText("部分来源查询失败、被限流或需要验证")).toBeNull();
+  });
   it("依赖提示进入关注筛选并在表格显示", async () => {
     const profile = makeProfile({
       id: "依赖模组",
@@ -418,7 +506,7 @@ describe("详情面板：关闭与焦点回收", () => {
     const panel = await screen.findByRole("dialog");
     const text = panel.textContent ?? "";
 
-    const overrideAt = text.indexOf("改判按模组 ID 记住");
+    const overrideAt = text.indexOf("改判只在所选范围匹配时生效");
     const supportingAt = text.indexOf("支撑依据");
     const metaAt = text.indexOf("元数据");
 

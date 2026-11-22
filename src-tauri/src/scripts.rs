@@ -22,7 +22,12 @@
 
 use std::path::Path;
 
-use triage_core::Loader;
+use crate::installer::RuntimeLaunch;
+
+#[cfg(windows)]
+pub(crate) mod native_argfile;
+
+pub(crate) const WINDOWS_ARGFILE_HELPER: &str = include_str!("scripts/windows_argfile.ps1");
 
 /// 生成的脚本文件名。
 pub const BAT_NAME: &str = "启动服务器.bat";
@@ -38,12 +43,10 @@ pub struct Scripts {
 
 /// 生成三份启动脚本。
 ///
-/// `embedded_java` 是生成时选中的 java 绝对路径，作为 `variables.txt`
-/// 里 `SERVER_JAVA` 留空时的回退值。`out_dir` 用于查找加载器参数，
-/// 交付脚本中的加载器参数只记录相对包根的路径，不依赖构建时的目录位置。
-pub fn build_all(loader: Loader, embedded_java: &Path, out_dir: &Path) -> Scripts {
-    let launch = launch_command(loader, out_dir, false);
-    let unix_launch = launch_command(loader, out_dir, true);
+/// `embedded_java` 是生成时选中的 Java；脚本只引用相对包根的已确认入口。
+pub(crate) fn build_all(runtime: &RuntimeLaunch, embedded_java: &Path) -> Scripts {
+    let launch = launch_command(runtime, false);
+    let unix_launch = launch_command(runtime, true);
 
     Scripts {
         bat: render_bat(embedded_java, &launch),
@@ -52,59 +55,33 @@ pub fn build_all(loader: Loader, embedded_java: &Path, out_dir: &Path) -> Script
     }
 }
 
-/// 按加载器与目标平台算出启动参数和需要检查的文件。
-///
-/// Windows 脚本共用 `win_args.txt`，Unix 脚本使用同版本的 `unix_args.txt`；
-/// 对应参数不存在时，只检查并交给该平台的官方脚本。
-fn launch_command(loader: Loader, out_dir: &Path, unix: bool) -> LaunchCommand {
-    match loader {
-        Loader::Forge | Loader::NeoForge => {
-            // 保留与启动验证相同的版本选择；Unix 参数必须来自同一个版本。
-            // 三份脚本均先切到包根，参数路径统一使用可跨平台的正斜杠。
-            let args_file = crate::launch::find_win_args(out_dir, loader)
-                .ok()
-                .map(|path| {
-                    if unix {
-                        path.with_file_name("unix_args.txt")
-                    } else {
-                        path
-                    }
-                })
-                .filter(|path| path.is_file())
-                .and_then(|path| {
-                    path.strip_prefix(out_dir)
-                        .ok()
-                        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                });
-            if let Some(args_file) = args_file {
+fn launch_command(runtime: &RuntimeLaunch, unix: bool) -> LaunchCommand {
+    match runtime {
+        RuntimeLaunch::ArgFiles { .. } => {
+            if let Some(path) = runtime.arg_file(unix) {
+                let args_file = path.to_string_lossy().replace('\\', "/");
                 LaunchCommand {
                     require_file: Some((args_file.clone(), "加载器的启动参数文件".into())),
                     at_file: Some(args_file),
                     tail: "nogui".into(),
-                    fallback_sh: Some("sh ./run.sh nogui".into()),
-                    fallback_ps1: Some("& ./run.bat nogui".into()),
                 }
             } else {
-                let script = if unix { "run.sh" } else { "run.bat" };
                 LaunchCommand {
-                    require_file: Some((script.into(), format!("官方安装器生成的 {script}"))),
+                    require_file: Some(("run.sh".into(), "官方安装器生成的 Unix 启动工件".into())),
                     at_file: None,
                     tail: String::new(),
-                    fallback_sh: Some("sh ./run.sh nogui".into()),
-                    fallback_ps1: Some("& ./run.bat nogui".into()),
                 }
             }
         }
-        _ => LaunchCommand {
-            require_file: Some((
-                "fabric-server-launch.jar".into(),
-                "Fabric 服务端启动 jar".into(),
-            )),
-            at_file: None,
-            tail: "-jar \"fabric-server-launch.jar\" nogui".into(),
-            fallback_sh: None,
-            fallback_ps1: None,
-        },
+        RuntimeLaunch::FabricJar(jar) => {
+            let jar = jar.to_string_lossy();
+            let tail = format!("-jar \"{jar}\" nogui");
+            LaunchCommand {
+                require_file: Some((jar.into_owned(), "Fabric 服务端启动 jar".into())),
+                at_file: None,
+                tail,
+            }
+        }
     }
 }
 
@@ -129,112 +106,96 @@ struct LaunchCommand {
     at_file: Option<String>,
     /// 参数文件之后的固定尾巴（`nogui`、或 Fabric 的 `-jar …`）
     tail: String,
-    /// 找不到上面的文件时的兜底命令
-    fallback_sh: Option<String>,
-    fallback_ps1: Option<String>,
 }
 
 impl LaunchCommand {
-    /// 这段启动参数是不是「什么都没有」（要退回官方脚本）。
+    /// 是否缺少平台启动参数，缺失时只提示重新安装。
     fn is_empty(&self) -> bool {
         self.at_file.is_none() && self.tail.is_empty()
     }
 
-    /// cmd / sh 用的写法：`@"路径"`。
-    fn at_arg_posix(&self) -> String {
-        match &self.at_file {
-            Some(p) => format!("@\"{p}\""),
-            None => String::new(),
-        }
+    /// POSIX shell 中把整个参数编码为单引号字面量。
+    fn at_arg_sh(&self) -> String {
+        self.at_file
+            .as_ref()
+            .map_or_else(String::new, |p| quote_sh(&format!("@{p}")))
     }
 
-    /// PowerShell 用的写法：`"@路径"`。
+    /// PowerShell 用单引号包住整个 `@路径`，避免插值和 here-string。
     ///
     /// ⚠ 引号必须包住 `@`。`@"` 在 PowerShell 里是 here-string 的开头标记，
     /// 后面跟任何内容都是语法错误。
     fn at_arg_ps1(&self) -> String {
-        match &self.at_file {
-            Some(p) => format!("\"@{p}\""),
-            None => String::new(),
-        }
+        self.at_file
+            .as_ref()
+            .map_or_else(String::new, |p| quote_ps1(&format!("@{p}")))
     }
 }
 
+fn quote_sh(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn quote_ps1(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// 用于启用延迟展开后的带引号 SET；替换结果不会再次解释为命令。
+#[cfg(test)]
+fn bat_literal(value: &str) -> String {
+    value
+        .replace('%', "%%")
+        .replace('!', "!SCRIPT_BANG!")
+        .replace('"', "!SCRIPT_QUOTE!")
+}
+
+/// 将逻辑参数编码为 Java 参数文件；每个参数独占一行，文件使用无 BOM 的 UTF-8。
+///
+/// 整项引用可保留空白、注释符和单引号；引号内的反斜杠必须再次转义。
+pub(crate) fn render_jvm_argfile(args: &[String]) -> Result<String, String> {
+    let mut text = String::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(format!(
+                "第 {} 个 JVM 参数包含无法传递的 NUL 字符。",
+                index + 1
+            ));
+        }
+        text.push('"');
+        for ch in arg.chars() {
+            match ch {
+                '\\' => text.push_str("\\\\"),
+                '"' => text.push_str("\\\""),
+                '\n' => text.push_str("\\n"),
+                '\r' => text.push_str("\\r"),
+                '\t' => text.push_str("\\t"),
+                '\u{c}' => text.push_str("\\f"),
+                _ => text.push(ch),
+            }
+        }
+        text.push_str("\"\n");
+    }
+    Ok(text)
+}
+
 /// Windows 批处理。
-fn render_bat(embedded_java: &Path, cmd: &LaunchCommand) -> String {
-    let mut s = String::new();
-    s.push_str("@echo off\r\n");
-    // chcp 65001 必须在最前面：中文路径下不加这行，后面的中文全是乱码，
-    // 连 cd /d "%~dp0" 失败时的提示都读不出来
-    s.push_str("chcp 65001 >nul\r\n");
-    s.push_str("cd /d \"%~dp0\"\r\n\r\n");
-
-    s.push_str("rem 读 variables.txt 里的可调项；读不到就用默认值\r\n");
-    s.push_str(&format!(
-        "if not defined SERVER_JAVA set \"SERVER_JAVA={}\"\r\n",
-        embedded_java.display()
-    ));
-    s.push_str("if not exist \"variables.txt\" goto :run\r\n");
-    s.push_str("for /f \"usebackq eol=# tokens=1,* delims==\" %%A in (\"variables.txt\") do (\r\n");
-    s.push_str("  if /i \"%%A\"==\"SERVER_JAVA\" if not \"%%B\"==\"\" set \"SERVER_JAVA=%%B\"\r\n");
-    s.push_str("  if /i \"%%A\"==\"XMS\" if not \"%%B\"==\"\" set \"SERVER_XMS=%%B\"\r\n");
-    s.push_str("  if /i \"%%A\"==\"XMX\" if not \"%%B\"==\"\" set \"SERVER_XMX=%%B\"\r\n");
-    s.push_str(
-        "  if /i \"%%A\"==\"EXTRA_JVM_ARGS\" if not \"%%B\"==\"\" set \"SERVER_EXTRA=%%B\"\r\n",
-    );
-    s.push_str(
-        "  if /i \"%%A\"==\"AUTO_RESTART\" if not \"%%B\"==\"\" set \"SERVER_RESTART=%%B\"\r\n",
-    );
-    s.push_str(")\r\n\r\n:run\r\n");
-
-    // 存在性检查：缺文件时给出「下一步」，而不是让 java 抛一堆怪错
-    if let Some((file, desc)) = &cmd.require_file {
-        s.push_str(&format!("if not exist \"{file}\" (\r\n"));
-        s.push_str(&format!("  echo 找不到 {desc}：{file}\r\n"));
-        s.push_str("  echo 下一步：用本程序重新生成一次服务端，或手动跑一次官方安装器。\r\n");
-        s.push_str("  pause\r\n");
-        s.push_str("  exit /b 1\r\n");
-        s.push_str(")\r\n\r\n");
-    }
-
-    // user_jvm_args.txt 由程序写好；用户改了 variables.txt 的 XMS/XMX
-    // 时以 variables.txt 为准（否则改一个文件不生效，用户会困惑）
-    s.push_str("rem 若 variables.txt 指定了内存，则覆盖 user_jvm_args.txt 的对应项\r\n");
-    s.push_str("set \"JAVA_ARGS=\"\r\n");
-    s.push_str("if defined SERVER_XMS set \"JAVA_ARGS=%JAVA_ARGS% -Xms%SERVER_XMS%\"\r\n");
-    s.push_str("if defined SERVER_XMX set \"JAVA_ARGS=%JAVA_ARGS% -Xmx%SERVER_XMX%\"\r\n");
-    s.push_str("if defined SERVER_EXTRA set \"JAVA_ARGS=%JAVA_ARGS% %SERVER_EXTRA%\"\r\n");
-
-    s.push_str(":start\r\n");
-    if cmd.is_empty() {
-        // 没有 win_args：退回官方脚本。
-        // 注意这里**不能用内嵌的 java 绝对路径**去跑 run.bat：
-        // run.bat 内部按 JAVA_HOME / PATH 找 java，我们能做的是把选中的
-        // java 目录顶到 PATH 最前面，尽量不让它挑错。
-        s.push_str("if not exist run.bat (\r\n");
-        s.push_str("  echo 找不到 run.bat。下一步：用本程序重新生成，让加载器安装器跑完。\r\n");
-        s.push_str("  pause\r\n");
-        s.push_str("  exit /b 1\r\n");
-        s.push_str(")\r\n");
-        s.push_str("for %%I in (\"%SERVER_JAVA%\") do set \"PATH=%%~dpI;%PATH%\"\r\n");
-        s.push_str("call run.bat nogui\r\n");
-    } else {
-        s.push_str(&format!(
-            "\"%SERVER_JAVA%\" %JAVA_ARGS% @user_jvm_args.txt {} {}\r\n",
-            cmd.at_arg_posix(),
-            cmd.tail
-        ));
-    }
-
-    s.push_str("\r\necho.\r\necho 服务端已退出（退出码 %errorlevel%）。\r\n");
-
-    // 自动重启：只在 variables.txt 里开了才循环
-    s.push_str("if not \"%SERVER_RESTART%\"==\"1\" goto :end\r\n");
-    s.push_str("echo 5 秒后自动重启。按 Ctrl+C 可以停下。\r\n");
-    s.push_str("timeout /t 5 /nobreak >nul\r\n");
-    s.push_str("goto :start\r\n");
-    s.push_str(":end\r\npause\r\n");
-    s
+fn render_bat(_embedded_java: &Path, _cmd: &LaunchCommand) -> String {
+    concat!(
+        "@echo off\r\n",
+        "setlocal DisableDelayedExpansion\r\n",
+        "set \"SERVER_SCRIPT=%~dpn0.ps1\"\r\n",
+        "chcp 65001 >nul\r\n",
+        "rem Java 路径、内存和旧参数迁移提示统一由同包 PowerShell 脚本处理。\r\n",
+        "if exist \"%SERVER_SCRIPT%\" goto :launch\r\n",
+        "echo 找不到启动服务器.ps1。下一步：重新生成服务端。\r\n",
+        "exit /b 1\r\n",
+        ":launch\r\n",
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SERVER_SCRIPT%\"\r\n",
+        "set \"SERVER_EXIT=%errorlevel%\"\r\n",
+        "pause\r\n",
+        "exit /b %SERVER_EXIT%\r\n",
+    )
+    .into()
 }
 
 /// POSIX shell。
@@ -243,7 +204,10 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     s.push_str("#!/usr/bin/env sh\n");
     s.push_str("# 读 variables.txt 里的可调项；读不到就用默认值\n");
     s.push_str("cd \"$(dirname \"$0\")\" || exit 1\n\n");
-    s.push_str(&format!("SERVER_JAVA=\"{}\"\n", embedded_java.display()));
+    s.push_str(&format!(
+        "SERVER_JAVA={}\n",
+        quote_sh(&embedded_java.to_string_lossy())
+    ));
     s.push_str("XMS=\"\"\nXMX=\"\"\nEXTRA_JVM_ARGS=\"\"\nAUTO_RESTART=\"0\"\n\n");
 
     s.push_str("if [ -f variables.txt ]; then\n");
@@ -263,15 +227,36 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     s.push_str("    esac\n");
     s.push_str("  done < variables.txt\n");
     s.push_str("fi\n\n");
+    s.push_str("[ -z \"$EXTRA_JVM_ARGS\" ] || printf '%s\\n' ");
+    s.push_str(&quote_sh(crate::variables::LEGACY_EXTRA_WARNING));
+    s.push_str(" >&2\n");
 
-    s.push_str("JAVA_ARGS=\"\"\n");
-    s.push_str("[ -n \"$XMS\" ] && JAVA_ARGS=\"$JAVA_ARGS -Xms$XMS\"\n");
-    s.push_str("[ -n \"$XMX\" ] && JAVA_ARGS=\"$JAVA_ARGS -Xmx$XMX\"\n");
-    s.push_str("[ -n \"$EXTRA_JVM_ARGS\" ] && JAVA_ARGS=\"$JAVA_ARGS $EXTRA_JVM_ARGS\"\n\n");
+    s.push_str(concat!(
+        "normalize_memory() {\n",
+        "  memory=$(printf '%s' \"$2\" | tr 'mg' 'MG')\n",
+        "  [ -z \"$memory\" ] && return\n",
+        "  case \"$memory\" in *M|*G) ;; *) memory='' ;; esac\n",
+        "  number=${memory%?}\n",
+        "  unit=${memory#\"$number\"}\n",
+        "  case \"$number\" in ''|*[!0-9]*) number='' ;; esac\n",
+        "  while [ \"${number#0}\" != \"$number\" ]; do number=${number#0}; done\n",
+        "  limit=512; [ \"$unit\" = M ] && limit=524288\n",
+        "  if [ -n \"$number\" ] && [ \"${#number}\" -le 6 ] && [ \"$number\" -le \"$limit\" ]; then\n",
+        "    printf '%s%s' \"$number\" \"$unit\"\n",
+        "  else\n",
+        "    printf '%s\\n' \"variables.txt 的 $1 格式无效，请写成 2G 或 512M；本项使用 user_jvm_args.txt 原有值。\" >&2\n",
+        "  fi\n",
+        "}\n",
+        "XMS=$(normalize_memory XMS \"$XMS\")\n",
+        "XMX=$(normalize_memory XMX \"$XMX\")\n\n"
+    ));
 
     if let Some((file, desc)) = &cmd.require_file {
-        s.push_str(&format!("if [ ! -e \"{file}\" ]; then\n"));
-        s.push_str(&format!("  echo \"找不到 {desc}：{file}\"\n"));
+        s.push_str(&format!("if [ ! -e {} ]; then\n", quote_sh(file)));
+        s.push_str(&format!(
+            "  printf '%s\\n' {}\n",
+            quote_sh(&format!("找不到 {desc}：{file}"))
+        ));
         s.push_str("  echo \"下一步：用本程序重新生成一次服务端，或手动跑一次官方安装器。\"\n");
         s.push_str("  exit 1\n");
         s.push_str("fi\n\n");
@@ -279,26 +264,28 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
 
     s.push_str("run_once() {\n");
     if cmd.is_empty() {
-        if let Some(fb) = &cmd.fallback_sh {
-            s.push_str(&format!("  {fb}\n"));
-        }
+        s.push_str("  echo '缺少加载器平台参数文件。下一步：重新运行官方安装器，再重新生成服务端。' >&2\n  return 1\n");
     } else {
+        s.push_str("  set -- '@user_jvm_args.txt'\n");
+
+        s.push_str("  [ -n \"$XMS\" ] && set -- \"$@\" \"-Xms$XMS\"\n");
+        s.push_str("  [ -n \"$XMX\" ] && set -- \"$@\" \"-Xmx$XMX\"\n");
         s.push_str(&format!(
-            "  \"$SERVER_JAVA\" $JAVA_ARGS @user_jvm_args.txt {} {}\n",
-            cmd.at_arg_posix(),
+            "  \"$SERVER_JAVA\" \"$@\" {} {}\n",
+            cmd.at_arg_sh(),
             cmd.tail
         ));
     }
     s.push_str("}\n\n");
 
-    s.push_str("run_once\n");
+    s.push_str("run_once\nserver_exit=$?\n");
     s.push_str("if [ \"$AUTO_RESTART\" = \"1\" ]; then\n");
     s.push_str("  while true; do\n");
     s.push_str("    echo \"5 秒后自动重启。按 Ctrl+C 可以停下。\"\n");
     s.push_str("    sleep 5\n");
     s.push_str("    run_once\n");
     s.push_str("  done\n");
-    s.push_str("fi\n");
+    s.push_str("fi\nexit \"$server_exit\"\n");
     s
 }
 
@@ -306,8 +293,12 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
 fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     let mut s = String::new();
     s.push_str("# 读 variables.txt 里的可调项；读不到就用默认值\n");
-    s.push_str("Set-Location -LiteralPath $PSScriptRoot\n\n");
-    s.push_str(&format!("$SERVER_JAVA = '{}'\n", embedded_java.display()));
+    s.push_str("$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath $PSScriptRoot\n\n");
+    s.push_str(WINDOWS_ARGFILE_HELPER);
+    s.push_str(&format!(
+        "$SERVER_JAVA = {}\n",
+        quote_ps1(&embedded_java.to_string_lossy())
+    ));
     s.push_str("$XMS = ''; $XMX = ''; $EXTRA = ''; $AUTO_RESTART = '0'\n\n");
 
     s.push_str("$varsFile = Join-Path $PSScriptRoot 'variables.txt'\n");
@@ -329,19 +320,43 @@ fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     s.push_str("    }\n");
     s.push_str("  }\n");
     s.push_str("}\n\n");
+    s.push_str(&format!(
+        "if ($EXTRA) {{ Write-Warning {} }}\n",
+        quote_ps1(crate::variables::LEGACY_EXTRA_WARNING)
+    ));
 
-    s.push_str("$javaArgs = @()\n");
-    s.push_str("if ($XMS) { $javaArgs += \"-Xms$XMS\" }\n");
-    s.push_str("if ($XMX) { $javaArgs += \"-Xmx$XMX\" }\n");
-    s.push_str("if ($EXTRA) { $javaArgs += $EXTRA.Split(' ') }\n\n");
+    s.push_str(concat!(
+        "function Normalize-Memory($key, $value) {\n",
+        "  if (-not $value) { return '' }\n",
+        "  $text = $value.Trim().ToUpperInvariant()\n",
+        "  if ($text -cmatch '^([0-9]+)([MG])$') {\n",
+        "    $number = $Matches[1].TrimStart('0')\n",
+        "    $unit = $Matches[2]\n",
+        "    $limit = 512; if ($unit -eq 'M') { $limit = 524288 }\n",
+        "    if ($number.Length -gt 0 -and $number.Length -le 6 -and [int]$number -le $limit) { return \"$number$unit\" }\n",
+        "  }\n",
+        "  Write-Host \"variables.txt 的 $key 格式无效，请写成 2G 或 512M；本项使用 user_jvm_args.txt 原有值。\"\n",
+        "  return ''\n",
+        "}\n",
+        "$XMS = Normalize-Memory 'XMS' $XMS\n",
+        "$XMX = Normalize-Memory 'XMX' $XMX\n",
+        "$javaArgs = @()\n",
+
+        "if ($XMS) { $javaArgs += \"-Xms$XMS\" }\n",
+        "if ($XMX) { $javaArgs += \"-Xmx$XMX\" }\n\n"
+    ));
 
     if let Some((file, desc)) = &cmd.require_file {
         // Windows PowerShell 5.1 在包根含方括号时会把相对检查错误地解析为通配路径。
         // 检查时按运行位置拼出字面路径；脚本中仍只保存包内相对路径。
         s.push_str(&format!(
-            "if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot '{file}'))) {{\n"
+            "if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot {}))) {{\n",
+            quote_ps1(file)
         ));
-        s.push_str(&format!("  Write-Host '找不到 {desc}：{file}'\n"));
+        s.push_str(&format!(
+            "  Write-Host {}\n",
+            quote_ps1(&format!("找不到 {desc}：{file}"))
+        ));
         s.push_str("  Write-Host '下一步：用本程序重新生成一次服务端，或手动跑一次官方安装器。'\n");
         s.push_str("  exit 1\n");
         s.push_str("}\n\n");
@@ -349,42 +364,27 @@ fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
 
     s.push_str("function Run-Once {\n");
     if cmd.is_empty() {
-        if let Some(fb) = &cmd.fallback_ps1 {
-            s.push_str(&format!("  {fb}\n"));
-        }
+        s.push_str(
+            "  throw '缺少加载器平台参数文件。下一步：重新运行官方安装器，再重新生成服务端。'\n",
+        );
     } else {
-        // ⚠ `@user_jvm_args.txt` **必须整体加双引号**。
-        //
-        // PowerShell 把行首（参数位置）的 `@` 当 splatting 运算符，而
-        // `@user_jvm_args` 不是合法变量名（带点），于是整个脚本在**解析阶段**
-        // 就报「The splatting operator '@' cannot be used to reference
-        // variables」，一行都不执行。加引号之后它是普通字符串参数，
-        // java 自己认 `@file`。
-        //
-        // ⚠ 同理，`win_args.txt` 那一份**不能写成 `@"路径"`**：
-        // `@"` 在 PowerShell 里是 here-string 的开头标记，后面跟任何内容
-        // 都是语法错误（「here-string 头之后不允许有其它字符」）。
-        // 必须写成 `"@路径"`——引号把整个 `@路径` 包住。这就是
-        // `at_arg_ps1()` 与 `at_arg_posix()` 分开的原因。
-        //
-        // `@javaArgs` 不需要引号：`$javaArgs` 是数组，`@` 前缀正是数组展开，
-        // 那是合法的 splatting 用法。
+        // 整个 @路径作为单个原生参数传入，避免 PowerShell splatting 与 here-string。
         s.push_str(&format!(
-            "  & $SERVER_JAVA @javaArgs \"@user_jvm_args.txt\" {} {}\n",
+            "  $temporary = Join-Path $PSScriptRoot ('.jvm-' + [guid]::NewGuid().ToString('N') + '.args')\n  try {{\n    Convert-JvmArgfile $SERVER_JAVA (Join-Path $PSScriptRoot 'user_jvm_args.txt') $temporary\n    & $SERVER_JAVA ('@' + $temporary) @javaArgs {} {}\n    $script:serverExit = $LASTEXITCODE\n  }} finally {{ if (Test-Path -LiteralPath $temporary) {{ Remove-Item -LiteralPath $temporary -Force }} }}\n",
             cmd.at_arg_ps1(),
             cmd.tail
         ));
     }
     s.push_str("}\n\n");
 
-    s.push_str("Run-Once\n");
+    s.push_str("$script:serverExit = 1\ntry { Run-Once } catch { Write-Error $_; exit 1 }\n");
     s.push_str("if ($AUTO_RESTART -eq '1') {\n");
     s.push_str("  while ($true) {\n");
     s.push_str("    Write-Host '5 秒后自动重启。按 Ctrl+C 可以停下。'\n");
     s.push_str("    Start-Sleep -Seconds 5\n");
     s.push_str("    Run-Once\n");
     s.push_str("  }\n");
-    s.push_str("}\n");
+    s.push_str("}\nexit $script:serverExit\n");
     s
 }
 
@@ -457,16 +457,44 @@ pub fn to_file_bytes(body: &str, file_name: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod java_argfile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn out_dir() -> PathBuf {
-        PathBuf::from("D:/srv")
-    }
-
     fn java() -> PathBuf {
         PathBuf::from("C:/Java/jdk21/bin/java.exe")
+    }
+
+    #[test]
+    fn java_参数文件整项引用并转义特殊字符() {
+        let args = vec![
+            "-D消息=欢迎 中文玩家".into(),
+            "-D路径=C:\\中文 路径\\尾部\\".into(),
+            "-D引号=\"双引号\"和'单引号'#注释".into(),
+            "-D空白=\t\n\r\u{c}".into(),
+            String::new(),
+        ];
+        assert_eq!(
+            render_jvm_argfile(&args).unwrap(),
+            concat!(
+                "\"-D消息=欢迎 中文玩家\"\n",
+                "\"-D路径=C:\\\\中文 路径\\\\尾部\\\\\"\n",
+                "\"-D引号=\\\"双引号\\\"和'单引号'#注释\"\n",
+                "\"-D空白=\\t\\n\\r\\f\"\n",
+                "\"\"\n",
+            )
+        );
+    }
+
+    #[test]
+    fn java_参数文件拒绝不可传递的_nul() {
+        assert_eq!(
+            render_jvm_argfile(&["-Dok=1".into(), "-Dbad=\0".into()]),
+            Err("第 2 个 JVM 参数包含无法传递的 NUL 字符。".into())
+        );
     }
 
     #[test]
@@ -487,8 +515,8 @@ mod tests {
 
     #[test]
     fn bat_开头_chcp_65001() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
-        let first_lines: Vec<&str> = scripts.bat.lines().take(3).collect();
+        let scripts = build_all(&fabric_launch(), &java());
+        let first_lines: Vec<&str> = scripts.bat.lines().take(5).collect();
         assert!(
             first_lines.iter().any(|l| l.contains("chcp 65001")),
             "中文路径下不加 chcp 65001 会乱码：{first_lines:?}"
@@ -496,26 +524,26 @@ mod tests {
     }
 
     #[test]
-    fn bat_内嵌了生成的_java_作为回退() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
-        assert!(scripts.bat.contains("C:/Java/jdk21/bin/java.exe"));
+    fn bat_委托_ps1_统一使用内嵌_java_回退() {
+        let scripts = build_all(&fabric_launch(), &java());
+        assert!(scripts.ps1.contains("C:/Java/jdk21/bin/java.exe"));
         assert!(
-            scripts.bat.contains("if not defined SERVER_JAVA"),
+            scripts.bat.contains("powershell.exe"),
             "必须允许 variables.txt / 环境变量覆盖"
         );
     }
 
     #[test]
     fn 三份脚本都读_variables_txt() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
-        assert!(scripts.bat.contains("variables.txt"));
+        let scripts = build_all(&fabric_launch(), &java());
+        assert!(scripts.bat.contains("启动服务器.ps1"));
         assert!(scripts.sh.contains("variables.txt"));
         assert!(scripts.ps1.contains("variables.txt"));
     }
 
     #[test]
     fn sh_不用_source_执行配置() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         assert!(
             !scripts.sh.contains("source variables.txt") && !scripts.sh.contains(". variables.txt"),
             "用 source 会把配置当脚本执行，配置里一个反引号就会变成命令"
@@ -525,21 +553,21 @@ mod tests {
 
     #[test]
     fn sh_有_shebang() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         assert!(scripts.sh.starts_with("#!/usr/bin/env sh"));
     }
 
     #[test]
     fn fabric_检查自己的启动_jar() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
-        assert!(scripts.bat.contains("fabric-server-launch.jar"));
+        let scripts = build_all(&fabric_launch(), &java());
+        assert!(scripts.bat.contains("启动服务器.ps1"));
         assert!(scripts.sh.contains("fabric-server-launch.jar"));
         assert!(scripts.ps1.contains("fabric-server-launch.jar"));
     }
 
     #[test]
     fn 缺少关键文件时给出下一步() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         for s in [&scripts.bat, &scripts.sh, &scripts.ps1] {
             assert!(
                 s.contains("下一步"),
@@ -549,28 +577,23 @@ mod tests {
     }
 
     #[test]
-    fn forge_找不到_win_args_时退回官方脚本() {
-        // D:/srv 下没有 win_args，走兜底分支
-        let scripts = build_all(Loader::Forge, &java(), &out_dir());
-        assert!(
-            scripts.bat.contains("run.bat"),
-            "找不到 win_args 时必须退回官方 run.bat，否则用户双击就失败"
-        );
-        assert!(scripts.sh.contains("run.sh"));
-    }
-
-    #[test]
     fn 两种加载器的参数路径相对包根且按平台分开() {
         for (loader, library) in [
             (Loader::Forge, "minecraftforge/forge"),
             (Loader::NeoForge, "neoforged/neoforge"),
         ] {
             let dir = loader_out_dir(loader, "relative");
-            let relative = format!("libraries/net/{library}/1.20.1-47.2.0/win");
+            let version = if loader == Loader::Forge {
+                "1.20.1-47.2.0"
+            } else {
+                "21.1.72"
+            };
+            let relative = format!("libraries/net/{library}/{version}");
             std::fs::write(dir.join(&relative).join("unix_args.txt"), "参数\n")
                 .expect("写入 Unix 加载器参数");
             for (unix, name) in [(false, "win_args.txt"), (true, "unix_args.txt")] {
-                let launch = launch_command(loader, &dir, unix);
+                let runtime = installed_launch(loader, &dir);
+                let launch = launch_command(&runtime, unix);
                 let expected = format!("{relative}/{name}");
                 assert_eq!(launch.at_file.as_deref(), Some(expected.as_str()));
                 assert_eq!(
@@ -584,24 +607,23 @@ mod tests {
     }
 
     #[test]
-    fn 缺少_unix_args_只回退并检查_run_sh() {
+    fn 缺少_unix_args_只提示重新安装() {
         for loader in [Loader::Forge, Loader::NeoForge] {
             let dir = loader_out_dir(loader, "unix-fallback");
-            let launch = launch_command(loader, &dir, true);
+            let launch = launch_command(&installed_launch(loader, &dir), true);
             assert!(launch.is_empty(), "不能把 Windows 参数交给 Unix Java");
             assert_eq!(
                 launch.require_file.as_ref().map(|(path, _)| path.as_str()),
                 Some("run.sh")
             );
-            assert_eq!(launch.fallback_sh.as_deref(), Some("sh ./run.sh nogui"));
             std::fs::remove_dir_all(&dir).expect("清理平台回退夹具");
         }
     }
 
     #[test]
     fn 自动重启只在_variables_开启时才循环() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
-        assert!(scripts.bat.contains("SERVER_RESTART"));
+        let scripts = build_all(&fabric_launch(), &java());
+        assert!(scripts.bat.contains("powershell.exe"));
         assert!(scripts.sh.contains("AUTO_RESTART"));
         assert!(scripts.ps1.contains("AUTO_RESTART"));
     }
@@ -617,9 +639,9 @@ mod tests {
     /// 对语法错误完全无感。
     #[test]
     fn ps1_的_jvm_参数文件引用带引号() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         assert!(
-            scripts.ps1.contains("\"@user_jvm_args.txt\""),
+            scripts.ps1.contains("'user_jvm_args.txt'"),
             "ps1 里 @user_jvm_args.txt 必须加引号，否则 PowerShell 解析即失败：\n{}",
             scripts.ps1
         );
@@ -628,7 +650,7 @@ mod tests {
             let trimmed = line.trim();
             if trimmed.contains("@user_jvm_args.txt") {
                 assert!(
-                    trimmed.contains("\"@user_jvm_args.txt\""),
+                    trimmed.contains("'user_jvm_args.txt'"),
                     "这一行里有裸的 @user_jvm_args.txt，PowerShell 会拒绝解析：{trimmed}"
                 );
             }
@@ -646,7 +668,7 @@ mod tests {
     /// 但用户看到的就是「脚本跑不起来」。
     #[test]
     fn ps1_能被_powershell_解析器接受() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         let dir = std::env::temp_dir().join(format!(
             "modtriage_ps1_{}_{}",
             std::process::id(),
@@ -712,27 +734,32 @@ mod tests {
     #[test]
     fn 三份脚本都只引用一次_jvm_参数文件() {
         let dir = forge_out_dir("once");
-        let scripts = build_all(Loader::Forge, &java(), &dir);
+        let unix_args = dir.join("libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt");
+        std::fs::write(unix_args, "-p libraries\n").expect("写入唯一引用测试的 Unix 参数夹具");
+        let scripts = build_all(&forge_launch(&dir), &java());
         let _ = std::fs::remove_dir_all(&dir);
 
-        for (name, body) in [
-            ("bat", &scripts.bat),
-            ("sh", &scripts.sh),
-            ("ps1", &scripts.ps1),
-        ] {
-            let count = body.matches("user_jvm_args.txt").count();
-            // ps1 与 bat/sh 各有一处「检查文件是否存在」的提示语可能提到它，
-            // 所以只断言「启动命令行里不重复」。这里数的是整份脚本体，
-            // 因此上限给 2（一行启动命令 + 可能的提示文案）。
-            assert!(
-                count <= 2,
-                "{name} 里 user_jvm_args.txt 出现了 {count} 次，说明启动命令重复拼接了：\n{body}"
+        for (name, body) in [("sh", &scripts.sh), ("ps1", &scripts.ps1)] {
+            let count: usize = body
+                .lines()
+                .map(str::trim)
+                .filter(|line| match name {
+                    "bat" => line.starts_with("\"!SERVER_JAVA!\""),
+                    "sh" => line.starts_with("set -- ") || line.starts_with("\"$SERVER_JAVA\""),
+                    "ps1" => line.starts_with("Convert-JvmArgfile "),
+                    _ => unreachable!("测试只枚举三种 shell"),
+                })
+                .map(|line| line.matches("user_jvm_args.txt").count())
+                .sum();
+            assert_eq!(
+                count, 1,
+                "{name} 的 Java 启动参数中必须且只能引用一次 @user_jvm_args.txt，实际 {count} 次：\n{body}"
             );
         }
 
         // ps1 的那一份必须带双引号（splatting）
         assert!(
-            scripts.ps1.contains("\"@user_jvm_args.txt\""),
+            scripts.ps1.contains("'user_jvm_args.txt'"),
             "ps1 里的 @user_jvm_args.txt 必须加引号，否则被当 splatting 运算符：\n{}",
             scripts.ps1
         );
@@ -749,7 +776,7 @@ mod tests {
     #[test]
     fn forge_的_ps1_也能被解析器接受() {
         let dir = forge_out_dir("parse");
-        let scripts = build_all(Loader::Forge, &java(), &dir);
+        let scripts = build_all(&forge_launch(&dir), &java());
 
         // 先确认真的走进了 win_args 分支（否则这条测试等于没测）
         assert!(
@@ -795,10 +822,28 @@ mod tests {
         );
     }
 
-    /// 造一个「已经装好 Forge」的服务端目录，让 `find_win_args` 能命中。
-    ///
-    /// 路径必须与 `find_win_args` 的搜索范围一致，否则它会返回 Err，
-    /// 生成的脚本走「退回 run.bat」那条分支，测试就测不到拼接逻辑了。
+    use triage_core::Loader;
+
+    fn fabric_launch() -> RuntimeLaunch {
+        RuntimeLaunch::FabricJar(PathBuf::from(crate::installer::FABRIC_LAUNCH_JAR))
+    }
+
+    fn installed_launch(loader: Loader, dir: &Path) -> RuntimeLaunch {
+        let version = if loader == Loader::Forge {
+            "47.2.0"
+        } else {
+            "21.1.72"
+        };
+        crate::installer::InstalledRuntime::capture(dir, loader, "1.20.1", version, &|| false)
+            .expect("读取受控安装工件")
+            .launch()
+            .clone()
+    }
+
+    fn forge_launch(dir: &Path) -> RuntimeLaunch {
+        installed_launch(Loader::Forge, dir)
+    }
+
     fn forge_out_dir(tag: &str) -> PathBuf {
         loader_out_dir(Loader::Forge, tag)
     }
@@ -817,10 +862,16 @@ mod tests {
             Loader::NeoForge => "neoforged/neoforge",
             _ => "minecraftforge/forge",
         };
-        let args_dir = dir.join(format!("libraries/net/{library}/1.20.1-47.2.0/win"));
+        let version = if loader == Loader::NeoForge {
+            "21.1.72"
+        } else {
+            "1.20.1-47.2.0"
+        };
+        let args_dir = dir.join(format!("libraries/net/{library}/{version}"));
         std::fs::create_dir_all(&args_dir).expect("创建加载器目录结构失败");
         std::fs::write(args_dir.join("win_args.txt"), "-p libraries\n")
             .expect("写 win_args.txt 失败");
+        std::fs::write(dir.join("run.bat"), "官方安装标记").expect("写安装标记失败");
         dir
     }
 
@@ -865,8 +916,116 @@ mod tests {
     }
 
     #[test]
+    fn 合法内存覆盖位于基线之后和应用入口之前() {
+        let cmd = LaunchCommand {
+            require_file: Some(("loader_args.txt".into(), "加载器参数".into())),
+            at_file: Some("loader_args.txt".into()),
+            tail: "nogui".into(),
+        };
+        let bat = render_bat(&java(), &cmd);
+        let sh = render_sh(&java(), &cmd);
+        let ps1 = render_ps1(&java(), &cmd);
+        assert!(bat.contains("powershell.exe"));
+        assert!(sh.contains("set -- '@user_jvm_args.txt'"));
+        assert!(!sh.contains("set -- \"$@\" $EXTRA_JVM_ARGS"));
+        assert!(sh.contains("\"$SERVER_JAVA\" \"$@\" '@loader_args.txt' nogui"));
+        assert!(ps1.contains("('@' + $temporary) @javaArgs '@loader_args.txt' nogui"));
+        assert!(!ps1.contains("$EXTRA.Split"));
+    }
+
+    #[test]
+    fn 三平台非法内存提示保留原基线() {
+        let scripts = build_all(&fabric_launch(), &java());
+        for body in [&scripts.sh, &scripts.ps1] {
+            assert!(body.contains("格式无效"));
+            assert!(body.contains("本项使用 user_jvm_args.txt 原有值"));
+            assert!(body.contains("524288"), "M 与 G 必须共享相同容量上限");
+        }
+    }
+
+    #[test]
+    fn 各_shell_路径字面量保留中文和特殊字符() {
+        let raw = "中文 %PATH% ! ' \" $变量 $(printf 标记) `printf 标记` & (路径)";
+        assert_eq!(quote_ps1(raw), format!("'{}'", raw.replace('\'', "''")));
+        assert_eq!(quote_sh(raw), format!("'{}'", raw.replace('\'', "'\"'\"'")));
+        let bat = bat_literal(raw);
+        assert!(bat.contains("%%PATH%%"));
+        assert!(bat.contains("!SCRIPT_BANG!"));
+        assert!(bat.contains("!SCRIPT_QUOTE!"));
+        assert!(bat.contains("中文"));
+        let cmd = LaunchCommand {
+            require_file: Some((raw.into(), "加载器参数".into())),
+            at_file: Some(raw.into()),
+            tail: "nogui".into(),
+        };
+        assert!(render_ps1(Path::new(raw), &cmd).contains(&quote_ps1(raw)));
+        assert!(render_sh(Path::new(raw), &cmd).contains(&quote_sh(raw)));
+        assert!(render_bat(Path::new(raw), &cmd).contains("powershell.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_特殊路径字面量逐字往返而不执行() {
+        let raw = "中文 %PATH% ! ' \" ; Write-Output '路径注入标记'; # $变量 $(echo 标记) `echo 标记` & (目录)";
+        let ps_code = format!(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p={}; [Console]::Write($p)",
+            quote_ps1(raw)
+        );
+        let output = crate::proc::hidden_output("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_code])
+            .output()
+            .expect("执行 PowerShell 路径字面量回归");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), raw);
+
+        let dir = loader_out_dir(Loader::Fabric, "literal");
+        let probe = dir.join("literal.bat");
+        let code = format!(
+            "@echo off\nchcp 65001 >nul\nsetlocal DisableDelayedExpansion\nset \"SCRIPT_BANG=!\"\nset SCRIPT_QUOTE=\"\nsetlocal EnableDelayedExpansion\nset \"VALUE={}\"\necho(!VALUE!\n",
+            bat_literal(raw)
+        );
+        std::fs::write(&probe, to_file_bytes(&code, "literal.bat")).expect("写批处理字面量夹具");
+        let output = crate::proc::hidden_output("cmd")
+            .args(["/d", "/c"])
+            .arg(&probe)
+            .output()
+            .expect("执行批处理路径字面量回归");
+        std::fs::remove_dir_all(&dir).expect("清理路径字面量夹具");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+            raw
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_shell_命令替换字符只作为路径文本() {
+        let raw = "中文 ' \" $变量 $(printf 路径注入标记) `printf 路径注入标记` ! %";
+        let code = format!("p={}; printf '%s' \"$p\"", quote_sh(raw));
+        let output = crate::proc::hidden_output("sh")
+            .args(["-c", &code])
+            .output()
+            .expect("执行 POSIX 路径字面量回归");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), raw);
+    }
+
+    #[test]
     fn 三份脚本都不包含硬编码的密钥() {
-        let scripts = build_all(Loader::Fabric, &java(), &out_dir());
+        let scripts = build_all(&fabric_launch(), &java());
         for s in [&scripts.bat, &scripts.sh, &scripts.ps1] {
             let lower = s.to_lowercase();
             for bad in ["api_key", "apikey", "token=", "password="] {

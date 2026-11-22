@@ -8,8 +8,14 @@
 //! 2. 抽出「出事的那几行」而不是几千行原文（但保留全文供复制）；
 //! 3. 把模组名从日志里反解出来，让「谁缺了 / 谁和谁冲突」有具体名字。
 //!
-//! 全部是纯字符串处理，不读文件、不跑进程——所以能单测，不会因为
-//! 「测试环境没装 Java」而跳过。
+//! 文本诊断为纯函数；失败后的可选候选定位只读输出目录，不运行或修改模组。
+
+#[path = "diagnose/kubejs.rs"]
+mod kubejs;
+pub(crate) use kubejs::kubejs_location;
+#[path = "diagnose/mixin.rs"]
+mod mixin;
+pub use mixin::MixinCandidate;
 
 /// 一次开服检测的故障分类。
 ///
@@ -19,8 +25,12 @@
 pub enum FailureKind {
     /// 缺前置模组：`NoClassDefFoundError` / `Missing or unsupported mandatory dependencies`
     MissingDependency,
+    /// 明确的客户端类在专用服务端被加载。
+    ClientClassOnServer,
     /// 模组之间冲突或版本不匹配：`Mod resolution encountered` / `Incompatible mod set`
     ModConflict,
+    /// 同一报错行给出 KubeJS 脚本及行号。
+    ScriptIssue,
     /// Java 版本不对
     WrongJava,
     /// 内存不足
@@ -34,7 +44,9 @@ impl FailureKind {
     pub fn title(self) -> &'static str {
         match self {
             FailureKind::MissingDependency => "缺少前置模组",
+            FailureKind::ClientClassOnServer => "客户端类被服务端加载",
             FailureKind::ModConflict => "模组冲突或版本不匹配",
+            FailureKind::ScriptIssue => "KubeJS 脚本报错",
             FailureKind::WrongJava => "Java 版本不对",
             FailureKind::OutOfMemory => "内存不足",
             FailureKind::Unknown => "启动失败",
@@ -51,16 +63,24 @@ impl FailureKind {
                  确认它被判成了「两端都需要」；如果它被判成「仅客户端」，把它手动改判成\
                  「两端都需要」再重新生成。"
             }
+            FailureKind::ClientClassOnServer => {
+                "核对关键日志及候选模组中被点名的客户端类或 Mixin 配置。候选仅是定位线索，\
+                 不能据此直接删除模组；请核实服务端兼容版本及依赖，再人工调整分类后生成。原客户端实例不要改动。"
+            }
             FailureKind::ModConflict => {
                 "两个模组要求不同版本的同一个前置，或者其中一个与当前加载器版本不兼容。\
                  把日志里点名的模组之一从 mods 目录移走再试一次，能开服就说明是它们互斥。"
             }
+            FailureKind::ScriptIssue => {
+                "在生成的服务端副本中核对报错行、脚本语法与所需模组。脚本可能负责数据注册；不能确认唯一位置或构建时内容时不隔离。"
+            }
             FailureKind::WrongJava => {
                 "换一个 Java 再生成：1.16 及更早要 Java 8，1.17 要 16，1.18–1.20.4 要 17，\
-                 1.20.5 及以后要 21。在设置里改「服务端」页的 Java 路径后重新生成。"
+                 1.20.5 至 1.21.x 要 21，26.1 和 26.2 要 25。在生成页重新选择 Java 后重试。"
             }
             FailureKind::OutOfMemory => {
-                "把 user_jvm_args.txt 里的 -Xmx 调小到不超过物理内存的一半，或换 64 位 Java。"
+                "先核对报错：若是 Java heap space，且系统仍有余量，可适当提高最大堆（Xmx）；\
+                 若是无法预留堆空间，请降低 Xmx、释放内存并确认使用 64 位 Java。不要原样反复重启。"
             }
             FailureKind::Unknown => {
                 "把下面的日志全文复制给你常用的 AI，说明「这是 Minecraft 服务端开服失败的日志，\
@@ -81,6 +101,9 @@ pub struct Diagnosis {
     pub highlights: Vec<String>,
     /// 日志里点名到的模组标识
     pub mods: Vec<String>,
+    /// 只供失败定位，不改变分类，也不证明整个归档仅适用于客户端。
+    pub mixin_candidates: Vec<MixinCandidate>,
+    pub warnings: Vec<String>,
 }
 
 /// 关键行的条数上限。
@@ -104,24 +127,52 @@ pub fn diagnose(log_text: &str, reached_done: bool) -> Option<Diagnosis> {
     let lines: Vec<&str> = log_text.lines().collect();
     let lower_all = log_text.to_lowercase();
 
-    let kind = classify(&lower_all);
+    let has_script = lines.iter().any(|line| kubejs::location(line).is_some());
+    let kind = classify(&lower_all, has_script);
     let highlights = collect_highlights(&lines, kind);
     let mods = extract_mod_ids(&lines);
-    let summary = summarize(kind, &mods, &highlights);
+    let summary = if kind == FailureKind::ScriptIssue
+        && let Some((path, line)) = kubejs_location(log_text)
+    {
+        format!("KubeJS 在 {path} 第 {line} 行报告错误；请核对下面的原始报错。")
+    } else {
+        summarize(kind, &mods, &highlights)
+    };
 
     Some(Diagnosis {
         kind,
         summary,
         highlights,
         mods,
+        mixin_candidates: Vec::new(),
+        warnings: Vec::new(),
     })
+}
+
+/// 仅在文本诊断确认未就绪失败后，读取输出 mods 补充候选定位。
+///
+/// 此函数包含有界阻塞文件读取，异步命令应在 `spawn_blocking` 中调用。
+pub fn diagnose_with_mods(
+    log_text: &str,
+    reached_done: bool,
+    mods_dir: &std::path::Path,
+) -> Option<Diagnosis> {
+    let mut diagnosis = diagnose(log_text, reached_done)?;
+    if diagnosis.kind == FailureKind::ClientClassOnServer
+        || log_text.to_ascii_lowercase().contains("mixin")
+    {
+        let report = mixin::locate(log_text, mods_dir);
+        diagnosis.mixin_candidates = report.candidates;
+        diagnosis.warnings = report.warnings;
+    }
+    Some(diagnosis)
 }
 
 /// 按特征词判断故障类型。
 ///
 /// 判断顺序有讲究：**先认最具体的**。缺前置的日志里通常也含
 /// `Exception`、`Error` 这类泛词，先认泛词就永远分不到具体类别。
-fn classify(lower: &str) -> FailureKind {
+fn classify(lower: &str, has_script_issue: bool) -> FailureKind {
     // 内存不足：JVM 自己的措辞，几乎不会误报
     if lower.contains("java.lang.outofmemoryerror")
         || lower.contains("there is insufficient memory")
@@ -138,6 +189,14 @@ fn classify(lower: &str) -> FailureKind {
         || lower.contains("java version is not supported")
     {
         return FailureKind::WrongJava;
+    }
+
+    if has_script_issue {
+        return FailureKind::ScriptIssue;
+    }
+
+    if lower.lines().any(client_class_failure_line) {
+        return FailureKind::ClientClassOnServer;
     }
 
     // 缺前置：Fabric / Forge / NeoForge 三家的措辞都收
@@ -185,6 +244,21 @@ fn classify(lower: &str) -> FailureKind {
     FailureKind::Unknown
 }
 
+/// 类名与加载失败必须出现在同一行；正常启动中提及客户端配置不是失败证据。
+fn client_class_failure_line(lower: &str) -> bool {
+    let client_class =
+        lower.contains("net.minecraft.client.") || lower.contains("net/minecraft/client/");
+    let failure = lower.contains("noclassdeffound")
+        || lower.contains("classnotfound")
+        || lower.contains("attempted to load class")
+        || lower.contains("cannot load class")
+        || lower.contains("could not find");
+    (client_class && failure)
+        || (lower.contains("attempted to load class")
+            && lower.contains("invalid dist")
+            && lower.contains("dedicated_server"))
+}
+
 /// 抽出关键行。
 ///
 /// 只保留直接指向问题的行，避免把几万行 INFO 塞给用户。
@@ -203,6 +277,11 @@ fn collect_highlights(lines: &[&str], kind: FailureKind) -> Vec<String> {
                     || lower.contains("not installed")
                     || lower.contains("no mods found")
             }
+            FailureKind::ClientClassOnServer => {
+                client_class_failure_line(&lower)
+                    || lower.contains("mixin")
+                    || lower.contains("caused by:")
+            }
             FailureKind::ModConflict => {
                 lower.contains("conflict")
                     || lower.contains("incompatible")
@@ -217,6 +296,7 @@ fn collect_highlights(lines: &[&str], kind: FailureKind) -> Vec<String> {
                     || lower.contains("requires java")
                     || lower.contains("java version")
             }
+            FailureKind::ScriptIssue => kubejs::location(line).is_some(),
             FailureKind::OutOfMemory => {
                 lower.contains("outofmemory")
                     || lower.contains("insufficient memory")
@@ -347,11 +427,19 @@ fn summarize(kind: FailureKind, mods: &[String], highlights: &[String]) -> Strin
         FailureKind::MissingDependency => {
             format!("服务端缺少必需的模组{mod_part}，加载器在初始化阶段就中止了。")
         }
+        FailureKind::ClientClassOnServer => {
+            format!(
+                "日志显示专用服务端尝试加载客户端类{mod_part}。请核对责任模组及其服务端兼容性，不能只按类名直接排除。"
+            )
+        }
         FailureKind::ModConflict => {
             format!("模组之间无法共存或版本不匹配{mod_part}，加载器拒绝组装。")
         }
         FailureKind::WrongJava => {
             format!("Java 版本与服务端要求的不一致{mod_part}，类文件无法加载。")
+        }
+        FailureKind::ScriptIssue => {
+            "KubeJS 脚本报错，但本轮证据不能确定唯一位置；请逐条核对关键日志。".into()
         }
         FailureKind::OutOfMemory => "Java 分配的堆内存不够，进程在启动阶段被终止。".to_string(),
         FailureKind::Unknown => {
@@ -369,6 +457,30 @@ fn summarize(kind: FailureKind, mods: &[String], highlights: &[String]) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 客户端类错误必须有同一行加载失败证据() {
+        let log = include_str!("../tests/fixtures/diagnosis/client-class.txt");
+        let diagnosis = diagnose(log, false).unwrap();
+        assert_eq!(diagnosis.kind, FailureKind::ClientClassOnServer);
+        assert!(
+            diagnosis
+                .highlights
+                .iter()
+                .any(|line| line.contains("DEDICATED_SERVER"))
+        );
+        for harmless in [
+            "[INFO] net.minecraft.client.Minecraft configuration loaded",
+            "[INFO] client.mixins.json loaded\n[ERROR] Missing mod: examplelib",
+            "java.lang.NoClassDefFoundError: example/common/SomeClass",
+        ] {
+            assert_ne!(
+                diagnose(harmless, false).unwrap().kind,
+                FailureKind::ClientClassOnServer
+            );
+        }
+        assert!(diagnose(log, true).is_none());
+    }
 
     /// 就绪时不报失败。
     #[test]
@@ -487,9 +599,11 @@ mod tests {
     fn 每类都给得出可执行的建议() {
         for kind in [
             FailureKind::MissingDependency,
+            FailureKind::ClientClassOnServer,
             FailureKind::ModConflict,
             FailureKind::WrongJava,
             FailureKind::OutOfMemory,
+            FailureKind::ScriptIssue,
             FailureKind::Unknown,
         ] {
             assert!(!kind.advice().is_empty(), "{kind:?} 必须给出可执行建议");

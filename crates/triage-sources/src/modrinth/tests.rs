@@ -128,7 +128,7 @@ impl Drop for Sample {
 }
 
 fn client() -> HttpClient {
-    HttpClient::new(
+    HttpClient::new_loopback_fixture(
         SiteLimiter::new(ThrottleConfig {
             concurrency: 3,
             min_interval: Duration::ZERO,
@@ -163,10 +163,13 @@ fn 旧字段映射与项目级置信度保持保守() {
     let evidence = from_project(&project(SideTag::Unsupported, SideTag::Required), "jei");
     assert_eq!(evidence.supports, Some(SideRequirement::DisplayOnly));
     assert_eq!(evidence.confidence, Confidence::Probable);
-    for server in [SideTag::Optional, SideTag::Unknown] {
+    for (server, expected) in [
+        (SideTag::Optional, Some(SideRequirement::ServerOptional)),
+        (SideTag::Unknown, None),
+    ] {
         assert_eq!(
             from_project(&project(server, SideTag::Required), "jei").supports,
-            None
+            expected
         );
     }
     assert_eq!(
@@ -191,9 +194,15 @@ fn 新环境覆盖所有已知取值且可选未知不被旧值升级() {
             "server_only_client_optional",
             Some(SideRequirement::BothSides),
         ),
-        ("client_only_server_optional", None),
-        ("client_or_server", None),
-        ("client_or_server_prefers_both", None),
+        (
+            "client_only_server_optional",
+            Some(SideRequirement::ServerOptional),
+        ),
+        ("client_or_server", Some(SideRequirement::ServerOptional)),
+        (
+            "client_or_server_prefers_both",
+            Some(SideRequirement::ServerOptional),
+        ),
         ("unknown", None),
         ("future_value", None),
     ] {
@@ -233,7 +242,10 @@ fn 项目聚合环境混合未知空集合与冲突均不自动剔除() {
         vec![],
         vec![Environment::ClientOnly, Environment::ServerOnly],
         vec![Environment::ClientOnly, Environment::Unknown],
-        vec![Environment::ClientOnlyServerOptional],
+        vec![
+            Environment::ClientOnlyServerOptional,
+            Environment::ClientOnly,
+        ],
     ] {
         p.environment = Some(environments);
         assert_eq!(aggregate_requirement(&p), None);
@@ -298,6 +310,10 @@ async fn 镜像版本身份吻合直接使用且不访问官方() {
     assert_eq!(evidence.len(), 1);
     assert_eq!(evidence[0].supports, Some(SideRequirement::DisplayOnly));
     assert_eq!(evidence[0].provider, "modrinth");
+    assert_eq!(
+        evidence[0].scope,
+        triage_core::model::EvidenceScope::Archive
+    );
     assert!(
         evidence[0]
             .reference
@@ -331,6 +347,7 @@ async fn 镜像缺环境时官方版本优先且不计双票() {
         official.paths()
     );
     assert!(evidence[0].rationale.contains("官方备用"));
+    assert_eq!(evidence[0].confidence, Confidence::Verified);
     assert!(
         evidence[0]
             .reference
@@ -484,6 +501,15 @@ fn 原始可选侧别与新环境冲突不产生剔除结论() {
         ),
         None
     );
+    let future: SideTag = serde_json::from_value(json!("future_side")).unwrap();
+    assert_eq!(
+        environment_requirement(Some(Environment::ClientOrServer), future, SideTag::Optional),
+        None
+    );
+    assert_eq!(
+        environment_requirement(None, SideTag::Optional, future),
+        None
+    );
     let mut p = project(SideTag::Optional, SideTag::Required);
     p.environment = Some(vec![Environment::ClientOnly]);
     assert_eq!(aggregate_requirement(&p), None);
@@ -556,6 +582,6 @@ async fn 旧扫描票据在重建后仍禁止哈希及名称查询() {
 fn 查询词与中文截断不损坏文本() {
     assert_eq!(slugify("Just Enough Items"), "just-enough-items");
     assert_eq!(slugify("JEI"), "jei");
-    assert!(!urlencode("机械 动力").contains(' '));
+    assert!(!form_query("机械 动力").contains(' '));
     assert_eq!(truncate("机械动力扩展", 3), "机械动…");
 }

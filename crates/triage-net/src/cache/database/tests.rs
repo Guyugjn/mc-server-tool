@@ -1,0 +1,205 @@
+use super::*;
+
+fn legacy_path(dir: &Path, digest: u64) -> std::path::PathBuf {
+    dir.join(format!("v2-fnv1a64-{digest:016x}.json"))
+}
+
+#[test]
+fn 未知或外部格式同名库不覆盖且旧查询文件保留() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(QUERY_DATABASE_FILE);
+    let old = legacy_path(dir.path(), 1);
+    let ttl = Duration::from_hours(1);
+    std::fs::write(&old, "仍可沿用").unwrap();
+    for unknown in [b"".as_slice(), "其他用途的数据".as_bytes()] {
+        std::fs::write(&db_path, unknown).unwrap();
+        assert!(Store::prepare(dir.path(), ttl).is_err());
+        assert_eq!(std::fs::read(&db_path).unwrap(), unknown);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "仍可沿用");
+    }
+}
+
+#[test]
+fn 两个实例同时建库仍共享且清除不拆库() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_hours(1);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let (first, second) = (&barrier, &barrier);
+        let path = dir.path();
+        let first = scope.spawn(move || {
+            first.wait();
+            let mut store = Store::open(path, true).unwrap().unwrap();
+            store.put(1, "甲", ttl, SystemTime::now()).unwrap();
+            store
+        });
+        let second = scope.spawn(move || {
+            second.wait();
+            let mut store = Store::open(path, true).unwrap().unwrap();
+            store.put(2, "乙", ttl, SystemTime::now()).unwrap();
+            store
+        });
+        let mut first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert_eq!(first.get(2, ttl).unwrap().unwrap().value, "乙");
+        assert_eq!(second.get(1, ttl).unwrap().unwrap().value, "甲");
+        let mut report = CacheClearReport::default();
+        clear(path, Some(&mut first), &mut report);
+        assert_eq!(report.failed_files, 0);
+        assert_eq!(report.disk_entries, 2);
+        assert_eq!(report.disk_files, 0);
+        assert!(second.get(1, ttl).unwrap().is_none());
+        assert!(path.join(QUERY_DATABASE_FILE).is_file());
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn 旧缓存提交前数据库故障不得删除原文件() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_hours(1);
+    let mut store = Store::open(dir.path(), true).unwrap().unwrap();
+    let competing = Store::open(dir.path(), false).unwrap().unwrap();
+    let old = legacy_path(dir.path(), 3);
+    std::fs::write(&old, "迁移正文").unwrap();
+    let name = old.file_name().unwrap();
+    let entry = read_legacy(&store.folder, name, 3, ttl).unwrap().unwrap();
+    let blocker = begin_write(&competing.database).unwrap();
+    assert!(store.migrate(vec![entry], ttl).is_err());
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "迁移正文");
+    drop(blocker);
+    assert!(store.get(3, ttl).unwrap().is_none());
+}
+
+#[test]
+fn 旧缓存残留不会回填覆盖更新值或复活已失效条目() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_hours(1);
+    let old = legacy_path(dir.path(), 4);
+    std::fs::write(&old, "旧结果").unwrap();
+    let mut store = Store::prepare(dir.path(), ttl).unwrap().unwrap();
+    assert_eq!(store.get(4, ttl).unwrap().unwrap().value, "旧结果");
+    store.put(4, "新结果", ttl, SystemTime::now()).unwrap();
+    std::fs::write(&old, "旧结果").unwrap();
+    let fresh = Store::prepare(dir.path(), ttl).unwrap().unwrap();
+    assert_eq!(fresh.get(4, ttl).unwrap().unwrap().value, "新结果");
+    fresh.invalidate(4, "新结果", ttl).unwrap();
+    std::fs::write(&old, "旧结果").unwrap();
+    let reopened = Store::prepare(dir.path(), ttl).unwrap().unwrap();
+    assert!(reopened.get(4, ttl).unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "旧结果");
+}
+
+#[test]
+fn 查询库按实际正文总字节淘汰且覆盖不重复计数() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), true).unwrap().unwrap();
+    let ttl = Duration::from_hours(1);
+    let base = SystemTime::now() - Duration::from_mins(5);
+    let body = "x".repeat(MAX_ENTRY_BYTES);
+    let limit = MAX_DISK_BYTES / MAX_ENTRY_BYTES as u64;
+    for digest in 0..=limit {
+        store
+            .put(digest, &body, ttl, base + Duration::from_secs(digest))
+            .unwrap();
+    }
+    assert!(store.get(0, ttl).unwrap().is_none());
+    assert!(store.get(1, ttl).unwrap().is_some());
+    assert!(store.get(limit, ttl).unwrap().is_some());
+    store.put(limit, "缩短", ttl, SystemTime::now()).unwrap();
+    let mut report = CacheClearReport::default();
+    clear(dir.path(), Some(&mut store), &mut report);
+    assert_eq!(report.failed_files, 0);
+    assert_eq!(report.disk_entries, limit);
+    assert_eq!(
+        report.disk_logical_bytes,
+        (limit - 1) * MAX_ENTRY_BYTES as u64 + "缩短".len() as u64
+    );
+}
+
+#[test]
+fn 旧缓存硬链接不会进入库或被自动清理() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_hours(1);
+    let unknown = dir.path().join("保留数据.txt");
+    let old = legacy_path(dir.path(), 5);
+    std::fs::write(&unknown, "保留正文").unwrap();
+    std::fs::hard_link(&unknown, &old).unwrap();
+    assert!(Store::prepare(dir.path(), ttl).unwrap().is_none());
+    let mut report = CacheClearReport::default();
+    clear(dir.path(), None, &mut report);
+    assert_eq!(report.failed_files, 1);
+    assert_eq!(std::fs::read_to_string(&unknown).unwrap(), "保留正文");
+    assert!(old.is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn 清除不能把正在迁移的旧句柄报告为成功() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_hours(1);
+    let mut store = Store::open(dir.path(), true).unwrap().unwrap();
+    let old = legacy_path(dir.path(), 6);
+    std::fs::write(&old, "并发旧值").unwrap();
+    let entry = read_legacy(&store.folder, old.file_name().unwrap(), 6, ttl)
+        .unwrap()
+        .unwrap();
+    let mut report = CacheClearReport::default();
+    clear(dir.path(), Some(&mut store), &mut report);
+    assert_eq!(report.failed_files, 1);
+    drop(entry);
+    let mut report = CacheClearReport::default();
+    clear(dir.path(), Some(&mut store), &mut report);
+    assert_eq!(report.failed_files, 0);
+    assert_eq!(report.disk_files, 1);
+    assert!(!old.exists());
+}
+
+#[test]
+#[ignore = "仅运行在手动指定的隔离缓存副本；会迁移及清除已核验的旧查询文件"]
+fn 实际旧查询缓存副本迁移() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("TRIAGE_QUERY_CACHE_FIXTURE").expect("需提供隔离测试副本"),
+    );
+    assert!(
+        path.ancestors()
+            .any(|ancestor| ancestor.file_name().is_some_and(|name| name == ".tmp-test")),
+        "仅接受 .tmp-test 下的隔离副本"
+    );
+    assert!(
+        !path.join(QUERY_DATABASE_FILE).exists(),
+        "需要尚未迁移的旧格式副本"
+    );
+    let ttl = Duration::from_hours(3 * 24);
+    let folder = Folder::open(&path, false).unwrap();
+    let before = folder
+        .entries()
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .filter_map(|name| {
+            legacy_digest(Path::new(&name)).and_then(|digest| {
+                read_legacy(&folder, &name, digest, ttl)
+                    .unwrap()
+                    .map(|legacy| (digest, legacy.time, legacy.bytes))
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_ne!(before.len(), 0, "隔离副本无有效旧查询缓存");
+    let store = Store::prepare(&path, ttl).unwrap().unwrap();
+    let tx = store.database.begin_read().unwrap();
+    let rows = tx.open_table(ROWS).unwrap();
+    let row_count = rows.len().unwrap();
+    assert_eq!(row_count, before.len() as u64);
+    let mut logical_bytes = 0;
+    for (digest, time, body) in before {
+        let row = rows.get(digest).unwrap().unwrap();
+        assert_eq!(row.value(), (time.0, time.1, &body[..]));
+        logical_bytes += body.len();
+        #[cfg(windows)]
+        assert!(!legacy_path(&path, digest).exists());
+    }
+    println!(
+        "实际旧查询缓存迁移：{row_count} 条，正文 {logical_bytes} 字节，数据库文件 {} 字节，正文、真实修改时间逐条一致",
+        store.file.metadata().unwrap().len()
+    );
+}

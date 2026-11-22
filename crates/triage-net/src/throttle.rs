@@ -20,9 +20,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 /// 单个站点的限流参数。
 #[derive(Debug, Clone)]
@@ -111,7 +111,15 @@ struct SiteGate {
 #[derive(Default)]
 struct SiteTiming {
     last_request: Option<Instant>,
-    deferred_until: Option<Instant>,
+    deferred: Option<(Instant, Duration)>,
+}
+
+impl SiteTiming {
+    fn backoff_remaining(&self, now: Instant) -> Duration {
+        self.deferred.map_or(Duration::ZERO, |(started, delay)| {
+            delay.saturating_sub(now.saturating_duration_since(started))
+        })
+    }
 }
 
 /// 所有站点的限流器集合。
@@ -195,32 +203,36 @@ impl SiteLimiter {
         true
     }
 
+    /// 返回该站点当前配置的并发上限，而非此刻剩余的许可数。
+    pub(crate) fn concurrency(&self, site: &str) -> usize {
+        self.gate(site)
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .concurrency
+    }
+
     /// 延后该站点的新请求，不影响其他站点或已经在途的请求。
     ///
     /// 多个响应并发报告限流时只延长等待，不会缩短已有退避。
     pub fn defer(&self, site: &str, duration: Duration) {
         let gate = self.gate(site);
-        let now = Instant::now();
-        let Some(until) = now.checked_add(duration) else {
-            tracing::warn!(site, "站点退避时长超出时钟范围，采用一天的保护期");
-            if let Some(fallback) = now.checked_add(Duration::from_hours(24)) {
-                let mut timing = gate
-                    .timing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                timing.deferred_until = Some(
-                    timing
-                        .deferred_until
-                        .map_or(fallback, |old| old.max(fallback)),
-                );
-            }
-            return;
-        };
         let mut timing = gate
             .timing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        timing.deferred_until = Some(timing.deferred_until.map_or(until, |old| old.max(until)));
+        let now = Instant::now();
+        if duration > timing.backoff_remaining(now) {
+            timing.deferred = Some((now, duration));
+        }
+    }
+
+    pub(crate) fn backoff_remaining(&self, site: &str) -> Duration {
+        self.gate(site)
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backoff_remaining(Instant::now())
     }
 
     fn gate(&self, site: &str) -> Arc<SiteGate> {
@@ -282,6 +294,10 @@ pub struct Permit {
 impl Permit {
     /// 可立即发送时记录启动时刻，否则返回仍需等待的时长。
     pub(crate) fn wait_to_start(&self) -> Duration {
+        self.wait_to_start_before(None).unwrap_or(Duration::ZERO)
+    }
+
+    pub(crate) fn wait_to_start_before(&self, deadline: Option<Instant>) -> Option<Duration> {
         let mut timing = self
             .gate
             .timing
@@ -297,15 +313,17 @@ impl Permit {
         let interval_wait = timing.last_request.map_or(Duration::ZERO, |prev| {
             min_interval.saturating_sub(now.duration_since(prev))
         });
-        let backoff_wait = timing
-            .deferred_until
-            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
-        let wait = interval_wait.max(backoff_wait);
+        let wait = interval_wait.max(timing.backoff_remaining(now));
+        if deadline.is_some_and(|deadline| {
+            now >= deadline || wait >= deadline.saturating_duration_since(now)
+        }) {
+            return None;
+        }
         if wait.is_zero() {
             timing.last_request = Some(now);
-            timing.deferred_until = None;
+            timing.deferred = None;
         }
-        wait
+        Some(wait)
     }
 }
 

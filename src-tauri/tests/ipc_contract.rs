@@ -281,14 +281,17 @@ fn read_all_rs(dir: &std::path::Path) -> String {
 }
 
 #[test]
-fn 保存配置的既有参数与空返回契约保持兼容() {
+fn 保存配置保持参数与成功空值契约并严格传播错误() {
     let root = project_root().expect("找不到项目根");
     let backend = read(&root.join("src-tauri/src/commands/app.rs")).unwrap();
     let frontend = read(&root.join("src/lib/bridge.ts")).unwrap();
+    let compact_backend: String = backend
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    assert!(compact_backend.contains("pubfnsave_config(state:State<'_,AppState>,config:triage_config::Config,)->Result<(),String>"));
     assert!(
-        backend.contains(
-            "pub fn save_config(state: State<'_, AppState>, config: triage_config::Config)"
-        )
+        backend.contains("state.try_mutate_config(|current| replace_settings(current, config))?")
     );
     assert!(frontend.contains("export function saveConfig(config: Config): Promise<void>"));
     assert!(frontend.contains("call<void>(\"save_config\", { config })"));
@@ -684,8 +687,7 @@ fn 带_veil_的旧配置仍能读出整份_config() {
     assert_eq!(cfg.ui.theme, triage_config::Theme::Light);
     // ⚠ 这份旧配置里 `surface` 是 `"refined"`（极早期的一档）。
     // 它能读出来、并且迁移成「毛玻璃 + 开玻璃」，正是这条测试要守住的东西：
-    // 旧枚举值一旦解析失败，`ConfigStore::load` 会整份回落默认，
-    // 用户升级后数据源开关与覆写表全部丢失，且没有任何报错。
+    // 旧枚举值必须兼容解析，避免升级后被判为配置故障并阻止正常保存。
     //
     // ⚠ 迁移目标是毛玻璃（而不是纯色）：`refined` 当初就是玻璃语义，
     // 把它迁成纯色会让这批用户停在一个界面上没有出口的状态。

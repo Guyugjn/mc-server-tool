@@ -16,3 +16,83 @@
   .settings-search-field { border-color: CanvasText; }
   .settings-search-field:focus-within { outline-color: Highlight; }
 }
+
+.settings-sections {
+  display: grid;
+  gap: 16px;
+  min-inline-size: 0;
+}
+
+.settings-group {
+  container: settings-group / inline-size;
+  min-inline-size: 0;
+}
+
+.settings-group-heading,
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-block: 8px;
+}
+
+.settings-group-heading {
+  align-items: start;
+  border-block-end: 1px solid var(--surface-line, var(--color-hairline));
+}
+
+.settings-copy {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-group-title {
+  font-size: var(--text-title);
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.settings-row-title { font-size: var(--text-body); font-weight: 500; }
+.settings-description {
+  margin-block-start: 3px;
+  color: var(--color-ink-muted);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+}
+
+.settings-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 12px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.settings-group-content > :not(:first-child) {
+  border-block-start: 1px solid var(--surface-line, var(--color-hairline));
+}
+
+.settings-block { padding-block: 8px; min-inline-size: 0; }
+.settings-control-field {
+  flex: 0 1 16rem;
+  min-inline-size: min(12rem, 100%);
+}
+
+@container settings-group (max-width: 32rem) {
+  .settings-group-heading > .settings-controls,
+  .settings-row > .settings-controls,
+  .settings-row > .settings-control-field {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@media (forced-colors: active) {
+  .settings-group-heading,
+  .settings-group-content > :not(:first-child) { border-color: GrayText; }
+}

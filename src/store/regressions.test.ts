@@ -1,9 +1,8 @@
 /**
- * 本轮修复的回归测试。
+ * 应用状态与目录切换回归。
  *
- * 每条对应一个**真实发生过**的缺陷，不是补覆盖率的凑数用例。
- * 纪律（见 memory.md 第八节）：新增防线必须做反向验证——
- * 把修复改回去，这里必须变红。做不到这一点的测试没有价值。
+ * 断言目录切换、结果复用和复制动作的状态边界。
+ * 关键防线应在对应错误行为出现时失败，不能只验证调用次数。
  *
  * 覆盖：
  * 1. 换目录要清掉旧结果（否则「新目录 + 旧结果」同时在场）
@@ -107,12 +106,6 @@ function baseConfig() {
     },
     paths: {
       last_mods_dir: null,
-      output_mode: "subdir" as const,
-      server_out_dir: null,
-      client_out_dir: null,
-      pending_out_dir: null,
-      last_export_dir: null,
-      last_build_dir: null,
       last_client_root: null,
     },
     scan: { concurrency: 3, retries: 2 },
@@ -211,17 +204,17 @@ describe("扫描行更新与进度", () => {
     await vi.waitFor(() => expect(finish).toBeDefined());
     vi.useFakeTimers();
     try {
-      onProgress?.({ run_id: 1, stage: { kind: "querying-source", provider_label: "测试", done: 1, total: 3 } } as never);
-      onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
-      onRow?.({ run_id: 1, index: 0, total: 3, profile: makeProfile("a") } as never);
-      onRow?.({ run_id: 1, index: 2, total: 3, profile: makeProfile("c") } as never);
+      onProgress?.({ run_id: 3, stage: { kind: "online-progress", done: 1, total: 3 } } as never);
+      onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);
+      onRow?.({ run_id: 3, index: 0, total: 3, profile: makeProfile("a") } as never);
+      onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);
       vi.advanceTimersByTime(SCAN_ROW_BATCH_MS);
       expect(useApp.getState().scanTask.done).toBe(1);
       expect(useApp.getState().scanTask.total).toBe(3);
       expect(useApp.getState().live[2]?.id).toBe("c");
       expect(useApp.getState().live[0]?.id).toBe("a");
     } finally {
-      finish({ run_id: 1, profiles: [], summary: { total: 0 }, cancelled: false } as never);
+      finish({ run_id: 3, profiles: [], summary: { total: 0 }, cancelled: false } as never);
       await scan;
       vi.useRealTimers();
     }
@@ -294,7 +287,9 @@ describe("setSelectedDir：换目录必须清掉旧结果", () => {
 
 describe("落地：目标目录与成败判定", () => {
   const targets = {
+    root: "D:/便携/data/输出/分类模组/本批",
     server: "D:/整合包A/mods/服务端",
+    optional: "D:/整合包A/mods/服务端可选",
     client: "D:/整合包A/mods/客户端",
     pending: "D:/整合包A/mods/待确认",
   };
@@ -316,22 +311,21 @@ describe("落地：目标目录与成败判定", () => {
     vi.mocked(api.applyOutput).mockReset();
   });
 
-  it("预览参数与执行参数只允许试运行标志不同", async () => {
+  it("预览与执行提交同一来源及覆盖授权，不提交目标目录", async () => {
     await useApp.getState().previewOutput(false);
     expect(await useApp.getState().applyOutput(true)).toBe(false);
     expect(api.applyOutput).not.toHaveBeenCalled();
     await useApp.getState().applyOutput(false);
     const [previewPlan, previewProfiles] = vi.mocked(api.previewOutput).mock.calls[0]!;
     const [applyPlan, applyProfiles] = vi.mocked(api.applyOutput).mock.calls[0]!;
-    expect(applyPlan).toEqual({ ...previewPlan, dry_run: false });
+    expect(applyPlan).toEqual(previewPlan);
+    expect(applyPlan).toEqual({ mods_dir: "D:/整合包A/mods", overwrite: false });
     expect(applyProfiles).toEqual(previewProfiles);
   });
 
-  it("修改路径或分类后旧预览失效，不能执行", async () => {
+  it("修改扫描路径或分类后旧预览失效，不能执行", async () => {
     await useApp.getState().previewOutput(false);
-    const config = structuredClone(useApp.getState().config!);
-    config.paths.server_out_dir = "D:/新目标";
-    useApp.setState({ config });
+    useApp.setState({ selectedDir: "D:/新实例/mods" });
     expect(useApp.getState().outputPreview).toBeNull();
     expect(await useApp.getState().applyOutput(false)).toBe(false);
     await useApp.getState().previewOutput(false);
@@ -367,17 +361,17 @@ describe("落地：目标目录与成败判定", () => {
     expect(await useApp.getState().applyOutput(false)).toBe(false);
   });
 
-  it("复制期间修改路径时旧结果不会覆盖新路径", async () => {
+  it("复制期间修改输入记忆不被回执覆盖", async () => {
     await useApp.getState().previewOutput(false);
     let finish!: (value: never) => void;
     vi.mocked(api.applyOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const applying = useApp.getState().applyOutput(false);
     const config = structuredClone(useApp.getState().config!);
-    config.paths.server_out_dir = "D:/新目标";
+    config.paths.last_mods_dir = "D:/新输入/mods";
     useApp.setState({ config });
     finish({ copied: [], skipped: [], failed: [], total_bytes: 0, cancelled: false } as never);
     await applying;
-    expect(useApp.getState().config?.paths.server_out_dir).toBe("D:/新目标");
+    expect(useApp.getState().config?.paths.last_mods_dir).toBe("D:/新输入/mods");
   });
 
   it("预览算出来后目标目录被留住——复制成功后仍然可用", async () => {
@@ -457,16 +451,7 @@ describe("落地：目标目录与成败判定", () => {
     expect(useApp.getState().applyTask.status).toBe("failed");
   });
 
-  /**
-   * 落地成功后必须把三个目录同步回前端 config。
-   *
-   * 后端 `apply_output` 会 `mutate_config` 落盘这三个目录，而前端
-   * `patchConfig` 是「克隆内存 config → 改一处 → 整份覆盖写」。
-   * 不同步的话，用户落地成功之后随便改一项设置（切主题、关数据源），
-   * 内存里那份旧的 `null` 就把后端刚写的整份盖回去——重开软件后
-   * 路径页三行全空，下次落地静默改回默认目录。
-   */
-  it("落地成功后 config.paths 跟着更新（否则下次保存会抹掉后端刚写的）", async () => {
+  it("只把本批实际目录放进回执，不把自动目录固化成自定义路径", async () => {
     vi.mocked(api.applyOutput).mockResolvedValue({
       copied: [{ file_name: "a.jar", file_size: 1, from: "x", to: "y", requirement: "both-sides" }],
       skipped: [],
@@ -479,10 +464,10 @@ describe("落地：目标目录与成败判定", () => {
     await useApp.getState().applyOutput(false);
 
     const paths = useApp.getState().config?.paths;
-    // 三个目录必须与 plan 算出来的一致，且不再是 null
-    expect(paths?.server_out_dir).toContain("服务端");
-    expect(paths?.client_out_dir).toContain("客户端");
-    expect(paths?.pending_out_dir).toContain("待确认");
+    expect(paths).not.toHaveProperty("server_out_dir");
+    expect(paths).not.toHaveProperty("client_out_dir");
+    expect(paths).not.toHaveProperty("pending_out_dir");
+    expect(useApp.getState().lastApplyTargets?.server).toContain("服务端");
   });
 
   /**
@@ -686,6 +671,16 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
     });
   });
 
+  it.each([undefined, false])("服务端可选选择为 %s 时不触发待确认确认，生成种子随选择切换", async (includeOptional) => {
+    const profiles = [makeProfile("必需"), { ...makeProfile("可选"), verdict: { requirement: "server-optional" } }];
+    useApp.setState({ live: profiles as never, result: { ...useApp.getState().result!, profiles: profiles as never } });
+    await useApp.getState().startBuild({ ...params, includeOptional });
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
+      include_optional: includeOptional ?? true, include_unresolved: false,
+      server_mods: includeOptional === false ? ["必需.jar"] : ["必需.jar", "可选.jar"],
+    }));
+  });
+
   it("实时名单为空也不能漏掉完整结果中的待确认门槛", async () => {
     const profiles = [{ ...makeProfile("待确认"), verdict: { requirement: "unresolved" } }];
     useApp.setState({ live: [], result: { ...useApp.getState().result!, profiles: profiles as never } });
@@ -704,22 +699,27 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
       live: profiles as never,
       result: { ...useApp.getState().result!, profiles: profiles as never, summary },
     });
+    const previouslyKept = profiles[0]!;
+    const lostRescue = { ...previouslyKept, verdict: { requirement: "display-only", supporting: [], dissenting: [], inconclusive: [] } };
+    const rescanned = { ...profiles[1]!, verdict: { requirement: "both-sides", supporting: [], dissenting: [], inconclusive: [] } };
+    const freshSummary = { ...summary, display_only: 2, unresolved: 0 };
     vi.mocked(api.startScan).mockResolvedValueOnce({
       run_id: 10, finished_at: "局部重扫", directory: "D:/实例A/mods",
-      profiles: [profiles[1]], summary, cancelled, partial: true,
+      profiles: cancelled ? [rescanned] : [lostRescue, rescanned, profiles[2]],
+      summary: freshSummary, cancelled, partial: true,
     } as never);
 
     await useApp.getState().recheckPending();
     const expected = cancelled
       ? { run_id: 9, finished_at: "完整扫描" }
       : { run_id: 10, finished_at: "局部重扫" };
-    expect(useApp.getState().result).toMatchObject({ ...expected, summary });
+    expect(useApp.getState().result).toMatchObject({ ...expected, summary: cancelled ? summary : freshSummary });
     expect(useApp.getState().result?.profiles).toHaveLength(3);
     await useApp.getState().startBuild({ ...params, acceptUnresolved: true });
     expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
       classification_run_id: expected.run_id,
       classification_finished_at: expected.finished_at,
-      server_mods: ["两端.jar", "待确认.jar"], include_unresolved: true,
+      server_mods: cancelled ? ["两端.jar", "待确认.jar"] : ["待确认.jar"], include_unresolved: true,
     }));
   });
 
@@ -828,22 +828,7 @@ describe("恢复默认外观：沉静蓝 + 浅色 + 毛玻璃", () => {
     expect(root.dataset.material).toBe("frosted");
   });
 
-  /**
-   * 玻璃开关的语义：关掉摘类、打开挂类，且**不动材质**。
-   *
-   * ⚠ 反过来写（关掉时挂类）在**当前**界面下看不出问题——
-   * 设置页的开关会同时改状态。但那是「恰好没触发」，不是「正确」：
-   * 手改配置文件写成 `"glass": false` 的人会得到一块半透明面板。
-   */
-  it("关闭玻璃摘类、打开挂类，材质保持不变", async () => {
-    const root = document.documentElement;
-
-    await useApp.getState().setGlass(false);
-    expect(root.classList.contains("panel-glass")).toBe(false);
-    expect(useApp.getState().config?.ui.material).toBe("frosted");
-
-    await useApp.getState().setGlass(true);
-    expect(root.classList.contains("panel-glass")).toBe(true);
-    expect(useApp.getState().config?.ui.material).toBe("frosted");
+  it("恢复默认不重新暴露玻璃切换动作", () => {
+    expect(useApp.getState()).not.toHaveProperty("setGlass");
   });
 });

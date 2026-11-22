@@ -91,14 +91,14 @@ pub(crate) fn contains_path(parent: &Path, child: &Path) -> bool {
 
 pub(crate) fn validate_empty_server_output(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
-        return Err("请选择绝对输出路径。".into());
+        return Err("程序生成的输出路径不是绝对路径。".into());
     }
     crate::builder::reject_world_link_ancestors(path)?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("无法检查输出目录 {}：{e}", path.display())),
         Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
-            Err("输出路径不是安全的普通目录，请选择其他目录。".into())
+            Err("输出路径不是安全的普通目录，请检查程序旁的数据目录后重试。".into())
         }
         Ok(_) => match std::fs::read_dir(path)
             .map_err(|e| format!("无法检查输出目录 {}：{e}", path.display()))?
@@ -106,7 +106,7 @@ pub(crate) fn validate_empty_server_output(path: &Path) -> Result<(), String> {
         {
             None => Ok(()),
             Some(Ok(_)) => Err(format!(
-                "输出目录不是空的：{}。为保护现有文件，请选择空目录或新目录。",
+                "输出目录不是空的：{}。为保护现有文件，本轮已停止，请重新生成。",
                 path.display()
             )),
             Some(Err(e)) => Err(format!("无法检查输出目录 {}：{e}", path.display())),

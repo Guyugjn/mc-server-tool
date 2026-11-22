@@ -44,6 +44,7 @@ mod builder;
 mod classify_log;
 mod clientlist;
 mod commands;
+mod credentials;
 mod data_dir;
 mod diagnose;
 mod icon;
@@ -54,6 +55,7 @@ mod launch;
 mod logging;
 mod manifest;
 mod output;
+pub(crate) mod pack_import;
 mod path_probe;
 // 公开出去供 examples/验证取色.rs 复核推导结果，通过 cargo run --example 验证取色 运行。
 // 应用内部仍然通过 `crate::palette` 使用它，不构成额外 API 承诺。
@@ -63,6 +65,7 @@ mod report;
 mod runtime_check;
 mod scanner;
 mod scripts;
+mod source_catalog;
 mod store;
 mod validate;
 mod variables;
@@ -111,16 +114,9 @@ pub struct AppState {
     logging_warning: Option<String>,
     /// 扫描结果与缓存的存储
     store: store::Store,
-    /// 扫描的取消标志
-    scan_cancel: Arc<AtomicBool>,
-    /// **扫描是否正在进行**
-    ///
-    /// 与 `scan_cancel` 是两个不同的东西，不能互相替代：
-    /// `scan_cancel` 表示「用户已经请求取消」，而取消请求发出后扫描还要跑一会儿
-    /// （正在飞的请求要收尾、已读到的条目要推送）。那段时间里清缓存会删掉
-    /// 扫描正要用/正在写的文件——所以判断「能不能清缓存」必须看这个标志，
-    /// 而不是看取消标志。曾经用 `scan_cancel` 判断，结论正好相反：
-    /// 取消之后反而认为「没在扫描」，于是允许清缓存。
+    /// 分类取消与自动复制提交边界。
+    scan_cancel: Arc<commands::scan::ScanCancellation>,
+    /// **扫描是否仍占用分类结果及缓存**。取消请求或提交分类结论都不释放此守卫。
     scan_running: Arc<AtomicBool>,
     /// 构建服务端的取消标志
     build_cancel: Arc<AtomicBool>,
@@ -131,6 +127,10 @@ pub struct AppState {
     /// 后端会起第二个 `build_server`——两个 Java 安装器同时往同一个
     /// `out_dir` 写、两个 `pack_zip` 同时写同一个 zip，最后各自报成功。
     build_running: Arc<AtomicBool>,
+    /// 整合包导入独立于扫描和构建的取消状态。
+    import_cancel: Arc<AtomicBool>,
+    /// 防止同一工作目录被并发导入或重置。
+    import_running: Arc<AtomicBool>,
     /// 分类落地的取消标志
     apply_cancel: Arc<AtomicBool>,
     /// **落地复制是否正在进行**（理由同 `build_running`）
@@ -239,10 +239,37 @@ fn persist_config_change<E>(
 
 impl AppState {
     pub fn config(&self) -> triage_config::Config {
+        if self.config.load_failure().is_some() {
+            return triage_config::ConfigStore::recovery_config();
+        }
         self.config_cache
             .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 配置故障期间禁止业务入口通过显式参数绕过安全临时配置。
+    pub(crate) fn ensure_config_ready(&self) -> Result<(), String> {
+        if let Some(detail) = self.config.load_failure() {
+            return Err(format!(
+                "配置尚未恢复，已阻止扫描及来源访问。请修复原配置后重试初始化，或明确恢复出厂设置。{detail}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 故障解除后显式重读原件；不通过保存临时配置完成恢复。
+    fn retry_config_load(&self) -> Result<(), String> {
+        if self.config.load_failure().is_none() {
+            return Ok(());
+        }
+        let mut cache = self
+            .config_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let restored = self.config.try_load().map_err(|error| error.to_string())?;
+        *cache = restored;
+        Ok(())
     }
 
     pub fn update_config(&self, cfg: triage_config::Config) {
@@ -250,17 +277,17 @@ impl AppState {
         //
         // 分两次加锁（先读旧 TTL、再写新配置）在并发下会出现「A 读旧值 →
         // B 写 → A 写」的乱序，而这里要判断的恰恰是「这次写入有没有改 TTL」，
-        // 分开做就会拿到错的前提。锁中毒时按「没变」处理并继续写：
-        // 让配置存不下去比让 TTL 判断错一次更糟。
+        // 分开做就会拿到错的前提。写盘失败时保留旧内存值与网络视图。
         let (_, ttl_changed, result) = persist_config_change(
             &self.config_cache,
             |current| *current = cfg.clone(),
             |next| self.config.save(next),
-            false,
+            true,
         );
 
         if let Err(e) = result {
             tracing::warn!(error = %e, "配置保存失败");
+            return;
         }
 
         // 新请求采用新的 TTL 视图；保留连接池与缓存共享状态。
@@ -293,10 +320,11 @@ impl AppState {
         f: impl FnOnce(&mut triage_config::Config),
     ) -> triage_config::Config {
         let (next, ttl_changed, result) =
-            persist_config_change(&self.config_cache, f, |next| self.config.save(next), false);
+            persist_config_change(&self.config_cache, f, |next| self.config.save(next), true);
 
         if let Err(e) = result {
             tracing::warn!(error = %e, "配置保存失败");
+            return self.config();
         }
 
         if ttl_changed {
@@ -339,19 +367,21 @@ impl AppState {
         &self.store
     }
 
-    /// 扫描的取消标志。
-    ///
-    /// **三个任务各有自己的标志**。曾经全项目共用一个 `cancel_flag`，
-    /// 后果是扫描在后台跑时点「应用分类结果」，`apply_output` 开头那句
-    /// `store(false)` 会把用户刚点的「取消扫描」撤销掉；而
-    /// `cancel_scan` 与 `cancel_build` 又是同一个标志的两个名字，
-    /// 取消构建会连扫描一起停。这类误伤极难复现、也极难归因。
-    pub fn scan_cancel(&self) -> &Arc<AtomicBool> {
+    /// 分类的取消状态独立于构建、导入和手动复制。
+    pub(crate) fn scan_cancel(&self) -> &Arc<commands::scan::ScanCancellation> {
         &self.scan_cancel
     }
 
     pub fn build_cancel(&self) -> &Arc<AtomicBool> {
         &self.build_cancel
+    }
+
+    pub fn import_cancel(&self) -> &Arc<AtomicBool> {
+        &self.import_cancel
+    }
+
+    pub fn import_running(&self) -> &Arc<AtomicBool> {
+        &self.import_running
     }
 
     pub fn apply_cancel(&self) -> &Arc<AtomicBool> {
@@ -462,6 +492,13 @@ impl AppState {
 
     /// 当前是否有一个未处理的初始化失败。
     pub fn init_failure(&self) -> Option<InitFailure> {
+        if let Some(detail) = self.config.load_failure() {
+            return Some(InitFailure {
+                stage: "读取配置".into(),
+                detail,
+                at: triage_config::now_iso8601(),
+            });
+        }
         self.init_error.lock().ok().and_then(|g| g.clone())
     }
 
@@ -775,13 +812,20 @@ pub fn run() {
             }
 
             let config_store = triage_config::ConfigStore::default_location(&data_dir);
-            let cfg = config_store.load();
+            let cfg = match config_store.try_load() {
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::error!(%error, "配置加载失败，已保留原件并关闭全部来源");
+                    triage_config::ConfigStore::recovery_config()
+                }
+            };
             tracing::info!(
                 ms_since_start = startup_ms(),
                 config = %config_store.path().display(),
                 sources = ?cfg.enabled_sources(),
                 concurrency = cfg.effective_concurrency(),
-                "配置已载入"
+                loaded = config_store.load_failure().is_none(),
+                "配置初始化完成"
             );
 
             // ── 同步构造 HTTP 客户端 ──
@@ -804,10 +848,12 @@ pub fn run() {
                 data_dir: data_dir.clone(),
                 logging_warning: log.failure_message.clone(),
                 store: store::Store::new(&data_dir),
-                scan_cancel: Arc::new(AtomicBool::new(false)),
+                scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
                 scan_running: Arc::new(AtomicBool::new(false)),
                 build_cancel: Arc::new(AtomicBool::new(false)),
                 build_running: Arc::new(AtomicBool::new(false)),
+                import_cancel: Arc::new(AtomicBool::new(false)),
+                import_running: Arc::new(AtomicBool::new(false)),
                 apply_cancel: Arc::new(AtomicBool::new(false)),
                 apply_running: Arc::new(AtomicBool::new(false)),
                 classify_log: classify_log::ClassifyLog::new(),
@@ -821,6 +867,7 @@ pub fn run() {
             }
 
             app.manage(state);
+            app.manage(commands::build::repair::RepairSlot::default());
 
             // ── 非首帧必须的初始化挪出同步路径 ──
             //
@@ -849,6 +896,9 @@ pub fn run() {
                             cost_ms = started.elapsed().as_millis() as u64,
                             "后台初始化：缓存目录已就绪"
                         );
+                        if let Ok(http) = state.http() {
+                            http.cache().prepare_disk().await;
+                        }
                     }
                     Ok(Err(detail)) => {
                         tracing::error!(%detail, "后台初始化失败：缓存目录");
@@ -922,6 +972,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app::app_info,
             commands::updates::check_for_updates,
+            commands::imports::import_pack,
+            commands::imports::cancel_pack_import,
+            commands::dependencies::preflight_dependencies,
+            commands::credentials::curseforge_credential_status,
+            commands::credentials::set_curseforge_credential,
+            commands::credentials::set_curseforge_scan_consent,
+            commands::credentials::clear_curseforge_credential,
             commands::app::probe_data_dir,
             commands::app::data_location_seen,
             commands::app::mark_data_location_seen,
@@ -950,10 +1007,14 @@ pub fn run() {
             commands::java::pick_java_for,
             commands::build::start_build,
             commands::build::cancel_build,
+            commands::build::repair::preview_launch_repair,
+            commands::build::repair::apply_launch_repair,
+            commands::build::repair::undo_launch_repair,
             commands::output::cancel_apply,
             commands::environment::run_self_check,
             commands::system::reveal_in_explorer,
             commands::system::open_path,
+            commands::system::open_output_root,
             commands::system::copy_to_clipboard,
             commands::rules::default_rules,
             commands::rules::rule_set_view,
@@ -1063,6 +1124,32 @@ pub fn make_scanner() -> Option<scanner::Scanner> {
 pub(crate) static FRONTEND_READY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
+pub(crate) fn config_test_state(root: &Path) -> AppState {
+    let store = triage_config::ConfigStore::default_location(root);
+    let config = store.load();
+    AppState {
+        config: store,
+        config_cache: Mutex::new(config),
+        background_lock: Mutex::new(()),
+        data_dir: root.to_path_buf(),
+        logging_warning: None,
+        store: store::Store::new(root),
+        scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
+        scan_running: Arc::new(AtomicBool::new(false)),
+        build_cancel: Arc::new(AtomicBool::new(false)),
+        build_running: Arc::new(AtomicBool::new(false)),
+        import_cancel: Arc::new(AtomicBool::new(false)),
+        import_running: Arc::new(AtomicBool::new(false)),
+        apply_cancel: Arc::new(AtomicBool::new(false)),
+        apply_running: Arc::new(AtomicBool::new(false)),
+        classify_log: classify_log::ClassifyLog::new(),
+        http: Mutex::new(None),
+        init_error: Mutex::new(None),
+        palette_cache: Mutex::new(None),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1084,10 +1171,12 @@ mod tests {
             data_dir: root.clone(),
             logging_warning: None,
             store: store::Store::new(&root),
-            scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
             scan_running: Arc::new(AtomicBool::new(false)),
             build_cancel: Arc::new(AtomicBool::new(false)),
             build_running: Arc::new(AtomicBool::new(false)),
+            import_cancel: Arc::new(AtomicBool::new(false)),
+            import_running: Arc::new(AtomicBool::new(false)),
             apply_cancel: Arc::new(AtomicBool::new(false)),
             apply_running: Arc::new(AtomicBool::new(false)),
             classify_log: classify_log::ClassifyLog::new(),
@@ -1185,6 +1274,8 @@ mod tests {
             first_client.cache().get(&minimum).await.as_deref(),
             Some("保留")
         );
+        drop(first_client);
+        drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
 

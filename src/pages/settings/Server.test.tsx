@@ -1,0 +1,138 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { ServerSettings } from "./Server";
+import { useApp } from "../../store/app";
+import type { Config } from "../../lib/types";
+import jvmPolicy from "../../lib/jvm-policy.json";
+import { t } from "../../i18n";
+
+vi.mock("../../lib/bridge", () => ({ IN_TAURI: false }));
+
+const 原状态 = useApp.getState();
+
+function 创建配置(开启 = true): Config {
+  return {
+    server: {
+      jvm: { xms: "512M", xmx: "2G", use_preset: 开启, extra_args: ["-D消息=中文 测试服"] },
+      properties: {
+        port: 25565, max_players: 20, view_distance: 10, simulation_distance: 10,
+        motd: "中文服务器", online_mode: true,
+      },
+    },
+  } as Config;
+}
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  useApp.setState({
+    config: 创建配置(),
+    patchConfig: vi.fn(async (修改) => {
+      const 配置 = structuredClone(useApp.getState().config!);
+      修改(配置);
+      useApp.setState({ config: 配置 });
+    }),
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  useApp.setState(原状态, true);
+});
+
+describe("服务端资源镜像设置", () => {
+  it("已保存的直连偏好不会被缺省值覆盖", () => {
+    const 初始配置 = 创建配置();
+    初始配置.server.installer_mirror = false;
+    useApp.setState({ config: 初始配置 });
+    render(<ServerSettings />);
+    expect(screen.getByRole("switch", { name: "优先使用下载镜像" }).getAttribute("aria-checked")).toBe("false");
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+
+  it("缺省优先镜像；显式启停只改变镜像字段", async () => {
+    render(<ServerSettings />);
+    const 开关 = screen.getByRole("switch", { name: "优先使用下载镜像" });
+    expect(开关.getAttribute("aria-checked")).toBe("true");
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    for (const 启用 of [false, true]) {
+      await act(async () => { fireEvent.click(开关); });
+      expect(开关.getAttribute("aria-checked")).toBe(String(启用));
+      expect(useApp.getState().config?.server).toEqual({ ...创建配置().server, installer_mirror: 启用 });
+    }
+  });
+});
+
+describe("JVM收集器选择与完整参数展示", () => {
+  it("配置字段与可见标签关联，并按 JVM 和服务器属性分组", () => {
+    render(<ServerSettings />);
+    const xms = screen.getByRole("textbox", { name: t("srv.jvm.xms") });
+    const port = screen.getByRole("spinbutton", { name: t("srv.props.port") });
+    expect(screen.getByRole("region", { name: t("srv.jvm.title") }).contains(xms)).toBe(true);
+    expect(screen.getByRole("region", { name: t("srv.props.title") }).contains(port)).toBe(true);
+    expect(screen.getByRole("textbox", { name: t("srv.extra.title") })).toBeTruthy();
+  });
+
+  it("实际展示完整共享清单，不省略，不因读取配置自动保存", () => {
+    const { container } = render(<ServerSettings />);
+    expect(jvmPolicy.g1gc_args).toEqual(["-XX:+UseG1GC"]);
+    expect(Array.from(container.querySelectorAll("code"), (项) => 项.textContent))
+      .toEqual(jvmPolicy.g1gc_args);
+    expect(screen.getByRole("heading", { name: "G1GC 选择" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "显式选择 G1GC" }).getAttribute("aria-checked"))
+      .toBe("true");
+    expect(container.textContent).not.toMatch(/25\s*项|…|优化参数|调优预设/);
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+
+  it("旧false开关不显示任何标准参数且保留堆与中文追加参数", async () => {
+    useApp.setState({ config: 创建配置(false) });
+    const { container } = render(<ServerSettings />);
+    expect(container.querySelectorAll("code")).toHaveLength(0);
+    expect(screen.getByDisplayValue("512M")).toBeTruthy();
+    expect(screen.getByDisplayValue("2G")).toBeTruthy();
+    expect(screen.getByDisplayValue("-D消息=中文 测试服")).toBeTruthy();
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "显式选择 G1GC" })); });
+    expect(useApp.getState().config?.server.jvm).toEqual(创建配置(true).server.jvm);
+    expect(Array.from(container.querySelectorAll("code"), (项) => 项.textContent))
+      .toEqual(jvmPolicy.g1gc_args);
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "显式选择 G1GC" })); });
+    expect(useApp.getState().config?.server.jvm).toEqual(创建配置(false).server.jvm);
+    expect(container.querySelectorAll("code")).toHaveLength(0);
+  });
+
+  it("堆字段编辑只更新对应值，保留开关与用户追加", async () => {
+    render(<ServerSettings />);
+    await act(async () => { fireEvent.change(screen.getByDisplayValue("512M"), { target: { value: "1G" } }); });
+    await act(async () => { fireEvent.change(screen.getByDisplayValue("2G"), { target: { value: "4G" } }); });
+    expect(useApp.getState().config?.server.jvm).toEqual({
+      ...创建配置().server.jvm, xms: "1G", xmx: "4G",
+    });
+    expect(useApp.getState().config?.server.properties).toEqual(创建配置().server.properties);
+  });
+
+  it("追加参数逐行保留中文与内部空格，空行草稿不被吞掉", async () => {
+    render(<ServerSettings />);
+    const 输入 = screen.getByDisplayValue("-D消息=中文 测试服") as HTMLTextAreaElement;
+    await act(async () => { fireEvent.change(输入, { target: { value: "-D消息=中文 测试服\n" } }); });
+    expect(输入.value).toBe("-D消息=中文 测试服\n");
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.change(输入, { target: { value: "  -D消息=欢迎 中文玩家  \n\n -Xmx3G \n" } }); });
+    expect(useApp.getState().config?.server.jvm.extra_args).toEqual(["-D消息=欢迎 中文玩家", "-Xmx3G"]);
+    expect(useApp.getState().config?.server.jvm.use_preset).toBe(true);
+    await act(async () => { fireEvent.change(输入, { target: { value: "\n  \n" } }); });
+    expect(useApp.getState().config?.server.jvm.extra_args).toEqual([]);
+    expect(输入.value).toBe("\n  \n");
+  });
+
+  it("外部恢复配置会同步追加参数输入，但不自行再次写回", async () => {
+    render(<ServerSettings />);
+    const 输入 = screen.getByDisplayValue("-D消息=中文 测试服") as HTMLTextAreaElement;
+    await act(async () => { useApp.setState({ config: {
+      ...创建配置(), server: { ...创建配置().server, jvm: { ...创建配置().server.jvm, extra_args: ["-D消息=恢复值"] } },
+    } }); });
+    expect(输入.value).toBe("-D消息=恢复值");
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+});

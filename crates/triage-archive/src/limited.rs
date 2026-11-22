@@ -174,7 +174,7 @@ pub fn open_limited_archive<R: Read + Seek>(
     open_with_budget(reader, MAX_PREFLIGHT_BYTES)
 }
 
-fn open_with_budget<R: Read + Seek>(
+pub(super) fn open_with_budget<R: Read + Seek>(
     mut reader: R,
     read_limit: u64,
 ) -> Result<zip::ZipArchive<PreparedReader<R>>, ArchiveError> {

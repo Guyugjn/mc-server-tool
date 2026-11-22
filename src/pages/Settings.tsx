@@ -18,15 +18,14 @@
  * （扫描 / 生成服务端 / 界面），而且搜索框还能过滤。
  * 这里只负责渲染当前分区的内容。
  *
- * ⚠ 不要再把分组头加回来。`settings.groupHint.*` 仍在用——
- * 但用的是 TopBar 的副标题（一句话，不占额外行）。
  */
 
 import { useApp, type SettingsTab } from "../store/app";
 import { cn } from "../lib/cn";
-import { lazy, Suspense, type ComponentType } from "react";
+import { lazy, Suspense, useState, type ComponentType } from "react";
 import { t } from "../i18n";
 
+const AboutClassification = lazy(() => import("./About").then((module) => ({ default: module.About })));
 const SourcesSettings = lazy(() => import("./settings/Sources").then((module) => ({ default: module.SourcesSettings })));
 const ScanSettings = lazy(() => import("./settings/Scan").then((module) => ({ default: module.ScanSettings })));
 const OverridesSettings = lazy(() => import("./settings/Overrides").then((module) => ({ default: module.OverridesSettings })));
@@ -86,9 +85,20 @@ export function Settings() {
       <div className={cn("page-pad pb-10", !wide && "mx-auto max-w-3xl")}>
         {/* key 让切换分区时重新挂载子面板，页内状态（展开/输入）随之复位 */}
         <div key={tab}>
+          {tab === "scan" && <ClassificationHelp />}
           <Suspense fallback={<div role="status">{t("common.loading")}</div>}><Panel /></Suspense>
         </div>
       </div>
     </div>
+  );
+}
+
+function ClassificationHelp() {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details className="mb-2 border-b border-hairline" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary className="cursor-pointer py-2 text-body font-medium">{t("classify.tab.about")}</summary>
+      {expanded && <Suspense fallback={<div role="status">{t("common.loading")}</div>}><AboutClassification /></Suspense>}
+    </details>
   );
 }

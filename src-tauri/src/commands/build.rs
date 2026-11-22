@@ -1,19 +1,33 @@
 //! 服务端构建编排。
 
+mod batch;
+mod planning;
+pub(crate) mod repair;
+mod repair_fs;
+mod script_inventory;
+
 use super::RUN_SEQ;
+use super::build_snapshot::{
+    self, Selection, saved_digests, validate_scanned_mods, validate_snapshot,
+};
 use crate::{AppState, store::SavedResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use tauri::{Emitter, State};
-use triage_core::SideRequirement;
 
 /* ───────────────────────── 构建 ───────────────────────── */
+
+const fn default_include_optional() -> bool {
+    true
+}
 
 #[derive(Deserialize)]
 pub struct BuildRequest {
     pub client_root: String,
-    pub out_dir: String,
+    /// 仅由后端为当前批次分配；即使旧调用方传入，也不采信。
+    #[serde(skip)]
+    pub(super) out_dir: String,
     #[serde(default)]
     pub world_name: Option<String>,
     pub loader: triage_core::Loader,
@@ -68,6 +82,12 @@ pub struct BuildRequest {
     /// 用户明确确认将待确认项一起复制；不改变分类标签及证据。
     #[serde(default)]
     pub include_unresolved: bool,
+    /// 默认保留服务端可选项；关闭后仍保留实际生成候选的硬依赖。
+    #[serde(default = "default_include_optional")]
+    pub include_optional: bool,
+    /// 用户确认的依赖预检快照；文件、扫描或改判变化后必须重新核对。
+    #[serde(default)]
+    pub dependency_preflight_token: Option<String>,
     /// 确认所对应的完整扫描标识，必须与后端保存结果一致。
     #[serde(default)]
     pub classification_run_id: Option<u64>,
@@ -80,6 +100,15 @@ pub struct BuildRequest {
     #[serde(default)]
     pub server_mods_resolved: bool,
 
+    /// 只取自本机配置快照，不接受调用方指定镜像策略。
+    #[serde(skip)]
+    pub installer_mirror: bool,
+    /// 仅由已绑定完整分类快照的桌面生成命令启用，外部请求不可设置。
+    #[serde(skip)]
+    pub(super) bind_repair: bool,
+    /// 由后端在验证本轮授权后计数，不采信前端申报。
+    #[serde(skip)]
+    pub included_unresolved: usize,
     /// 命令层在解析扫描结果时累积的警告（不从前端传，不序列化）。
     #[serde(skip)]
     pub scan_warnings: Vec<String>,
@@ -146,7 +175,7 @@ pub(super) fn preflight_world(
     if crate::path_probe::contains_path(&src_real, &out_real)
         || crate::path_probe::contains_path(&out_real, &src_real)
     {
-        return Err("输出路径与原存档重叠，请选择独立目录。".into());
+        return Err("服务端输出路径与原存档重叠，请检查路径配置后重试。".into());
     }
     match std::fs::symlink_metadata(output) {
         Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
@@ -161,7 +190,7 @@ pub(super) fn preflight_world(
                     .to_string_lossy()
                     .eq_ignore_ascii_case("World")
                 {
-                    return Err("输出目录已存在 World（含大小写变体或链接），为保护数据已停止，请选择其他输出目录。".into());
+                    return Err("输出目录已存在 World（含大小写变体或链接），为保护数据已停止，请检查本轮批次的文件后重新生成。".into());
                 }
             }
         }
@@ -171,20 +200,78 @@ pub(super) fn preflight_world(
     Ok(Some(source))
 }
 
+fn protected_copy_target(relative: &std::path::Path) -> Option<&'static str> {
+    let first = relative.components().next().map_or_else(
+        || std::borrow::Cow::Borrowed(""),
+        |component| component.as_os_str().to_string_lossy(),
+    );
+    let name = first
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_lowercase();
+    if name.is_empty() || name == "mods" {
+        return Some("复制规格可能写入服务端 mods，请修改目标路径后重试。");
+    }
+    if crate::builder::LOADER_RUNTIME_DIRS.contains(&name.as_str())
+        || std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        || matches!(
+            name.as_str(),
+            "run.bat"
+                | "run.sh"
+                | "user_jvm_args.txt"
+                | "variables.txt"
+                | "win_args.txt"
+                | "unix_args.txt"
+                | "fabric-server-launcher.properties"
+                | "启动服务器.bat"
+                | "启动服务器.sh"
+                | "启动服务器.ps1"
+        )
+    {
+        return Some("复制规格不能写入加载器管理的运行时目录或启动工件，请修改目标路径后重试。");
+    }
+    None
+}
+
+fn validate_copy_target(
+    output: &std::path::Path,
+    canonical_output: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let relative = target
+        .strip_prefix(output)
+        .map_err(|_| "配置目标不在服务端目录内。")?;
+    if let Some(error) = protected_copy_target(relative) {
+        return Err(error.into());
+    }
+    crate::builder::reject_world_link_ancestors(target)?;
+    let canonical_target = crate::path_probe::resolve_path(target)?;
+    if !crate::path_probe::contains_path(canonical_output, &canonical_target) {
+        return Err("配置目标不在服务端目录内。".into());
+    }
+    let relative: PathBuf = canonical_target
+        .components()
+        .skip(canonical_output.components().count())
+        .collect();
+    if let Some(error) = protected_copy_target(&relative) {
+        return Err(error.into());
+    }
+    Ok(canonical_target)
+}
+
 pub(super) fn validate_mods_copy_specs(
     specs: &[triage_config::CopySpec],
     output: &std::path::Path,
 ) -> Result<(), String> {
     triage_config::copyspec::validate_all(specs)?;
-    let mods = crate::path_probe::resolve_path(&output.join("mods"))?;
+    let canonical_output = crate::path_probe::resolve_path(output)?;
     for spec in specs {
         let target = spec.target().replace('\\', "/");
-        let resolved = crate::path_probe::resolve_path(&output.join(target))?;
-        if crate::path_probe::contains_path(&mods, &resolved)
-            || crate::path_probe::contains_path(&resolved, &mods)
-        {
-            return Err("复制规格可能写入服务端 mods，请修改目标路径后重试。".into());
-        }
+        validate_copy_target(output, &canonical_output, &output.join(target))?;
     }
     Ok(())
 }
@@ -193,56 +280,43 @@ pub(super) fn build_copy_specs(req: &BuildRequest) -> Vec<triage_config::CopySpe
     triage_config::resolve_copy_specs(&req.copy_specs, &req.copy_dirs, req.copy_dirs_resolved)
 }
 
-/// 从后端完整分类推导名单，前端的名单和零名单都不能绕过待确认检查。
+#[cfg(test)]
 pub(super) fn resolve_saved_build_mods(
     req: &mut BuildRequest,
     saved: &SavedResult,
     overrides: &triage_config::OverrideTable,
     latest_scan: u64,
 ) -> Result<(), String> {
-    let expected_mods =
-        crate::path_probe::resolve_path(&PathBuf::from(&req.client_root).join("mods"))?;
-    let client = crate::path_probe::resolve_path(&PathBuf::from(&req.client_root))?;
-    let saved_dir = crate::path_probe::resolve_path(&PathBuf::from(&saved.directory))?;
-    if saved.cancelled || saved.profiles.is_empty() {
-        return Err("分类结果不完整，请先完成当前实例的模组分类。".into());
-    }
-    if saved_dir != expected_mods && saved_dir != client {
-        return Err("分类目录与当前实例不一致，请重新分类后再生成。".into());
-    }
+    validate_build_snapshot_source(req, saved, latest_scan)?;
+    let effective = crate::store::effective_test_result(saved.clone(), overrides);
+    let selection =
+        build_snapshot::select_profiles(&effective, req.include_unresolved, req.include_optional);
+    apply_build_selection(req, saved, latest_scan, &selection)
+}
+
+fn validate_build_snapshot_source(
+    req: &BuildRequest,
+    saved: &SavedResult,
+    latest_scan: u64,
+) -> Result<PathBuf, String> {
+    let client = build_snapshot::validate_source(
+        std::path::Path::new(&req.client_root),
+        saved,
+        "分类目录与当前实例不一致，请重新分类后再生成。",
+    )?;
     if latest_scan != 0 && latest_scan != saved.run_id {
         return Err("分类结果已失效，请完成本轮分类后重新确认。".into());
     }
-    let requirements: Vec<_> = saved
-        .profiles
-        .iter()
-        .map(|profile| {
-            let requirement = overrides.get(&profile.mod_id).map_or_else(
-                || {
-                    // 已撤销的人工结论不能重新当作自动基线使用。
-                    if profile.overridden
-                        || profile
-                            .verdict
-                            .supporting
-                            .iter()
-                            .chain(&profile.verdict.dissenting)
-                            .chain(&profile.verdict.inconclusive)
-                            .any(|evidence| evidence.provider == "manual")
-                    {
-                        SideRequirement::Unresolved
-                    } else {
-                        profile.verdict.requirement
-                    }
-                },
-                |entry| entry.requirement,
-            );
-            (profile, requirement)
-        })
-        .collect();
-    let pending = requirements
-        .iter()
-        .any(|(_, side)| *side == SideRequirement::Unresolved);
-    if pending
+    Ok(client)
+}
+
+fn apply_build_selection(
+    req: &mut BuildRequest,
+    saved: &SavedResult,
+    latest_scan: u64,
+    selection: &Selection<'_>,
+) -> Result<(), String> {
+    if selection.has_unresolved
         && (!req.include_unresolved
             || latest_scan == 0
             || req.classification_run_id != Some(saved.run_id)
@@ -250,53 +324,17 @@ pub(super) fn resolve_saved_build_mods(
     {
         return Err("存在待确认模组，请完成当前实例分类并明确确认保留待确认项后再生成。".into());
     }
-    req.server_mods = requirements
-        .into_iter()
-        .filter(|(_, side)| {
-            *side == SideRequirement::BothSides
-                || (req.include_unresolved && *side == SideRequirement::Unresolved)
-        })
-        .map(|(profile, _)| profile.file_name.clone())
+    req.included_unresolved = selection
+        .candidates
+        .iter()
+        .filter(|p| p.verdict.requirement == triage_core::SideRequirement::Unresolved)
+        .count();
+    req.server_mods = selection
+        .candidates
+        .iter()
+        .map(|profile| profile.file_name.clone())
         .collect();
     req.server_mods_resolved = true;
-    Ok(())
-}
-
-pub(super) fn validate_scanned_mods(
-    mods_dir: &std::path::Path,
-    profiles: &[triage_core::ModProfile],
-) -> Result<(), String> {
-    let mut scanned: Vec<_> = profiles
-        .iter()
-        .map(|profile| (profile.file_name.clone(), profile.file_size))
-        .collect();
-    let mut current = Vec::new();
-    let entries = std::fs::read_dir(mods_dir)
-        .map_err(|e| format!("无法检查客户端模组目录，请重新分类：{e}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("无法检查客户端模组目录，请重新分类：{e}"))?;
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("jar"))
-        {
-            continue;
-        }
-        let metadata = std::fs::metadata(&path)
-            .map_err(|e| format!("无法检查模组 {}，请重新分类：{e}", path.display()))?;
-        if metadata.is_file() {
-            current.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                metadata.len(),
-            ));
-        }
-    }
-    scanned.sort_unstable();
-    current.sort_unstable();
-    if scanned != current {
-        return Err("客户端模组文件已变化，请重新分类后再生成。".into());
-    }
     Ok(())
 }
 
@@ -315,7 +353,7 @@ pub(super) fn existing_mod_matches(
         Ok(_) => {
             if crate::scanner::digest_file(path, cancel)? != expected {
                 return Err(format!(
-                    "目标模组 {} 与分类内容不同，已保留原文件；请检查或选择空目录。",
+                    "目标模组 {} 与分类内容不同，已保留原文件；请检查本轮批次的文件后重新生成。",
                     path.display()
                 ));
             }
@@ -373,26 +411,6 @@ pub(super) fn copy_verified_mod(
     result
 }
 
-pub(super) fn saved_digests(
-    saved: &SavedResult,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    saved
-        .jar_digests
-        .clone()
-        .ok_or_else(|| "旧分类结果缺少文件身份，请重新完整分类后再生成。".into())
-}
-
-pub(super) fn validate_snapshot(
-    dir: &std::path::Path,
-    expected: &std::collections::BTreeMap<String, String>,
-    cancel: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    if crate::scanner::jar_snapshot(dir, cancel)? != *expected {
-        return Err("客户端模组文件已变化，请重新分类后再生成。".into());
-    }
-    Ok(())
-}
-
 /// 缺省空名单才允许兼容回退，明确空名单不能被解释成「复制全部」。
 pub(super) fn server_mods_need_fallback(server_mods: &[String], resolved: bool) -> bool {
     !resolved && server_mods.is_empty()
@@ -406,10 +424,23 @@ pub(super) fn select_build_mods(
     if server_mods_need_fallback(wanted, resolved) {
         return jars;
     }
+    if resolved {
+        let expected: std::collections::HashSet<_> = wanted.iter().map(String::as_str).collect();
+        return jars
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| expected.contains(name))
+            })
+            .collect();
+    }
+    let expected: std::collections::HashSet<_> =
+        wanted.iter().map(|name| name.to_lowercase()).collect();
     jars.into_iter()
         .filter(|path| {
-            let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            name.is_some_and(|name| wanted.iter().any(|w| w.to_lowercase() == name))
+            path.file_name()
+                .is_some_and(|name| expected.contains(&name.to_string_lossy().to_lowercase()))
         })
         .collect()
 }
@@ -425,7 +456,7 @@ pub(super) fn empty_selection_existing_mods_warning(mods_dir: &std::path::Path) 
                     && path.extension().and_then(|s| s.to_str())
                         .is_some_and(|s| s.eq_ignore_ascii_case("jar"))
             })
-            .then(|| "分类结果中没有需要复制到服务端的模组，但输出目录已有 jar，已原样保留。若需要不含模组的服务端，请选择新的空目录或手动清理旧模组。".into()),
+            .then(|| "分类结果中没有需要复制到服务端的模组，但输出目录已有 jar，已原样保留。若需要不含模组的服务端，请检查本轮批次后重新生成。".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(format!("本轮无需复制模组，但无法检查输出目录中的旧模组：{e}。请手动确认已有文件。")),
     }
@@ -436,6 +467,9 @@ pub(super) fn empty_selection_existing_mods_warning(mods_dir: &std::path::Path) 
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum BuildStage {
     Precheck {
+        message: String,
+    },
+    Advisory {
         message: String,
     },
     ResolveLoader {
@@ -478,6 +512,7 @@ pub enum BuildStage {
         stage_label: String,
         error: String,
         retryable: bool,
+        cancelled: bool,
     },
 }
 
@@ -486,7 +521,9 @@ pub struct BuildResult {
     pub run_id: u64,
     pub out_dir: String,
     pub zip_path: Option<String>,
+    pub install_log: Option<String>,
     pub copied_mods: usize,
+    pub included_unresolved: usize,
     pub copied_configs: usize,
     pub warnings: Vec<String>,
     /// 是否真的启动验证过并等到就绪标志。没验证过、或只跑了首次启动，都是 false
@@ -499,6 +536,11 @@ pub struct BuildResult {
     ///
     /// 界面上会把它铺成一整页，让用户能把日志与关键行一起复制去问 AI。
     pub diagnosis: Option<LaunchDiagnosis>,
+    /// 逐轮启动观察事实；未启用检测时为空，不以最后一轮替代首轮。
+    pub launch_attempts: Vec<crate::launch::LaunchOutcome>,
+    pub repair_available: bool,
+    #[serde(skip)]
+    repair_seed: Option<repair::RepairSeed>,
 }
 
 /// 开服检测失败的结构化诊断，直接映射到前端那一页。
@@ -520,6 +562,8 @@ pub struct LaunchDiagnosis {
     pub log_text: String,
     /// 日志文件在磁盘上的路径，用户也可以直接打开它
     pub log_path: String,
+    pub mixin_candidates: Vec<crate::diagnose::MixinCandidate>,
+    pub warnings: Vec<String>,
 }
 
 impl LaunchDiagnosis {
@@ -532,106 +576,167 @@ impl LaunchDiagnosis {
             advice: d.kind.advice().to_string(),
             highlights: d.highlights,
             mods: d.mods,
+            mixin_candidates: d.mixin_candidates,
+            warnings: d.warnings,
             log_text,
             log_path,
         }
     }
 }
 
-/// 构建服务端。
-///
-/// 完整流水线：预检查 → 解析加载器版本 → 下载并运行官方安装器
-/// → 按分类结果复制模组 → 复制配置目录 → 写启动文件
-/// → （可选）首次启动 + 验证启动 → （可选）打包 zip。
-///
-/// 每个阶段失败都返回能在当前界面直接看懂的失败原因，并保留已完成的产物，
-/// 用户修好问题后重新点构建即可从该阶段继续，不需要从头再来。
+#[derive(Debug, Serialize)]
+pub struct BuildFailure {
+    message: String,
+    out_dir: Option<String>,
+    install_log: Option<String>,
+}
+
+impl From<String> for BuildFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            out_dir: None,
+            install_log: None,
+        }
+    }
+}
+
+/// 构建服务端，每次生成使用独立批次，失败现场不用于重试。
 #[tauri::command]
 pub async fn start_build(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     request: BuildRequest,
-) -> Result<BuildResult, String> {
-    /*
-     * ⚠ **重入保护。**
-     *
-     * 前端「开始搭建」的禁用只依赖前端状态。而双击、或构建中重开窗口
-     * 后再点一次，都会发来第二个 `start_build`：两个 Java 安装器
-     * 同时往同一个 `out_dir` 写、两个 `pack_zip` 同时写同一个 zip，
-     * 最后各自返回「成功」——用户拿到一个内容不确定的目录。
-     *
-     * 用 RAII guard 而不是手写「开头 set、结尾 clear」：本函数有
-     * 十几条提前返回路径（预检查失败、取消、安装失败…），漏一条就会
-     * 让后续构建被永久拒绝。Drop 在任何退出路径上都会复位。
-     */
+    repairs: State<'_, repair::RepairSlot>,
+) -> Result<BuildResult, BuildFailure> {
     let Some(_build_running) = crate::BuildRunningGuard::try_acquire(state.build_running()) else {
-        return Err("上一次构建还没结束，请等它完成或先点「停止」。".into());
+        return Err("上一次构建还没结束，请等它完成或先点「停止」。"
+            .to_owned()
+            .into());
     };
 
-    let Some(_apply_guard) = crate::ApplyRunningGuard::try_acquire(state.apply_running()) else {
-        return Err("正在复制分类结果，请等待复制完成后再生成。".into());
-    };
-
+    repairs.clear()?;
     let run_id = RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     state.build_cancel().store(false, Ordering::SeqCst);
 
-    // 无论调用方是否提供名单，都由后端核对完整分类与本次确认。
-    // 与扫描共用运行保护，防止校验后启动重扫导致确认在复制前过期。
-    let Some(_scan_guard) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
-        return Err("正在分类，请等待分类完成后重新确认并生成。".into());
-    };
+    let terminal = std::sync::atomic::AtomicBool::new(false);
     let app_cb = app.clone();
-    let emit = move |stage: BuildStage| {
-        let _ = app_cb.emit("build-progress", BuildProgressPayload { run_id, stage });
+    let emit = |stage: BuildStage| {
+        emit_build_stage(&terminal, stage, |stage| {
+            if let Err(error) =
+                app_cb.emit("build-progress", BuildProgressPayload { run_id, stage })
+            {
+                tracing::warn!(%error, run_id, "发送构建进度失败");
+            }
+        });
     };
-    emit(BuildStage::Precheck {
-        message: "检查模组身份".into(),
-    });
-    let mut req = request;
-    let saved = state
-        .store()
-        .load_result()
-        .ok_or("没有可用的完整分类结果，请先完成当前实例的模组分类。")?;
-    resolve_saved_build_mods(
-        &mut req,
-        &saved,
-        &state.config().overrides,
-        super::scan::current_scan_run_id(),
-    )?;
+    let mut batch = None;
+    let attempt: Result<BuildResult, String> = async {
+        let Some(_apply_guard) = crate::ApplyRunningGuard::try_acquire(state.apply_running())
+        else {
+            return Err("正在复制分类结果，请等待复制完成后再生成。".into());
+        };
+        // 无论调用方是否提供名单，都由后端核对完整分类与本次确认。
+        // 与扫描共用运行保护，防止校验后启动重扫导致确认在复制前过期。
+        let Some(_scan_guard) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
+            return Err("正在分类，请等待分类完成后重新确认并生成。".into());
+        };
+        emit(BuildStage::Precheck {
+            message: "检查模组身份".into(),
+        });
+        let mut req = request;
+        let config = state.config();
+        req.installer_mirror = config.server.installer_mirror;
+        let overrides = config.overrides;
+        let saved = state
+            .store()
+            .load_effective_result(&overrides)
+            .map_err(|error| format!("读取完整分类结果失败：{error}。请重新完整分类。"))?
+            .ok_or("没有可用的完整分类结果，请先完成当前实例的模组分类。")?;
+        let latest_scan = super::scan::current_scan_run_id();
+        let client = validate_build_snapshot_source(&req, &saved, latest_scan)?;
+        let selection =
+            build_snapshot::select_profiles(&saved, req.include_unresolved, req.include_optional);
+        apply_build_selection(&mut req, &saved, latest_scan, &selection)?;
+        let dependency_report =
+            build_snapshot::report_for_selection(&client, &saved, &overrides, &selection)?;
+        build_snapshot::require_preflight_confirmation(
+            &dependency_report,
+            req.dependency_preflight_token.as_deref(),
+        )?;
 
-    let expected = saved_digests(&saved)?;
-    let mods_dir = PathBuf::from(&req.client_root).join("mods");
-    let profiles = saved.profiles.clone();
-    let check_expected = expected.clone();
-    let check_cancel = state.build_cancel().clone();
-    tokio::task::spawn_blocking(move || {
-        validate_scanned_mods(&mods_dir, &profiles)?;
-        validate_snapshot(&mods_dir, &check_expected, &|| {
+        let expected = saved_digests(&saved)?;
+        let mods_dir = PathBuf::from(&req.client_root).join("mods");
+        let profiles = saved.profiles.clone();
+        let check_expected = expected.clone();
+        let check_cancel = state.build_cancel().clone();
+        let (check_cancel, observed) = observed_cancel(std::sync::Arc::new(move || {
             check_cancel.load(Ordering::SeqCst)
+        }));
+        tokio::task::spawn_blocking(move || {
+            validate_scanned_mods(&mods_dir, &profiles)?;
+            validate_snapshot(&mods_dir, &check_expected, &|| check_cancel())
         })
-    })
-    .await
-    .map_err(|e| format!("检查模组身份失败：{e}"))??;
-    req.jar_digests = Some(expected);
+        .await
+        .map_err(|e| format!("检查模组身份失败：{e}"))?
+        .map_err(|e| stage_failure(&emit, "检查模组身份", e, observed.load(Ordering::SeqCst)))?;
+        req.jar_digests = Some(expected);
+        req.bind_repair = true;
 
-    let cancel_flag = std::sync::Arc::clone(state.build_cancel());
-    let cancel: crate::scanner::CancelFn =
-        std::sync::Arc::new(move || cancel_flag.load(Ordering::SeqCst));
+        let cancel_flag = std::sync::Arc::clone(state.build_cancel());
+        let cancel: crate::scanner::CancelFn =
+            std::sync::Arc::new(move || cancel_flag.load(Ordering::SeqCst));
 
-    // 构建里既有阻塞文件操作，又有异步下载和子进程；整体放进 async 流程，
-    // 阻塞部分各自用 spawn_blocking 包起来，避免占住运行时线程。
-    let requested_out_dir = req.out_dir.clone();
-    let result = build_server(req, emit, app.clone(), run_id, cancel).await?;
+        let data = state.data_dir().to_path_buf();
+        let (allocate_cancel, observed) = observed_cancel(cancel.clone());
+        let target = tokio::task::spawn_blocking(move || {
+            if allocate_cancel() {
+                return Err("构建已取消。".into());
+            }
+            batch::BuildBatch::allocate(&data, &client, run_id)
+        })
+        .await
+        .map_err(|e| stage_fail(&emit, "准备目录", format!("创建服务端批次任务失败：{e}")))?
+        .map_err(|e| stage_failure(&emit, "准备目录", e, observed.load(Ordering::SeqCst)))?;
+        let target = batch.insert(target);
+        let result = build_server(req, target, &emit, app.clone(), run_id, cancel).await?;
+        let mut out = result;
+        out.run_id = run_id;
+        if let Some(seed) = out.repair_seed.take() {
+            repairs.register(run_id, seed, saved.profiles, latest_scan, &overrides)?;
+            out.repair_available = true;
+        }
 
-    let mut out = result;
-    out.run_id = run_id;
-
-    // 记住输出目录；客户端根目录单独记，别覆盖成输出目录
-    state.mutate_config(|c| {
-        c.paths.last_build_dir = Some(requested_out_dir);
-    });
-
-    Ok(out)
+        if !out.launch_failed {
+            emit(BuildStage::Done {
+                out_dir: out.out_dir.clone(),
+                zip: out.zip_path.clone(),
+            });
+        }
+        Ok(out)
+    }
+    .await;
+    if let Err(error) = &attempt
+        && !terminal.load(Ordering::SeqCst)
+    {
+        stage_fail(&emit, "预检查", error.clone());
+    }
+    match attempt {
+        Ok(result) => Ok(result),
+        Err(message) => {
+            let Some(batch) = batch else {
+                return Err(message.into());
+            };
+            let out_dir = batch::output_folder(&batch.root);
+            let install_log = crate::installer::install_log_path(&batch.server)
+                .or_else(|| crate::installer::install_log_path(&batch.root));
+            Err(BuildFailure {
+                message,
+                out_dir,
+                install_log,
+            })
+        }
+    }
 }
 
 /// 构建进度事件。
@@ -659,16 +764,15 @@ pub(super) enum JavaCheck {
 ///
 /// 返回 `Err` 时要给**用户能读懂并且能照做**的话，不是「不支持的加载器」。
 pub(super) fn check_loader_supported(loader: triage_core::Loader) -> Result<(), String> {
-    match loader {
-        triage_core::Loader::Fabric
-        | triage_core::Loader::Forge
-        | triage_core::Loader::NeoForge => Ok(()),
-        triage_core::Loader::Quilt => Err(
-            "本程序不支持 Quilt 服务端，只能复制模组，需要你自己安装 Quilt 服务端。".to_string(),
-        ),
-        triage_core::Loader::Unknown => Err(
-            "没能识别出加载器，无法自动生成正确的服务端。请先确认这个整合包的加载器。".to_string(),
-        ),
+    use crate::builder::{AutoInstallCapability, LoaderCapabilities};
+    match LoaderCapabilities::for_loader(loader).auto_install {
+        AutoInstallCapability::Supported => Ok(()),
+        AutoInstallCapability::UnsupportedQuilt => {
+            Err("本程序不支持 Quilt 服务端，只能复制模组，需要你自己安装 Quilt 服务端。".into())
+        }
+        AutoInstallCapability::UnknownLoader => {
+            Err("没能识别出加载器，无法自动生成正确的服务端。请先确认这个整合包的加载器。".into())
+        }
     }
 }
 
@@ -682,22 +786,35 @@ pub(super) fn check_loader_supported(loader: triage_core::Loader) -> Result<(), 
 /// 然后把判断交给纯函数 [`judge_java_major`]。分成两层是因为取数要跑
 /// 一次 `java -version` 子进程，而「拦还是放」的判断必须能被测试逐个断言——
 /// 一台没装 Java 17 的机器上，测不了「Java 17 开 1.20.6 会被拦住」。
-pub(super) fn check_java_version(
-    game_version: &str,
-    java: &std::path::Path,
+async fn check_java_version(
+    game_version: String,
+    java: PathBuf,
     accept_risk: bool,
-) -> JavaCheck {
-    let required = crate::builder::required_java_for(game_version);
-    let runtime = crate::java::inspect(java, "manual");
-    if runtime.as_ref().is_some_and(|runtime| runtime.arch == "32") {
-        return judge_java_architecture(accept_risk);
-    }
-    judge_java_major(
-        game_version,
-        required,
-        runtime.map(|runtime| runtime.major),
-        accept_risk,
-    )
+    cancel: crate::scanner::CancelFn,
+) -> Result<JavaCheck, String> {
+    tokio::task::spawn_blocking(move || {
+        if cancel() {
+            return Err("构建已取消。".into());
+        }
+        let required = crate::builder::required_java_for(&game_version);
+        let runtime = crate::java::inspect(&java, "manual");
+        let check = if runtime.as_ref().is_some_and(|runtime| runtime.arch == "32") {
+            judge_java_architecture(accept_risk)
+        } else {
+            judge_java_major(
+                &game_version,
+                required,
+                runtime.map(|runtime| runtime.major),
+                accept_risk,
+            )
+        };
+        if !matches!(check, JavaCheck::Blocked(_)) && cancel() {
+            return Err("构建已取消。".into());
+        }
+        Ok(check)
+    })
+    .await
+    .map_err(|e| format!("Java 检查任务失败：{e}"))?
 }
 
 /// 32 位 Java 需要独立风险确认，不能仅凭主版本显示适配。
@@ -764,19 +881,71 @@ pub(super) fn judge_java_major(
     }
 }
 
+fn emit_build_stage(
+    terminal: &std::sync::atomic::AtomicBool,
+    stage: BuildStage,
+    emit: impl FnOnce(BuildStage),
+) {
+    let is_terminal = matches!(stage, BuildStage::Done { .. } | BuildStage::Failed { .. });
+    if is_terminal {
+        if terminal.swap(true, Ordering::SeqCst) {
+            return;
+        }
+    } else if terminal.load(Ordering::SeqCst) {
+        return;
+    }
+    emit(stage);
+}
+
 /// 某个阶段失败时：先发一条失败事件，再把错误原样交回调用方。
 ///
 /// 单独抽出来是因为每个阶段的失败处理都一样，
 /// 复制粘贴六遍迟早会漏掉某一次 emit，界面就会卡在「进行中」。
 pub(super) fn stage_fail(emit: &impl Fn(BuildStage), stage_label: &str, message: String) -> String {
+    stage_failure(emit, stage_label, message, false)
+}
+
+fn stage_cancelled(emit: &impl Fn(BuildStage), stage_label: &str, message: String) -> String {
+    stage_failure(emit, stage_label, message, true)
+}
+
+fn stage_failure(
+    emit: &impl Fn(BuildStage),
+    stage_label: &str,
+    message: String,
+    cancelled: bool,
+) -> String {
     emit(BuildStage::Failed {
         stage_label: stage_label.to_string(),
         error: message.clone(),
         retryable: true,
+        cancelled,
     });
     message
 }
 
+/// 仅标记本次下层调用实际消费的取消；普通 I/O 错误不会因标志迟到而改判。
+fn observed_cancel(
+    cancel: crate::scanner::CancelFn,
+) -> (
+    crate::scanner::CancelFn,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = observed.clone();
+    (
+        std::sync::Arc::new(move || {
+            let stop = cancel();
+            if stop {
+                mark.store(true, Ordering::SeqCst);
+            }
+            stop
+        }),
+        observed,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn validate_zip_staging_base(
     base: &std::path::Path,
     client: &std::path::Path,
@@ -789,6 +958,7 @@ pub(super) fn validate_zip_staging_base(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn create_zip_staging(
     base: &std::path::Path,
     run_id: u64,
@@ -832,6 +1002,7 @@ pub(super) fn cleanup_zip_staging(
     }))
 }
 
+#[cfg(test)]
 pub(super) async fn preflight_zip_only(
     req: &BuildRequest,
     cancel: crate::scanner::CancelFn,
@@ -868,90 +1039,68 @@ pub(super) async fn preflight_zip_only(
         .await
         .map_err(|e| format!("存档预检查任务失败：{e}"))??;
     }
-    if cancel() {
-        return Err("构建已取消。".into());
-    }
-    if let JavaCheck::Blocked(message) = check_java_version(version, &java, req.accept_java_risk) {
+    // 已确认风险时只会有警告，由内层真实探测并记录；此处只拦截未获同意的风险。
+    if req.accept_java_risk {
+        if cancel() {
+            return Err("构建已取消。".into());
+        }
+    } else if let JavaCheck::Blocked(message) =
+        check_java_version(version.to_owned(), java, false, cancel).await?
+    {
         return Err(message);
-    }
-    if cancel() {
-        return Err("构建已取消。".into());
     }
     crate::path_probe::validate_empty_server_output(&output)
 }
 
-pub(super) async fn build_server(
+async fn build_server(
     mut req: BuildRequest,
+    target: &batch::BuildBatch,
     emit: impl Fn(BuildStage) + Send + Sync,
     app_for_progress: tauri::AppHandle,
     run_id: u64,
     cancel: crate::scanner::CancelFn,
 ) -> Result<BuildResult, String> {
-    let output = PathBuf::from(&req.out_dir);
-    crate::path_probe::validate_empty_server_output(&output)
-        .map_err(|e| stage_fail(&emit, "预检查", e))?;
+    req.out_dir = target.server.display().to_string();
+    req.zip_after |= req.zip_only;
+    let zip_only = req.zip_only;
     let copy_emit: std::sync::Arc<dyn Fn(BuildStage) + Send + Sync> =
         std::sync::Arc::new(move |stage| {
             let _ = app_for_progress.emit("build-progress", BuildProgressPayload { run_id, stage });
         });
-    if !req.zip_only {
-        return build_server_inner(req, &emit, copy_emit, run_id, cancel, None).await;
+    let result = build_server_inner_with_services(
+        req,
+        &emit,
+        copy_emit,
+        run_id,
+        cancel.clone(),
+        Some(&target.root),
+        BuildServices {
+            install: |request| Box::pin(crate::installer::install(request)),
+            launch_budget: None,
+        },
+    )
+    .await?;
+    if !zip_only {
+        return Ok(result);
     }
-    preflight_zip_only(&req, cancel.clone())
-        .await
-        .map_err(|e| stage_fail(&emit, "预检查", e))?;
-    let temp_base = std::env::temp_dir();
-    let client = PathBuf::from(&req.client_root);
-    validate_zip_staging_base(&temp_base, &client).map_err(|e| stage_fail(&emit, "预检查", e))?;
     if cancel() {
-        return Err(stage_fail(&emit, "准备目录", "构建已取消。".into()));
-    }
-    std::fs::create_dir_all(&output)
-        .map_err(|e| stage_fail(&emit, "准备目录", format!("创建输出目录失败：{e}")))?;
-    crate::path_probe::validate_empty_server_output(&output)
-        .map_err(|e| stage_fail(&emit, "准备目录", e))?;
-    let staging = create_zip_staging(&temp_base, run_id, Some(&client))
-        .map_err(|e| stage_fail(&emit, "准备目录", e))?;
-    req.out_dir = staging.display().to_string();
-    req.zip_after = true;
-    let result =
-        build_server_inner(req, &emit, copy_emit, run_id, cancel.clone(), Some(&output)).await;
-    match result {
-        Err(e) => Err(stage_fail(
+        return Err(stage_cancelled(
             &emit,
-            "生成服务端",
-            format!("{e}；临时文件保留在：{}", staging.display()),
-        )),
-        Ok(mut result) => {
-            if cancel() {
-                return Err(stage_fail(
-                    &emit,
-                    "打包",
-                    format!(
-                        "构建已取消；临时文件保留在：{}；已生成的压缩包：{}",
-                        staging.display(),
-                        result.zip_path.as_deref().unwrap_or("无")
-                    ),
-                ));
-            }
-            finalize_zip_only_result(&mut result, &staging, &output).map_err(|e| {
-                stage_fail(
-                    &emit,
-                    "打包",
-                    format!("{e}。{}", result.warnings.join("；")),
-                )
-            })?;
-            if !result.launch_failed {
-                emit(BuildStage::Done {
-                    out_dir: result.out_dir.clone(),
-                    zip: result.zip_path.clone(),
-                });
-            }
-            Ok(result)
-        }
+            "打包",
+            "构建已取消，已生成的文件保留在本轮输出目录。".into(),
+        ));
     }
+    let staging = target.server.clone();
+    let output = target.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut result = result;
+        finalize_zip_only_result(&mut result, &staging, &output)?;
+        Ok::<_, String>(result)
+    })
+    .await
+    .map_err(|e| stage_fail(&emit, "打包", format!("整理打包结果任务失败：{e}")))?
+    .map_err(|e| stage_fail(&emit, "打包", e))
 }
-
 /// 验证失败时保留暂存目录中的日志；成功才清理并移除已失效的日志路径。
 pub(super) fn finalize_zip_only_result(
     result: &mut BuildResult,
@@ -964,10 +1113,40 @@ pub(super) fn finalize_zip_only_result(
             staging.display()
         ));
     } else {
+        if result
+            .zip_path
+            .as_deref()
+            .is_none_or(|path| !batch::regular_file(std::path::Path::new(path)))
+        {
+            return Err(format!(
+                "未能验证压缩包，服务端文件保留在：{}",
+                staging.display()
+            ));
+        }
+        if let Some(log) = result.install_log.as_deref() {
+            let source = std::path::Path::new(log);
+            let target = output.join(source.file_name().ok_or("安装日志缺少文件名。")?);
+            crate::builder::reject_world_link_ancestors(output)?;
+            let mut input =
+                std::fs::File::open(source).map_err(|e| format!("读取安装日志失败：{e}"))?;
+            let mut preserved = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&target)
+                .map_err(|e| format!("创建批次安装日志失败：{e}"))?;
+            std::io::copy(&mut input, &mut preserved)
+                .map_err(|e| format!("保存批次安装日志失败：{e}"))?;
+            result.install_log = Some(target.display().to_string());
+        }
+        crate::builder::reject_world_link_ancestors(staging)?;
         if let Some(warning) = cleanup_zip_staging(staging, result.zip_path.as_deref())? {
             result.warnings.push(warning);
         }
         result.launch_log = None;
+        for attempt in &mut result.launch_attempts {
+            attempt.log_path.clear();
+            attempt.observation_path.clear();
+        }
         if let Some(diagnosis) = &mut result.diagnosis {
             diagnosis.log_path.clear();
         }
@@ -1030,34 +1209,33 @@ pub(super) fn prepare_build_directories(
     Ok(())
 }
 
-type InstallFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+pub(super) type InstallFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<crate::installer::InstalledRuntime, crate::installer::InstallError>,
+            > + Send
+            + 'a,
+    >,
+>;
+async fn verify_installed_runtime(
+    installed: &crate::installer::InstalledRuntime,
+    out_dir: &std::path::Path,
+    cancel: &crate::scanner::CancelFn,
+    emit: &impl Fn(BuildStage),
+    stage: &str,
+) -> Result<(), String> {
+    let installed = installed.clone();
+    let path = out_dir.to_owned();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || installed.verify(&path, cancel.as_ref()))
+        .await
+        .map_err(|error| stage_fail(emit, stage, format!("启动工件复核任务失败：{error}")))?
+        .map_err(|error| stage_failure(emit, stage, error.to_string(), error.is_cancelled()))
+}
+
 pub(super) struct BuildServices {
     pub install: for<'a> fn(crate::installer::InstallRequest<'a>) -> InstallFuture<'a>,
     pub launch_budget: Option<std::time::Duration>,
-}
-
-pub(super) async fn build_server_inner(
-    req: BuildRequest,
-    emit: impl Fn(BuildStage) + Send + Sync,
-    copy_emit: std::sync::Arc<dyn Fn(BuildStage) + Send + Sync>,
-    run_id: u64,
-    cancel: crate::scanner::CancelFn,
-    zip_output: Option<&std::path::Path>,
-) -> Result<BuildResult, String> {
-    build_server_inner_with_services(
-        req,
-        emit,
-        copy_emit,
-        run_id,
-        cancel,
-        zip_output,
-        BuildServices {
-            install: |request| Box::pin(crate::installer::install(request)),
-            launch_budget: None,
-        },
-    )
-    .await
 }
 
 /// 下载与进度是外部边界；编排和所有成功出口在生产与受控回归中共用。
@@ -1075,7 +1253,7 @@ pub(super) async fn build_server_inner_with_services(
     crate::path_probe::validate_empty_server_output(std::path::Path::new(&req.out_dir))
         .map_err(|e| stage_fail(&emit, "预检查", e))?;
     if let Some(output) = zip_output {
-        crate::path_probe::validate_empty_server_output(output)
+        crate::builder::reject_world_link_ancestors(output)
             .map_err(|e| stage_fail(&emit, "预检查", e))?;
     }
     let mut warnings: Vec<String> = Vec::new();
@@ -1087,6 +1265,7 @@ pub(super) async fn build_server_inner_with_services(
     // 开服检测：真的跑了一次服务端但没起来。与「启动验证通过」互斥。
     let mut launch_failed = false;
     let mut diagnosis: Option<LaunchDiagnosis> = None;
+    let mut launch_attempts = Vec::new();
 
     // ── 预检查 ──
     emit(BuildStage::Precheck {
@@ -1128,7 +1307,16 @@ pub(super) async fn build_server_inner_with_services(
         return Err(stage_fail(&emit, "预检查", msg));
     }
 
-    match check_java_version(&game_version, &java, req.accept_java_risk) {
+    let (java_cancel, observed) = observed_cancel(cancel.clone());
+    let java_check = check_java_version(
+        game_version.clone(),
+        java.clone(),
+        req.accept_java_risk,
+        java_cancel,
+    )
+    .await
+    .map_err(|e| stage_failure(&emit, "预检查", e, observed.load(Ordering::SeqCst)))?;
+    match java_check {
         JavaCheck::Blocked(msg) => return Err(stage_fail(&emit, "预检查", msg)),
         JavaCheck::Warn(w) => warnings.push(w),
         JavaCheck::Ok => {}
@@ -1162,7 +1350,7 @@ pub(super) async fn build_server_inner_with_services(
         let check_client = client.clone();
         let check_output = out_dir.clone();
         let check_specs = build_copy_specs(&req);
-        let check_cancel = cancel.clone();
+        let (check_cancel, observed) = observed_cancel(cancel.clone());
         tokio::task::spawn_blocking(move || {
             preflight_world(
                 &check_client,
@@ -1175,7 +1363,7 @@ pub(super) async fn build_server_inner_with_services(
         })
         .await
         .map_err(|e| stage_fail(&emit, "预检查", format!("存档预检查任务失败：{e}")))?
-        .map_err(|e| stage_fail(&emit, "预检查", e))?
+        .map_err(|e| stage_failure(&emit, "预检查", e, observed.load(Ordering::SeqCst)))?
     } else {
         None
     };
@@ -1183,20 +1371,26 @@ pub(super) async fn build_server_inner_with_services(
     crate::path_probe::validate_empty_server_output(&out_dir)
         .map_err(|e| stage_fail(&emit, "预检查", e))?;
 
+    if let Some(hint) = crate::installer::mojang_resolution_warning(req.loader).await {
+        emit(BuildStage::Advisory {
+            message: hint.into(),
+        });
+        warnings.push(hint.into());
+    }
     emit(BuildStage::ResolveLoader { loader: req.loader });
 
     // ── 建目录 ──
     let paths = server_paths(&out_dir);
     let mk = paths.out_dir.clone();
-    let prepare_cancel = cancel.clone();
+    let (prepare_cancel, observed) = observed_cancel(cancel.clone());
     tokio::task::spawn_blocking(move || prepare_build_directories(&mk, prepare_cancel.as_ref()))
         .await
         .map_err(|e| stage_fail(&emit, "准备目录", format!("准备目录时出错：{e}")))?
-        .map_err(|e| stage_fail(&emit, "准备目录", e))?;
+        .map_err(|e| stage_failure(&emit, "准备目录", e, observed.load(Ordering::SeqCst)))?;
     validate_build_real_paths(&out_dir, &client).map_err(|e| stage_fail(&emit, "准备目录", e))?;
     if let Some(world) = selected_world {
         let target = out_dir.join("World");
-        let copy_cancel = cancel.clone();
+        let (copy_cancel, observed) = observed_cancel(cancel.clone());
         let check_client = client.clone();
         let check_output = out_dir.clone();
         let check_specs = build_copy_specs(&req);
@@ -1215,10 +1409,11 @@ pub(super) async fn build_server_inner_with_services(
         .await
         .map_err(|e| stage_fail(&emit, "复制存档", format!("复制存档任务失败：{e}")))?
         .map_err(|e| {
-            stage_fail(
+            stage_failure(
                 &emit,
                 "复制存档",
                 format!("{e}。若已生成部分 World，请重新选择输出目录或手动检查；原存档未修改。"),
+                observed.load(Ordering::SeqCst),
             )
         })?;
         warnings.push(
@@ -1231,10 +1426,10 @@ pub(super) async fn build_server_inner_with_services(
     // 生成的目录看起来齐全但实际开不了服。
     if cancel() {
         let msg = "构建已取消".to_string();
-        return Err(stage_fail(&emit, "安装加载器", msg));
+        return Err(stage_cancelled(&emit, "安装加载器", msg));
     }
 
-    {
+    let installed = {
         let install_emit = &emit;
         let progress = move |msg: &str| {
             install_emit(BuildStage::InstallServer {
@@ -1255,20 +1450,31 @@ pub(super) async fn build_server_inner_with_services(
             });
         };
 
-        let cancel_ref: &(dyn Fn() -> bool + Send + Sync) = cancel.as_ref();
         (services.install)(crate::installer::InstallRequest {
+            installer_mirror: req.installer_mirror,
             loader: req.loader,
             game_version: &game_version,
             loader_version: req.loader_version.as_deref(),
             java: &java,
             out_dir: &out_dir,
-            cancel: cancel_ref,
+            cancel: cancel.clone(),
             progress: &progress,
             on_bytes: &dl_emit_progress,
         })
         .await
-        .map_err(|e| stage_fail(&emit, "安装加载器", e))?;
-    }
+    };
+    let installed = match installed {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            crate::installer::record_install_failure(&out_dir, &error).await;
+            return Err(stage_failure(
+                &emit,
+                "安装加载器",
+                error.to_string(),
+                error.is_cancelled(),
+            ));
+        }
+    };
 
     // ── 复制模组 ──
     // 只复制「两端都需要」的那些。判定不在这里做，依据是分类结果——
@@ -1276,6 +1482,7 @@ pub(super) async fn build_server_inner_with_services(
     // 才在空名单时复制全部并警告；已确认的空名单表示明确不复制模组。
     let client_mods = client.join("mods");
     let copied_mods;
+    let owned_mods;
     if req.server_mods_resolved
         && req.server_mods.is_empty()
         && let Some(warning) = empty_selection_existing_mods_warning(&paths.mods)
@@ -1292,10 +1499,9 @@ pub(super) async fn build_server_inner_with_services(
             );
         }
         let mods_resolved = req.server_mods_resolved;
-        let expected_digests = req
-            .jar_digests
-            .clone()
-            .ok_or("缺少模组身份，请重新完整分类。")?;
+        let expected_digests = req.jar_digests.clone().ok_or_else(|| {
+            stage_fail(&emit, "复制模组", "缺少模组身份，请重新完整分类。".into())
+        })?;
         let copy_paths = paths.mods.clone();
         let wanted_for_copy = wanted.clone();
         let client_mods_for_copy = client_mods.clone();
@@ -1303,12 +1509,13 @@ pub(super) async fn build_server_inner_with_services(
             let c = std::sync::Arc::clone(&cancel);
             move || c()
         });
+        let (cancel_copy, observed) = observed_cancel(cancel_copy);
         // 进度事件需要一个自己拥有所有权的闭包：spawn_blocking 里的任务必须 'static
         let emit_copy = copy_emit.clone();
 
         // 复制结果带回来的额外信息：既有数量，也有需要让用户知道的情况
         let copied = tokio::task::spawn_blocking(
-            move || -> Result<(usize, usize, Option<String>, ModsPruneResult), String> {
+            move || -> Result<(usize, usize, Option<String>, ModsPruneResult, repair_fs::Hashes), String> {
                 validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
                 let jars: Vec<PathBuf> = std::fs::read_dir(&client_mods_for_copy)
                     .map_err(|e| format!("读取 mods 失败：{e}"))?
@@ -1323,6 +1530,9 @@ pub(super) async fn build_server_inner_with_services(
                     .collect();
 
                 let selected = select_build_mods(jars, &wanted_for_copy, mods_resolved);
+                if mods_resolved && selected.len() != wanted_for_copy.len() {
+                    return Err(format!("本轮已确认 {} 个模组，复制前只找到 {} 个匹配文件。生成已停止，请检查目录并重新分类。", wanted_for_copy.len(), selected.len()));
+                }
 
                 // 名单非空却一个都没匹配上：说明名单和当前 mods 目录对不上。
                 // 以前这条路径静默通过，用户拿到一个没有任何模组的服务端，
@@ -1340,6 +1550,7 @@ pub(super) async fn build_server_inner_with_services(
                 let pruned = preserve_existing_mods(&copy_paths);
                 let total = selected.len();
                 let mut n = 0usize;
+                let mut owned = repair_fs::Hashes::new();
                 let mut skipped = 0usize;
                 for (i, src) in selected.iter().enumerate() {
                     if cancel_copy() {
@@ -1358,18 +1569,21 @@ pub(super) async fn build_server_inner_with_services(
                         continue;
                     }
                     copy_verified_mod(src, &dst, expected, cancel_copy.as_ref())?;
+                    owned.insert(key.to_owned(), expected.clone());
                     n += 1;
                 }
 
                 if cancel_copy() { return Err("操作已取消，未清理旧模组。".into()); }
                 validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
-                Ok((n, skipped, mismatch, pruned))
+                Ok((n, skipped, mismatch, pruned, owned))
             },
         )
         .await
-        .map_err(|e| stage_fail(&emit, "复制模组", format!("复制模组时出错：{e}")))??;
+        .map_err(|e| stage_fail(&emit, "复制模组", format!("复制模组时出错：{e}")))?
+        .map_err(|e| stage_failure(&emit, "复制模组", e, observed.load(Ordering::SeqCst)))?;
 
         copied_mods = copied.0;
+        owned_mods = copied.4;
         if copied.1 > 0 {
             warnings.push(format!(
                 "服务端 mods 目录里已有 {} 个同名文件，本次跳过（未覆盖）。如需替换请先手动清理。",
@@ -1395,7 +1609,11 @@ pub(super) async fn build_server_inner_with_services(
             ));
         }
     } else {
-        return Err("客户端 mods 目录已不存在，请重新分类；旧模组未清理。".into());
+        return Err(stage_fail(
+            &emit,
+            "复制模组",
+            "客户端 mods 目录已不存在，请重新分类；旧模组未清理。".into(),
+        ));
     }
 
     // ── 复制配置目录（按规格装配）──
@@ -1406,6 +1624,7 @@ pub(super) async fn build_server_inner_with_services(
     //
     // 规格带来的三件旧表达力做不到的事：换落点、按模式裁剪、全局过滤。
     let mut copied_configs = 0usize;
+    let mut script_ids = script_inventory::Inventory::default();
     let specs = build_copy_specs(&req);
 
     // 先整体校验：一条规格越界就整体拒绝，不要「复制了一半才报错」
@@ -1414,9 +1633,9 @@ pub(super) async fn build_server_inner_with_services(
     }
 
     let total_specs = specs.len();
-    for (i, spec) in specs.iter().enumerate() {
+    for (i, spec) in specs.into_iter().enumerate() {
         if cancel() {
-            return Err(stage_fail(
+            return Err(stage_cancelled(
                 &emit,
                 "复制配置",
                 "构建已取消，已生成内容可能不完整，已原样保留。".into(),
@@ -1428,17 +1647,37 @@ pub(super) async fn build_server_inner_with_services(
             current: spec.source.clone(),
         });
 
-        let src = if spec.source.trim().is_empty() {
-            client.clone()
-        } else {
-            client.join(&spec.source)
-        };
-        if !src.is_dir() {
-            continue;
-        }
-        let dst = out_dir.join(spec.target());
-        match copy_spec_tree(&src, &dst, spec, &*cancel, &client, &out_dir) {
-            Ok((n, failures)) => {
+        let (copy_cancel, observed) = observed_cancel(cancel.clone());
+        let copy_client = client.clone();
+        let copy_output = out_dir.clone();
+        let source_name = spec.source.clone();
+        let copied = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let src = if spec.source.trim().is_empty() {
+                copy_client.clone()
+            } else {
+                copy_client.join(&spec.source)
+            };
+            crate::builder::reject_world_link_ancestors(&src)
+                .map_err(|error| format!("配置源不安全：{error}"))?;
+            if !src.is_dir() {
+                return Ok(Ok((0, Vec::new(), script_inventory::Inventory::default())));
+            }
+            let dst = copy_output.join(spec.target().replace('\\', "/"));
+            Ok(copy_spec_tracked(
+                &src,
+                &dst,
+                &spec,
+                copy_cancel.as_ref(),
+                &copy_client,
+                &copy_output,
+            ))
+        })
+        .await
+        .map_err(|e| stage_fail(&emit, "复制配置", format!("复制配置任务失败：{e}")))?
+        .map_err(|e| stage_fail(&emit, "复制配置", e))?;
+        match copied {
+            Ok((n, failures, written_scripts)) => {
+                script_ids.merge(written_scripts);
                 copied_configs += n;
                 /*
                  * ⚠ 单个文件复制失败必须进 warnings。
@@ -1453,12 +1692,11 @@ pub(super) async fn build_server_inner_with_services(
                  */
                 const MAX_SHOWN: usize = 5;
                 for f in failures.iter().take(MAX_SHOWN) {
-                    warnings.push(format!("复制 {} 时有文件失败：{f}", spec.source));
+                    warnings.push(format!("复制 {source_name} 时有文件失败：{f}"));
                 }
                 if failures.len() > MAX_SHOWN {
                     warnings.push(format!(
-                        "复制 {} 时还有 {} 个文件失败（其余略）。请检查目标磁盘空间与文件占用。",
-                        spec.source,
+                        "复制 {source_name} 时还有 {} 个文件失败（其余略）。请检查目标磁盘空间与文件占用。",
                         failures.len() - MAX_SHOWN
                     ));
                 }
@@ -1469,23 +1707,26 @@ pub(super) async fn build_server_inner_with_services(
                     std::io::ErrorKind::Interrupted | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                return Err(stage_fail(
+                return Err(stage_failure(
                     &emit,
                     "复制配置",
                     format!("复制配置已停止：{e}；已生成内容可能不完整，已原样保留。"),
+                    observed.load(Ordering::SeqCst),
                 ));
             }
-            Err(e) => warnings.push(format!("复制 {} 失败：{e}", spec.source)),
+            Err(e) => warnings.push(format!("复制 {source_name} 失败：{e}")),
         }
     }
 
     if cancel() {
-        return Err(stage_fail(
+        return Err(stage_cancelled(
             &emit,
             "复制配置",
             "构建已取消，未继续写入启动文件。".into(),
         ));
     }
+
+    verify_installed_runtime(&installed, &out_dir, &cancel, &emit, "复核启动工件").await?;
 
     // ── 写文件 ──
     //
@@ -1538,14 +1779,14 @@ pub(super) async fn build_server_inner_with_services(
         })?;
     }
 
-    // JVM 参数写进 user_jvm_args.txt：三种加载器都读这个文件，
-    // 这样用户以后想改内存只需要改这一个文本文件。
+    // user_jvm_args.txt 是额外 JVM 参数的唯一来源，三平台脚本和原生验证均直接交给 Java 解析。
     //
     // 已存在时**不覆盖**：用户按自己机器的内存手改过 -Xmx，
     // 覆盖回默认的 8G 可能让 8G 内存的机器直接 OOM。
     if !paths.jvm_args.is_file() {
-        let jvm_args = req.jvm.expand();
-        std::fs::write(&paths.jvm_args, jvm_args.join("\n") + "\n").map_err(|e| {
+        let jvm_args = crate::scripts::render_jvm_argfile(&req.jvm.expand())
+            .map_err(|e| stage_fail(&emit, "写启动文件", e))?;
+        std::fs::write(&paths.jvm_args, jvm_args).map_err(|e| {
             stage_fail(
                 &emit,
                 "写启动文件",
@@ -1563,7 +1804,7 @@ pub(super) async fn build_server_inner_with_services(
     //
     // 三平台一起写：包是要发给别人的，作者的机器是 Windows，
     // 拿到包的人可能开在 Linux 上。探测当前平台等于替对方做决定。
-    let scripts = crate::scripts::build_all(req.loader, &java, &out_dir);
+    let scripts = crate::scripts::build_all(installed.launch(), &java);
     for (name, body) in [
         (crate::scripts::BAT_NAME, &scripts.bat),
         (crate::scripts::SH_NAME, &scripts.sh),
@@ -1590,7 +1831,12 @@ pub(super) async fn build_server_inner_with_services(
         // 已经存在就只做**校验**，不覆盖。校验的目的是尽早告诉用户
         // 「你写的 XMX 我读不懂」——脚本那边会静默退回默认值，
         // 用户会以为改生效了，实际还是旧内存。
-        let existing = std::fs::read_to_string(&paths.variables).unwrap_or_default();
+        let existing = std::fs::read_to_string(&paths.variables).map_err(|e| {
+            stage_fail(&emit, "写启动文件", format!("读取 variables.txt 失败：{e}"))
+        })?;
+        if crate::variables::read_key(&existing, "EXTRA_JVM_ARGS").is_some() {
+            warnings.push(crate::variables::LEGACY_EXTRA_WARNING.into());
+        }
         for key in ["XMS", "XMX"] {
             if let Some(raw) = crate::variables::read_key(&existing, key)
                 && crate::variables::normalize_memory(&raw).is_none()
@@ -1606,7 +1852,6 @@ pub(super) async fn build_server_inner_with_services(
             default_java: java.display().to_string(),
             xms: req.jvm.xms.clone(),
             xmx: req.jvm.xmx.clone(),
-            extra_args: req.jvm.extra_args.clone(),
             port: req.properties.port,
             auto_restart: false,
             motd: req.properties.motd.clone(),
@@ -1625,6 +1870,35 @@ pub(super) async fn build_server_inner_with_services(
         }
     }
 
+    // 在首次启动前固定 Java 与配置的完整摘要，失败后不采信被改写的同名入口。
+    let repair_inputs = if req.bind_repair
+        && (req.verify_launch || req.check_launch)
+        && req.accept_eula
+        && !req.zip_only
+    {
+        let (java, root, client, cancel) = (
+            java.clone(),
+            out_dir.clone(),
+            client.clone(),
+            cancel.clone(),
+        );
+        match tokio::task::spawn_blocking(move || {
+            repair::LaunchInputs::capture(&java, &root, &client, cancel.as_ref())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        {
+            Ok(inputs) => Some(inputs),
+            Err(e) => {
+                warnings.push(format!("无法绑定本轮启动输入；不提供修复：{e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // ── 启动验证（默认关闭）──
     // 开服检测与启动验证共用同一次启动：两者都要「真的跑一次服务端」，
     // 跑两次既慢又会让第二次受第一次残留影响（世界已生成、日志被覆盖）。
@@ -1642,30 +1916,19 @@ pub(super) async fn build_server_inner_with_services(
                 });
             };
 
-            let first = if let Some(budget) = services.launch_budget {
-                crate::launch::run_once_with_budget(
-                    &java,
-                    &out_dir,
-                    req.loader,
-                    false,
-                    cancel_ref,
-                    &progress_first,
-                    Some(budget),
-                )
-                .await
-            } else {
-                crate::launch::run_once(
-                    &java,
-                    &out_dir,
-                    req.loader,
-                    false,
-                    cancel_ref,
-                    &progress_first,
-                )
-                .await
-            }
-            .map_err(|e| stage_fail(&emit, "首次启动", e))?;
+            let first = crate::launch::run_once_with_budget(
+                &java,
+                &out_dir,
+                installed.launch(),
+                false,
+                cancel_ref,
+                &progress_first,
+                services.launch_budget,
+            )
+            .await
+            .map_err(|e| stage_failure(&emit, "首次启动", e.to_string(), e.is_cancelled()))?;
 
+            launch_attempts.push(first.clone());
             // 首启失败也提供诊断，不能用第二次启动掩盖第一次失败。
             let outcome = if first.failure.is_some() {
                 first
@@ -1678,6 +1941,8 @@ pub(super) async fn build_server_inner_with_services(
                             format!("合并 server.properties 失败：{e}"),
                         )
                     })?;
+                verify_installed_runtime(&installed, &out_dir, &cancel, &emit, "复核启动工件")
+                    .await?;
                 emit(BuildStage::VerifyLaunch {
                     message: "第二次启动：等待服务端就绪".into(),
                 });
@@ -1686,45 +1951,53 @@ pub(super) async fn build_server_inner_with_services(
                         message: msg.to_string(),
                     });
                 };
-                if let Some(budget) = services.launch_budget {
-                    crate::launch::run_once_with_budget(
-                        &java,
-                        &out_dir,
-                        req.loader,
-                        true,
-                        cancel_ref,
-                        &progress_verify,
-                        Some(budget),
-                    )
-                    .await
-                } else {
-                    crate::launch::run_once(
-                        &java,
-                        &out_dir,
-                        req.loader,
-                        true,
-                        cancel_ref,
-                        &progress_verify,
-                    )
-                    .await
-                }
-                .map_err(|e| stage_fail(&emit, "验证启动", e))?
+                crate::launch::run_once_with_budget(
+                    &java,
+                    &out_dir,
+                    installed.launch(),
+                    true,
+                    cancel_ref,
+                    &progress_verify,
+                    services.launch_budget,
+                )
+                .await
+                .map_err(|e| stage_failure(&emit, "验证启动", e.to_string(), e.is_cancelled()))?
             };
 
+            if launch_attempts
+                .last()
+                .is_none_or(|previous| previous.attempt_id != outcome.attempt_id)
+            {
+                launch_attempts.push(outcome.clone());
+            }
             launch_failed = outcome.failure.is_some() || !outcome.reached_done;
             launch_verified = outcome.reached_done && !launch_failed;
             launch_log = Some(outcome.log_path.clone());
             if launch_failed {
-                let reason = outcome.failure.as_deref().unwrap_or("服务端未报告就绪。");
-                let log_text = read_log_for_report(&outcome.log_path);
-                if let Some(mut d) = crate::diagnose::diagnose(&log_text, false) {
+                let reason = outcome
+                    .failure
+                    .as_deref()
+                    .unwrap_or("服务端未报告就绪。")
+                    .to_string();
+                let log_path = outcome.log_path.clone();
+                let mods_dir = paths.mods.clone();
+                let diagnosed = tokio::task::spawn_blocking(move || {
+                    let log_text = read_log_for_report(&log_path);
+                    let diagnostic =
+                        crate::diagnose::diagnose_with_mods(&log_text, false, &mods_dir);
+                    (diagnostic, log_text, log_path)
+                })
+                .await
+                .map_err(|error| stage_fail(&emit, "失败诊断", format!("诊断任务失败：{error}")))?;
+                if let (Some(mut d), log_text, log_path) = diagnosed {
                     d.summary = format!("{reason} {}", d.summary);
+                    if outcome.log_truncated {
+                        d.warnings.push(
+                            "本轮日志已截断，诊断可能缺少上下文；请同时核对逐轮观察记录。".into(),
+                        );
+                    }
                     warnings.push(format!("开服检测失败：{}", d.summary));
-                    diagnosis = Some(LaunchDiagnosis::build(
-                        d,
-                        log_text,
-                        outcome.log_path.clone(),
-                    ));
+                    diagnosis = Some(LaunchDiagnosis::build(d, log_text, log_path));
                 }
             }
         } else {
@@ -1736,19 +2009,10 @@ pub(super) async fn build_server_inner_with_services(
     }
 
     if cancel() {
-        return Err(stage_fail(
+        return Err(stage_cancelled(
             &emit,
             "生成服务端",
             "构建已取消，未继续写入生成清单。".into(),
-        ));
-    }
-
-    // 服务端本体缺失时给出明确提示，而不是假装能开
-    if !has_server_jar(&out_dir, req.loader) {
-        warnings.push(format!(
-            "没有找到 {} 服务端本体的可执行文件。请手动运行一次官方安装器，或用官方安装器生成 {}",
-            req.loader.label(),
-            loader_jar_hint(req.loader)
         ));
     }
 
@@ -1768,7 +2032,7 @@ pub(super) async fn build_server_inner_with_services(
             previous.as_ref(),
             &game_version,
             req.loader.label(),
-            req.loader_version.as_deref(),
+            Some(installed.loader_version()),
         );
         if change.needs_confirm()
             && let crate::manifest::VersionChange::Changed { detail } = &change
@@ -1805,21 +2069,24 @@ pub(super) async fn build_server_inner_with_services(
         // 写新账本：把输出目录下**除账本自身以外**的所有文件记进去
         let all = collect_files_for_manifest(&out_dir);
         let fingerprints = crate::manifest::fingerprint_files(&out_dir, &all);
-        let manifest = crate::manifest::Manifest::new(
+        let mut manifest = crate::manifest::Manifest::new(
             &game_version,
             req.loader.label(),
-            req.loader_version.as_deref(),
+            Some(installed.loader_version()),
             fingerprints,
         );
+        manifest.included_unresolved = Some(req.included_unresolved);
         if let Err(e) = manifest.write_to(&out_dir) {
             warnings.push(format!("写入生成清单 manifest.json 失败：{e}"));
         }
     }
 
+    verify_installed_runtime(&installed, &out_dir, &cancel, &emit, "交付前复核启动工件").await?;
+
     // ── 打包 ──
     let zip_path = if req.zip_after {
         if cancel() {
-            return Err(stage_fail(
+            return Err(stage_cancelled(
                 &emit,
                 "打包",
                 format!(
@@ -1833,14 +2100,13 @@ pub(super) async fn build_server_inner_with_services(
         });
         let out_for_zip = out_dir.clone();
         let zip_output = zip_output.map(std::path::Path::to_path_buf);
-        let zip_cancel = cancel.clone();
+        let (zip_cancel, observed) = observed_cancel(cancel.clone());
         match tokio::task::spawn_blocking(move || {
             if let Some(output) = zip_output {
-                crate::path_probe::validate_empty_server_output(&output)?;
-                let name = output.file_name().ok_or("输出目录缺少名称。")?;
+                crate::builder::reject_world_link_ancestors(&output)?;
                 crate::builder::pack_zip_named_cancellable(
                     &out_for_zip,
-                    &output.join(name),
+                    &output.join("服务端"),
                     zip_cancel.as_ref(),
                 )
             } else {
@@ -1851,10 +2117,11 @@ pub(super) async fn build_server_inner_with_services(
         {
             Ok(Ok(p)) => Some(p.display().to_string()),
             Ok(Err(e)) => {
-                return Err(stage_fail(
+                return Err(stage_failure(
                     &emit,
                     "打包",
                     format!("打包失败：{e}；已生成的文件保留在：{}", out_dir.display()),
+                    observed.load(Ordering::SeqCst),
                 ));
             }
             Err(e) => {
@@ -1873,7 +2140,7 @@ pub(super) async fn build_server_inner_with_services(
     };
 
     if cancel() {
-        return Err(stage_fail(
+        return Err(stage_cancelled(
             &emit,
             "打包",
             format!(
@@ -1901,17 +2168,38 @@ pub(super) async fn build_server_inner_with_services(
         });
     }
 
+    let install_log = crate::installer::install_log_path(&out_dir);
     Ok(BuildResult {
+        install_log,
+        repair_available: false,
+        repair_seed: if launch_failed {
+            repair_inputs
+                .zip(launch_attempts.last().cloned())
+                .map(|(inputs, outcome)| repair::RepairSeed {
+                    inputs,
+                    root: out_dir,
+                    client,
+                    installed,
+                    outcome,
+                    active: owned_mods,
+                    source: req.jar_digests.unwrap_or_default(),
+                    scripts: script_ids,
+                })
+        } else {
+            None
+        },
         run_id: 0,
         out_dir: out_str,
         zip_path,
         copied_mods,
+        included_unresolved: req.included_unresolved,
         copied_configs,
         warnings,
         launch_verified,
         launch_log,
         launch_failed,
         diagnosis,
+        launch_attempts,
     })
 }
 
@@ -1978,25 +2266,33 @@ pub(super) fn read_log_for_report(path: &str) -> String {
     /// 交给界面的日志最大字节数。
     const REPORT_LIMIT_BYTES: usize = 512 * 1024;
 
-    let data = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return format!("（无法读取日志文件 {path}：{e}。下一步：手动打开该文件查看。）");
+    use std::io::{Read, Seek, SeekFrom};
+    let read_tail = || -> std::io::Result<_> {
+        crate::builder::reject_world_link_ancestors(std::path::Path::new(path))
+            .map_err(std::io::Error::other)?;
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(std::io::Error::other("不是普通日志文件"));
         }
+        let mut file = std::fs::File::open(path)?;
+        let start = file
+            .metadata()?
+            .len()
+            .saturating_sub(REPORT_LIMIT_BYTES as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        file.take(REPORT_LIMIT_BYTES as u64)
+            .read_to_end(&mut data)?;
+        Ok((data, start != 0))
     };
-
-    // 超长时从尾部取：开服失败的根因在最后，不在前几千行加载信息里
-    let slice = if data.len() > REPORT_LIMIT_BYTES {
-        &data[data.len() - REPORT_LIMIT_BYTES..]
-    } else {
-        &data[..]
+    let (data, truncated) = match read_tail() {
+        Ok(pair) => pair,
+        Err(e) => return format!("（无法读取日志文件 {path}：{e}。下一步：手动打开该文件查看。）"),
     };
-
-    let mut text = String::from_utf8_lossy(slice).into_owned();
+    let mut text = String::from_utf8_lossy(&data).into_owned();
 
     // 从中间截断可能切在一个多字节字符中间，lossy 会留下替换符；
     // 去掉开头的残字，避免第一行是乱码。
-    if data.len() > REPORT_LIMIT_BYTES {
+    if truncated {
         if let Some(pos) = text.find('\n') {
             text = text[pos + 1..].to_string();
         }
@@ -2068,8 +2364,7 @@ pub(super) fn out_dir_overlaps_client(
          客户端实例：{}\n\
          输出目录：{}\n\
          重叠时构建会往原整合包里写清单，并在下一次构建时删掉里面的模组——\
-         这违反「只复制、不动原文件」。请换一个独立目录（例如放在客户端实例旁边的 \
-         「服务端」文件夹）。",
+         这违反「只复制、不动原文件」。请将程序及其数据放到实例之外后重试。",
         client.display(),
         out.display()
     ))
@@ -2087,7 +2382,10 @@ pub(super) fn validate_build_real_paths(
         crate::path_probe::contains_path(a, b) || crate::path_probe::contains_path(b, a)
     };
     if overlap(&out_real, &client_real) || overlap(&target_mods, &client_mods) {
-        return Err("服务端输出路径与客户端实例或原始模组目录重叠，请选择独立目录。".into());
+        return Err(
+            "服务端输出路径与客户端实例或原始模组目录重叠，请将程序及其数据放到实例之外后重试。"
+                .into(),
+        );
     }
     for name in [
         "config",
@@ -2393,6 +2691,36 @@ pub(super) fn prune_stale_mods(
     }
 }
 
+fn config_copy_cancelled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "构建已取消")
+}
+
+fn copy_config_bytes(
+    mut input: std::fs::File,
+    output: &mut std::fs::File,
+    mut hash: Option<&mut sha2::Sha256>,
+    buffer: &mut [u8],
+    cancel: &dyn Fn() -> bool,
+) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read, Write};
+    loop {
+        if cancel() {
+            return Ok(false);
+        }
+        let size = match input.read(buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if size == 0 {
+            return Ok(true);
+        }
+        output.write_all(&buffer[..size])?;
+        if let Some(h) = hash.as_deref_mut() {
+            sha2::Digest::update(h, &buffer[..size]);
+        }
+    }
+}
+
 /// 按规格递归复制。
 ///
 /// 与 `copy_tree` 的差别只有两处：**过滤**与**换落点**。
@@ -2408,6 +2736,7 @@ pub(super) fn prune_stale_mods(
 /// 磁盘满、文件被占用、路径过长时那些文件**既不在目标里、也不在警告里**，
 /// 而 `copied_configs` 仍是一个看起来正常的数字。用户开服后才发现
 /// 某个模组的配置缺失，且没有任何线索指向「复制失败过」。
+#[cfg(test)]
 pub(super) fn copy_spec_tree(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -2416,17 +2745,42 @@ pub(super) fn copy_spec_tree(
     client: &std::path::Path,
     output_root: &std::path::Path,
 ) -> std::io::Result<(usize, Vec<String>)> {
+    copy_spec_tracked(src, dst, spec, cancel, client, output_root)
+        .map(|(n, failures, _)| (n, failures))
+}
+
+fn copy_spec_tracked(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    spec: &triage_config::CopySpec,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    client: &std::path::Path,
+    output_root: &std::path::Path,
+) -> std::io::Result<(usize, Vec<String>, script_inventory::Inventory)> {
+    let mut scripts = script_inventory::Inventory::default();
+    let reject_links = |path: &std::path::Path| {
+        crate::builder::reject_world_link_ancestors(path)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
+    };
+    reject_links(client)?;
     let client_real = crate::path_probe::resolve_path(client).map_err(std::io::Error::other)?;
-    let mods_real = crate::path_probe::resolve_path(&output_root.join("mods"))
-        .map_err(std::io::Error::other)?;
-    let check_target = |target: &std::path::Path| -> std::io::Result<()> {
-        let real = crate::path_probe::resolve_path(target).map_err(std::io::Error::other)?;
-        if crate::path_probe::contains_path(&mods_real, &real) {
+    let check_source = |source: &std::path::Path| -> std::io::Result<()> {
+        reject_links(source)?;
+        let real = crate::path_probe::resolve_path(source).map_err(std::io::Error::other)?;
+        if !crate::path_probe::contains_path(&client_real, &real) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "配置目标指向服务端模组目录",
+                "配置源指向客户端实例之外",
             ));
         }
+        Ok(())
+    };
+    check_source(src)?;
+    let output_real =
+        crate::path_probe::resolve_path(output_root).map_err(std::io::Error::other)?;
+    let check_target = |target: &std::path::Path| -> std::io::Result<()> {
+        let real = validate_copy_target(output_root, &output_real, target)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
         if crate::path_probe::contains_path(&client_real, &real) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -2436,54 +2790,36 @@ pub(super) fn copy_spec_tree(
         Ok(())
     };
     if cancel() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "构建已取消",
-        ));
+        return Err(config_copy_cancelled());
     }
     check_target(dst)?;
     std::fs::create_dir_all(dst)?;
     let mut count = 0;
     let mut failures: Vec<String> = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
 
     // 用栈而不是递归：`config/` 可能很深（某些整合包上千个子目录）
     let mut stack = vec![src.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        /*
-         * ⚠ 取消检查放在**每处理完一个目录**的边界上。
-         *
-         * 原来这个函数完全没有取消检查：用户点了「停止构建」时若正处在
-         * 复制 `config/` 阶段（某些整合包上千个子文件），程序会继续跑完，
-         * 取消按钮变成「只是把状态改成取消中」。
-         *
-         * 粒度选「一个目录」而不是「一个文件」：`read_dir` + 逐个 copy
-         * 通常只有几毫秒，再细就到不了收益；而一个目录边界足以把
-         * 最坏等待从「几分钟」压到「毫秒级」。
-         */
         if cancel() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "构建已取消",
-            ));
+            return Err(config_copy_cancelled());
         }
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        check_source(&cur)?;
+        let entries = std::fs::read_dir(&cur)?;
+        for entry in entries {
+            let entry = entry?;
             if cancel() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "构建已取消",
-                ));
+                return Err(config_copy_cancelled());
             }
             let from = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&from) else {
-                continue;
-            };
-            // 跳过符号链接：跟随它可能指到源目录之外，也可能成环
-            if meta.file_type().is_symlink() {
-                continue;
+            let meta = std::fs::symlink_metadata(&from)?;
+            if crate::builder::world_is_link(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("配置源包含符号链接或重解析点：{}", from.display()),
+                ));
             }
+            check_source(&from)?;
 
             let Ok(rel) = from.strip_prefix(src) else {
                 continue;
@@ -2520,6 +2856,7 @@ pub(super) fn copy_spec_tree(
                 continue;
             }
             check_target(&to)?;
+            check_source(&from)?;
             // 与分类复制共用同一实现：残留的临时文件不该让这个文件永远复制不成功。
             let (temporary, mut output) = match crate::output::open_unique_temp(&to) {
                 Ok(pair) => pair,
@@ -2528,46 +2865,61 @@ pub(super) fn copy_spec_tree(
                     continue;
                 }
             };
-            let result = {
-                let copied = std::fs::File::open(&from)
-                    .and_then(|mut input| std::io::copy(&mut input, &mut output));
-                drop(output);
-                match copied {
-                    Ok(_) => {
-                        if cancel() {
-                            let _ = std::fs::remove_file(&temporary);
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "构建已取消",
-                            ));
-                        }
-                        check_target(&to)?;
+            let script = script_inventory::key(output_root, &to);
+            let fresh = script.is_some()
+                && matches!(std::fs::symlink_metadata(&to), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            let mut hash: Option<sha2::Sha256> = fresh.then(Default::default);
+            let copied = std::fs::File::open(&from).and_then(|input| {
+                copy_config_bytes(input, &mut output, hash.as_mut(), &mut buffer, cancel)
+            });
+            drop(output);
+            let result = match copied {
+                Ok(complete) => {
+                    if !complete || cancel() {
+                        let _ = std::fs::remove_file(&temporary);
+                        return Err(config_copy_cancelled());
+                    }
+                    if let Err(error) = check_target(&to) {
+                        let _ = std::fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                    if hash.is_some() {
+                        // 可旁置的脚本必须是独占发布的本轮新文件，不能凭先前的不存在检查覆盖后来者。
+                        let result = std::fs::hard_link(&temporary, &to);
+                        let cleanup = std::fs::remove_file(&temporary);
+                        result.and(cleanup)
+                    } else {
                         let result = std::fs::rename(&temporary, &to);
                         if result.is_err() {
                             let _ = std::fs::remove_file(&temporary);
                         }
                         result
                     }
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&temporary);
-                        Err(e)
-                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Err(e)
                 }
             };
             match result {
-                Ok(()) => count += 1,
+                Ok(()) => {
+                    count += 1;
+                    if let Some(key) = script {
+                        scripts.track(
+                            key,
+                            hash.map(|h| crate::output::digest_hex(&sha2::Digest::finalize(h))),
+                        );
+                    }
+                }
                 Err(e) => failures.push(format!("{rel_str}：{e}")),
             }
         }
     }
 
     if cancel() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "构建已取消",
-        ));
+        return Err(config_copy_cancelled());
     }
-    Ok((count, failures))
+    Ok((count, failures, scripts))
 }
 
 /// 把用户的设置合并进服务端自己生成的 `server.properties`。
@@ -2597,12 +2949,7 @@ pub(super) fn merge_properties(
         ("view-distance", want.view_distance.to_string()),
         ("simulation-distance", want.simulation_distance.to_string()),
         ("online-mode", want.online_mode.to_string()),
-        // properties 用反斜杠做转义符，用户 motd 里的 `\` 必须先转义，
-        // 否则 `我的服务器\新周目` 会被解析成「我的服务器」+ 换行转义。
-        (
-            "motd",
-            want.motd.replace('\\', "\\\\").replace(['\n', '\r'], " "),
-        ),
+        ("motd", triage_config::escape_properties_value(&want.motd)),
     ];
     if use_world {
         desired.push(("level-name", "World".into()));
@@ -2635,38 +2982,70 @@ pub(super) fn merge_properties(
     std::fs::write(path, lines.join("\n") + "\n")
 }
 
-pub(super) fn has_server_jar(dir: &std::path::Path, loader: triage_core::Loader) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+#[cfg(test)]
+mod runtime_copy_tests {
+    use super::*;
 
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        match loader {
-            triage_core::Loader::Forge | triage_core::Loader::NeoForge => {
-                if name == "run.bat" || name.starts_with("forge-") || name.starts_with("neoforge-")
-                {
-                    return true;
-                }
-            }
-            _ => {
-                if name.starts_with("fabric-server") || name == "server.jar" {
-                    return true;
-                }
-            }
+    #[test]
+    fn 已确认候选只复制记录中逐字对应的文件() {
+        let selected = select_build_mods(
+            vec!["示例.jar".into(), "示例.JAR".into()],
+            &["示例.jar".into()],
+            true,
+        );
+        assert_eq!(selected, [PathBuf::from("示例.jar")]);
+    }
+
+    #[test]
+    fn 加载器管理路径禁写但保留普通中文配置复制() {
+        let root = create_zip_staging(&std::env::temp_dir(), 7621, None).unwrap();
+        let client = root.join("客户端");
+        let output = root.join("服务端");
+        let source = client.join("config");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(source.join("测试.toml"), "合法普通配置").unwrap();
+
+        for target in [
+            "Libraries/子目录",
+            "versions",
+            ".fabric",
+            "cache",
+            "run.bat",
+            "user_jvm_args.txt",
+            "fabric-server-launcher.properties",
+        ] {
+            let mut spec = triage_config::CopySpec::from_dir_name("config");
+            spec.destination = target.to_owned();
+            let error = validate_mods_copy_specs(&[spec], &output).unwrap_err();
+            assert!(error.contains("加载器管理"), "{target}: {error}");
         }
+        assert!(std::fs::read_dir(&output).unwrap().next().is_none());
+
+        let spec = triage_config::CopySpec::from_dir_name("config");
+        validate_mods_copy_specs(std::slice::from_ref(&spec), &output).unwrap();
+        let (copied, errors) = copy_spec_tree(
+            &source,
+            &output.join("config"),
+            &spec,
+            &|| false,
+            &client,
+            &output,
+        )
+        .unwrap();
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(copied, 1);
+        assert_eq!(
+            std::fs::read_to_string(output.join("config/测试.toml")).unwrap(),
+            "合法普通配置"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
-    false
 }
 
-pub(super) fn loader_jar_hint(loader: triage_core::Loader) -> &'static str {
-    match loader {
-        triage_core::Loader::Forge => "forge-<版本>-installer.jar",
-        triage_core::Loader::NeoForge => "neoforge-<版本>-installer.jar",
-        triage_core::Loader::Fabric => "fabric-server-launch.jar",
-        _ => "服务端 jar",
-    }
-}
+#[cfg(test)]
+#[path = "build_cancel_tests.rs"]
+mod cancel_tests;
 
 #[tauri::command]
 pub fn cancel_build(state: State<'_, AppState>) -> bool {

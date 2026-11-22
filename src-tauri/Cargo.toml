@@ -17,6 +17,11 @@ publish = false
 name = "modtriage_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# 事务原型仅作为独立实验测试目标，不进入桌面生产模块。
+[[test]]
+name = "mod_transaction_experiment"
+path = "src/mod_transaction.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -58,8 +63,14 @@ rayon = { workspace = true }
 # 版本与 feature 统一在根 Cargo.toml 的 [workspace.dependencies] 里声明。
 okmain = { workspace = true }
 image = { workspace = true }
+tempfile = "3.27"
+jiff = "0.2"
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
 [lints]
 workspace = true
+
+[target."cfg(windows)".dependencies]
+fs_at = { version = "0.2.1", default-features = false }
+winapi-util = "0.1.11"

@@ -1,7 +1,11 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @import "./fonts.css";
 @import "./components/desktop-refinements.css";
 @import "./components/compact-layout.css";
+@import "./components/launcher-theme.css";
+
+@source "./";
+@source "../index.html";
 
 /* ─────────────────────────────────────────────────────────────
    设计令牌
@@ -115,8 +119,10 @@
      这类必须读得清的文字。#a494ff 在同一底色上是 4.77:1，过 AA。
 
      ⚠ 提亮 brand 不影响主按钮：按钮底色走 brand-solid，与这个值解耦。
-     这条解耦是本项目刻意的设计（见 @theme 里 --color-primary 的说明）。 */
-  --color-brand: #a494ff;
+     这条解耦是本项目刻意的设计：实心填充与强调色分别使用 brand-solid 和 brand。 */
+  /* 进度填充与皮肤强调色共用基准，不受壁纸取色覆盖。 */
+  --color-progress-fill: #a494ff;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #5a46e0;
   /* 主按钮上的文字色。
      ⚠ 它必须跟着皮肤走，不能写死白色：深色皮肤的按钮底色是**亮色**
@@ -190,12 +196,7 @@
   --text-body: 14px;
   --text-title: 15px;
   --text-hero: 24px;
-  /* 页面级标题（第 9.4 节：「页面标题使用 18–20px，而不是和普通区块标题相同」）。
-     原先 TopBar 的 h1 写的是 text-[18px]，是**唯一**一处任意值字号。
-     不压成 title(14)：那会让页面标题和区块标题一样大，层级直接消失；
-     也不复用 hero(22)：hero 是给关键数字的，两者语义不同。
-     ⚠ 新增档位必须同步注册进 src/lib/cn.ts 的 extendTailwindMerge，
-     否则 text-page 会被 twMerge 当成文字颜色删掉（memory.md 17.4）。 */
+  /* 页面标题独立于正文；具名字号必须同步登记类名归并刻度。 */
   --text-page: 20px;
   /* ── 关键数字档（22px）──
      统计卡的数字。历史：原来 30px，是为了让四张卡「一眼看到总量」；
@@ -253,31 +254,7 @@
    只需删掉对应的那条收口规则，不必再翻一遍组件。 */
 
 :root {
-  /* ══════════════════════════════════════════════════════════════
-     **唯一表面色**（第十四轮的核心变更）
-     ══════════════════════════════════════════════════════════════
-
-     ⚠⚠ 这一版把「三级表面」收敛成**一级**。 ⚠⚠
-
-     ── 为什么 ──
-     前十三轮一直在调「面板比卡片深几级、侧栏比面板深几阶」，
-     每轮都要手工维护三组色值 + 一个 JS 派生（`+14`）。
-     用户的原话是：「实色和玻璃都使用分类结果这边表格的背景」——
-     他要的不是更好的层次配比，而是**一个色**。
-
-     ── 口径 ──
-     | 模式 | 表面色 |
-     |---|---|
-     | 实色（默认） | `rgb(52 54 57)` 不透明 |
-     | 玻璃（`panel-glass`） | `rgb(52 54 57 / card_opacity)`，壁纸透出 |
-
-     `rgb(52 54 57)` 就是「分类结果表格卡」在玻璃模式下的底色
-     （`surfaceRaised` 每通道 +14 的派生值），也就是用户看到并选定的那个色。
-     两种模式只差**透明度**，色相与明度完全一致，切换时不会「变色」。
-
-     ⚠ 色值只在这一处定义（`--surface-rgb`），其余全部引用它。
-     不要在别处再写 `rgb(...)` 三元组——那正是十一轮「一个在 CSS、
-     一个在 JS 运行时注入、从源码看不出来」的死法（memory.md 11.11 二）。 */
+  /* 界面表面色的统一入口；运行时配色与各表面令牌均引用此值。 */
   --surface-rgb: 52 54 57;
 
   /* 实色令牌：全部等于同一个表面色。
@@ -325,7 +302,7 @@
      |---|---|
      | 16px | 在深色壁纸上几乎看不出是圆角，用户反馈「还是直角」 |
      | 28px | 一眼能认出，但**过圆**——用户反馈「有点大有点丑」 |
-     | **12px（当前）** | 克制的窗口圆角，接近系统窗口的量级 |
+     | **8px（当前）** | 紧凑的窗口圆角，与全窗弹层裁切共用 |
 
      ⚠ **12px 不是「看不见」的原因。** 之前 16px 看不见，真正原因是
      另外几层缺陷（`filter` 破坏裁切、`.bg-layer` 漏出方角、外阴影填角），
@@ -337,7 +314,7 @@
      但那个理由只在「面板比窗口小一圈」时成立。
      现在 `--window-inset: 0`，面板**贴满**窗口，两者必须解耦：
      窗口裁切决定外轮廓，面板圆角只能小于它。 */
-  --window-radius: 12px;
+  --window-radius: 8px;
   /* 窗口内留白：主面板与窗口边缘的距离。
      ⚠⚠ 第十四轮：**16px → 0**。 ⚠⚠
      用户要求「把软件多出来的边边去掉」。原来这条 16px 让壁纸
@@ -383,89 +360,7 @@
   --shadow-card-strong:
     0 2px 4px rgb(0 0 0 / 0.28), 0 18px 44px -20px rgb(0 0 0 / 0.66);
 }
-/* ─────────────────────────────────────────────────────────────
-   shadcn 语义层（双写）
-
-   目的：让 shadcn 体系与本项目既有的 --color-* 令牌**同时生效**，
-   从而可以逐个替换组件，而不是"改一半就整站不能看"。
-
-   关键点是这里的每个变量都**引用**上面的既有令牌，而不是另写一份色值：
-   - 单一事实来源仍是 @theme 里那 15 个 --color-*；
-   - 深浅主题切换、两套视觉风格的覆盖逻辑完全不需要改；
-   - 将来若删掉 shadcn 层，只需删这一段，不会留下孤儿色值。
-
-   命名遵循 shadcn 约定，这样从上游复制组件代码时不必改写 class。
-   ───────────────────────────────────────────────────────────── */
-
-@theme {
-  /* 背景 / 前景 */
-  --color-background: var(--color-canvas);
-  --color-foreground: var(--color-ink);
-
-  /* 卡片与浮层：用 raised 而不是 surface，因为 shadcn 的 card 语义
-     对应的是"浮在页面之上的一层" */
-  --color-card: var(--color-surface-raised);
-  --color-card-foreground: var(--color-ink);
-  --color-popover: var(--color-surface-raised);
-  --color-popover-foreground: var(--color-ink);
-
-  /* 主色：shadcn 的 primary 语义就是「主按钮底色」，所以它必须指向
-     **brand-solid** 而不是 brand。
-
-     这一处改动一次性修好全部主按钮：`Button variant="primary"` 写的是
-     `bg-primary text-primary-foreground`，而 primary-foreground 是纯白。
-     白字压在 brand(#7c6cf6) 上只有 3.94:1（低于 AA 4.5:1），压在
-     brand-solid(#5a46e0) 上是 6.20:1。
-
-     ⚠ 而 ring / 边框 / 图标仍走 brand——它们不承载文字对比度要求，
-     并且需要那颗更亮的紫来做辨识。别把两件事混成一件。 */
-  --color-primary: var(--color-brand-solid);
-  /* ⚠ 主按钮上的文字色必须跟着皮肤走。
-     深色皮肤的按钮底色是亮色（亮紫/亮青/亮橙），白字压上去只有
-     2.4–3.8:1；浅色皮肤的按钮底色够深，白字才达标。
-     所以这里指向 `--color-brand-ink`，由每套皮肤各自给出。
-
-     ⚠ 值里要留一个**字面量兜底**：对比度门禁与任何静态解析器
-     都只跟一层 `var()` 引用链。写成裸 `var(--color-brand-ink)` 时，
-     解析器取不到就直接判失败，而界面上其实是好的——
-     那种「门禁红、界面正常」的分歧会让人去改本来没错的颜色。 */
-  --color-primary-foreground: var(--color-brand-ink, #12131a);
-  --color-secondary: var(--color-surface-hover);
-  --color-secondary-foreground: var(--color-ink);
-
-  /* 弱化层：muted 用于禁用态与次要容器，accent 用于 hover 高亮 */
-  --color-muted: var(--color-surface-hover);
-  --color-muted-foreground: var(--color-ink-muted);
-  --color-accent: var(--color-surface-active);
-  --color-accent-foreground: var(--color-ink);
-
-  /* 危险色 */
-  --color-destructive: var(--color-danger);
-  --color-destructive-foreground: #ffffff;
-
-  /* 边框、输入框、焦点环 */
-  --color-border: var(--color-line);
-  --color-input: var(--color-line-strong);
-  --color-ring: var(--color-brand);
-
-  /* 圆角：shadcn 约定用 --radius 作为基准，
-     本项目已有 card(14px) 与 control(8px) 两档，这里保留基准值
-     并让 sm/md/lg 与既有两档对齐，避免出现第三套半径。 */
-  --radius: var(--radius-control);
-  --radius-sm: calc(var(--radius-control) - 2px);
-  --radius-md: var(--radius-control);
-  --radius-lg: var(--radius-card);
-  --radius-xl: var(--radius-panel);
-}
-
-/* ⚠ color-scheme 必须显式声明。
-   index.html 里已经有 `<meta name="color-scheme" content="dark light">`，
-   但那只是告诉浏览器"本站支持两种"，实际用哪套要由 CSS 决定。
-   缺了这两条时，原生控件（range 轨道、checkbox、select、滚动条默认样式）
-   的配色由系统决定，不跟随应用主题 —— 浅色模式下会露出一截深色控件。
-
-   这两条也进 @layer base：它们是 `html` 元素选择器，未分层会压过任何
-   `scheme-*` 工具类。虽然当前没人用，但规则要一致——见记忆库 17.3。 */
+/* 原生控件跟随明暗主题；基础规则分层后可由工具类覆盖。 */
 @layer base {
   html {
     color-scheme: dark;
@@ -687,37 +582,14 @@ html.panel-glass:not(.has-bg) {
   --surface-blur: 0px;
 }
 
-/* 两档材质与设置页缩略图共用令牌，不叠加多层背景模糊。
-   ⚠ 材质只管「玻璃长什么样」：模糊强度、边缘高光、折射。
-   它**不决定**壁纸透不透——那是 `panel-glass` 这个类的事。
-   所以这里不需要也不应该出现 `solid` 分支。 */
-html[data-material="frosted"],
-.material-preview[data-material="frosted"] {
+/* 界面统一使用细腻磨砂与柔和边缘。 */
+html[data-material="frosted"] {
   --glass-base-blur: 6px;
   --glass-edge: rgb(255 255 255 / 0.13);
   --glass-inner-edge: rgb(255 255 255 / 0.04);
   --glass-saturate: 1;
   --glass-brightness: 1;
   --glass-sheen: rgb(255 255 255 / 0.06);
-}
-
-/* 液态材质的静态高光；真实位移只由局部背景伪元素承担。 */
-html[data-material="liquid"],
-.material-preview[data-material="liquid"] {
-  --glass-base-blur: 1.5px;
-  --glass-edge: rgb(255 255 255 / 0.34);
-  --glass-inner-edge: rgb(255 255 255 / 0.12);
-  --glass-saturate: 1.12;
-  --glass-brightness: 1.02;
-  --glass-sheen: rgb(255 255 255 / 0.14);
-}
-
-/* 旧的风格类：保留选择器以免历史 DOM 里残留的类名触发未知规则，
-   但**不再改任何表面变量**——玻璃开关与材质已完全接管。 */
-html.style-glass,
-html.style-refined {
-  /* 故意留空。不要在这里写 --surface-tint，
-     否则会与上面的 panel-glass 规则争同一属性。 */
 }
 
 /* 五系列深浅皮肤；兼容已有配置标识，材质令牌独立。 */
@@ -733,7 +605,8 @@ html[data-skin="graphite"] {
   --color-ink: #ffffff;
   --color-ink-muted: #ffffff;
   --color-ink-faint: #ffffff;
-  --color-brand: #e5e5e5;
+  --color-progress-fill: #e5e5e5;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #343434;
   --color-brand-hover: #414141;
   --color-brand-dim: #383838;
@@ -780,7 +653,8 @@ html[data-skin="paper"] {
   --color-ink: #000000;
   --color-ink-muted: #000000;
   --color-ink-faint: #000000;
-  --color-brand: #222222;
+  --color-progress-fill: #222222;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #d4d4d4;
   --color-brand-hover: #bdbdbd;
   --color-brand-dim: #dedede;
@@ -827,7 +701,8 @@ html[data-skin="harbor"] {
   --color-ink: #ffffff;
   --color-ink-muted: #ffffff;
   --color-ink-faint: #ffffff;
-  --color-brand: #8cd5ff;
+  --color-progress-fill: #8cd5ff;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #215574;
   --color-brand-hover: #2b6686;
   --color-brand-dim: #244d68;
@@ -874,7 +749,8 @@ html[data-skin="frost"] {
   --color-ink: #000000;
   --color-ink-muted: #000000;
   --color-ink-faint: #000000;
-  --color-brand: #12577f;
+  --color-progress-fill: #12577f;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #b9ddf3;
   --color-brand-hover: #a2cde7;
   --color-brand-dim: #cce3f4;
@@ -921,7 +797,8 @@ html[data-skin="moss"] {
   --color-ink: #ffffff;
   --color-ink-muted: #ffffff;
   --color-ink-faint: #ffffff;
-  --color-brand: #b2d79a;
+  --color-progress-fill: #b2d79a;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #3c5e36;
   --color-brand-hover: #4a7143;
   --color-brand-dim: #3b543f;
@@ -968,7 +845,8 @@ html[data-skin="blush"] {
   --color-ink: #000000;
   --color-ink-muted: #000000;
   --color-ink-faint: #000000;
-  --color-brand: #3d602e;
+  --color-progress-fill: #3d602e;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #c8dbb5;
   --color-brand-hover: #b4cca0;
   --color-brand-dim: #d7e3c8;
@@ -1015,7 +893,8 @@ html[data-skin="clay"] {
   --color-ink: #ffffff;
   --color-ink-muted: #ffffff;
   --color-ink-faint: #ffffff;
-  --color-brand: #efb38b;
+  --color-progress-fill: #efb38b;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #75422d;
   --color-brand-hover: #855039;
   --color-brand-dim: #5d4436;
@@ -1062,7 +941,8 @@ html[data-skin="cream"] {
   --color-ink: #000000;
   --color-ink-muted: #000000;
   --color-ink-faint: #000000;
-  --color-brand: #7a442b;
+  --color-progress-fill: #7a442b;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #e6c4a1;
   --color-brand-hover: #d9b18a;
   --color-brand-dim: #e4cfaf;
@@ -1109,7 +989,8 @@ html[data-skin="carbon"] {
   --color-ink: #ffffff;
   --color-ink-muted: #ffffff;
   --color-ink-faint: #ffffff;
-  --color-brand: #d5b1ff;
+  --color-progress-fill: #d5b1ff;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #634180;
   --color-brand-hover: #735091;
   --color-brand-dim: #503b65;
@@ -1156,7 +1037,8 @@ html[data-skin="lavender"] {
   --color-ink: #000000;
   --color-ink-muted: #000000;
   --color-ink-faint: #000000;
-  --color-brand: #65418b;
+  --color-progress-fill: #65418b;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #d9c3ee;
   --color-brand-hover: #c9aee4;
   --color-brand-dim: #decaee;
@@ -1352,8 +1234,10 @@ html[data-skin="lavender"] {
      *
      * 结论：**透明窗口不能有外阴影。**
      * 窗口外侧的空间已经被系统裁掉，外阴影只能落在四角变成脏边。
-     * 只保留一圈内描边（`inset`），它沿圆角走、不向外扩散。 */
-    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.06);
+     */
+    box-shadow: none;
+    border: 0;
+    outline: 0;
     /* 窗口内留白。第十四轮起为 0：面板必须从窗口边缘开始。 */
     padding: var(--window-inset);
     /*
@@ -1706,22 +1590,7 @@ html[data-skin="lavender"] {
    主面板盖住中间之后，这两团只能从边缘漏出来，表现为「背景图边缘发紫」。
    DOM 里的 `.glow-layer` 已一并删除（见 App.tsx），这里不再留空规则。 */
 
-/* ── 表面工具类 ──
-   组件统一用这些类，代替写死 bg-surface-raised。
-
-   ⚠ 全部放进 `@layer components`，不能裸写在顶层。
-
-   两个原因，都是真实会出问题的：
-   1. 它们设置 `background` / `box-shadow` / `backdrop-filter`，而组件里还
-      同时挂着 `bg-keep/8`（统计卡选中底色）、`shadow-2xl`、`shadow-sm`
-      这类工具类。未分层的声明优先于**所有**分层声明，会把它们全部静默作废：
-      统计卡点了看不出选中、弹层没有浮起感。这就是记忆库 17.3 的同一种机制。
-   2. `.surface-card` 的 `background` 是**简写**，连 `background-color` 一起
-      覆盖。放进 components 层之后，utilities 层的 `bg-*` 能正常压过它。
-
-   三个属性、只来自变量：底色、模糊、投影。
-   边框不在这里写——组件自己带 `border border-line`，且要有被
-   `border-brand` / `border-keep/24` 覆盖的余地。 */
+/* 表面规则位于 components 层，允许调用方工具类覆盖底色、描边与阴影。 */
 
 @layer components {
   /* ── 卡片表面（**弹层**：下拉、对话框、需要盖住内容并强调的块）──
@@ -1746,8 +1615,6 @@ html[data-skin="lavender"] {
     --color-ink: var(--popup-ink);
     --color-ink-muted: var(--popup-ink-muted);
     --color-ink-faint: var(--popup-ink-faint);
-    --color-foreground: var(--popup-ink);
-    --color-muted-foreground: var(--popup-ink-muted);
     color: var(--color-ink);
   }
 
@@ -1968,9 +1835,17 @@ html[data-skin="lavender"] {
    * 明暗判定更准，或者调高 `card_opacity`——阴影只会让字变脏。
    */
 
-  /* 窗口失焦：整条标题栏压暗，这是桌面应用的通用语汇——
-     用户一眼能看出「这个窗口现在收不到键盘输入」。 */
-  .titlebar-blurred {
+  .titlebar-brand,
+  .titlebar-drag {
+    z-index: 30;
+  }
+
+  .titlebar-controls {
+    z-index: 36;
+  }
+
+  /* 窗口失焦时分别压暗品牌和按钮，窗口按钮仍可位于详情遮罩上方。 */
+  .titlebar-blurred > :is(.titlebar-brand, .titlebar-controls) {
     opacity: 0.62;
   }
 
@@ -2007,7 +1882,7 @@ html[data-skin="lavender"] {
    *
    * ⚠ 底色用 `background-color` 而不是 `background`：后者是简写，
    * 会把别的背景属性一起清掉，且不利于后续叠加。
-   * ⚠ 这里**不能**写 `opacity`：`.titlebar-blurred` 靠它压暗整条标题栏，
+   * ⚠ 这里**不能**写 `opacity`：`.titlebar-blurred` 已压暗按钮容器，
    * 两处都设会让失焦态表现不一致。 */
   .window-btn {
     color: inherit;
@@ -2357,7 +2232,7 @@ html[data-skin="lavender"] {
   /* 副本与底图先各自合成同一压暗渐变，再由父层统一应用图片不透明度。 */
   html.has-bg .bg-layer::before {
     background: inherit;
-    filter: blur(calc(var(--app-bg-blur, 0px) + var(--user-blur, 0px)));
+    filter: blur(var(--app-bg-blur, 0px));
   }
 
 
@@ -2384,21 +2259,6 @@ html[data-skin="lavender"] {
    CSS 这边因为无法 import，用相同的数值——**改一处必须同步改另一处**。
    ───────────────────────────────────────────────────────────── */
 
-/* 仅保留仍在用的三条 keyframes。
-   ⚠ 已删除 `slide-in-right` 与 `progress-stripe`：全项目 0 处引用，
-   留着只会让人以为「还有别的动画在用」，改时长时还要去核对一遍。 */
-
-@keyframes fade-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -2408,14 +2268,14 @@ html[data-skin="lavender"] {
   }
 }
 
-@keyframes scale-in {
+@keyframes panel-in {
   from {
     opacity: 0;
-    transform: scale(0.96);
+    translate: 0 4px;
   }
   to {
     opacity: 1;
-    transform: scale(1);
+    translate: 0 0;
   }
 }
 
@@ -2444,12 +2304,9 @@ html[data-skin="lavender"] {
   }
 }
 
-/* 区块进入：同一个屏里换内容（标签切换、设置子页、结果区刷新）。
-   ⚠ 它带 `translateY(8px)`，所以**不能**用在「整块视口换掉」的场合——
-   那种情况标题栏与侧栏是静止的，内容区位移会让整窗看起来在抖。
-   整页切换走 `App.tsx` 的 motion `ViewFade`。 */
+/* 局部内容换页保持位置不变。 */
 .anim-page {
-  animation: fade-up 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: fade-in var(--ui-motion-fast) var(--ui-motion-ease);
 }
 
 
@@ -2475,14 +2332,12 @@ html[data-skin="lavender"] {
   animation: none;
 }
 
-/* 详情从滑入改成弹出：它现在是居中模态，不再从右侧滑进来 */
 .anim-panel {
-  animation: scale-in 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: panel-in var(--ui-motion-base) var(--ui-motion-enter);
 }
 
-/* 弹层 */
 .anim-pop {
-  animation: scale-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: panel-in var(--ui-motion-fast) var(--ui-motion-enter);
 }
 
 .anim-pulse {
@@ -2493,17 +2348,6 @@ html[data-skin="lavender"] {
   animation: spin 0.9s linear infinite;
 }
 
-/* 扫描进行中：进度条带流动条纹，明确表示「还在动」 */
-.progress-active {
-  background-image: linear-gradient(
-    115deg,
-    rgb(255 255 255 / 0) 0%,
-    rgb(255 255 255 / 0.28) 45%,
-    rgb(255 255 255 / 0) 70%
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.4s linear infinite;
-}
 
 /* 骨架屏 */
 .skeleton {
@@ -2588,7 +2432,8 @@ html.light:not([data-skin]) {
   --color-ink-muted: var(--app-ink-muted, #5a6270);
   --color-ink-faint: var(--app-ink-faint, #66707f);
 
-  --color-brand: #5a46e0;
+  --color-progress-fill: #5a46e0;
+  --color-brand: var(--color-progress-fill);
   --color-brand-solid: #5a46e0;
   --color-brand-hover: #4a38c9;
   --color-brand-dim: #8e7df0;
@@ -2642,15 +2487,6 @@ html.light:not([data-skin]) {
 }
 
 @layer components {
-  html.light .progress-active {
-    background-image: linear-gradient(
-      115deg,
-      rgb(0 0 0 / 0) 0%,
-      rgb(0 0 0 / 0.16) 45%,
-      rgb(0 0 0 / 0) 70%
-    );
-  }
-
   /* 浅色下「关键数字渐变」要调亮，否则下半截发灰 */
   html.light .metric-glow {
     background: linear-gradient(180deg, var(--color-ink) 30%, #3f3f57);
@@ -2883,16 +2719,6 @@ html.light:not([data-skin]) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
-  /* 承载「表格 + 详情面板」的那个 flex 容器。
-     ⚠ 必须无条件设为 relative：窄档下面板要变 absolute，
-     而没有定位上下文时它会相对**整个视口**定位，在有顶栏/滚动时直接错位
-     （第 13.4 节风险四）。宽档下这条声明无害，所以不必塞进媒体查询——
-     少一处「只在某个宽度下才成立」的隐式前提。
-     不要改成 position: fixed：那会让面板在内容滚动时脱离内容区。 */
-  .results-body {
-    position: relative;
-  }
-
   /* 档三：narrow（< 1100）
      详情面板从「并排占位」改为「覆盖在表格上的浮层」。
 
@@ -2937,13 +2763,131 @@ html.light:not([data-skin]) {
        若将来要恢复侧栏形态，请重新设计而不是把那几条抄回来——
        它们当时就导致了「没有底色」「位置错位」两个缺陷。 */
 
-    /* 表格「加载器」列在窄档隐藏——通过详情面板查看。
-       列容器由队友在 tsx 里用 `max-[1099px]:hidden` 处理，
-       这里保留同名钩子，两边都能生效（同一属性、同值，不冲突）。 */
-    .col-loader {
-      display: none;
-    }
   }
+}
+
+/* 分类结果表 */
+.results-table {
+  container: result-table / inline-size;
+}
+
+.results-table .toolbar-row {
+  flex-wrap: wrap;
+}
+
+.results-table .toolbar-row > .button-group-surface {
+  max-inline-size: 100%;
+  flex-wrap: wrap;
+}
+
+.results-table .toolbar-row > .button-group-surface > button {
+  white-space: nowrap;
+}
+
+.results-table .toolbar-row > .search-field {
+  flex: 0 1 clamp(168px, 28cqi, 260px);
+  min-inline-size: min(168px, 100%);
+}
+
+.results-body {
+  --results-head-height: 34px;
+  scrollbar-gutter: stable;
+  scroll-padding-block-start: var(--results-head-height);
+}
+
+.results-grid.table-flat {
+  --results-head-paper: var(--bg-card-solid);
+  width: 100%;
+  min-width: 560px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.results-col-expand { width: 36px; }
+.results-col-verdict { width: 100px; }
+.results-col-reason { width: 29%; }
+.results-col-source { width: max(184px, 21cqi); }
+
+/* 粘性表头不透出滚动中的行，底色跟随实际使用的黑白字色。 */
+html:not(.light)[data-global-ink="black"] .results-grid {
+  --results-head-paper: color-mix(in srgb, var(--bg-card-solid) 24%, white);
+}
+
+html.light[data-global-ink="white"] .results-grid {
+  --results-head-paper: color-mix(in srgb, var(--bg-card-solid) 24%, black);
+}
+
+.results-grid thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+}
+
+.results-grid th {
+  height: var(--results-head-height);
+  padding-inline: 10px;
+  border-block-end: 1px solid var(--color-hairline-strong);
+  background: color-mix(in srgb, var(--results-head-paper) 96%, var(--global-text-ink) 4%);
+  text-align: start;
+  white-space: nowrap;
+  line-height: 18px;
+}
+
+.results-grid .results-data-row > td {
+  padding-inline: 10px;
+  border-block-end: 1px solid var(--color-hairline);
+  vertical-align: middle;
+}
+
+.results-grid th:first-child,
+.results-grid .results-data-row > .results-expand-cell {
+  padding-inline: 4px;
+}
+
+.results-grid tbody tr:not(.results-data-row):hover {
+  background: transparent;
+}
+
+.results-grid .results-data-row:is(:hover, :focus-within) {
+  background: var(--color-faint-strong);
+}
+
+.results-grid .results-data-row[data-active="true"] {
+  background: var(--control-active);
+}
+
+.results-loader {
+  border-inline-start: 1px solid var(--color-hairline-strong);
+  padding-inline-start: 8px;
+}
+
+.results-source > :last-child {
+  flex-shrink: 0;
+}
+
+.results-row-action {
+  inline-size: 24px;
+  block-size: 24px;
+}
+
+@container result-table (width < 740px) {
+  .results-col-reason { width: max(108px, 20%); }
+  .results-col-source { width: max(140px, 20cqi); }
+  .results-loader { display: none; }
+  .results-table .toolbar-row > .search-field { flex-basis: 180px; }
+}
+
+@media (pointer: coarse) {
+  .results-row-action {
+    inline-size: 32px;
+    block-size: 32px;
+  }
+}
+
+@media (forced-colors: active) {
+  .results-grid th { background: Canvas; }
+  .results-grid .results-data-row[data-active="true"] > td { border-color: Highlight; }
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -2963,6 +2907,10 @@ html.light:not([data-skin]) {
    3. **两列在窄窗口自动落成单列。** 用 CSS 容器查询/断点，不用 JS 算宽度。
    ───────────────────────────────────────────────────────────── */
 @layer components {
+  .detail-modal {
+    z-index: 35;
+  }
+
   /* 遮罩：只负责压暗与接收点击，不负责布局 */
   .detail-modal-scrim {
     z-index: -1;
@@ -3043,8 +2991,7 @@ html[data-booting] *::after {
   @media (max-width: 1099px) {
     .page-heading { column-gap: 10px; row-gap: 8px; }
     .app-navigation nav { padding-inline: 6px; }
-    .skin-option-body,
-    .material-option-body { padding: 9px; gap: 7px; }
+    .skin-option-body { padding: 9px; gap: 7px; }
   }
 
   .build-workspace-track {
@@ -3299,12 +3246,6 @@ html.light:not([data-skin]) {
     display: none;
   }
 
-  .material-options {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
   /* ── 皮肤选择器 ──
      八项，默认两列，宽屏四列。每一项的缩略图用**该皮肤自己的令牌**画，
      所以「看到的就是点下去之后的样子」，不是另画一张示意图。
@@ -3334,19 +3275,15 @@ html.light:not([data-skin]) {
     border: 1px solid var(--color-line);
     border-radius: var(--radius-control);
     background: var(--color-faint);
-    transition: border-color 120ms ease, background-color 120ms ease,
-      transform 220ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 220ms ease;
+    transition: border-color 120ms ease, background-color 120ms ease;
   }
 
   .skin-option:hover .skin-option-body {
     border-color: var(--color-line-strong);
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-card);
+    background-color: var(--control-hover);
   }
 
-  .skin-option:active .skin-option-body {
-    transform: translateY(0) scale(0.985);
-  }
+  .skin-option:active .skin-option-body { background-color: var(--control-active); }
 
   .skin-option input:checked + .skin-option-body {
     border-color: var(--color-brand);
@@ -3506,160 +3443,14 @@ html.light:not([data-skin]) {
 
   @media (prefers-reduced-motion: reduce) {
     .skin-option-body { transition: none; }
-    .skin-option:hover .skin-option-body,
-    .skin-option:active .skin-option-body { transform: none; }
   }
 
   @media (forced-colors: active) {
-    .skin-option input:checked + .skin-option-body { outline: 2px solid Highlight; }
+    .skin-option input:checked + .skin-option-body { border-color: Highlight; }
     .skin-option-check { color: Highlight; }
   }
 
-  .material-option { position: relative; cursor: pointer; min-width: 0; }
 
-  .material-option-body {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    height: 100%;
-    padding: 10px;
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-control);
-    background: var(--color-faint);
-    transition: border-color 120ms ease, background-color 120ms ease,
-      transform 220ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 220ms ease;
-  }
-
-  .material-option:hover .material-option-body {
-    border-color: var(--color-line-strong);
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-card);
-  }
-
-  .material-option:active .material-option-body {
-    transform: translateY(0) scale(0.985);
-  }
-
-  .material-option input:checked + .material-option-body {
-    border-color: var(--color-brand);
-    background: var(--color-brand-soft);
-  }
-
-  .material-option input:focus-visible + .material-option-body {
-    outline: 2px solid var(--color-brand);
-    outline-offset: 3px;
-  }
-
-  .material-option-heading {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-    color: var(--color-ink);
-    font-weight: 600;
-    font-size: 12px;
-  }
-
-  .material-option-check { color: var(--color-brand); opacity: 0; flex-shrink: 0; }
-  .material-option input:checked + span .material-option-check { opacity: 1; }
-  .material-option-desc { color: var(--color-ink-muted); font-size: var(--text-micro); line-height: 1.7; }
-
-  .material-preview {
-    position: relative;
-    display: block;
-    height: 72px;
-    overflow: hidden;
-    border-radius: calc(var(--radius-control) - 3px);
-    background: radial-gradient(ellipse at 15% 80%, var(--color-brand) 0%, transparent 55%),
-      radial-gradient(ellipse at 85% 10%, var(--color-keep) 0%, transparent 60%),
-      var(--bg-solid);
-  }
-
-  .material-preview-pane {
-    position: absolute;
-    inset: 12px 14px;
-    display: flex;
-    gap: 8px;
-    padding: 8px;
-    border: 1px solid var(--glass-edge);
-    border-radius: 7px;
-    background: rgb(var(--surface-rgb) / 0.50);
-    backdrop-filter: blur(var(--glass-base-blur));
-    box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 -1px 0 var(--glass-inner-edge);
-  }
-
-  /* ⚠ 旧的「纯色缩略图」规则已删除：
-     纯色现在是独立开关，不再是第三种材质，缩略图也就不该有 solid 分支。
-     材质缩略图只区分磨砂与液态两种质感。 */
-
-  .material-preview-nav { width: 18%; border-inline-end: 1px solid var(--color-line); }
-  .material-preview-lines {
-    flex: 1;
-    align-self: center;
-    height: 3px;
-    border-radius: 3px;
-    background: var(--color-ink-muted);
-    box-shadow: 0 7px 0 var(--color-line), 0 -7px 0 var(--color-line);
-  }
-
-  @media (min-width: 1100px) {
-    .material-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .material-option-body { transition: none; }
-    .material-option:hover .material-option-body,
-    .material-option:active .material-option-body { transform: none; }
-  }
-
-  @media (forced-colors: active) {
-    .material-option input:checked + .material-option-body { outline: 2px solid Highlight; }
-    .material-option-check { color: Highlight; }
-  }
-}
-
-.app-navigation nav button:has(> span.text-unsure) {
-  gap: 4px;
-  padding-inline: 6px;
-}
-
-.app-navigation nav button:has(> span.text-unsure) > span.flex-1 {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.app-navigation nav button > span.text-unsure {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 1;
-}
-
-/* 控件默认采用轻柔卡片色，特殊状态由组件自身样式决定。 */
-@layer components {
-  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"])) {
-    background-color: color-mix(in srgb, var(--card-tint) 97%, black 3%);
-  }
-
-  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):hover) {
-    background-color: color-mix(in srgb, var(--card-tint) 94%, black 6%);
-  }
-
-  :where(button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):active) {
-    background-color: color-mix(in srgb, var(--card-tint) 90%, black 10%);
-  }
-
-  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"])) {
-    background-color: color-mix(in srgb, var(--card-tint) 32%, transparent);
-  }
-
-  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):hover) {
-    background-color: color-mix(in srgb, var(--card-tint) 50%, transparent);
-  }
-
-  :where(html.panel-glass.has-bg button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]):not(:disabled):active) {
-    background-color: color-mix(in srgb, var(--card-tint) 65%, transparent);
-  }
 }
 
 .build-step-item .build-step-number {
@@ -3669,43 +3460,6 @@ html.light:not([data-skin]) {
 html.panel-glass.has-bg .build-step-item .build-step-number {
   background-color: color-mix(in srgb, var(--card-tint) 35%, transparent);
 }
-
-/* 局部液态背景与内容分层；不支持位移时保留静态液态高光。 */
-.app-navigation .button-group-surface,
-.app-page-header .button-group-surface {
-  position: relative;
-  isolation: isolate;
-}
-
-html.panel-glass[data-material="liquid"] .app-navigation .button-group-surface::before,
-html.panel-glass[data-material="liquid"] .app-page-header .button-group-surface::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  background: linear-gradient(135deg, var(--glass-sheen), transparent 48%, var(--glass-inner-edge));
-  box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 -1px 0 var(--glass-inner-edge);
-}
-
-@supports (backdrop-filter: url("#liquid-refraction")) {
-  html.panel-glass[data-material="liquid"]:not([data-lightweight="true"]) .app-navigation .button-group-surface::before,
-  html.panel-glass[data-material="liquid"]:not([data-lightweight="true"]) .app-page-header .button-group-surface::before {
-    backdrop-filter: url("#liquid-refraction");
-  }
-}
-
-/* 轻量模式保留壁纸、透明度与色彩，只关闭模糊和位移合成。 */
-html[data-lightweight="true"] *,
-html[data-lightweight="true"] *::before,
-html[data-lightweight="true"] *::after {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-html[data-lightweight="true"] .bg-layer,
-html[data-lightweight="true"] .bg-layer::before,
-html[data-lightweight="true"] .bg-layer::after { filter: none !important; }
 
 /* 不可见窗口冻结视觉，不改变任务或内容状态。 */
 html[data-visual-paused="true"] *,
@@ -3717,31 +3471,40 @@ html[data-visual-paused="true"] *::after {
 
 /* 相邻操作共用表面，按钮仍各自处理焦点、选中和悬停。 */
 .button-group-surface {
-  background-color: color-mix(in srgb, var(--card-tint) 97%, black 3%);
+  background-color: transparent;
   border-radius: var(--radius-control);
 }
 
 html.panel-glass.has-bg .button-group-surface {
-  background-color: color-mix(in srgb, var(--card-tint) 32%, transparent);
-}
-
-.button-group-surface > button:not([role="switch"]):not([role="checkbox"]):not([role="radio"]):not([role="combobox"]),
-.button-group-surface > li > button {
   background-color: transparent;
 }
 
-.button-group-surface > button:not(:disabled):hover,
-.button-group-surface > li > button:not(:disabled):hover {
-  background-color: var(--color-faint-strong);
+.button-group-surface > button:where(:not([data-variant="primary"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"])),
+.button-group-surface > li > button:where(:not([data-variant="primary"])) {
+  background-color: transparent;
 }
 
-.button-group-surface > button:is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]),
-.button-group-surface > li > button:is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]) {
-  background-color: var(--color-brand-soft);
+.button-group-surface > button:not([data-variant="primary"]):not(:disabled):hover,
+.button-group-surface > li > button:not([data-variant="primary"]):not(:disabled):hover {
+  background-color: var(--control-hover);
 }
 
-.stats-grid.button-group-surface > button {
-  box-shadow: none;
+.button-group-surface > :is(button, li > button):not([data-variant="primary"]) {
+  border-block-end: 1px solid transparent;
+}
+.button-group-surface > :is(button, li > button):not([data-variant="primary"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]) {
+  background-color: var(--control-active);
+  border-block-end-color: var(--control-focus-edge);
+  font-weight: 600;
+}
+.button-group-surface > :is(button, li > button):not([data-variant="primary"], :disabled, [aria-disabled="true"]):active {
+  background-color: var(--control-active);
+}
+.button-group-surface > :is(button, li > button):not([data-variant="primary"], :disabled, [aria-disabled="true"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]):hover {
+  background-color: var(--control-selected-hover);
+}
+.button-group-surface > :is(button, li > button):not([data-variant="primary"], :disabled, [aria-disabled="true"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]):active {
+  background-color: var(--control-selected-press);
 }
 
 .build-step-group {
@@ -3763,6 +3526,45 @@ html { --global-text-ink: #fff; }
 html.light:not([data-global-ink]) { --global-text-ink: #000; }
 html[data-global-ink="black"] { --global-text-ink: #000; }
 html[data-global-ink="white"] { --global-text-ink: #fff; }
+
+/* 控件跟随最终黑白字色；壁纸取色与手选色只改变着色，不决定明暗。 */
+html,
+html[data-global-ink="white"] {
+  --control-paper: #000;
+  --control-primary-base: #292929;
+  --control-primary-hover-base: #383838;
+  --control-primary-active-base: #111111;
+}
+
+html.light:not([data-global-ink]),
+html[data-global-ink="black"] {
+  --control-paper: #fff;
+  --control-primary-base: #d4d4d4;
+  --control-primary-hover-base: #b4b4b4;
+  --control-primary-active-base: #efefef;
+}
+
+html {
+  --control-primary: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-base));
+  --control-primary-hover: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-hover-base));
+  --control-primary-active: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-active-base));
+  --control-edge: color-mix(in srgb, var(--global-text-ink) 78%, var(--color-brand));
+  --control-focus-edge: var(--global-text-ink);
+  --control-focus-back: var(--control-paper);
+  --control-hover: color-mix(in srgb, var(--global-text-ink) 10%, transparent);
+  --control-active: color-mix(in srgb, var(--global-text-ink) 18%, transparent);
+  --control-selected-hover: color-mix(in srgb, var(--global-text-ink) 22%, transparent);
+  --control-selected-press: color-mix(in srgb, var(--global-text-ink) 27%, transparent);
+}
+
+/* 高对比度模式使用系统提供的控件边界和焦点色。 */
+@media (forced-colors: active) {
+  html {
+    --control-edge: ButtonText;
+    --control-focus-edge: Highlight;
+    --control-focus-back: Canvas;
+  }
+}
 
 html body,
 html body *,

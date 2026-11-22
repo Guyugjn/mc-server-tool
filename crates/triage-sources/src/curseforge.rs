@@ -3,7 +3,9 @@
 //! 定位是最后的兜底：收录最全（大量老模组只有这里有），但网页结构复杂、
 //! 有反爬，且国内访问常需代理。所以默认不启用，由用户在设置里打开。
 //!
-//! 通过搜索页寻找身份匹配的项目；网页自由文本仅用于人工核查。
+//! 经单独授权后按官方指纹匹配文件；网页名称核查不需要凭据，不能作为文件或侧别证明。
+
+mod fingerprint;
 
 use async_trait::async_trait;
 use triage_core::{Evidence, EvidenceKind, ModProfile, text};
@@ -14,6 +16,9 @@ use crate::{RemoteSource, inconclusive, inconclusive_kind};
 const SITE: &str = "curseforge";
 const SEARCH_BASE: &str = "https://www.curseforge.com/minecraft/search?search=";
 const PAGE_ORIGIN: &str = "https://www.curseforge.com";
+const WEB_PAUSED: &str = "本轮已暂停 CurseForge 网页查询；请按站点要求在浏览器中手动核查。";
+const API_DENIED: &str =
+    "官方接口拒绝本轮指纹查询，请在设置中检查本机凭据和访问权限；网页核查不需要密钥。";
 
 pub struct CurseForgeSource;
 
@@ -38,7 +43,79 @@ impl RemoteSource for CurseForgeSource {
         Some("该站点在国内通常需要代理，且响应较慢")
     }
 
+    async fn probe_batch_with_context(
+        &self,
+        profiles: &[ModProfile],
+        http: &HttpClient,
+        context: &crate::ProbeContext,
+    ) -> Vec<Option<Vec<Evidence>>> {
+        fingerprint::lookup(profiles, http, context).await
+    }
+
+    async fn probe_with_context(
+        &self,
+        profile: &ModProfile,
+        http: &HttpClient,
+        context: &crate::ProbeContext,
+    ) -> Vec<Evidence> {
+        self.probe_with_search_base(profile, http, context, SEARCH_BASE)
+            .await
+    }
+
     async fn probe(&self, profile: &ModProfile, http: &HttpClient) -> Vec<Evidence> {
+        self.probe_web(profile, http, None, SEARCH_BASE).await
+    }
+}
+
+impl CurseForgeSource {
+    async fn probe_with_search_base(
+        &self,
+        profile: &ModProfile,
+        http: &HttpClient,
+        context: &crate::ProbeContext,
+        search_base: &str,
+    ) -> Vec<Evidence> {
+        if context.is_cancelled() {
+            return vec![];
+        }
+        let note = if context.curseforge_key().is_none() {
+            "本轮未授权或未配置官方指纹查询；不影响无需密钥的网页核查。"
+        } else {
+            if !context.curseforge_api_denied()
+                && !context.curseforge_missed(profile)
+                && let Some(Some(evidence)) =
+                    fingerprint::lookup(std::slice::from_ref(profile), http, context)
+                        .await
+                        .pop()
+            {
+                return evidence;
+            }
+            if context.curseforge_api_denied() {
+                API_DENIED
+            } else {
+                "官方指纹未找到精确文件；网页结果只能作为项目线索。"
+            }
+        };
+        if context.is_cancelled() {
+            return vec![];
+        }
+        let mut result = self
+            .probe_web(profile, http, Some(context), search_base)
+            .await;
+        if context.is_cancelled() {
+            return vec![];
+        }
+        result.push(inconclusive(SITE, "CurseForge", note));
+        result
+    }
+
+    async fn probe_web(
+        &self,
+        profile: &ModProfile,
+        http: &HttpClient,
+        context: Option<&crate::ProbeContext>,
+        search_base: &str,
+    ) -> Vec<Evidence> {
         let queries = text::query_candidates(
             &profile.display_name,
             &profile.mod_id,
@@ -53,28 +130,35 @@ impl RemoteSource for CurseForgeSource {
         let mut tried: Vec<&str> = Vec::new();
 
         for query in queries.iter().take(QUERY_ATTEMPTS) {
+            if let Some(context) = context {
+                if context.is_cancelled() {
+                    return vec![];
+                }
+                if context.curseforge_web_denied() {
+                    return vec![inconclusive(SITE, "CurseForge", WEB_PAUSED)];
+                }
+            }
             tried.push(query);
-            let search_url = format!("{SEARCH_BASE}{}", urlencode(query));
+            let search_url = format!("{search_base}{}", form_query(query));
 
             let html = match http
                 .get_text_versioned(SITE, "curseforge-search", &search_url, &profile.version)
                 .await
             {
                 Ok(FetchOutcome::Ok(h) | FetchOutcome::FromCache(h)) => h,
-                Ok(FetchOutcome::RateLimited { .. }) => {
+                Ok(FetchOutcome::RateLimited { retry_after }) => {
                     return vec![inconclusive_kind(
                         "curseforge",
                         "CurseForge",
                         EvidenceKind::RateLimited,
-                        "请求被限流，本轮跳过",
+                        triage_net::rate_limit_reason(retry_after),
                     )];
                 }
                 Ok(FetchOutcome::NotFound) => {
-                    return vec![inconclusive_kind(
-                        "curseforge",
+                    return vec![inconclusive(
+                        SITE,
                         "CurseForge",
-                        EvidenceKind::NetworkError,
-                        "搜索页面不可用（HTTP 404），无法确认是否收录",
+                        "搜索入口不可用（HTTP 404），无法确认是否收录",
                     )];
                 }
                 Ok(FetchOutcome::Failed(msg)) => {
@@ -85,16 +169,22 @@ impl RemoteSource for CurseForgeSource {
                         format!("搜索失败：{msg}"),
                     )];
                 }
+                Err(e @ FetchError::Status { status: 403 }) => {
+                    if let Some(context) = context {
+                        context.deny_curseforge_web();
+                    }
+                    return vec![search_error_evidence(&e)];
+                }
                 Err(e) => return vec![search_error_evidence(&e)],
             };
 
             let project_path = match classify_search_page(&html, query) {
                 SearchPage::Challenge => {
-                    return vec![inconclusive_kind(
-                        "curseforge",
-                        "CurseForge",
-                        EvidenceKind::Captcha,
-                        "搜索页面要求安全验证，请在浏览器查看站点访问条件后重试",
+                    if let Some(context) = context {
+                        context.deny_curseforge_web();
+                    }
+                    return vec![web_access_denied(
+                        "搜索页面要求安全验证，本轮已暂停网页查询；请按站点要求在浏览器中手动核查。",
                     )];
                 }
                 SearchPage::Project(path) => path,
@@ -115,12 +205,11 @@ impl RemoteSource for CurseForgeSource {
             return vec![extract_side_evidence("", &page_url, query)];
         }
 
-        vec![inconclusive_kind(
-            "curseforge",
+        vec![inconclusive(
+            SITE,
             "CurseForge",
-            EvidenceKind::NetworkError,
             format!(
-                "搜索「{}」的页面结构无法识别或没有可确认的精确项目，无法判断是否收录；请在浏览器手动核查",
+                "搜索「{}」未确认精确项目；可能无匹配、存在歧义或页面结构无法识别，不代表未收录。",
                 tried.join("」「")
             ),
         )]
@@ -159,18 +248,22 @@ fn is_verification_challenge(html: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+fn web_access_denied(message: &str) -> Evidence {
+    // 网页被拒绝时仅暂停网页查询；不让共享的来源阻断同时停掉官方指纹。
+    inconclusive(SITE, "CurseForge", message)
+}
+
 fn search_error_evidence(error: &FetchError) -> Evidence {
-    let message = match error {
-        FetchError::Status { status: 403 } => {
-            "搜索请求被站点拒绝（HTTP 403）；请在浏览器手动查看或检查网络访问条件".to_owned()
-        }
-        _ => format!("搜索请求异常：{error}（请检查网络访问条件）"),
-    };
+    if matches!(error, FetchError::Status { status: 403 }) {
+        return web_access_denied(
+            "搜索请求被站点拒绝（HTTP 403），本轮已暂停网页查询；请按站点要求在浏览器中手动核查。",
+        );
+    }
     inconclusive_kind(
-        "curseforge",
+        SITE,
         "CurseForge",
         EvidenceKind::NetworkError,
-        message,
+        format!("搜索请求异常：{error}（请检查网络访问条件）"),
     )
 }
 
@@ -238,26 +331,14 @@ pub fn extract_side_evidence(_html: &str, url: &str, query: &str) -> Evidence {
         "curseforge",
         "CurseForge",
         format!(
-            "仅凭搜索结果无法验证当前文件侧别，请手动核对（{}）",
+            "网页搜索命中可核查的项目（{}），未验证当前文件身份或侧别。",
             truncate(query, 20)
         ),
     )
     .with_reference(url.to_string())
 }
 
-fn urlencode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+use crate::url_encoding::form_query;
 
 fn truncate(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -271,6 +352,116 @@ fn truncate(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn 本机网页响应(listener: &TcpListener, status: &str, body: &str) {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut buffer = [0; 1024];
+            let received = stream.read(&mut buffer).await.unwrap();
+            assert!(received > 0 && request.len() < 8192);
+            request.extend_from_slice(&buffer[..received]);
+        }
+        assert!(request.starts_with(b"GET /minecraft/search?search="));
+        assert!(
+            !String::from_utf8_lossy(&request)
+                .to_ascii_lowercase()
+                .contains("x-api-key:")
+        );
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn 网页档案() -> ModProfile {
+        serde_json::from_value(serde_json::json!({
+            "id":"embeddium", "file_name":"embeddium.jar", "file_path":"embeddium.jar", "file_size":0,
+            "loader":"unknown", "mod_id":"embeddium", "display_name":"Embeddium", "description":"", "version":"1",
+            "entrypoints":[], "dependency_sides":[], "readable":true,
+            "verdict":{"requirement":"unresolved", "supporting":[], "dissenting":[], "inconclusive":[]}
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn 网页拒绝和验证只暂停同轮网页且新扫描恢复() {
+        for (status, body, reason) in [
+            ("403 Forbidden", "Access Denied", "HTTP 403"),
+            ("200 OK", "<title>Just a moment...</title>", "安全验证"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let search_base = format!(
+                "http://{}/minecraft/search?search=",
+                listener.local_addr().unwrap()
+            );
+            let http = HttpClient::new_loopback_fixture(
+                triage_net::SiteLimiter::new(triage_net::ThrottleConfig {
+                    concurrency: 1,
+                    min_interval: Duration::ZERO,
+                }),
+                triage_net::Cache::with_default_ttl(),
+            )
+            .unwrap();
+            let context = crate::ProbeContext::new(&http, Arc::new(|| false));
+            let profile = 网页档案();
+            let initial_batch = context.for_batch();
+            let (evidence, ()) = tokio::join!(
+                CurseForgeSource.probe_with_search_base(
+                    &profile,
+                    &http,
+                    &initial_batch,
+                    &search_base
+                ),
+                本机网页响应(&listener, status, body),
+            );
+            assert!(evidence[0].rationale.contains(reason));
+            assert!(
+                !evidence
+                    .iter()
+                    .any(|item| item.kind.is_retryable() || item.kind.is_source_blocking())
+            );
+            assert!(!context.curseforge_api_denied());
+            let next_batch = context.for_batch();
+            let paused = tokio::time::timeout(
+                Duration::from_millis(200),
+                CurseForgeSource.probe_with_search_base(&profile, &http, &next_batch, &search_base),
+            )
+            .await
+            .unwrap();
+            assert_eq!(paused[0].rationale, WEB_PAUSED);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+            let fresh = crate::ProbeContext::new(&http, Arc::new(|| false));
+            let (miss, ()) = tokio::join!(
+                CurseForgeSource.probe_with_search_base(&profile, &http, &fresh, &search_base),
+                本机网页响应(&listener, "200 OK", "<html>没有精确结果</html>"),
+            );
+            assert!(miss[0].rationale.contains("未确认精确项目"));
+            assert!(miss[0].rationale.contains("不代表未收录"));
+            assert!(
+                !miss
+                    .iter()
+                    .any(|item| item.kind.is_retryable() || item.kind.is_source_blocking())
+            );
+            assert!(!fresh.curseforge_web_denied());
+        }
+    }
 
     #[test]
     fn 找到模组详情页链接() {
@@ -365,7 +556,8 @@ mod tests {
     #[test]
     fn 站点拒绝访问与普通错误分别提示() {
         let denied = search_error_evidence(&FetchError::Status { status: 403 });
-        assert_eq!(denied.kind, EvidenceKind::NetworkError);
+        assert!(!denied.kind.is_retryable());
+        assert!(!denied.kind.is_source_blocking());
         assert!(denied.rationale.contains("HTTP 403"));
         assert!(denied.supports.is_none());
 

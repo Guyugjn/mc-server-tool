@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import { useApp } from "./store/app";
-import type { ScanResult } from "./lib/types";
+import { idleTask, type ScanResult } from "./lib/types";
 
 const 记录 = vi.hoisted(() => ({ 挂载: vi.fn(), 卸载: vi.fn() }));
 vi.mock("./lib/bridge", async (original) => ({ ...(await original<typeof import("./lib/bridge")>()), IN_TAURI: false }));
@@ -17,8 +17,6 @@ vi.mock("./components/PathCheckDialog", () => ({ PathCheckDialog: () => null }))
 vi.mock("./components/ClassifyLogPanel", () => ({ ClassifyLogPanel: () => <div>日志页</div> }));
 vi.mock("./pages/Build", () => ({ Build: () => <input aria-label="生成草稿" defaultValue="" /> }));
 vi.mock("./pages/Settings", () => ({ Settings: () => null }));
-vi.mock("./pages/Output", () => ({ Output: () => null }));
-vi.mock("./pages/About", () => ({ About: () => null }));
 vi.mock("./pages/Results", () => ({ Results: () => {
   const scanning = useApp((s) => s.scanning);
   const result = useApp((s) => s.result);
@@ -28,11 +26,11 @@ vi.mock("./pages/Results", () => ({ Results: () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, appInfo: null, scanError: null, scanning: false, building: false, taskWarnings: [], taskWarningSeen: [], result: null, live: [], showWizard: false, notices: [] });
+  useApp.setState({ module: "classify", classifyTab: "results", settingsTab: "sources", selectedDir: "D:/mods", loadingConfig: false, init: vi.fn(async () => {}), config: null, configError: null, appInfo: null, scanError: null, scanning: false, scanTask: idleTask(), building: false, taskWarnings: [], taskWarningSeen: [], result: null, live: [], showWizard: false, notices: [] });
 });
 afterEach(cleanup);
 
-const 批次 = (run_id: number) => ({ run_id, finished_at: `2026-11-08T00:00:0${run_id}Z`, profiles: [], directory: "D:/mods" } as unknown as ScanResult);
+const 批次 = (run_id: number) => ({ run_id, finished_at: `2026-11-08T00:00:0${run_id}Z`, profiles: [{ id: "测试" }], directory: "D:/mods", cancelled: false } as unknown as ScanResult);
 
 it("扫描开始、首行、完成和取消只更新同一个结果宿主", () => {
   act(() => useApp.setState({ result: 批次(1) }));
@@ -42,6 +40,7 @@ it("扫描开始、首行、完成和取消只更新同一个结果宿主", () =
   输入.value = "保留当前筛选";
   act(() => useApp.setState({ scanning: true, result: null, live: [] }));
   expect(screen.getByTestId("结果宿主")).toBe(宿主);
+  expect(screen.queryByRole("textbox", { name: "结果草稿" })).toBeNull();
   expect(宿主.textContent).toContain("当前扫描");
   expect(宿主.textContent).not.toContain("批次1");
   act(() => useApp.setState({ live: [{ id: "首行" }] as never }));
@@ -70,13 +69,14 @@ it("首次初始化结束才挂载结果，配置重试不会再替换为加载�
   expect(记录.挂载).toHaveBeenCalledTimes(1);
 });
 
-it("应用外壳首帧不再从透明或偏移状态开始，日志标签保持独立", () => {
+it("应用外壳首帧不再从透明或偏移状态开始，扫描步骤打开日志", () => {
+  useApp.setState({ result: 批次(1) });
   const { container } = render(<App />);
   const 外壳 = container.querySelector<HTMLElement>(".app-frame")!;
   expect(外壳.style.opacity).toBe("");
   expect(外壳.style.transform).toBe("");
   const 宿主 = screen.getByTestId("结果宿主");
-  act(() => useApp.setState({ classifyTab: "logs" }));
+  act(() => useApp.setState({ classifyTab: "scan" }));
   expect(screen.getByText("日志页")).toBeTruthy();
   expect(screen.queryByRole("textbox", { name: "结果草稿" })).toBeNull();
   act(() => useApp.setState({ classifyTab: "results" }));
@@ -124,6 +124,7 @@ it("任务提醒和确认框跨模块导航始终挂在真实应用宿主", asyn
 });
 
 it("拖动区按下不再降级，隐藏时业务状态继续同步且恢复不重挂宿主", () => {
+  useApp.setState({ result: 批次(1) });
   const { container } = render(<App />);
   const host = screen.getByTestId("结果宿主");
   const drag = document.createElement("div");

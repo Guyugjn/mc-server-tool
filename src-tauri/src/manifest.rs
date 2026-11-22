@@ -33,6 +33,9 @@ pub struct Manifest {
     pub files: BTreeMap<String, String>,
     /// 生成时间（RFC 3339）。只用于展示，不参与判断
     pub generated_at: String,
+    /// 此次初始生成中，经用户确认纳入服务端的待确认文件数。旧账本不推测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_unresolved: Option<usize>,
 }
 
 impl Manifest {
@@ -50,6 +53,7 @@ impl Manifest {
             loader_version: loader_version.map(str::to_string),
             files,
             generated_at: now_rfc3339(),
+            included_unresolved: None,
         }
     }
 
@@ -167,8 +171,7 @@ pub fn user_modified(previous: &Manifest, out_dir: &Path) -> Vec<String> {
 ///
 /// ⚠ 抽出来的理由不只是复用：`user_modified` 原来也用
 /// `std::fs::read(&path)` 读整个文件，与 `fingerprint_files` 是同一个
-/// 「读 100% 只为算 4KB」的问题。两处各写一遍就必然漏修一处
-/// （memory.md 踩坑 29 记过同型事故）。
+/// 「读整个文件只为算头部指纹」的问题。统一入口可避免重复实现偏离。
 fn fingerprint_one(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -384,6 +387,14 @@ mod tests {
         assert_eq!(back.loader, "Forge");
         assert_eq!(back.files.len(), 2);
         assert!(back.generated_at.ends_with('Z'));
+        assert_eq!(back.included_unresolved, None, "旧账本不能被解释为零个");
+        let mut current = back;
+        current.included_unresolved = Some(2);
+        current.write_to(&dir).unwrap();
+        assert_eq!(
+            Manifest::read_from(&dir).unwrap().included_unresolved,
+            Some(2)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

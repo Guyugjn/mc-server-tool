@@ -88,6 +88,19 @@ describe("生成服务端五步导航", () => {
     expect(container.querySelector(".build-steps-blocked")).toBeNull();
   });
 
+  it("连接轨道不再使用五张步骤卡，紧凑布局仍保持轻量尺寸", () => {
+    const css = readFileSync("src/components/build-steps.css", "utf8");
+    const { container } = show();
+    expect(container.querySelectorAll(".build-steps-copy")).toHaveLength(5);
+    expect(container.querySelectorAll(".build-steps-topline")).toHaveLength(0);
+    expect(css).toContain('.build-steps-cell:not(:last-child)::after');
+    expect(css).toContain('html[data-compact-layout] .build-steps .build-steps-button { min-height: 52px;');
+    expect(css).toContain('html[data-compact-layout] .build-steps .build-steps-number { width: 24px; height: 24px; }');
+    expect(css).not.toMatch(/min-height:\s*(?:68|80)px/);
+    expect(Array.from(css.matchAll(/box-shadow:\s*([^;]+);/g), (match) => match[1]!.trim()).every((shadow) => shadow === "none")).toBe(true);
+    expect(css).not.toMatch(/transform:\s*(?:translate|scale)/);
+  });
+
   it("专用样式不强制横向最小宽度或截断标题，颜色全部使用主题令牌并禁用减少动效过渡", () => {
     const css = readFileSync("src/components/build-steps.css", "utf8");
     const { container } = show();

@@ -35,7 +35,10 @@ const MAX_FIELD_CHARS: usize = 500;
 /// 一条分类日志。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassifyLogEntry {
-    /// 单调递增序号，前端据此稳定排序与去重
+    /// 对应扫描事件的轮次标识。旧日志可能不含此字段。
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    /// 轮内单调递增序号，前端据此稳定排序与去重。
     pub seq: u64,
     /// 毫秒级时间戳（相对扫描开始的偏移）
     pub elapsed_ms: u64,
@@ -98,9 +101,8 @@ pub struct ClassifyLog {
 #[derive(Default)]
 struct LogState {
     entries: VecDeque<ClassifyLogEntry>,
+    run_id: Option<u64>,
     next_seq: u64,
-    /// 因超出上限被丢弃的条数，导出时如实报告
-    dropped: u64,
     started: Option<std::time::Instant>,
 }
 
@@ -111,11 +113,11 @@ impl ClassifyLog {
     }
 
     /// 清空并重置为一次新扫描的开始时刻。
-    pub fn reset(&self) {
+    pub fn reset(&self, run_id: u64) {
         if let Ok(mut state) = self.inner.lock() {
             state.entries.clear();
+            state.run_id = Some(run_id);
             state.next_seq = 0;
-            state.dropped = 0;
             state.started = Some(std::time::Instant::now());
         }
     }
@@ -126,8 +128,10 @@ impl ClassifyLog {
     /// 与存下来的完全一致。再回查一次既多一次加锁，也有「回查时已被覆盖」
     /// 的窗口。写日志失败（锁中毒）时返回 `None`，不 panic——日志是辅助
     /// 功能，不该成为扫描失败的原因。
+    #[expect(clippy::too_many_arguments, reason = "与扫描日志回调字段保持一一对应")]
     pub fn push(
         &self,
+        run_id: u64,
         level: LogLevel,
         category: LogCategory,
         mod_id: &str,
@@ -136,16 +140,19 @@ impl ClassifyLog {
         message: impl Into<String>,
     ) -> Option<ClassifyLogEntry> {
         let mut state = self.inner.lock().ok()?;
+        if state.run_id != Some(run_id) {
+            return None;
+        }
         let elapsed_ms = state.started.map_or(0, |t| t.elapsed().as_millis() as u64);
         let seq = state.next_seq;
-        state.next_seq += 1;
+        state.next_seq = seq.checked_add(1)?;
 
         if state.entries.len() >= MAX_ENTRIES {
             state.entries.pop_front();
-            state.dropped += 1;
         }
 
         let entry = ClassifyLogEntry {
+            run_id: Some(run_id),
             seq,
             elapsed_ms,
             level,
@@ -159,37 +166,67 @@ impl ClassifyLog {
         Some(entry)
     }
 
-    /// 取序号大于 `after` 的记录。前端增量拉取用。
-    pub fn since(&self, after: u64) -> Vec<ClassifyLogEntry> {
-        self.inner.lock().map_or_else(
-            |_| Vec::new(),
-            |state| {
-                state
-                    .entries
-                    .iter()
-                    .filter(|e| e.seq > after)
-                    .cloned()
-                    .collect()
-            },
-        )
+    #[cfg(test)]
+    fn snapshot(&self) -> LogSnapshot {
+        self.read(None, None, None, false)
     }
 
-    /// 全部记录。导出用。
-    pub fn snapshot(&self) -> LogSnapshot {
-        self.inner.lock().map_or_else(
-            |_| LogSnapshot::default(),
-            |state| LogSnapshot {
-                entries: state.entries.iter().cloned().collect(),
-                dropped: state.dropped,
-                total: state.entries.len() as u64,
-            },
-        )
+    /// 同一把锁内读取轮次、有效区间和请求范围；只克隆范围内正文。
+    pub fn read(
+        &self,
+        run_id: Option<u64>,
+        from_seq: Option<u64>,
+        to_seq: Option<u64>,
+        metadata_only: bool,
+    ) -> LogSnapshot {
+        let Ok(state) = self.inner.lock() else {
+            return LogSnapshot::default();
+        };
+        let total = state.entries.len() as u64;
+        let next_seq = state.next_seq;
+        let first_seq = next_seq - total;
+        let mut snapshot = LogSnapshot {
+            run_id: state.run_id,
+            first_seq,
+            next_seq,
+            entries: Vec::new(),
+            dropped: first_seq,
+            total,
+            complete: false,
+        };
+        if run_id.is_some() && run_id != state.run_id {
+            return snapshot;
+        }
+        if metadata_only {
+            snapshot.complete = true;
+            return snapshot;
+        }
+        let from = from_seq.unwrap_or(first_seq);
+        let to = to_seq.unwrap_or(next_seq);
+        snapshot.complete = from >= first_seq && to <= next_seq && from <= to;
+        let start = from.max(first_seq);
+        let end = to.min(next_seq);
+        if start < end {
+            snapshot.entries = state
+                .entries
+                .range((start - first_seq) as usize..(end - first_seq) as usize)
+                .cloned()
+                .collect();
+        }
+        snapshot
     }
 }
 
-/// 导出时的完整快照。
+/// 分类日志在读取时的区间信息和所请求的正文。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LogSnapshot {
+    pub run_id: Option<u64>,
+    /// 当前保留范围的起点（含）。
+    pub first_seq: u64,
+    /// 当前保留范围的终点（不含）。
+    pub next_seq: u64,
+    /// 所请求轮次及范围均可读取；仅取元数据时只检查轮次。
+    pub complete: bool,
     pub entries: Vec<ClassifyLogEntry>,
     /// 因上限被丢弃的条数
     pub dropped: u64,
@@ -202,7 +239,7 @@ impl LogSnapshot {
     ///
     /// 用固定宽度的分列而不是 JSON：用户要的是「扫一眼看出哪个模组没查到」，
     /// JSON 得先去格式化。需要结构化分析时另有 JSONL 版本（见 `to_jsonl`）。
-    pub fn to_text(&self) -> String {
+    pub fn to_text(&self, mode: crate::report::ExportMode) -> String {
         let mut out = String::with_capacity(self.entries.len() * 96);
         out.push_str("# 分类过程日志\n");
         out.push_str(&format!("# 共 {} 条", self.total));
@@ -218,6 +255,22 @@ impl LogSnapshot {
                 LogLevel::Warn => "警告",
                 LogLevel::Error => "错误",
             };
+            if mode == crate::report::ExportMode::Share {
+                let category = match e.category {
+                    LogCategory::Scan => "扫描",
+                    LogCategory::Read => "读取",
+                    LogCategory::Local => "本地判定",
+                    LogCategory::Query => "来源查询",
+                    LogCategory::Verdict => "证据裁决",
+                    LogCategory::Dependency => "依赖救援",
+                    LogCategory::Export => "导出",
+                };
+                out.push_str(&format!(
+                    "#{} [{:>8}ms] {level} {category}\n",
+                    e.seq, e.elapsed_ms
+                ));
+                continue;
+            }
             out.push_str(&format!("[{:>8}ms] {level} ", e.elapsed_ms));
             if !e.mod_id.is_empty() {
                 out.push_str(&format!("[{}] ", e.mod_id));
@@ -234,20 +287,32 @@ impl LogSnapshot {
         out
     }
 
-    /// JSONL：每行一个对象，便于脚本过滤统计。
-    pub fn to_jsonl(&self) -> String {
+    /// JSONL 首行是区间元数据，后续每行是一条日志。
+    pub fn to_jsonl(&self, mode: crate::report::ExportMode) -> Result<String, serde_json::Error> {
         let mut out = String::with_capacity(self.entries.len() * 160);
+        out.push_str(&serde_json::to_string(&serde_json::json!({
+            "type": "metadata",
+            "run_id": self.run_id,
+            "first_seq": self.first_seq,
+            "next_seq": self.next_seq,
+            "total": self.total,
+            "dropped": self.dropped,
+        }))?);
+        out.push('\n');
         for e in &self.entries {
-            match serde_json::to_string(e) {
-                Ok(line) => {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-                // 单条序列化失败不该让整份导出失败
-                Err(err) => out.push_str(&format!("{{\"error\":\"{err}\"}}\n")),
-            }
+            let line = match mode {
+                crate::report::ExportMode::Share => serde_json::to_string(&serde_json::json!({
+                    "seq": e.seq,
+                    "elapsed_ms": e.elapsed_ms,
+                    "level": e.level,
+                    "category": e.category,
+                })),
+                crate::report::ExportMode::Diagnostic => serde_json::to_string(e),
+            }?;
+            out.push_str(&line);
+            out.push('\n');
         }
-        out
+        Ok(out)
     }
 }
 
@@ -269,12 +334,13 @@ mod tests {
     #[test]
     fn 追加后能按序号增量读取() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         let a = log
-            .push(LogLevel::Info, LogCategory::Scan, "", "", "", "开始")
+            .push(1, LogLevel::Info, LogCategory::Scan, "", "", "", "开始")
             .unwrap();
         let b = log
             .push(
+                1,
                 LogLevel::Warn,
                 LogCategory::Query,
                 "jei",
@@ -285,10 +351,18 @@ mod tests {
             .unwrap();
         assert!(b.seq > a.seq);
         assert_eq!(log.snapshot().entries.len(), 2);
-        assert_eq!(log.since(a.seq).len(), 1);
-        assert_eq!(log.since(a.seq)[0].mod_id, "jei");
-        assert!(log.since(b.seq).is_empty());
-        assert!(log.since(u64::MAX).is_empty());
+        let delta = log.read(Some(1), Some(a.seq + 1), Some(b.seq + 1), false);
+        assert!(delta.complete);
+        assert_eq!(delta.run_id, Some(1));
+        assert_eq!(delta.entries.len(), 1);
+        assert_eq!(delta.entries[0].mod_id, "jei");
+        assert_eq!(
+            log.read(Some(1), Some(b.seq + 1), None, false)
+                .entries
+                .len(),
+            0
+        );
+        assert!(!log.read(Some(1), Some(u64::MAX), None, false).complete);
         // 推出去的那一条必须含完整文案，不能是空串
         assert_eq!(b.message, "未命中");
         assert_eq!(b.source, "mcmod");
@@ -297,9 +371,10 @@ mod tests {
     #[test]
     fn 超过上限时丢弃最旧并如实计数() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         for i in 0..(MAX_ENTRIES + 5) {
             let _ = log.push(
+                1,
                 LogLevel::Info,
                 LogCategory::Scan,
                 "",
@@ -319,20 +394,31 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[1].seq == pair[0].seq + 1)
         );
-        assert_eq!(log.since(19_999).len(), 5);
+        let suffix = log.read(Some(1), Some(20_000), None, false);
+        assert_eq!(suffix.entries.len(), 5);
+        assert!(suffix.complete);
+        assert_eq!(suffix.dropped, 5);
+        assert_eq!(suffix.first_seq, 5);
+        assert_eq!(suffix.next_seq, 20_005);
+        let missing = log.read(Some(1), Some(2), Some(8), false);
+        assert!(!missing.complete);
+        assert_eq!(
+            missing.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [5, 6, 7]
+        );
     }
 
     #[test]
     #[ignore = "按需测量满载日志追加成本"]
     fn 满载后连续追加一万条的耗时() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         for _ in 0..MAX_ENTRIES {
-            log.push(LogLevel::Info, LogCategory::Scan, "", "", "", "预填充");
+            log.push(1, LogLevel::Info, LogCategory::Scan, "", "", "", "预填充");
         }
         let started = std::time::Instant::now();
         for _ in 0..10_000 {
-            log.push(LogLevel::Info, LogCategory::Scan, "", "", "", "新记录");
+            log.push(1, LogLevel::Info, LogCategory::Scan, "", "", "", "新记录");
         }
         eprintln!("满载后追加一万条耗时：{:?}", started.elapsed());
         let snapshot = log.snapshot();
@@ -345,23 +431,40 @@ mod tests {
     #[test]
     fn 重置会清空上一个扫描的内容() {
         let log = ClassifyLog::new();
-        log.reset();
-        log.push(LogLevel::Info, LogCategory::Scan, "", "", "", "旧的一轮");
-        log.reset();
-        assert!(log.snapshot().entries.is_empty());
+        log.reset(1);
+        log.push(1, LogLevel::Info, LogCategory::Scan, "", "", "", "旧的一轮");
+        log.reset(2);
+        assert_eq!(log.snapshot().entries.len(), 0);
         assert_eq!(log.snapshot().dropped, 0);
-        // 序号重新从 0 开始，前端按 seq 增量拉取不会漏
-        let seq = log
-            .push(LogLevel::Info, LogCategory::Scan, "", "", "", "新的一轮")
+        assert!(
+            log.push(
+                1,
+                LogLevel::Info,
+                LogCategory::Scan,
+                "",
+                "",
+                "",
+                "迟到旧记录"
+            )
+            .is_none()
+        );
+        let entry = log
+            .push(2, LogLevel::Info, LogCategory::Scan, "", "", "", "新的一轮")
             .unwrap();
-        assert_eq!(seq.seq, 0);
+        assert_eq!(entry.seq, 0);
+        assert_eq!(entry.run_id, Some(2));
+        let old = log.read(Some(1), None, None, false);
+        assert!(!old.complete);
+        assert_eq!(old.run_id, Some(2));
+        assert_eq!(old.entries.len(), 0);
     }
 
     #[test]
     fn 文本导出包含结论与丢弃提示() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         log.push(
+            1,
             LogLevel::Warn,
             LogCategory::Verdict,
             "sodium",
@@ -369,7 +472,9 @@ mod tests {
             "",
             "判为仅客户端",
         );
-        let text = log.snapshot().to_text();
+        let text = log
+            .snapshot()
+            .to_text(crate::report::ExportMode::Diagnostic);
         assert!(text.contains("判为仅客户端"));
         assert!(text.contains("sodium"));
         assert!(text.contains("警告"));
@@ -378,9 +483,9 @@ mod tests {
     #[test]
     fn 超长字段按字符截断不切碎中文() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         let 长文本 = "机械".repeat(400);
-        log.push(LogLevel::Info, LogCategory::Read, "", "", "", 长文本);
+        log.push(1, LogLevel::Info, LogCategory::Read, "", "", "", 长文本);
         let msg = &log.snapshot().entries[0].message;
         assert!(msg.chars().count() <= MAX_FIELD_CHARS + 1);
         assert!(msg.ends_with('…'));
@@ -389,9 +494,9 @@ mod tests {
     #[test]
     fn 空模组日志的事件与快照均保留字符串字段() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         let entry = log
-            .push(LogLevel::Info, LogCategory::Scan, "", "", "", "开始扫描")
+            .push(1, LogLevel::Info, LogCategory::Scan, "", "", "", "开始扫描")
             .unwrap();
         let event = serde_json::to_value(&entry).unwrap();
         let snapshot = serde_json::to_value(log.snapshot()).unwrap();
@@ -422,10 +527,71 @@ mod tests {
     }
 
     #[test]
+    fn 满量日志只读元数据时不返回正文() {
+        let log = ClassifyLog::new();
+        log.reset(7);
+        for _ in 0..15_000 {
+            log.push(
+                7,
+                LogLevel::Info,
+                LogCategory::Read,
+                "",
+                "",
+                "",
+                "读取模组档案",
+            );
+        }
+        let metadata = log.read(Some(7), None, None, true);
+        assert!(metadata.complete);
+        assert_eq!(metadata.first_seq, 0);
+        assert_eq!(metadata.next_seq, 15_000);
+        assert_eq!(metadata.total, 15_000);
+        assert_eq!(metadata.entries.len(), 0);
+        let delta = log.read(Some(7), Some(10), Some(12), false);
+        assert!(delta.complete);
+        assert_eq!(
+            delta.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [10, 11]
+        );
+        assert!(serde_json::to_vec(&metadata).unwrap().len() < 256);
+    }
+
+    #[test]
+    fn 分享日志不包含自由文本而诊断保留() {
+        use crate::report::ExportMode;
+        let log = ClassifyLog::new();
+        log.reset(1);
+        log.push(
+            1,
+            LogLevel::Warn,
+            LogCategory::Query,
+            "私用模组",
+            "私用文件.jar",
+            "私用来源",
+            "C:/用户/青林/样例包",
+        );
+        let snapshot = log.snapshot();
+        for share in [
+            snapshot.to_text(ExportMode::Share),
+            snapshot.to_jsonl(ExportMode::Share).unwrap(),
+        ] {
+            assert!(!share.contains("私用"));
+            assert!(!share.contains("青林"));
+        }
+        for diagnostic in [
+            snapshot.to_text(ExportMode::Diagnostic),
+            snapshot.to_jsonl(ExportMode::Diagnostic).unwrap(),
+        ] {
+            assert!(diagnostic.contains("C:/用户/青林/样例包"));
+        }
+    }
+
+    #[test]
     fn jsonl_每行一个合法对象() {
         let log = ClassifyLog::new();
-        log.reset();
+        log.reset(1);
         log.push(
+            1,
             LogLevel::Info,
             LogCategory::Scan,
             "a",
@@ -433,10 +599,16 @@ mod tests {
             "modrinth",
             "命中",
         );
-        let jsonl = log.snapshot().to_jsonl();
-        for line in jsonl.lines() {
-            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(parsed.get("message").is_some());
-        }
+        let jsonl = log
+            .snapshot()
+            .to_jsonl(crate::report::ExportMode::Diagnostic)
+            .unwrap();
+        let lines: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["type"], "metadata");
+        assert_eq!(lines[0]["total"], 1);
+        assert_eq!(lines[1]["message"], "命中");
     }
 }

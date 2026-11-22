@@ -52,7 +52,7 @@ impl Loader {
 
 /// 模组在服务端的存在必要性。
 ///
-/// 三类而不是两类：把「还没查清」显式建模成一种结果，
+/// 把「允许装但非必需」与「还没查清」区分开，
 /// 而不是硬塞进「需要在服务端」或「不需要」里。误判代价不对称——
 /// 判成不需要而实际需要，服务端会崩；反过来只是多占一点空间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,6 +62,8 @@ pub enum SideRequirement {
     BothSides,
     /// 只在客户端有作用，服务端装了也没有意义
     DisplayOnly,
+    /// 可在服务端装配，但该模组本身不要求装配；整包依赖另行核对
+    ServerOptional,
     /// 证据不足，不做猜测，等人确认
     Unresolved,
 }
@@ -72,6 +74,7 @@ impl SideRequirement {
         match self {
             SideRequirement::BothSides => "两端都需要",
             SideRequirement::DisplayOnly => "仅客户端",
+            SideRequirement::ServerOptional => "服务端可选",
             SideRequirement::Unresolved => "待确认",
         }
     }
@@ -81,16 +84,20 @@ impl SideRequirement {
         match self {
             SideRequirement::BothSides => "复制到服务端，缺失会导致联机异常",
             SideRequirement::DisplayOnly => "服务端无需装配，可移出",
+            SideRequirement::ServerOptional => "默认保留；没有服务端模组依赖时可不装",
             SideRequirement::Unresolved => "尚未查清，建议人工确认后再处理",
         }
     }
 
     /// 默认是否勾选「复制到服务端」。
     ///
-    /// 保守取值：只有明确两端都需要才默认勾选。
+    /// 保守取值：必需与明确可选默认保留。
     /// 待确认默认不勾选，但不会从界面上消失——留给用户复核。
     pub fn default_checked(self) -> bool {
-        matches!(self, SideRequirement::BothSides)
+        matches!(
+            self,
+            SideRequirement::BothSides | SideRequirement::ServerOptional
+        )
     }
 }
 
@@ -105,8 +112,12 @@ pub enum Confidence {
     Hint = 0,
     /// 有依据但可能过期或解析脆弱：网页抓取、文本匹配
     Probable = 1,
-    /// 结构化接口或元数据的直接声明
-    Certain = 2,
+    /// 内置名单精确命中，或已确认项目身份的麦块明确声明。
+    Curated = 2,
+    /// 平台明确侧别：MC百科精确匹配，或已核实当前文件的 Modrinth 声明。
+    Verified = 3,
+    /// 本地 JAR 明确声明或人工改判。
+    Certain = 4,
 }
 
 impl Confidence {
@@ -115,6 +126,8 @@ impl Confidence {
         match self {
             Confidence::Hint => "推测",
             Confidence::Probable => "较可信",
+            Confidence::Curated => "重点参考",
+            Confidence::Verified => "平台明确",
             Confidence::Certain => "确定",
         }
     }
@@ -160,6 +173,23 @@ impl EvidenceKind {
     }
 }
 
+/// 侧别声明覆盖的对象范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvidenceScope {
+    /// 未证明声明覆盖完整归档。
+    #[default]
+    Unspecified,
+    /// 来源的侧别声明已绑定到扫描的完整归档。
+    Archive,
+}
+
+impl EvidenceScope {
+    fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
 /// 一条证据。
 ///
 /// 判定链里的每一步产出的都是这个结构，而不是最终结论。
@@ -179,6 +209,9 @@ pub struct Evidence {
     pub supports: Option<SideRequirement>,
     /// 这条证据本身对分类的把握程度。裁决时按它排序，见 [`crate::adjudicate`]
     pub confidence: Confidence,
+    /// 声明适用范围；旧记录缺省时视为未核实整份归档。
+    #[serde(default, skip_serializing_if = "EvidenceScope::is_unspecified")]
+    pub scope: EvidenceScope,
     /// 一句人话解释，直接显示在界面上
     pub rationale: String,
     /// 可点开的依据链接，没有则空
@@ -207,6 +240,7 @@ impl Evidence {
             provider_label: provider_label.into(),
             supports,
             confidence,
+            scope: EvidenceScope::Unspecified,
             rationale: rationale.into(),
             reference: None,
             elapsed_ms: 0,
@@ -219,6 +253,13 @@ impl Evidence {
     #[must_use]
     pub fn with_kind(mut self, kind: EvidenceKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// 标记声明覆盖完整归档，而不是仅覆盖其中一个模组。
+    #[must_use]
+    pub fn with_archive_scope(mut self) -> Self {
+        self.scope = EvidenceScope::Archive;
         self
     }
 
@@ -279,6 +320,9 @@ pub struct ModProfile {
     pub file_path: String,
     /// 文件字节数，用于界面展示与「大文件」提示
     pub file_size: u64,
+    /// 完整文件 SHA-256；旧扫描没有摘要时为 None。
+    #[serde(default)]
+    pub file_sha256: Option<String>,
 
     /// 判定出的加载器。读不出元数据时可能是 `Unknown`
     pub loader: Loader,
@@ -329,6 +373,12 @@ pub struct ModProfile {
     /// 缺省成空表即可，救援自然不触发。
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// 保留原生版本要求与关系的依赖详情；旧扫描缺省为空，不改变依赖救援。
+    #[serde(default)]
+    pub dependency_details: Vec<crate::dependency::DependencyDetail>,
+    /// 同一归档内明确声明的其他模组；旧扫描缺省为空。
+    #[serde(default)]
+    pub bundled_mods: Vec<crate::dependency::BundledMod>,
     /// 本模组对外提供的别名。
     ///
     /// Fabric 生态里 `fabric-api` 会声明 `provides: ["fabric"]`，别的模组写
@@ -337,7 +387,7 @@ pub struct ModProfile {
     #[serde(default)]
     pub provides: Vec<String>,
 
-    /// jar 内 `META-INF/jars/` 下的嵌套模组数量。
+    /// jar 内任意路径的嵌套 JAR 数量。
     ///
     /// 只计数不展开：嵌套模组随宿主 jar 一起复制，不需要单独判定。
     /// 但「此 jar 还包着 3 个模组」是用户该知道的事实——它会解释
@@ -374,6 +424,8 @@ impl ModProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ScanStage {
+    /// 正在准备本轮扫描所需的文件身份和缓存。
+    Preparing,
     /// 正在枚举目录下的 jar
     Enumerating {
         /// 目前已发现的 jar 数量
@@ -404,6 +456,13 @@ pub enum ScanStage {
         /// 要查询的条目总数
         total: usize,
     },
+    /// 首轮联网：该 JAR 的全部来源均已返回或结束。
+    OnlineProgress {
+        /// 已结算全部来源的 JAR 数。
+        done: usize,
+        /// 参加首轮联网的 JAR 总数。
+        total: usize,
+    },
     /// 单个模组查询失败，正在重试
     Retrying {
         /// 当前是第几次尝试（从 1 开始）
@@ -420,9 +479,14 @@ pub enum ScanStage {
         /// 待复筛的条目总数
         total: usize,
     },
-    /// 完成
+    /// 分类器结束（也可能是取消），不表示已经完成命令层核验和保存。
     Finished {
-        /// 本次扫描的条目总数
+        /// 本次扫描实际读取的条目数。
+        total: usize,
+    },
+    /// 未取消时，命令层正核验身份并保存本轮分类结果。
+    Finalizing {
+        /// 本次实际处理的条目数；局部复筛不包含旧档案。
         total: usize,
     },
 }
@@ -436,6 +500,9 @@ pub struct ScanSummary {
     pub both_sides: usize,
     /// 判为「仅客户端」的条目数
     pub display_only: usize,
+    /// 有明确证据表明服务端可选的条目数
+    #[serde(default)]
+    pub server_optional: usize,
     /// 仍为「待确认」的条目数
     pub unresolved: usize,
     /// 有来源互相矛盾的条目数
@@ -447,7 +514,7 @@ pub struct ScanSummary {
 }
 
 impl ScanSummary {
-    /// 按一组档案统计出三分类计数与异常计数。
+    /// 按一组档案统计出分类计数与异常计数。
     ///
     /// `elapsed_ms` 由调用方给，因为「这一趟花了多久」只有编排层知道——
     /// 核心层只看得到结果，读不到时钟。
@@ -467,6 +534,7 @@ impl ScanSummary {
             match p.verdict.requirement {
                 SideRequirement::BothSides => s.both_sides += 1,
                 SideRequirement::DisplayOnly => s.display_only += 1,
+                SideRequirement::ServerOptional => s.server_optional += 1,
                 SideRequirement::Unresolved => s.unresolved += 1,
             }
         }
@@ -474,7 +542,7 @@ impl ScanSummary {
     }
 }
 
-/// 把三分类聚合结论映射成可读的一行说明，供报告与导出使用。
+/// 把分类聚合结论映射成可读的一行说明，供报告与导出使用。
 pub fn describe_verdict(v: &Verdict) -> String {
     match v.primary_evidence() {
         Some(e) => format!("{}（{}）", e.rationale, e.provider_label),

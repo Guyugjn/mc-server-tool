@@ -28,6 +28,17 @@ describe("流程共享控件", () => {
     expect(切换).toHaveBeenCalledTimes(1);
   });
 
+  it("任务进度未知时不播报为零，更新真实数值时保留进度节点", () => {
+    const { rerender } = render(<TaskBar task={{ ...任务, status: "running" }} title="生成服务端" />);
+    const 进度 = screen.getByRole("progressbar", { name: "生成服务端" });
+    expect(进度.getAttribute("aria-valuenow")).toBeNull();
+    expect(进度.firstElementChild?.classList.contains("ui-progress-indeterminate")).toBe(true);
+    rerender(<TaskBar task={{ ...任务, status: "running", percent: 37 }} title="生成服务端" />);
+    expect(screen.getByRole("progressbar", { name: "生成服务端" })).toBe(进度);
+    expect(进度.getAttribute("aria-valuenow")).toBe("37");
+    expect(进度.firstElementChild?.classList.contains("ui-progress-value")).toBe(true);
+  });
+
   it("任务失败原因完整换行显示，重试入口保持可用", () => {
     const 重试 = vi.fn();
     render(<TaskBar task={任务} title="生成服务端" onRetry={重试} />);

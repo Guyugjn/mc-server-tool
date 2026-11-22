@@ -16,7 +16,8 @@
  */
 
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Profiler } from "react";
 import { useApp } from "../store/app";
 import type { ModProfile, ScanResult } from "../lib/types";
 
@@ -157,6 +158,35 @@ describe("结果表：虚拟滚动", () => {
 
     // 100 个展开按钮 = 100 行全部在 DOM 里
     expect(screen.getAllByRole("button", { name: /展开详情/ })).toHaveLength(100);
+  }, SLOW_RENDER_TIMEOUT);
+
+  it.each([300, 1500, 10000])("%s 行首提交及隐藏零高恢复均保持有界、表格索引完整", async (total) => {
+    stubLayout();
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(0);
+    const { ResultsTable } = await import("./ResultsTable");
+    const result = makeResult(total);
+    act(() => useApp.setState({ result, live: result.profiles }));
+    const commits: number[] = [];
+    const { container, rerender } = render(<Profiler id="结果表" onRender={() => {
+      commits.push(document.querySelectorAll("tbody tr[data-index]").length);
+    }}><div hidden><ResultsTable /></div></Profiler>);
+    expect(commits[0]).toBeGreaterThan(0);
+    expect(Math.max(...commits)).toBeLessThanOrEqual(60);
+    expect(container.querySelector("table")?.getAttribute("aria-rowcount")).toBe(String(total + 1));
+    for (const row of container.querySelectorAll("tbody tr[data-index]")) {
+      expect(row.getAttribute("aria-rowindex")).toBe(String(Number(row.getAttribute("data-index")) + 2));
+      expect(row.querySelectorAll(".results-row-action")).toHaveLength(2);
+    }
+    for (const spacer of container.querySelectorAll("tbody tr[aria-hidden] > td")) {
+      expect(spacer.getAttribute("colspan")).toBe("5");
+      expect(spacer.querySelector("button")).toBeNull();
+    }
+    rerender(<Profiler id="结果表" onRender={() => commits.push(document.querySelectorAll("tbody tr[data-index]").length)}><div><ResultsTable /></div></Profiler>);
+    const panel = screen.getByRole("tabpanel");
+    panel.focus();
+    fireEvent.keyDown(panel, { key: "End" });
+    expect(useApp.getState().inspectingId).not.toBeNull();
+    expect(Math.max(...commits)).toBeLessThanOrEqual(60);
   }, SLOW_RENDER_TIMEOUT);
 
   it("超过阈值时只渲染可视区附近的行", async () => {

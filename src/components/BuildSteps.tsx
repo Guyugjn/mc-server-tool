@@ -16,12 +16,16 @@ export function BuildSteps({
   reachableStep,
   onSelect,
   blockedReason,
+  navigationLabel = t("build.workspace.currentStep"),
+  stageIdPrefix = "build-stage",
 }: {
   steps: BuildWorkspaceStep[];
   activeStep: number;
   reachableStep: number;
   onSelect: (step: number) => void;
   blockedReason: string;
+  navigationLabel?: string;
+  stageIdPrefix?: string;
 }) {
   const hintId = useId();
   const blockedId = useId();
@@ -47,7 +51,7 @@ export function BuildSteps({
   }
 
   return (
-    <nav className="build-steps" aria-label={t("build.workspace.currentStep")} aria-describedby={hintId}>
+    <nav className="build-steps" aria-label={navigationLabel} aria-describedby={hintId}>
       <p id={hintId} className="sr-only">{t("build.steps.keyboardHint")}</p>
       <ol ref={list} className="build-steps-list" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
         {steps.map((step, index) => {
@@ -68,7 +72,7 @@ export function BuildSteps({
                 data-state={step.state}
                 data-active={active ? "true" : undefined}
                 aria-current={active ? "step" : undefined}
-                aria-controls={`build-stage-${number}`}
+                aria-controls={`${stageIdPrefix}-${number}`}
                 aria-expanded={active}
                 aria-label={`${step.title} · ${status}${viewing ? ` · ${viewing}` : ""}`}
                 aria-describedby={locked ? blockedId : undefined}
@@ -77,14 +81,16 @@ export function BuildSteps({
                 onKeyDown={moveFocus}
                 onClick={() => onSelect(number)}
               >
-                <span className="build-steps-topline">
-                  <span className="build-steps-number" aria-hidden="true">
-                    {step.state === "done" ? <Check size={14} aria-hidden="true" /> : number}
-                  </span>
-                  <span className="build-steps-status">{status}</span>
+                <span className="build-steps-number" aria-hidden="true">
+                  {step.state === "done" ? <Check size={14} aria-hidden="true" /> : number}
                 </span>
-                <span className="build-steps-title">{step.title}</span>
-                {viewing && <span className="build-steps-viewing">{viewing}</span>}
+                <span className="build-steps-copy">
+                  <span className="build-steps-title">{step.title}</span>
+                  <span className="build-steps-meta">
+                    <span className="build-steps-status">{status}</span>
+                    {viewing && <span className="build-steps-viewing"> · {viewing}</span>}
+                  </span>
+                </span>
               </button>
             </li>
           );

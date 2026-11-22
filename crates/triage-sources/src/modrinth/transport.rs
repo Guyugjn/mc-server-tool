@@ -77,8 +77,11 @@ impl ModrinthSource {
                     });
                 }
                 Ok(FetchOutcome::NotFound) => notes.push(format!("{endpoint}未找到此记录")),
-                Ok(FetchOutcome::RateLimited { .. }) => {
-                    notes.push(format!("{endpoint}限流"));
+                Ok(FetchOutcome::RateLimited { retry_after }) => {
+                    notes.push(format!(
+                        "{endpoint}：{}",
+                        triage_net::rate_limit_reason(retry_after)
+                    ));
                     failure = Some(EvidenceKind::RateLimited);
                 }
                 Ok(FetchOutcome::Failed(reason)) => {

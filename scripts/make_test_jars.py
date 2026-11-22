@@ -111,9 +111,9 @@ version = "1.0"
             "id": "quilt_test",
             "version": "1.0.0",
             "metadata": {"name": "Quilt 测试", "description": "测试"},
-            "minecraft": {"environment": "client"},
             "entrypoints": {"client": ["com.example.Client"]},
         },
+        "minecraft": {"environment": "client"},
     }, ensure_ascii=False),
 })
 

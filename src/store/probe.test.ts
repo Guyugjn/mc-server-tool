@@ -113,12 +113,6 @@ function baseConfig() {
     },
     paths: {
       last_mods_dir: null,
-      output_mode: "subdir" as const,
-      server_out_dir: null,
-      client_out_dir: null,
-      pending_out_dir: null,
-      last_export_dir: null,
-      last_build_dir: null,
       last_client_root: null,
     },
     scan: { concurrency: 3, retries: 2 },

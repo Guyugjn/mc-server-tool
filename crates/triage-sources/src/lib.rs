@@ -7,9 +7,13 @@
 //! 挡住后面更强的证据」的问题，而且没法在界面上解释为什么是这个结果。
 
 pub mod curseforge;
+mod file_identity;
 pub mod mcmod;
 pub mod minekuai;
 pub mod modrinth;
+mod probe_context;
+mod url_encoding;
+pub use probe_context::ProbeContext;
 
 use std::time::Instant;
 
@@ -42,6 +46,36 @@ pub trait RemoteSource: Send + Sync {
     /// 真正的错误也应当转成一条无结论的证据，而不是向上抛，因为
     /// 一个来源失败不该让整条判定链中断。
     async fn probe(&self, profile: &ModProfile, http: &HttpClient) -> Vec<Evidence>;
+
+    /// 同轮上下文入口；既有来源无需实现新方法。
+    async fn probe_with_context(
+        &self,
+        profile: &ModProfile,
+        http: &HttpClient,
+        _context: &ProbeContext,
+    ) -> Vec<Evidence> {
+        self.probe(profile, http).await
+    }
+
+    /// 同轮批量上下文入口，默认兼容原批量实现。
+    async fn probe_batch_with_context(
+        &self,
+        profiles: &[ModProfile],
+        http: &HttpClient,
+        _context: &ProbeContext,
+    ) -> Vec<Option<Vec<Evidence>>> {
+        self.probe_batch(profiles, http).await
+    }
+
+    /// 批量预取，结果与输入逐项对应；`None` 交还现有单条查询及重试路径。
+    /// 默认不读取文件、不访问网络，不支持批量的来源保持原有行为。
+    async fn probe_batch(
+        &self,
+        profiles: &[ModProfile],
+        _http: &HttpClient,
+    ) -> Vec<Option<Vec<Evidence>>> {
+        vec![None; profiles.len()]
+    }
 }
 
 /// 给证据补上耗时。
@@ -102,6 +136,38 @@ pub fn inconclusive_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct 默认来源;
+    #[async_trait]
+    impl RemoteSource for 默认来源 {
+        fn id(&self) -> &'static str {
+            "测试"
+        }
+        fn label(&self) -> &'static str {
+            "测试"
+        }
+        async fn probe(&self, _: &ModProfile, _: &HttpClient) -> Vec<Evidence> {
+            panic!("默认批量入口不得调用单条来源");
+        }
+    }
+
+    #[tokio::test]
+    async fn 默认批量入口零读档零查询() {
+        let profile: ModProfile = serde_json::from_value(serde_json::json!({
+            "id":"不存在", "file_name":"missing.jar", "file_path":"不存在的文件.jar", "file_size":1,
+            "loader":"unknown", "metadata_origin":null, "mod_id":"测试", "display_name":"测试",
+            "description":"", "version":"1", "declared_environment":null, "entrypoints":[],
+            "dependency_sides":[], "readable":true, "read_error":null,
+            "verdict":{"requirement":"unresolved","supporting":[],"dissenting":[],"inconclusive":[]}
+        }))
+        .unwrap();
+        let http = HttpClient::new(
+            triage_net::SiteLimiter::new(triage_net::ThrottleConfig::default()),
+            triage_net::Cache::with_default_ttl(),
+        )
+        .unwrap();
+        assert!(默认来源.probe_batch(&[profile], &http).await[0].is_none());
+    }
 
     #[test]
     fn 无结论证据不指向任何分类() {

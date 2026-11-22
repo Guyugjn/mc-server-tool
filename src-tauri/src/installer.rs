@@ -4,13 +4,13 @@
 //!
 //! - **Fabric**：从官方元数据取得安装器地址与 SHA-256，校验后运行服务端安装。
 //! - **Forge / NeoForge**：必须运行官方 Java 安装器。安装器自己去 maven 拉依赖、
-//!   生成 `libraries/` 与 `run.bat`，所以这一步既慢又完全依赖网络。
+//!   生成 `libraries/` 与 `run.bat`。Windows 可提前下载有官方摘要、可复用的工件。
 //!
 //! 共同的底线：
 //!
 //! 1. **版本串先校验再拼 URL**。版本号来自用户输入，也可能来自远端 JSON，
 //!    两者都不可信；拼进 URL 或路径之前必须是白名单里的字符。
-//! 2. **下载流式落盘**。先写 `<目标>.part`，成功才改名；中途取消、失败、
+//! 2. **下载流式落盘**。先写同目录专属临时文件，校验后才发布；中途取消、失败、
 //!    超限都会删掉半成品，目录里不会出现「看起来像成品」的残缺 jar。
 //! 3. **摘要匹配才运行**。官方摘要缺失、格式无效或不匹配时拒绝发布安装器。
 //!    同站点摘要用于校验工件一致性，不替代数字签名，也不验证安装器内部下载的依赖。
@@ -25,6 +25,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod download;
+mod runtime_prefetch;
+use download::{Download, download_to};
+
+use crate::builder::{AutoInstallCapability, LoaderCapabilities};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -60,6 +65,45 @@ const LOG_TAIL_LINES: usize = 12;
 
 /// 安装日志文件名。用户报问题时最常被要求提供的就是它。
 const INSTALL_LOG_NAME: &str = "加载器安装日志.txt";
+const OFFICIAL_LOG_NAME: &str = "官方加载器安装日志.txt";
+
+fn ordinary_log(path: &Path) -> bool {
+    crate::builder::reject_world_link_ancestors(path).is_ok()
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && !crate::builder::world_is_link(&meta))
+}
+
+pub(crate) fn install_log_path(directory: &Path) -> Option<String> {
+    [OFFICIAL_LOG_NAME, INSTALL_LOG_NAME]
+        .into_iter()
+        .map(|name| directory.join(name))
+        .find(|path| ordinary_log(path))
+        .map(|path| path.display().to_string())
+}
+
+pub(crate) async fn record_install_failure(directory: &Path, error: &InstallError) {
+    if install_log_path(directory).is_some() {
+        return;
+    }
+    let path = directory.join(INSTALL_LOG_NAME);
+    if let Err(error) = crate::builder::reject_world_link_ancestors(&path) {
+        tracing::warn!(%error, "无法安全地保存安装失败信息");
+        return;
+    }
+    let result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        file.write_all(error.to_string().as_bytes()).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "保存安装失败日志失败");
+    }
+}
 
 const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions";
 const FORGE_PROMOTIONS_URL: &str =
@@ -88,8 +132,17 @@ type ProgressFn<'a> = &'a (dyn Fn(&str) + Send + Sync);
 /// 下载字节进度回调。`total` 为 0 表示服务器没给 Content-Length。
 type BytesFn<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 
+#[derive(Clone, Copy)]
+struct DownloadFeedback<'a> {
+    progress: ProgressFn<'a>,
+    on_bytes: BytesFn<'a>,
+    installer_mirror: bool,
+}
+
 /// 安装加载器所需的一整套输入。
 pub struct InstallRequest<'a> {
+    /// 优先从固定镜像下载有官方摘要且能被安装器复用的工件。元数据和摘要仍仅走官方。
+    pub installer_mirror: bool,
     /// 目标加载器
     pub loader: Loader,
     /// Minecraft 版本，如 `1.21.1`
@@ -101,14 +154,35 @@ pub struct InstallRequest<'a> {
     /// 服务端目录。不存在会被创建
     pub out_dir: &'a Path,
     /// 返回 true 表示用户要求中止；下载与等待进程时都会检查
-    pub cancel: &'a (dyn Fn() -> bool + Send + Sync),
+    pub cancel: crate::scanner::CancelFn,
     /// 进度文案回调，直接显示给用户
     pub progress: &'a (dyn Fn(&str) + Send + Sync),
     /// 下载字节进度回调
     pub on_bytes: BytesFn<'a>,
 }
 
-pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
+/// 安装失败类别；中文详情不参与取消判定。
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error("{0}")]
+    Cancelled(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl InstallError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+}
+
+impl From<String> for InstallError {
+    fn from(detail: String) -> Self {
+        Self::Failed(detail)
+    }
+}
+
+pub async fn install(req: InstallRequest<'_>) -> Result<InstalledRuntime, InstallError> {
     let InstallRequest {
         loader,
         game_version,
@@ -118,7 +192,13 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
         cancel,
         progress,
         on_bytes,
+        installer_mirror,
     } = req;
+    let feedback = DownloadFeedback {
+        progress,
+        on_bytes,
+        installer_mirror,
+    };
 
     // 版本串是外部输入，先过白名单。trim 只是去掉用户手输时带的空白，
     // 去完仍然要过同一套校验。
@@ -136,15 +216,13 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
 
     // 不支持的加载器先挡掉：不该为它建目录，也不该播报「准备安装」。
     if let Some(msg) = unsupported_loader_error(loader) {
-        return Err(msg.to_string());
+        return Err(InstallError::Failed(msg.to_string()));
     }
 
     ensure_out_dir(out_dir)?;
 
     // 所有支持的加载器都运行经过官方摘要校验的 Java 安装器。
-    if matches!(loader, Loader::Fabric | Loader::Forge | Loader::NeoForge) {
-        check_java(java)?;
-    }
+    check_java(java)?;
 
     progress(&format!(
         "准备安装 {}（Minecraft {game_version}）",
@@ -159,8 +237,7 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
                 java,
                 out_dir,
                 cancel,
-                progress,
-                on_bytes,
+                feedback,
             )
             .await
         }
@@ -171,8 +248,7 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
                 java,
                 out_dir,
                 cancel,
-                progress,
-                on_bytes,
+                feedback,
             )
             .await
         }
@@ -183,28 +259,28 @@ pub async fn install(req: InstallRequest<'_>) -> Result<(), String> {
                 java,
                 out_dir,
                 cancel,
-                progress,
-                on_bytes,
+                feedback,
             )
             .await
         }
         // 入口处已经返回，这里再兜一次；走不到，但也不 panic。
-        other => Err(unsupported_loader_error(other)
+        other => Err((unsupported_loader_error(other)
             .unwrap_or("这个加载器没有可用的安装方式")
-            .to_string()),
+            .to_string())
+        .into()),
     }
 }
 
 /// 本工具装不了的加载器，返回给用户看的原因。
 fn unsupported_loader_error(loader: Loader) -> Option<&'static str> {
-    match loader {
-        Loader::Quilt => Some(
+    match LoaderCapabilities::for_loader(loader).auto_install {
+        AutoInstallCapability::UnsupportedQuilt => Some(
             "Quilt 没有本工具支持的官方服务端安装方式，这一步做不了。下一步：到 Quilt 官网下载安装器手动装一次服务端，或者把加载器换成 Fabric 后重试。",
         ),
-        Loader::Unknown => Some(
+        AutoInstallCapability::UnknownLoader => Some(
             "没有识别出这个整合包用的是哪个加载器，无法安装服务端。下一步：回到上一步手动指定加载器；如果整合包里确实缺加载器信息，只能手动装服务端。",
         ),
-        _ => None,
+        AutoInstallCapability::Supported => None,
     }
 }
 
@@ -216,10 +292,15 @@ async fn install_fabric(
     loader_version: Option<&str>,
     java: &Path,
     out_dir: &Path,
-    cancel: CancelFn<'_>,
-    progress: ProgressFn<'_>,
-    on_bytes: BytesFn<'_>,
-) -> Result<(), String> {
+    cancellation: crate::scanner::CancelFn,
+    feedback: DownloadFeedback<'_>,
+) -> Result<InstalledRuntime, InstallError> {
+    let DownloadFeedback {
+        progress,
+        on_bytes,
+        installer_mirror,
+    } = feedback;
+    let cancel = cancellation.as_ref();
     let client = build_client()?;
 
     let loader = if let Some(v) = loader_version {
@@ -241,6 +322,7 @@ async fn install_fabric(
         &client,
         &Download {
             url: &url,
+            installer_mirror,
             expected: &artifact.digest,
             max_bytes: MAX_DOWNLOAD_BYTES,
             label: "Fabric 官方安装器",
@@ -259,6 +341,18 @@ async fn install_fabric(
         "Fabric 官方安装器下载完成"
     );
 
+    runtime_prefetch::prepare(
+        &client,
+        &dest,
+        out_dir,
+        runtime_prefetch::Target::Fabric {
+            installer_version: &artifact.version,
+        },
+        game_version,
+        cancel,
+        feedback,
+    )
+    .await?;
     let args = fabric_install_args(game_version, &loader, out_dir);
     run_installer_args(
         java,
@@ -270,10 +364,31 @@ async fn install_fabric(
         &args,
     )
     .await?;
-    verify_installed(out_dir, Loader::Fabric)?;
     drop_installer(&dest).await;
+    let properties = out_dir.join("fabric-server-launcher.properties");
+    match tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&properties)
+        .await
+    {
+        Ok(mut file) => file
+            .write_all(b"serverJar=server.jar\n")
+            .await
+            .map_err(|error| format!("写入 Fabric 官方启动属性失败：{error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("创建 Fabric 官方启动属性失败：{error}").into()),
+    }
+    let runtime = InstalledRuntime::capture_on_worker(
+        out_dir,
+        Loader::Fabric,
+        game_version,
+        &loader,
+        cancellation,
+    )
+    .await?;
     progress("Fabric 加载器安装完成");
-    Ok(())
+    Ok(runtime)
 }
 
 /// 解析 Fabric 的最新稳定 loader 版本。
@@ -281,7 +396,7 @@ async fn resolve_fabric_loader(
     client: &reqwest::Client,
     game_version: &str,
     cancel: CancelFn<'_>,
-) -> Result<String, String> {
+) -> Result<String, InstallError> {
     let url = fabric_loader_list_url(game_version);
     let text = get_text(client, &url, cancel, "Fabric 加载器版本列表").await?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -305,7 +420,7 @@ async fn resolve_fabric_loader(
 async fn resolve_fabric_installer(
     client: &reqwest::Client,
     cancel: CancelFn<'_>,
-) -> Result<FabricArtifact, String> {
+) -> Result<FabricArtifact, InstallError> {
     let url = fabric_installer_list_url();
     let text = get_text(client, &url, cancel, "Fabric 安装器版本列表").await?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -331,10 +446,15 @@ async fn install_forge(
     loader_version: Option<&str>,
     java: &Path,
     out_dir: &Path,
-    cancel: CancelFn<'_>,
-    progress: ProgressFn<'_>,
-    on_bytes: BytesFn<'_>,
-) -> Result<(), String> {
+    cancellation: crate::scanner::CancelFn,
+    feedback: DownloadFeedback<'_>,
+) -> Result<InstalledRuntime, InstallError> {
+    let DownloadFeedback {
+        progress,
+        on_bytes,
+        installer_mirror,
+    } = feedback;
+    let cancel = cancellation.as_ref();
     let client = build_client()?;
 
     let loader = if let Some(v) = loader_version {
@@ -357,6 +477,7 @@ async fn install_forge(
         &client,
         &Download {
             url: &url,
+            installer_mirror,
             expected: &digest,
             max_bytes: MAX_DOWNLOAD_BYTES,
             label: "Forge 安装器",
@@ -375,12 +496,34 @@ async fn install_forge(
         "Forge 安装器下载完成"
     );
 
+    runtime_prefetch::prepare(
+        &client,
+        &installer,
+        out_dir,
+        runtime_prefetch::Target::Forge {
+            loader_version: &loader,
+        },
+        game_version,
+        cancel,
+        feedback,
+    )
+    .await?;
     run_installer(java, &installer, out_dir, Loader::Forge, cancel, progress).await?;
-    verify_installed(out_dir, Loader::Forge)?;
-
+    let runtime = prefer_installer_cause(
+        InstalledRuntime::capture_on_worker(
+            out_dir,
+            Loader::Forge,
+            game_version,
+            &loader,
+            cancellation,
+        )
+        .await,
+        out_dir,
+    )
+    .await?;
     drop_installer(&installer).await;
     progress(&format!("Forge {loader} 安装完成"));
-    Ok(())
+    Ok(runtime)
 }
 
 /// 解析 Forge 版本：先看推荐的，没有再退到最新的。
@@ -388,7 +531,7 @@ async fn resolve_forge_version(
     client: &reqwest::Client,
     game_version: &str,
     cancel: CancelFn<'_>,
-) -> Result<String, String> {
+) -> Result<String, InstallError> {
     let url = FORGE_PROMOTIONS_URL;
     let text = get_text(client, url, cancel, "Forge 版本清单").await?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -415,10 +558,15 @@ async fn install_neoforge(
     loader_version: Option<&str>,
     java: &Path,
     out_dir: &Path,
-    cancel: CancelFn<'_>,
-    progress: ProgressFn<'_>,
-    on_bytes: BytesFn<'_>,
-) -> Result<(), String> {
+    cancellation: crate::scanner::CancelFn,
+    feedback: DownloadFeedback<'_>,
+) -> Result<InstalledRuntime, InstallError> {
+    let DownloadFeedback {
+        progress,
+        on_bytes,
+        installer_mirror,
+    } = feedback;
+    let cancel = cancellation.as_ref();
     let client = build_client()?;
 
     // 先算前缀。1.20.1 及更早走的是 Forge 的分支版本线，无论用户是否
@@ -445,6 +593,7 @@ async fn install_neoforge(
         &client,
         &Download {
             url: &url,
+            installer_mirror,
             expected: &digest,
             max_bytes: MAX_DOWNLOAD_BYTES,
             label: "NeoForge 安装器",
@@ -463,6 +612,18 @@ async fn install_neoforge(
         "NeoForge 安装器下载完成"
     );
 
+    runtime_prefetch::prepare(
+        &client,
+        &installer,
+        out_dir,
+        runtime_prefetch::Target::NeoForge {
+            loader_version: &loader,
+        },
+        game_version,
+        cancel,
+        feedback,
+    )
+    .await?;
     run_installer(
         java,
         &installer,
@@ -472,11 +633,21 @@ async fn install_neoforge(
         progress,
     )
     .await?;
-    verify_installed(out_dir, Loader::NeoForge)?;
-
+    let runtime = prefer_installer_cause(
+        InstalledRuntime::capture_on_worker(
+            out_dir,
+            Loader::NeoForge,
+            game_version,
+            &loader,
+            cancellation,
+        )
+        .await,
+        out_dir,
+    )
+    .await?;
     drop_installer(&installer).await;
     progress(&format!("NeoForge {loader} 安装完成"));
-    Ok(())
+    Ok(runtime)
 }
 
 /// 解析 NeoForge 版本：在 maven 元数据里找匹配 Minecraft 版本的最大发布版。
@@ -485,7 +656,7 @@ async fn resolve_neoforge_version(
     game_version: &str,
     prefix: &str,
     cancel: CancelFn<'_>,
-) -> Result<String, String> {
+) -> Result<String, InstallError> {
     let url = NEOFORGE_METADATA_URL;
     let xml = get_text(client, url, cancel, "NeoForge 版本清单").await?;
 
@@ -569,9 +740,9 @@ async fn resolve_fabric_digest(
     url: &str,
     checksum: Option<&str>,
     cancel: CancelFn<'_>,
-) -> Result<ExpectedDigest, String> {
+) -> Result<ExpectedDigest, InstallError> {
     if let Some(value) = checksum {
-        return ExpectedDigest::parse(value, true);
+        return ExpectedDigest::parse(value, true).map_err(InstallError::from);
     }
     let text = get_text(
         client,
@@ -580,52 +751,53 @@ async fn resolve_fabric_digest(
         "Fabric 官方 SHA-256",
     )
     .await?;
-    ExpectedDigest::parse(&text, true)
+    ExpectedDigest::parse(&text, true).map_err(InstallError::from)
 }
 
 async fn resolve_maven_digest(
     client: &reqwest::Client,
     url: &str,
     cancel: CancelFn<'_>,
-) -> Result<ExpectedDigest, String> {
+) -> Result<ExpectedDigest, InstallError> {
     for sha256 in [true, false] {
         let suffix = if sha256 { "sha256" } else { "sha1" };
         let checksum_url = format!("{url}.{suffix}");
         let response = tokio::select! {
             result = client.get(&checksum_url).send() => result.map_err(|e| format!("获取官方文件摘要失败：{e}"))?,
-            () = wait_for_cancel(cancel) => return Err("已取消获取官方文件摘要。".to_string()),
+            () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled("已取消获取官方文件摘要。".to_string())),
         };
         if sha256 && response.status() == reqwest::StatusCode::NOT_FOUND {
             continue;
         }
         if !response.status().is_success() {
-            return Err(format!(
+            return Err((format!(
                 "官方文件摘要不可用（HTTP {}），已拒绝安装。",
                 response.status()
-            ));
+            ))
+            .into());
         }
         let mut response = response;
         let mut bytes = Vec::new();
         while let Some(chunk) = tokio::select! {
             result = response.chunk() => result.map_err(|e| format!("读取官方文件摘要失败：{e}"))?,
-            () = wait_for_cancel(cancel) => return Err("已取消获取官方文件摘要。".to_string()),
+            () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled("已取消获取官方文件摘要。".to_string())),
         } {
             if chunk.len() > 256usize.saturating_sub(bytes.len()) {
-                return Err("官方文件摘要响应超限，已拒绝安装。".to_string());
+                return Err(("官方文件摘要响应超限，已拒绝安装。".to_string()).into());
             }
             bytes.extend_from_slice(&chunk);
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| "官方文件摘要编码无效。".to_string())?;
-        return ExpectedDigest::parse(text, sha256);
+        return ExpectedDigest::parse(text, sha256).map_err(InstallError::from);
     }
-    Err("官方文件摘要缺失，已拒绝安装。".to_string())
+    Err(("官方文件摘要缺失，已拒绝安装。".to_string()).into())
 }
 
-async fn verify_digest(
+async fn digest_matches(
     path: &Path,
     expected: &ExpectedDigest,
     cancel: CancelFn<'_>,
-) -> Result<(), String> {
+) -> Result<bool, InstallError> {
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("读取摘要待校验文件失败：{e}"))?;
@@ -634,7 +806,9 @@ async fn verify_digest(
     let mut buffer = vec![0; 64 * 1024];
     loop {
         if cancel() {
-            return Err("已取消安装器摘要校验。".to_string());
+            return Err(InstallError::Cancelled(
+                "已取消安装器摘要校验。".to_string(),
+            ));
         }
         let size = file
             .read(&mut buffer)
@@ -652,10 +826,7 @@ async fn verify_digest(
         ExpectedDigest::Sha256(value) => (digest_hex(&sha256.finalize()), value),
         ExpectedDigest::Sha1(value) => (digest_hex(&sha1.finalize()), value),
     };
-    if &actual != expected {
-        return Err("安装器与官方文件摘要不一致，已拒绝安装。".to_string());
-    }
-    Ok(())
+    Ok(&actual == expected)
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -693,6 +864,7 @@ fn fabric_install_args(
 /// 加载器安装包不大，卡住超过十分钟基本可以判定网络已经死了。
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .no_gzip()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -763,51 +935,61 @@ async fn get_text(
     url: &str,
     cancel: CancelFn<'_>,
     label: &str,
-) -> Result<String, String> {
+) -> Result<String, InstallError> {
+    let bytes = get_metadata_bytes(client, url, cancel, label).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn get_metadata_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    cancel: CancelFn<'_>,
+    label: &str,
+) -> Result<Vec<u8>, InstallError> {
     if cancel() {
-        return Err(format!(
+        return Err(InstallError::Cancelled(format!(
             "已取消：在获取{label}之前中止。下一步：重新执行安装即可。"
-        ));
+        )));
     }
 
     let mut resp = tokio::select! {
         result = client.get(url).send() => result.map_err(|e| {
             format!("获取{label}失败：请求没有成功（{e}）。地址：{url}。下一步：检查网络、代理与系统时间后重试。")
         })?,
-        () = wait_for_cancel(cancel) => return Err(format!("已取消获取{label}。")),
+        () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled(format!("已取消获取{label}。"))),
     };
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!(
+        return Err((format!(
             "获取{label}失败：服务器返回 HTTP {}。地址：{url}。下一步：确认网络能访问该站点；若是 404，多半是这个游戏版本没有对应的加载器发布。",
             status.as_u16()
-        ));
+        )).into());
     }
 
     if resp
         .content_length()
         .is_some_and(|length| length > MAX_METADATA_BYTES as u64)
     {
-        return Err(format!("{label}响应超过大小上限。地址：{url}。"));
+        return Err((format!("{label}响应超过大小上限。地址：{url}。")).into());
     }
     let mut body = Vec::new();
     loop {
         if cancel() {
-            return Err(format!("已取消获取{label}。"));
+            return Err(InstallError::Cancelled(format!("已取消获取{label}。")));
         }
         let chunk = tokio::select! {
             result = resp.chunk() => result.map_err(|e| format!("读取{label}的响应内容失败：{e}。地址：{url}。"))?,
-            () = wait_for_cancel(cancel) => return Err(format!("已取消获取{label}。")),
+            () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled(format!("已取消获取{label}。"))),
         };
         let Some(chunk) = chunk else { break };
         append_metadata_chunk(&mut body, &chunk)
             .map_err(|()| format!("{label}响应超过大小上限。地址：{url}。"))?;
     }
     if cancel() {
-        return Err(format!("已取消获取{label}。"));
+        return Err(InstallError::Cancelled(format!("已取消获取{label}。")));
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(body)
 }
 
 fn append_metadata_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ()> {
@@ -816,222 +998,6 @@ fn append_metadata_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ()> {
     }
     body.extend_from_slice(chunk);
     Ok(())
-}
-
-/// 一次下载要用到的上下文。
-///
-/// 成组传递而不是摊成长参数列表：`url` 与 `label` 都是字符串，
-/// 分开传很容易写反，而写反的后果是错误信息里带着一个误导人的地址。
-struct Download<'a> {
-    url: &'a str,
-    expected: &'a ExpectedDigest,
-    max_bytes: u64,
-    label: &'a str,
-    cancel: CancelFn<'a>,
-    progress: ProgressFn<'a>,
-    /// 结构化下载进度回调。参数是 (已下载字节, 总字节, 0 表示未知)。
-    ///
-    /// 与 `progress` 分开是因为用途不同：`progress` 是给人看的一句话，
-    /// `on_bytes` 是给进度条用的数字。之前只有前者，界面只能显示一行
-    /// 不断变化的文字，进度条本身没有数据可画。
-    on_bytes: &'a (dyn Fn(u64, u64) + Send + Sync),
-}
-
-/// 流式下载到 `dest`，返回字节数。
-///
-/// 先写 `<dest>.part`，全部写完才 rename。任何一步失败都会删掉 `.part`，
-/// 所以目录里要么是完整的成品，要么什么都没有。
-async fn download_to(
-    client: &reqwest::Client,
-    dl: &Download<'_>,
-    dest: &Path,
-) -> Result<u64, String> {
-    if (dl.cancel)() {
-        return Err(format!(
-            "已取消{}下载。下一步：重新执行安装即可。",
-            dl.label
-        ));
-    }
-
-    let mut resp = tokio::select! {
-        result = client.get(dl.url).send() => result.map_err(|e| {
-            format!("{}下载失败：请求没有发出去或没有收到响应（{e}）。地址：{}。下一步：检查网络与代理设置后重试。", dl.label, dl.url)
-        })?,
-        () = wait_for_cancel(dl.cancel) => return Err(format!("已取消{}下载。", dl.label)),
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "{}下载失败：服务器返回 HTTP {}。地址：{}。下一步：确认版本号是否正确（换一个版本试试），以及下载站是否被网络拦截。",
-            dl.label,
-            status.as_u16(),
-            dl.url
-        ));
-    }
-
-    let total = resp.content_length().unwrap_or(0);
-    if total > dl.max_bytes {
-        return Err(format!("{}超过下载大小上限，已中止。", dl.label));
-    }
-    let part = with_part_suffix(dest);
-
-    // 上一次留下的半成品不该参与这次校验
-    let _ = tokio::fs::remove_file(&part).await;
-
-    let mut file = tokio::fs::File::create(&part).await.map_err(|e| {
-        format!(
-            "无法创建临时文件「{}」：{e}。下一步：确认输出目录可写、磁盘还有空间。",
-            part.display()
-        )
-    })?;
-
-    let result = pump_body(&mut resp, &mut file, dl, total).await;
-
-    let written = match result {
-        Ok(n) => n,
-        Err(e) => {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(e);
-        }
-    };
-
-    // 声明了长度就必须下满。
-    //
-    // 之前 `total` 只用来拼进度文案，从不参与校验：代理返回 200 + 错误页、
-    // 或连接中途被切断时，一个残缺/错误文件会被 rename 成正式名字，
-    // 界面还播报「下载完成（0.1 MB）」——一个 300 MB 的安装包显示 0.1 MB
-    // 却没有任何告警。随后拿它去跑 `java -jar`，报的是
-    // `Invalid or corrupted jarfile`，而错误建议把用户引向
-    // 「Java 版本不对 / maven 不通 / libraries 残留」，全是错的。
-    if total > 0 && written != total {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{}下载不完整：只收到 {written} / {total} 字节。地址：{}。下一步：多半是网络中断或被代理劫持，重试一次；若反复如此，换个网络环境。",
-            dl.label, dl.url
-        ));
-    }
-
-    if let Err(e) = file.flush().await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "写入临时文件「{}」失败：{e}。下一步：检查磁盘空间与输出目录权限后重试。",
-            part.display()
-        ));
-    }
-    drop(file);
-
-    let validation = async {
-        verify_digest(&part, dl.expected, dl.cancel).await?;
-        verify_zip_magic(&part).await?;
-        verify_jar_structure(&part).await
-    }
-    .await;
-    if let Err(e) = validation {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{}下载到的不是有效的 jar 包：{e}。地址：{}。下一步：确认下载地址没有被网络中间设备替换成提示页，然后重试。",
-            dl.label, dl.url
-        ));
-    }
-
-    if (dl.cancel)() {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!("已取消{}下载。", dl.label));
-    }
-
-    if let Err(e) = tokio::fs::rename(&part, dest).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "下载完成但无法保存为「{}」：{e}。下一步：确认目标文件没有被其它程序（解压软件、杀毒软件、上一次的安装进程）占用后重试。",
-            dest.display()
-        ));
-    }
-
-    (dl.progress)(&format!(
-        "{}下载完成（{:.1} MB）",
-        dl.label,
-        written as f64 / (1024.0 * 1024.0)
-    ));
-
-    Ok(written)
-}
-
-/// 逐块读响应体并写盘，边写边看取消标志与体积上限。
-///
-/// 用 `chunk()` 而不是 `bytes()`：后者会把整个安装包读进内存，
-/// 几十 MB 的包在低配机器上足以把界面卡住。
-async fn pump_body(
-    resp: &mut reqwest::Response,
-    file: &mut tokio::fs::File,
-    dl: &Download<'_>,
-    total: u64,
-) -> Result<u64, String> {
-    let mut written: u64 = 0;
-    let mut reported: u64 = 0;
-
-    loop {
-        if (dl.cancel)() {
-            return Err(format!(
-                "已取消{}下载。下一步：重新执行安装即可。",
-                dl.label
-            ));
-        }
-
-        let chunk = tokio::select! {
-            result = resp.chunk() => result.map_err(|e| {
-                format!("{}下载中断：{e}。地址：{}。下一步：检查网络稳定性后重试（已经下载的部分会被丢弃）。", dl.label, dl.url)
-            })?,
-            () = wait_for_cancel(dl.cancel) => return Err(format!("已取消{}下载。", dl.label)),
-        };
-
-        let Some(chunk) = chunk else { break };
-
-        if written.saturating_add(chunk.len() as u64) > dl.max_bytes {
-            return Err(format!(
-                "{}超过下载大小上限，已中止。地址：{}。下一步：确认下载地址指向的确实是安装包；这通常意味着服务器返回了错误页面或者选错了版本。",
-                dl.label, dl.url
-            ));
-        }
-
-        file.write_all(&chunk).await.map_err(|e| {
-            format!(
-                "写入{}到磁盘失败：{e}。下一步：检查磁盘空间与输出目录权限后重试。",
-                dl.label
-            )
-        })?;
-
-        written += chunk.len() as u64;
-
-        let step = written / PROGRESS_STEP_BYTES;
-        if step > reported {
-            reported = step;
-            let total_text = if total > 0 {
-                format!(" / {:.1} MB", total as f64 / (1024.0 * 1024.0))
-            } else {
-                String::new()
-            };
-            (dl.progress)(&format!(
-                "正在下载{}：{:.1} MB{total_text}",
-                dl.label,
-                written as f64 / (1024.0 * 1024.0)
-            ));
-            // 给进度条用的结构化数字，与上面那句人话同步发
-            (dl.on_bytes)(written, total);
-        }
-    }
-
-    // 收尾时补一次，保证进度条能走到 100%——
-    // 最后一段不足 PROGRESS_STEP_BYTES 时上面那个分支不会触发
-    (dl.on_bytes)(written, total.max(written));
-    if (dl.cancel)() {
-        return Err(format!("已取消{}下载。", dl.label));
-    }
-
-    Ok(written)
 }
 
 /* ───────────────────────── 运行安装器 ───────────────────────── */
@@ -1047,7 +1013,7 @@ async fn run_installer(
     loader: Loader,
     cancel: CancelFn<'_>,
     progress: ProgressFn<'_>,
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     let args = vec![
         std::ffi::OsString::from("--installServer"),
         out_dir.as_os_str().to_owned(),
@@ -1063,22 +1029,29 @@ async fn run_installer_args(
     cancel: CancelFn<'_>,
     progress: ProgressFn<'_>,
     args: &[std::ffi::OsString],
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     if cancel() {
-        return Err("已取消加载器安装。".to_string());
+        return Err(InstallError::Cancelled("已取消加载器安装。".to_string()));
     }
     let log_path = out_dir.join(INSTALL_LOG_NAME);
-    let log_file = tokio::fs::File::create(&log_path).await.map_err(|e| {
-        format!(
-            "无法创建安装日志「{}」：{e}。下一步：确认输出目录可写，或换一个输出目录。",
-            log_path.display()
-        )
-    })?;
+    let log_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&log_path)
+        .await
+        .map_err(|e| {
+            format!(
+                "无法创建安装日志「{}」：{e}。下一步：确认程序数据目录可写后重试。",
+                log_path.display()
+            )
+        })?;
 
     let sink = Arc::new(Mutex::new(LogSink {
         file: log_file,
         written: 0,
         truncated: false,
+        error: None,
+        write_failed: false,
     }));
 
     let mut cmd = crate::proc::hidden_tokio(java);
@@ -1088,11 +1061,12 @@ async fn run_installer_args(
         .current_dir(out_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     progress("正在启动 Java 安装器（首次安装要下载依赖，可能需要几分钟）…");
     if cancel() {
-        return Err("已取消加载器安装。".to_string());
+        return Err(InstallError::Cancelled("已取消加载器安装。".to_string()));
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -1112,10 +1086,16 @@ async fn run_installer_args(
         handles.push(spawn_pipe_logger(stderr, Arc::clone(&sink)));
     }
 
+    let _logger_guard = PipeLoggerGuard(
+        handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect(),
+    );
     let deadline = tokio::time::Instant::now() + INSTALL_TIMEOUT;
     let mut last_report = tokio::time::Instant::now();
     let mut status: Option<std::process::ExitStatus> = None;
-    let mut interrupted: Option<String> = None;
+    let mut interrupted: Option<InstallError> = None;
 
     loop {
         match child.try_wait() {
@@ -1125,28 +1105,28 @@ async fn run_installer_args(
             }
             Ok(None) => {}
             Err(e) => {
-                interrupted = Some(format!(
+                interrupted = Some(InstallError::Failed(format!(
                     "无法获取 Java 安装器进程状态：{e}。日志：{}。下一步：到输出目录看一眼日志末尾，再重试安装。",
                     log_path.display()
-                ));
+                )));
                 break;
             }
         }
 
         if cancel() {
-            interrupted = Some(format!(
-                "安装已取消，Java 安装器进程已被终止。日志：{}。下一步：输出目录里可能留下未完成的文件，重新执行安装会覆盖它们。",
+            interrupted = Some(InstallError::Cancelled(format!(
+                "安装已取消，正在回收 Java 安装器进程。日志：{}。下一步：本轮可能留下未完成的文件，重新生成时会另建批次。",
                 log_path.display()
-            ));
+            )));
             break;
         }
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            interrupted = Some(format!(
+            interrupted = Some(InstallError::Failed(format!(
                 "Java 安装器运行超过 15 分钟仍未结束，已终止。日志：{}。下一步：确认网络能访问 maven 仓库（Forge 要拉几百个依赖），网络慢时先关掉其它下载任务再重试。",
                 log_path.display()
-            ));
+            )));
             break;
         }
 
@@ -1159,44 +1139,72 @@ async fn run_installer_args(
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 
-    if interrupted.is_some() {
-        kill_and_wait(&mut child).await;
-    }
+    let mut cleanup_errors = if interrupted.is_some() {
+        kill_and_wait(&mut child).await
+    } else {
+        Vec::new()
+    };
 
-    // 进程退出（或被杀）之后管道读到 EOF，两个写日志的任务会自己收尾。
-    // 这里给个上限，避免某个任务卡住把整个安装拖住。
-    for handle in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
-    }
-
+    let mut log_errors = finish_pipe_loggers(handles, Duration::from_secs(10)).await;
+    log_errors.append(&mut cleanup_errors);
     {
         let mut guard = sink.lock().await;
         if guard.truncated {
             let note = format!("\n[日志超过 {MAX_LOG_BYTES} 字节上限，后面的内容已省略]\n");
-            let _ = guard.file.write_all(note.as_bytes()).await;
+            if let Err(error) = guard.file.write_all(note.as_bytes()).await {
+                log_errors.push(format!("写入日志截断说明失败：{error}"));
+            }
         }
-        let _ = guard.file.flush().await;
+        guard.finish().await;
+        if let Some(error) = &guard.error {
+            log_errors.push(error.clone());
+        }
     }
+    let log_detail = if log_errors.is_empty() {
+        String::new()
+    } else {
+        let detail = format!("安装日志不完整：{}", log_errors.join("；"));
+        tracing::warn!(log = %log_path.display(), detail = %detail, "安装日志记录失败");
+        progress(&detail);
+        format!("\n{detail}")
+    };
 
+    retain_official_log(installer, out_dir).await;
     if let Some(reason) = interrupted {
-        return Err(reason);
+        if !log_detail.is_empty() {
+            return Err(InstallError::Failed(format!("{reason}{log_detail}")));
+        }
+        return Err(match reason {
+            InstallError::Cancelled(detail) => {
+                InstallError::Cancelled(format!("{detail}{log_detail}"))
+            }
+            InstallError::Failed(detail) => InstallError::Failed(format!("{detail}{log_detail}")),
+        });
     }
 
     let Some(status) = status else {
-        return Err(format!(
+        return Err((format!(
             "Java 安装器没有给出退出状态，无法判断是否装好。日志：{}。下一步：把日志末尾的内容提供给维护者排查。",
             log_path.display()
-        ));
+        )).into());
     };
 
     if status.success() {
+        if !log_detail.is_empty() {
+            return Err((format!(
+                "加载器安装器退出码为0，但诊断记录未完整保存，不能确认本轮安装记录完整。日志：{}{log_detail}",
+                log_path.display()
+            )).into());
+        }
         return Ok(());
     }
 
     let code = status
         .code()
         .map_or_else(|| "未知（进程被强制终止）".to_string(), |c| c.to_string());
+    let log_path = install_log_path(out_dir).map_or(log_path, PathBuf::from);
     let tail = read_log_tail(&log_path).await;
+    let diagnosis = certificate_failure(&log_path).await.unwrap_or_default();
 
     tracing::warn!(
         code = %code,
@@ -1205,40 +1213,41 @@ async fn run_installer_args(
         "加载器安装器执行失败"
     );
 
-    Err(format!(
-        "{} 安装器执行失败：Java 进程退出码 {code}。日志：{}\n—— 日志末尾 ——\n{tail}\n—— 下一步 ——\n{}",
+    Err((format!(
+        "{} 安装器执行失败：Java 进程退出码 {code}。{diagnosis}日志：{}{log_detail}\n—— 日志末尾 ——\n{tail}\n—— 下一步 ——\n{}",
         loader.label(),
         log_path.display(),
         installer_failure_advice(loader)
-    ))
+    )).into())
 }
 
 /// 杀掉子进程并等它真的退出。
 ///
 /// 只 `kill` 不 `wait` 会留下僵尸进程，Windows 上也一样占句柄。
-async fn kill_and_wait(child: &mut tokio::process::Child) {
-    if let Err(e) = child.start_kill() {
-        tracing::warn!(error = %e, "终止 Java 安装器进程失败");
+async fn kill_and_wait(child: &mut tokio::process::Child) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(error) = child.start_kill() {
+        errors.push(format!("终止 Java 安装器进程失败：{error}"));
     }
-    if tokio::time::timeout(Duration::from_secs(15), child.wait())
-        .await
-        .is_err()
-    {
-        tracing::warn!("等待 Java 安装器进程退出超时");
+    match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => errors.push(format!("等待 Java 安装器进程退出失败：{error}")),
+        Err(_) => errors.push("等待 Java 安装器进程退出超时，无法确认已回收".into()),
     }
+    errors
 }
 
 /// 安装器失败时给用户的操作建议。退出码本身信息量很低，提示要具体。
 fn installer_failure_advice(loader: Loader) -> &'static str {
     match loader {
         Loader::Forge => {
-            "先看日志末尾的报错行。常见原因有三类：Java 版本不对（1.20.1 要 Java 17，1.20.5 以后要 Java 21）；网络到 maven.minecraftforge.net 不通或被限速；输出目录里残留了上一次失败的 libraries。对应处理：换更高的 Java、换网络环境、清空输出目录后重试。"
+            "先看日志末尾的报错行。常见原因有三类：Java 版本不对（1.20.1 要 Java 17，1.20.5 以后要 Java 21）；官方依赖站点不可达、网络证书或 Java 信任配置异常；安装器自身运行异常。请按日志核对后重试。"
         }
         Loader::NeoForge => {
-            "先看日志末尾的报错行。常见原因有三类：Java 版本不对（NeoForge 1.20.2 起要 Java 17，1.21 起要 Java 21）；网络到 maven.neoforged.net 不通；输出目录里残留了上一次失败的 libraries。对应处理：换更高的 Java、换网络环境、清空输出目录后重试。"
+            "先看日志末尾的报错行。常见原因有三类：Java 版本不对（NeoForge 1.20.2 起要 Java 17，1.21 起要 Java 21）；官方依赖站点不可达、网络证书或 Java 信任配置异常；安装器自身运行异常。请按日志核对后重试。"
         }
         _ => {
-            "先看日志末尾的报错行。多数情况是 Java 版本不符或依赖下载被网络中断，换一个 Java 版本或换网络后清空输出目录重试。"
+            "先看日志末尾的报错行。多数情况是 Java 版本不符或依赖下载被网络中断，请按日志核对 Java 和网络后重试。"
         }
     }
 }
@@ -1253,10 +1262,24 @@ struct LogSink {
     file: tokio::fs::File,
     written: u64,
     truncated: bool,
+    error: Option<String>,
+    write_failed: bool,
 }
 
 impl LogSink {
+    async fn finish(&mut self) {
+        // Tokio文件写入可能先进入缓冲，flush时才返回底层错误。
+        if let Err(error) = self.file.flush().await {
+            self.write_failed = true;
+            self.error
+                .get_or_insert_with(|| format!("写入安装日志失败（刷新）：{error}"));
+        }
+    }
+
     async fn push(&mut self, bytes: &[u8]) {
+        if self.write_failed {
+            return;
+        }
         if self.written >= MAX_LOG_BYTES {
             self.truncated = true;
             return;
@@ -1269,13 +1292,53 @@ impl LogSink {
             bytes
         };
 
-        if self.file.write_all(slice).await.is_ok() {
-            self.written += slice.len() as u64;
+        match self.file.write_all(slice).await {
+            Ok(()) => self.written += slice.len() as u64,
+            Err(error) => {
+                self.write_failed = true;
+                self.error
+                    .get_or_insert_with(|| format!("写入安装日志失败：{error}"));
+            }
         }
         if slice.len() < bytes.len() {
             self.truncated = true;
         }
     }
+}
+
+/// 安装 future 被丢弃时停止日志任务；正常路径仍显式等待任务收尾。
+struct PipeLoggerGuard(Vec<tokio::task::AbortHandle>);
+
+impl Drop for PipeLoggerGuard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// 超时后中止并等待日志任务，避免迟到写入脱离本轮。
+async fn finish_pipe_loggers(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    timeout: Duration,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for mut handle in handles {
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("安装日志任务失败：{error}")),
+            Err(_) => {
+                handle.abort();
+                match handle.await {
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => errors.push(format!("安装日志任务收尾失败：{error}")),
+                    Ok(()) => {}
+                }
+                errors.push("等待安装日志任务结束超时，已中止并回收".into());
+            }
+        }
+    }
+    errors
 }
 
 /// 把一个管道读完并写进日志。管道关闭（进程退出）时任务自然结束。
@@ -1287,10 +1350,14 @@ where
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match reader.read(&mut buf).await {
-                // 读到 0 字节表示管道对端关闭（进程退出），任务自然结束；
-                // 读出错（句柄失效等）同样结束。两种情况都是静默终止，
-                // 不需要区分——真实成败由进程退出码决定，不在这里判断。
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(error) => {
+                    sink.lock()
+                        .await
+                        .error
+                        .get_or_insert_with(|| format!("读取安装器输出失败：{error}"));
+                    break;
+                }
                 Ok(n) => {
                     let mut guard = sink.lock().await;
                     guard.push(&buf[..n]).await;
@@ -1318,7 +1385,12 @@ async fn read_log_tail(path: &Path) -> String {
     }
 
     let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).await.is_err() {
+    if file
+        .take(LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .await
+        .is_err()
+    {
         return "（无法读取安装日志）".to_string();
     }
 
@@ -1343,10 +1415,139 @@ async fn read_log_tail(path: &Path) -> String {
     }
 }
 
+async fn retain_official_log(installer: &Path, out_dir: &Path) {
+    let original = installer.with_extension("jar.log");
+    if !ordinary_log(&original) {
+        return;
+    }
+    let retained = out_dir.join(OFFICIAL_LOG_NAME);
+    let result = async {
+        let mut source = tokio::fs::File::open(&original).await?.take(MAX_LOG_BYTES);
+        let mut target = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&retained)
+            .await?;
+        if tokio::io::copy(&mut source, &mut target).await? == MAX_LOG_BYTES {
+            target
+                .write_all("\n[官方安装日志摘录限 8 MiB]\n".as_bytes())
+                .await?;
+        }
+        target.flush().await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "无法完整保存官方安装日志副本");
+    }
+}
+
+async fn certificate_failure(path: &Path) -> Option<&'static str> {
+    if !ordinary_log(path) {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_BYTES)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    certificate_failure_detail(&String::from_utf8_lossy(&bytes))
+}
+
+const MOJANG_INSTALL_HOSTS: [&str; 4] = [
+    "libraries.minecraft.net",
+    "launchermeta.mojang.com",
+    "piston-meta.mojang.com",
+    "sessionserver.mojang.com",
+];
+const MOJANG_LOOPBACK_HINT: &str = "四个 Mojang 依赖域名均指向本机回环地址。请检查 hosts；如果使用了代理、加速器或 HTTPS 拦截，请先暂停对这些域名的重定向或流量检查，或让这些域名正常直连，再重试。";
+
+fn certificate_failure_detail(body: &str) -> Option<&'static str> {
+    if !body.contains("PKIX path building failed")
+        && !body.contains("unable to find valid certification path")
+    {
+        return None;
+    }
+    if MOJANG_INSTALL_HOSTS.iter().all(|host| {
+        let mut entries = body
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim().strip_prefix(host)?.strip_prefix(" [")?;
+                line.strip_suffix(']')
+            })
+            .peekable();
+        entries.peek().is_some()
+            && entries.all(|addresses| {
+                addresses.split(',').all(|address| {
+                    address
+                        .trim()
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(is_loopback)
+                })
+            })
+    }) {
+        return Some(
+            "Java 无法验证依赖服务器的 TLS 证书链（PKIX），且安装器日志显示四个 Mojang 依赖域名均指向本机回环地址。请检查 hosts；如果使用了代理、加速器或 HTTPS 拦截，请先暂停对这些域名的重定向或流量检查，或让这些域名正常直连，再重试。",
+        );
+    }
+    Some(
+        "Java 无法验证依赖服务器的 TLS 证书链（PKIX）。请检查系统时间及 Java 的证书信任配置；如果使用代理、加速器或 HTTPS 拦截，请检查其证书及重定向配置后重试。",
+    )
+}
+
+fn is_loopback(address: std::net::IpAddr) -> bool {
+    address.is_loopback()
+        || matches!(address, std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()))
+}
+
+pub(crate) async fn mojang_resolution_warning(loader: Loader) -> Option<&'static str> {
+    if !matches!(loader, Loader::Forge | Loader::NeoForge) {
+        return None;
+    }
+    let all_loopback = tokio::time::timeout(Duration::from_millis(1200), async {
+        async fn only_loopback(host: &str) -> bool {
+            let Ok(mut addresses) = tokio::net::lookup_host((host, 443)).await else {
+                return false;
+            };
+            addresses
+                .next()
+                .is_some_and(|first| is_loopback(first.ip()))
+                && addresses.all(|address| is_loopback(address.ip()))
+        }
+        let [a, b, c, d] = MOJANG_INSTALL_HOSTS;
+        let (a, b, c, d) = tokio::join!(
+            only_loopback(a),
+            only_loopback(b),
+            only_loopback(c),
+            only_loopback(d)
+        );
+        a && b && c && d
+    })
+    .await
+    .unwrap_or(false);
+    all_loopback.then_some(MOJANG_LOOPBACK_HINT)
+}
+
+async fn prefer_installer_cause<T>(
+    result: Result<T, InstallError>,
+    out_dir: &Path,
+) -> Result<T, InstallError> {
+    let Err(InstallError::Failed(detail)) = result else {
+        return result;
+    };
+    let Some(log) = install_log_path(out_dir) else {
+        return Err(detail.into());
+    };
+    match certificate_failure(Path::new(&log)).await {
+        Some(cause) => Err(format!("{cause}\n{detail}\n安装日志：{log}").into()),
+        None => Err(format!("{detail}\n安装日志：{log}").into()),
+    }
+}
+
 /// 安装成功后清掉安装器本体。
 ///
 /// 安装器只在这一次有用；留着会让服务端目录里混进一个和开服无关的 jar，
-/// 用户分不清该双击哪个。失败时故意保留——重试就不用再下一次。
+/// 用户分不清该双击哪个。失败时保留文件供本轮排查。
 async fn drop_installer(installer: &Path) {
     if let Err(e) = tokio::fs::remove_file(installer).await {
         tracing::warn!(error = %e, file = %installer.display(), "清理安装器临时文件失败");
@@ -1393,8 +1594,14 @@ fn is_version_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')
 }
 
+/// 下载落盘拒绝经过符号链接及重解析点。
+fn supervise_destination(path: &Path) -> Result<(), String> {
+    crate::builder::reject_world_link_ancestors(path)
+}
+
 /// 输出目录必须存在且确实是目录。
 fn ensure_out_dir(out_dir: &Path) -> Result<(), String> {
+    supervise_destination(out_dir)?;
     if out_dir.is_dir() {
         return Ok(());
     }
@@ -1409,7 +1616,8 @@ fn ensure_out_dir(out_dir: &Path) -> Result<(), String> {
             "无法创建输出目录「{}」：{e}。下一步：换一个可写的位置（避开 C:\\Program Files 这类需要管理员权限的目录），并确认磁盘没满。",
             out_dir.display()
         )
-    })
+    })?;
+    supervise_destination(out_dir)
 }
 
 /// Java 可执行文件的存在性检查。
@@ -1427,36 +1635,212 @@ fn check_java(java: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 装完之后的保守校验：安装器说成功不算数，得看到它承诺产出的东西。
-fn verify_installed(out_dir: &Path, loader: Loader) -> Result<(), String> {
-    if installed_artifacts_present(out_dir, loader) {
-        return Ok(());
-    }
-
-    let expect = match loader {
-        Loader::Fabric => "fabric-server-launch.jar",
-        Loader::Forge | Loader::NeoForge => "run.bat 或 run.sh",
-        _ => "加载器产物",
-    };
-
-    Err(format!(
-        "加载器安装未完成：安装器没有报错，但输出目录「{}」里找不到 {expect}。下一步：打开同目录下的「{INSTALL_LOG_NAME}」，看安装器最后停在哪一步；最常见的原因是依赖下载被网络中断，清空该目录后重试一次。",
-        out_dir.display()
-    ))
+/// 安装完成后绑定的启动入口。三个脚本和验证共用此处确认的相对路径。
+#[derive(Debug, Clone)]
+pub(crate) enum RuntimeLaunch {
+    FabricJar(PathBuf),
+    ArgFiles {
+        loader: Loader,
+        windows: PathBuf,
+        unix: Option<PathBuf>,
+    },
 }
 
-/// 判断加载器产物是否已经出现在目录里。
-///
-/// Forge/NeoForge 只认 `run.bat` / `run.sh`：`libraries` 目录在安装器
-/// **中途**就会建出来，拿它当判据会在依赖还没下完时误判成功。
-fn installed_artifacts_present(out_dir: &Path, loader: Loader) -> bool {
-    match loader {
-        Loader::Fabric => out_dir.join("fabric-server-launch.jar").is_file(),
-        Loader::Forge | Loader::NeoForge => {
-            out_dir.join("run.bat").is_file() || out_dir.join("run.sh").is_file()
+impl RuntimeLaunch {
+    pub(crate) fn loader(&self) -> Loader {
+        match self {
+            Self::FabricJar(_) => Loader::Fabric,
+            Self::ArgFiles { loader, .. } => *loader,
         }
-        _ => false,
     }
+    pub(crate) fn arg_file(&self, unix_target: bool) -> Option<&Path> {
+        match self {
+            Self::ArgFiles { unix, .. } if unix_target => unix.as_deref(),
+            Self::ArgFiles { windows, .. } => Some(windows),
+            Self::FabricJar(_) => None,
+        }
+    }
+}
+
+pub(crate) const FABRIC_LAUNCH_JAR: &str = "fabric-server-launch.jar";
+
+/// 不扫描其它版本；仅接受本次官方安装的 Maven 坐标和入口工件。
+#[derive(Debug, Clone)]
+pub struct InstalledRuntime {
+    loader_version: String,
+    launch: RuntimeLaunch,
+    fingerprints: Vec<(PathBuf, Option<[u8; 32]>)>,
+}
+
+impl InstalledRuntime {
+    async fn capture_on_worker(
+        out_dir: &Path,
+        loader: Loader,
+        game_version: &str,
+        loader_version: &str,
+        cancel: crate::scanner::CancelFn,
+    ) -> Result<Self, InstallError> {
+        if cancel() {
+            return Err(InstallError::Cancelled("安装已取消。".into()));
+        }
+        let out_dir = out_dir.to_path_buf();
+        let game_version = game_version.to_owned();
+        let loader_version = loader_version.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Self::capture(
+                &out_dir,
+                loader,
+                &game_version,
+                &loader_version,
+                cancel.as_ref(),
+            )
+        })
+        .await
+        .map_err(|error| InstallError::Failed(format!("加载器工件检查任务失败：{error}")))?
+    }
+
+    pub(crate) fn capture(
+        out_dir: &Path,
+        loader: Loader,
+        game_version: &str,
+        loader_version: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, InstallError> {
+        validate_version(game_version, "Minecraft 版本")?;
+        validate_version(loader_version, "加载器版本")?;
+        let mut fingerprints = Vec::new();
+        let mut record = |relative: PathBuf, required: bool| -> Result<bool, InstallError> {
+            let content = runtime_fingerprint(&out_dir.join(&relative), cancel)?;
+            if required && content.is_none() {
+                return Err(InstallError::Failed(format!(
+                    "加载器安装未完成：缺少本次安装的工件 {}。请检查「{INSTALL_LOG_NAME}」并重新生成。",
+                    relative.display()
+                )));
+            }
+            let present = content.is_some();
+            fingerprints.push((relative, content));
+            Ok(present)
+        };
+        let launch = match loader {
+            Loader::Fabric => {
+                let jar = PathBuf::from(FABRIC_LAUNCH_JAR);
+                record(jar.clone(), true)?;
+                record(PathBuf::from("server.jar"), true)?;
+                record(PathBuf::from("fabric-server-launcher.properties"), false)?;
+                RuntimeLaunch::FabricJar(jar)
+            }
+            Loader::Forge | Loader::NeoForge => {
+                let base = if loader == Loader::Forge {
+                    Path::new("libraries/net/minecraftforge/forge")
+                        .join(format!("{game_version}-{loader_version}"))
+                } else {
+                    Path::new("libraries/net/neoforged/neoforge").join(loader_version)
+                };
+                let windows = base.join("win_args.txt");
+                let unix = base.join("unix_args.txt");
+                record(windows.clone(), true)?;
+                let has_unix = record(unix.clone(), false)?;
+                let has_bat = record(PathBuf::from("run.bat"), false)?;
+                let has_sh = record(PathBuf::from("run.sh"), false)?;
+                if !has_bat && !has_sh {
+                    return Err(InstallError::Failed(format!(
+                        "加载器安装未完成：缺少 run.bat 或 run.sh。请检查「{INSTALL_LOG_NAME}」并重新生成。"
+                    )));
+                }
+                RuntimeLaunch::ArgFiles {
+                    loader,
+                    windows,
+                    unix: has_unix.then_some(unix),
+                }
+            }
+            _ => return Err(InstallError::Failed("不支持的加载器。".into())),
+        };
+        Ok(Self {
+            loader_version: loader_version.to_owned(),
+            launch,
+            fingerprints,
+        })
+    }
+
+    pub(crate) fn launch(&self) -> &RuntimeLaunch {
+        &self.launch
+    }
+
+    pub(crate) fn loader_version(&self) -> &str {
+        &self.loader_version
+    }
+
+    pub(crate) fn verify(
+        &self,
+        out_dir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), InstallError> {
+        for (relative, expected) in &self.fingerprints {
+            if runtime_fingerprint(&out_dir.join(relative), cancel)? != *expected {
+                return Err(InstallError::Failed(format!(
+                    "加载器启动工件在官方安装后发生变化：{}。已停止，请选择空目录重新生成。",
+                    relative.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn runtime_fingerprint(
+    path: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<[u8; 32]>, InstallError> {
+    use std::io::Read;
+    let cancelled = || InstallError::Cancelled("加载器工件检查已取消。".into());
+    if cancel() {
+        return Err(cancelled());
+    }
+    crate::builder::reject_world_link_ancestors(path)?;
+    let io_error =
+        |error| InstallError::Failed(format!("读取加载器工件 {} 失败：{error}", path.display()));
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    let invalid = || {
+        InstallError::Failed(format!(
+            "加载器工件不是允许大小的普通文件：{}",
+            path.display()
+        ))
+    };
+    let is_regular = |metadata: &std::fs::Metadata| {
+        metadata.is_file()
+            && !crate::builder::world_is_link(metadata)
+            && metadata.len() <= MAX_DOWNLOAD_BYTES
+    };
+    if !is_regular(&metadata) {
+        return Err(invalid());
+    }
+    let file = std::fs::File::open(path).map_err(io_error)?;
+    if !is_regular(&file.metadata().map_err(io_error)?) {
+        return Err(invalid());
+    }
+    let mut file = file.take(MAX_DOWNLOAD_BYTES + 1);
+    let mut digest = sha2::Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = vec![0_u8; 32 * 1024];
+    loop {
+        if cancel() {
+            return Err(cancelled());
+        }
+        let count = file.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        if bytes > MAX_DOWNLOAD_BYTES {
+            return Err(invalid());
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(Some(digest.finalize().into()))
 }
 
 /// 目录里已经有加载器文件时提醒一句：这次安装会覆盖它们。
@@ -1682,23 +2066,259 @@ fn pick_neoforge_version(versions: &[String], prefix: &str) -> Option<String> {
     stable.or(any).cloned()
 }
 
-/// 下载中的文件先落在 `<目标>.part`，写完再改名。
-fn with_part_suffix(dest: &Path) -> PathBuf {
-    let mut p = dest.as_os_str().to_os_string();
-    p.push(".part");
-    PathBuf::from(p)
-}
-
 /* ───────────────────────── 测试 ───────────────────────── */
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct TestDirectory(PathBuf);
+    #[tokio::test]
+    async fn 摘要读取失败不因取消标志为真改判取消() {
+        let dir = TestDirectory::new();
+        let expected = ExpectedDigest::Sha256("0".repeat(64));
+        let error = digest_matches(&dir.0.join("不存在.jar"), &expected, &|| true)
+            .await
+            .unwrap_err();
+        assert!(!error.is_cancelled());
+        let path = dir.0.join("存在.jar");
+        std::fs::write(&path, b"content").unwrap();
+        let error = digest_matches(&path, &expected, &|| true)
+            .await
+            .unwrap_err();
+        assert!(error.is_cancelled());
+    }
+
+    #[test]
+    fn 安装错误不依据中文详情判定类别() {
+        assert!(!InstallError::Failed("取消目录读取失败".into()).is_cancelled());
+        assert!(InstallError::Cancelled("用户停止".into()).is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn 日志任务守卫丢弃会停止读取任务() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let guard = PipeLoggerGuard(vec![handle.abort_handle()]);
+        drop(guard);
+        assert!(handle.await.unwrap_err().is_cancelled());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 安装器正常取消会回收直接子进程并刷新日志() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TestDirectory::new();
+        let source = dir.0.join("受控安装器.rs");
+        let java = dir.0.join("受控安装器.exe");
+        std::fs::write(
+            &source,
+            r#"
+fn main() {
+    use std::io::Write;
+    std::fs::write("pid", std::process::id().to_string()).unwrap();
+    println!("受控安装器已启动");
+    std::io::stdout().flush().unwrap();
+    loop { std::thread::sleep(std::time::Duration::from_millis(20)); }
+}
+"#,
+        )
+        .unwrap();
+        assert!(
+            crate::proc::hidden("rustc")
+                .arg("--crate-name")
+                .arg("controlled_installer")
+                .arg(&source)
+                .arg("-o")
+                .arg(&java)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = flag.clone();
+        let output = dir.0.clone();
+        let task = tokio::spawn(async move {
+            run_installer_args(
+                &java,
+                &output.join("installer.jar"),
+                &output,
+                Loader::Fabric,
+                &|| cancel.load(Ordering::SeqCst),
+                &|_| {},
+                &[],
+            )
+            .await
+        });
+        let ready = dir.0.join("pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !ready.is_file() {
+            assert!(!task.is_finished(), "受控安装器未启动");
+            assert!(tokio::time::Instant::now() < deadline, "受控安装器启动超时");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        flag.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_cancelled());
+        assert!(
+            std::fs::read_to_string(dir.0.join(INSTALL_LOG_NAME))
+                .unwrap()
+                .contains("受控安装器已启动")
+        );
+        let pid: u32 = std::fs::read_to_string(ready).unwrap().parse().unwrap();
+        assert!(crate::proc::hidden("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; exit 0")]).status().unwrap().success(), "直接子进程未回收");
+    }
+
+    #[tokio::test]
+    async fn 官方文件日志保留并解释零码缺工件后的真实证书错误() {
+        let dir = TestDirectory::new();
+        let jar = dir.0.join("forge-1.20.1-47.4.12-installer.jar");
+        let mut body = MOJANG_INSTALL_HOSTS
+            .map(|host| format!("{host} [127.0.0.1, ::1]\n"))
+            .join("");
+        body.push_str("authserver.mojang.com [Unknown]\njavax.net.ssl.SSLHandshakeException: PKIX path building failed\n");
+        std::fs::write(jar.with_extension("jar.log"), &body).unwrap();
+        retain_official_log(&jar, &dir.0).await;
+        let path = install_log_path(&dir.0).unwrap();
+        assert!(path.ends_with(OFFICIAL_LOG_NAME));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let error =
+            prefer_installer_cause::<()>(Err("缺少 win_args.txt".to_owned().into()), &dir.0)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.starts_with("Java 无法验证"), "{error}");
+        for evidence in ["PKIX", "回环", "hosts", "代理", "win_args.txt", &path] {
+            assert!(error.contains(evidence), "未体现 {evidence}：{error}");
+        }
+        let mixed = body.replace(
+            "sessionserver.mojang.com [127.0.0.1, ::1]",
+            "sessionserver.mojang.com [127.0.0.1, 192.0.2.2]",
+        );
+        assert!(!certificate_failure_detail(&mixed).unwrap().contains("回环"));
+        assert!(certificate_failure_detail("四域均回环不等于证书故障").is_none());
+    }
+
+    #[tokio::test]
+    async fn 日志写入失败保留首错并继续消费输出() {
+        let dir = TestDirectory::new();
+        let path = dir.0.join("只读安装日志.txt");
+        std::fs::write(&path, "原日志").unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let sink = Arc::new(Mutex::new(LogSink {
+            file,
+            written: 0,
+            truncated: false,
+            error: None,
+            write_failed: false,
+        }));
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let handle = spawn_pipe_logger(reader, Arc::clone(&sink));
+        writer.write_all("中文输出".as_bytes()).await.unwrap();
+        drop(writer);
+        let errors = finish_pipe_loggers(vec![handle], Duration::from_secs(1)).await;
+        assert_eq!(errors.len(), 0);
+        let mut guard = sink.lock().await;
+        guard.finish().await;
+        assert!(guard.error.as_ref().unwrap().contains("写入安装日志失败"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "原日志");
+    }
+
+    struct FailedReader;
+    impl tokio::io::AsyncRead for FailedReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("模拟输出管道失败")))
+        }
+    }
+
+    #[tokio::test]
+    async fn 日志管道读错显式保留诊断() {
+        let dir = TestDirectory::new();
+        let sink = Arc::new(Mutex::new(LogSink {
+            file: tokio::fs::File::create(dir.0.join("日志.txt"))
+                .await
+                .unwrap(),
+            written: 0,
+            truncated: false,
+            error: None,
+            write_failed: false,
+        }));
+        spawn_pipe_logger(FailedReader, Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert!(
+            sink.lock()
+                .await
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("模拟输出管道失败")
+        );
+    }
+
+    #[tokio::test]
+    async fn 一个输出管道读错不丢弃另一个健康流() {
+        let dir = TestDirectory::new();
+        let path = dir.0.join("双流日志.txt");
+        let sink = Arc::new(Mutex::new(LogSink {
+            file: tokio::fs::File::create(&path).await.unwrap(),
+            written: 0,
+            truncated: false,
+            error: None,
+            write_failed: false,
+        }));
+        spawn_pipe_logger(FailedReader, Arc::clone(&sink))
+            .await
+            .unwrap();
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let handle = spawn_pipe_logger(reader, Arc::clone(&sink));
+        writer
+            .write_all("仍然可用的中文输出".as_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+        assert_eq!(
+            finish_pipe_loggers(vec![handle], Duration::from_secs(1))
+                .await
+                .len(),
+            0
+        );
+        let mut guard = sink.lock().await;
+        guard.finish().await;
+        assert!(guard.error.as_ref().unwrap().contains("读取安装器输出失败"));
+        assert!(!guard.write_failed);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "仍然可用的中文输出");
+    }
+
+    #[tokio::test]
+    async fn 日志收尾超时会回收任务且报告异常() {
+        struct DropMark(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = DropMark(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        });
+        let errors = finish_pipe_loggers(vec![handle], Duration::from_millis(1)).await;
+        assert!(errors.iter().any(|error| error.contains("超时")));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    pub(super) struct TestDirectory(pub(super) PathBuf);
 
     impl TestDirectory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "modtriage_installer_sim_{}_{}",
@@ -1716,7 +2336,7 @@ mod tests {
         }
     }
 
-    fn simulate_http(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+    pub(super) fn simulate_http(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1752,13 +2372,13 @@ mod tests {
         (url, server)
     }
 
-    fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
+    pub(super) fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
         let mut response = format!("HTTP/1.0 {status}\r\nConnection: close\r\n\r\n").into_bytes();
         response.extend_from_slice(body);
         response
     }
 
-    fn simulated_jar() -> Vec<u8> {
+    pub(super) fn simulated_jar() -> Vec<u8> {
         use std::io::Write;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file(
@@ -1841,7 +2461,10 @@ mod tests {
                 );
             } else {
                 let error = result.err().unwrap();
-                assert!(error.contains("失败") || error.contains("无效"), "{error}");
+                assert!(
+                    error.to_string().contains("失败") || error.to_string().contains("无效"),
+                    "{error}"
+                );
             }
         }
         let error =
@@ -1849,7 +2472,10 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-        assert!(error.contains("格式无效"), "内联摘要无效不允许回退或跳过");
+        assert!(
+            error.to_string().contains("格式无效"),
+            "内联摘要无效不允许回退或跳过"
+        );
     }
 
     #[tokio::test]
@@ -1859,18 +2485,14 @@ mod tests {
         let bytes = simulated_jar();
         std::fs::write(&path, &bytes).unwrap();
         let correct = ExpectedDigest::Sha1(digest_hex(&sha1::Sha1::digest(&bytes)));
-        verify_digest(&path, &correct, &|| false).await.unwrap();
+        assert!(digest_matches(&path, &correct, &|| false).await.unwrap());
         let incorrect = ExpectedDigest::Sha1("0".repeat(40));
+        assert!(!digest_matches(&path, &incorrect, &|| false).await.unwrap());
         assert!(
-            verify_digest(&path, &incorrect, &|| false)
+            digest_matches(&path, &correct, &|| true)
                 .await
                 .unwrap_err()
-                .contains("摘要不一致")
-        );
-        assert!(
-            verify_digest(&path, &correct, &|| true)
-                .await
-                .unwrap_err()
+                .to_string()
                 .contains("取消")
         );
     }
@@ -1899,7 +2521,7 @@ mod tests {
                 .err()
                 .unwrap();
             server.join().unwrap();
-            assert!(error.contains(expected), "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
         }
         let (url, server) = simulate_http(vec![
             http_response("404 Not Found", b""),
@@ -1929,6 +2551,7 @@ mod tests {
             let (url, server) = simulate_http(vec![http_response("200 OK", &body)]);
             let dl = Download {
                 url: &url,
+                installer_mirror: false,
                 expected: digest,
                 max_bytes: limit,
                 label: "测试安装器",
@@ -1945,11 +2568,16 @@ mod tests {
                     assert_eq!(std::fs::read(&dest).unwrap(), body);
                 }
                 Some(text) => {
-                    assert!(result.unwrap_err().contains(text));
+                    assert!(result.unwrap_err().to_string().contains(text));
                     assert_eq!(std::fs::read(&dest).unwrap(), b"previous-file");
                 }
             }
-            assert!(!with_part_suffix(&dest).exists());
+            assert!(
+                !std::fs::read_dir(dest.parent().unwrap())
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            );
         }
     }
 
@@ -2000,6 +2628,7 @@ mod tests {
                 result
                     .expect("取消应及时响应")
                     .unwrap_err()
+                    .to_string()
                     .contains("取消")
             );
             server.join().unwrap();
@@ -2027,7 +2656,7 @@ mod tests {
         )
         .await;
         server.join().unwrap();
-        assert!(result.unwrap_err().contains("超过大小上限"));
+        assert!(result.unwrap_err().to_string().contains("超过大小上限"));
     }
 
     #[tokio::test]
@@ -2056,6 +2685,7 @@ mod tests {
         let digest = ExpectedDigest::parse(&"0".repeat(64), true).unwrap();
         let dl = Download {
             url: &url,
+            installer_mirror: false,
             expected: &digest,
             max_bytes: MAX_DOWNLOAD_BYTES,
             label: "安装包",
@@ -2066,9 +2696,14 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let result = download_to(&client, &dl, &dest).await;
         server.join().unwrap();
-        assert!(result.unwrap_err().contains("取消"));
+        assert!(result.unwrap_err().to_string().contains("取消"));
         assert!(!dest.exists());
-        assert!(!with_part_suffix(&dest).exists());
+        assert!(
+            !std::fs::read_dir(dest.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2529,40 +3164,85 @@ mod tests {
     /* 产物校验 */
 
     #[test]
-    fn 下载临时文件名加_part_后缀() {
-        let part = with_part_suffix(Path::new("D:/srv/fabric-server-launch.jar"));
-        assert_eq!(part, PathBuf::from("D:/srv/fabric-server-launch.jar.part"));
+    fn 加载器能力与安装器的拒绝原因一致() {
+        for (loader, capability) in [
+            (Loader::Fabric, AutoInstallCapability::Supported),
+            (Loader::Forge, AutoInstallCapability::Supported),
+            (Loader::NeoForge, AutoInstallCapability::Supported),
+            (Loader::Quilt, AutoInstallCapability::UnsupportedQuilt),
+            (Loader::Unknown, AutoInstallCapability::UnknownLoader),
+        ] {
+            let actual = LoaderCapabilities::for_loader(loader);
+            assert_eq!(actual.auto_install, capability);
+            assert_eq!(actual.recognized, loader != Loader::Unknown);
+            assert!(actual.can_classify);
+            assert_eq!(
+                unsupported_loader_error(loader).is_none(),
+                capability == AutoInstallCapability::Supported
+            );
+        }
     }
 
     #[test]
-    fn 空目录里校验产物必定失败() {
-        let dir = std::env::temp_dir().join(format!("modtriage_installer_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("应当能创建临时目录");
-
-        for loader in [Loader::Fabric, Loader::Forge, Loader::NeoForge] {
-            let err = verify_installed(&dir, loader).unwrap_err();
-            assert!(err.contains("加载器安装未完成"), "实际提示：{err}");
+    fn 安装工件必须完整且绑定所选版本() {
+        let dir = TestDirectory::new();
+        let root = dir.0.as_path();
+        for (loader, version) in [
+            (Loader::Fabric, "0.16.0"),
+            (Loader::Forge, "47.2.0"),
+            (Loader::NeoForge, "21.1.72"),
+        ] {
+            let error =
+                InstalledRuntime::capture(root, loader, "1.20.1", version, &|| false).unwrap_err();
+            assert!(error.to_string().contains("加载器安装未完成"), "{error}");
         }
-
-        // Fabric 只认自己的 jar
-        std::fs::write(dir.join("fabric-server-launch.jar"), b"x").expect("写文件应当成功");
-        assert!(verify_installed(&dir, Loader::Fabric).is_ok());
-        assert!(!installed_artifacts_present(&dir, Loader::Forge));
-
-        // Forge/NeoForge 只认 run.bat / run.sh。
-        // libraries 在安装器中途就会建出来，不能当成功判据。
-        std::fs::create_dir_all(dir.join("libraries")).expect("建目录应当成功");
+        std::fs::write(root.join(FABRIC_LAUNCH_JAR), "受控加载器").unwrap();
         assert!(
-            !installed_artifacts_present(&dir, Loader::Forge),
-            "只有 libraries 目录时不该算安装完成"
+            InstalledRuntime::capture(root, Loader::Fabric, "1.20.1", "0.16.0", &|| false).is_err()
         );
+        std::fs::write(root.join("server.jar"), "受控服务端").unwrap();
+        let fabric =
+            InstalledRuntime::capture(root, Loader::Fabric, "1.20.1", "0.16.0", &|| false).unwrap();
+        fabric.verify(root, &|| false).unwrap();
+        std::fs::write(root.join("server.jar"), "变更服务端").unwrap();
+        assert!(
+            fabric
+                .verify(root, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("发生变化")
+        );
+        assert!(fabric.verify(root, &|| true).unwrap_err().is_cancelled());
 
-        std::fs::write(dir.join("run.bat"), b"@echo off").expect("写文件应当成功");
-        assert!(installed_artifacts_present(&dir, Loader::Forge));
-        assert!(installed_artifacts_present(&dir, Loader::NeoForge));
-        assert!(verify_installed(&dir, Loader::NeoForge).is_ok());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(root.join("run.bat"), "受控安装工件").unwrap();
+        for (loader, version, relative, other) in [
+            (
+                Loader::Forge,
+                "47.2.0",
+                "libraries/net/minecraftforge/forge/1.20.1-47.2.0",
+                "libraries/net/minecraftforge/forge/1.20.1-47.4.0",
+            ),
+            (
+                Loader::NeoForge,
+                "21.1.72",
+                "libraries/net/neoforged/neoforge/21.1.72",
+                "libraries/net/neoforged/neoforge/21.1.99",
+            ),
+        ] {
+            std::fs::create_dir_all(root.join(other)).unwrap();
+            std::fs::write(root.join(other).join("win_args.txt"), "另一合法版本").unwrap();
+            assert!(InstalledRuntime::capture(root, loader, "1.20.1", version, &|| false).is_err());
+            std::fs::create_dir_all(root.join(relative)).unwrap();
+            let windows = Path::new(relative).join("win_args.txt");
+            let unix = Path::new(relative).join("unix_args.txt");
+            std::fs::write(root.join(&windows), "Windows 参数夹具").unwrap();
+            std::fs::write(root.join(&unix), "Unix 参数夹具").unwrap();
+            let runtime =
+                InstalledRuntime::capture(root, loader, "1.20.1", version, &|| false).unwrap();
+            assert_eq!(runtime.loader_version(), version);
+            assert_eq!(runtime.launch().arg_file(false), Some(windows.as_path()));
+            assert_eq!(runtime.launch().arg_file(true), Some(unix.as_path()));
+            runtime.verify(root, &|| false).unwrap();
+        }
     }
 }

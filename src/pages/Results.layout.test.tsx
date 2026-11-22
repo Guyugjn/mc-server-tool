@@ -1,13 +1,21 @@
 /** 表格优先结果页的紧凑状态、功能保留与稳定高度链。 */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Results } from "./Results";
+import { TitleBar } from "../components/TitleBar";
 import { WorkspaceHost } from "../components/WorkspaceHost";
 import { useApp } from "../store/app";
 import { t } from "../i18n";
 import type { ModProfile, ScanResult } from "../lib/types";
 
 vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), IN_TAURI: true }));
+const { minimize } = vi.hoisted(() => ({ minimize: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    minimize, isMaximized: async () => false, isFocused: async () => true,
+    onResized: async () => () => {}, onFocusChanged: async () => () => {},
+  }),
+}));
 
 const 模组: ModProfile = {
   id: "a", file_name: "甲模组.jar", file_path: "D:/实例/mods/甲模组.jar", file_size: 1,
@@ -25,7 +33,7 @@ const 结果: ScanResult = {
 };
 beforeEach(() => useApp.setState({
   module: "classify", classifyTab: "results",
-  result: 结果, live: 结果.profiles, scanning: false, restored: false, inspectingId: null, filter: "all", search: "",
+  result: 结果, live: 结果.profiles, scanning: false, scanRead: 0, restored: false, inspectingId: null, filter: "all", search: "",
   config: { overrides: [], ui: { density: "comfortable" }, output: { write_csv: true, write_json: false, write_summary: false, write_html: false, write_markdown: false } } as never,
   copySummary: vi.fn(async () => true),
 }));
@@ -72,12 +80,23 @@ it("状态和扫描结果变化不替换工作区根与主表格高度链", () =
   expect(container.querySelector(".results-workspace")).toBe(根);
   expect(container.querySelector(".results-table-shell")).toBe(主体);
   expect(screen.getByText(t("results.status.scanning", { total: 0 }))).toBeTruthy();
+  act(() => useApp.setState({ scanRead: 202, live: [模组, 待确认] }));
+  expect(screen.getByText(t("results.status.scanning", { total: 202 }))).toBeTruthy();
+  expect(screen.getByText(t("results.check.partUnresolved", { count: 1 }))).toBeTruthy();
   act(() => useApp.setState({ result: 结果, live: 结果.profiles, scanning: false }));
   expect(container.querySelector(".results-workspace")).toBe(根);
   expect(container.querySelector(".results-table-shell")).toBe(主体);
   act(() => useApp.setState({ result: null, live: [], scanning: false }));
   expect(container.querySelector(".results-workspace")).toBe(根);
   expect(container.querySelector(".results-table-shell")).toBe(主体);
+});
+
+it("局部重扫区分本轮读取与上次结果的待确认数", () => {
+  useApp.setState({ scanning: true, scanRead: 1 });
+  render(<Results />);
+  expect(screen.getByText(t("results.status.scanning", { total: 1 }))).toBeTruthy();
+  expect(screen.getByText(t("results.check.previousUnresolved", { count: 1 }))).toBeTruthy();
+  expect(screen.queryByText(t("results.check.partUnresolved", { count: 1 }))).toBeNull();
 });
 
 it("上次结果与取消状态如实表达，不误报本轮完成", () => {
@@ -100,6 +119,51 @@ it("需检查筛选、复制和模组详情仍可触发", () => {
   expect(screen.getByRole("dialog")).toBeTruthy();
 });
 
+it("详情遮罩脱离结果表隔离层，与标题栏共用外壳且窗口按钮仍可操作", async () => {
+  const { container } = render(<div className="app-shell"><TitleBar /><main><Results /></main></div>);
+  const 外壳 = container.firstElementChild!;
+  const 品牌 = 外壳.querySelector(".titlebar-brand")!;
+  const 最小化 = screen.getByRole("button", { name: t("titlebar.minimize") });
+  const 触发 = within(screen.getByRole("row", { name: /甲模组/ })).getByRole("button", { name: /展开详情/ });
+  expect(外壳.querySelector(".detail-modal-scrim")).toBeNull();
+  触发.focus();
+  fireEvent.click(触发);
+  const 对话框 = screen.getByRole("dialog", { name: "甲模组" });
+  const 模态层 = 对话框.closest(".detail-modal")!;
+  const 遮罩 = 模态层.querySelector(".detail-modal-scrim")!;
+  expect(模态层.parentElement?.parentElement).toBe(外壳);
+  expect(模态层.closest(".results-frame, main")).toBeNull();
+  expect(品牌.closest(".app-shell")).toBe(外壳);
+  expect(遮罩.getAttribute("aria-hidden")).toBe("true");
+  expect(document.activeElement).toBe(within(对话框).getByRole("heading", { level: 2, name: "甲模组" }));
+  fireEvent.click(最小化);
+  await waitFor(() => expect(minimize).toHaveBeenCalledOnce());
+  expect(screen.getByRole("dialog", { name: "甲模组" })).toBe(对话框);
+  fireEvent.mouseDown(遮罩);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(触发));
+});
+
+it("常驻结果标签隐藏时不显示详情，返回后保留备注草稿和模态焦点", () => {
+  function 宿主() {
+    const tab = useApp((state) => state.classifyTab);
+    return <div className="app-shell"><WorkspaceHost active={tab === "results"}><Results /></WorkspaceHost></div>;
+  }
+  render(<宿主 />);
+  fireEvent.click(within(screen.getByRole("row", { name: /甲模组/ })).getByRole("button", { name: /展开详情/ }));
+  const 对话框 = screen.getByRole("dialog", { name: "甲模组" });
+  const 备注 = within(对话框).getByRole("textbox") as HTMLTextAreaElement;
+  fireEvent.change(备注, { target: { value: "待核对的备注" } });
+  act(() => useApp.setState({ classifyTab: "scan" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(useApp.getState().inspectingId).toBe("a");
+  act(() => useApp.setState({ classifyTab: "results" }));
+  expect(screen.getByRole("dialog", { name: "甲模组" })).toBe(对话框);
+  expect(document.activeElement).toBe(within(对话框).getByRole("heading", { level: 2, name: "甲模组" }));
+  expect(备注.value).toBe("待核对的备注");
+});
+
 it("常驻结果标签被隐藏时收起导出浮层，不抢回隐藏控件焦点", () => {
   function 宿主() {
     const tab = useApp((state) => state.classifyTab);
@@ -110,7 +174,7 @@ it("常驻结果标签被隐藏时收起导出浮层，不抢回隐藏控件焦�
   打开.focus();
   fireEvent.click(打开);
   expect(screen.getByRole("dialog")).toBeTruthy();
-  act(() => useApp.setState({ classifyTab: "logs" }));
+  act(() => useApp.setState({ classifyTab: "scan" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).not.toBe(打开);
 });
@@ -125,7 +189,7 @@ it("导出格式在独立浮层中显示，取消与Escape关闭并恢复原焦�
   expect(container.querySelector(".results-toolbar")?.contains(对话框)).toBe(false);
   expect(对话框.classList.contains("overflow-y-auto")).toBe(true);
   const 第一个 = within(对话框).getByRole("button", { name: t("common.close") });
-  const 最后一个 = within(对话框).getByRole("button", { name: t("results.exportPickDir") });
+  const 最后一个 = within(对话框).getByRole("button", { name: t("results.exportNow") });
   第一个.focus();
   fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
   expect(document.activeElement).toBe(最后一个);

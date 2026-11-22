@@ -73,7 +73,8 @@ describe("对照表", () => {
       range, major, samples,
     })));
     expect(JAVA_TABLE).toEqual([
-      { range: "1.20.5 及以后", major: 21, samples: ["1.21.10", "1.21.1", "1.20.6"] },
+      { range: "26.1 起（26.x）", major: 25, samples: ["26.2", "26.1.1", "26.1"] },
+      { range: "1.20.5 – 1.21.x", major: 21, samples: ["1.21.10", "1.21.1", "1.20.6"] },
       { range: "1.18 – 1.20.4", major: 17, samples: ["1.20.4", "1.19.2", "1.18.2"] },
       { range: "1.17.x", major: 16, samples: ["1.17.1"] },
       { range: "1.8 – 1.16.5", major: 8, samples: ["1.16.5", "1.12.2", "1.8.9"] },
@@ -82,16 +83,17 @@ describe("对照表", () => {
 
   it("生产阈值为有界整数、严格降序且覆盖最早版本", () => {
     const thresholds = javaRules.rules.map(({ from }) => from);
-    expect(thresholds.at(-1)).toEqual([0, 0]);
+    expect(thresholds.at(-1)).toEqual([1, 0, 0]);
     for (const [index, from] of thresholds.entries()) {
-      expect(from).toHaveLength(2);
+      expect(from).toHaveLength(3);
       for (const value of from) {
         expect(Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff).toBe(true);
       }
       const previous = thresholds[index - 1];
       if (previous) {
         expect(previous[0]! > from[0]! ||
-          (previous[0] === from[0] && previous[1]! > from[1]!)).toBe(true);
+          (previous[0] === from[0] && (previous[1]! > from[1]! ||
+            (previous[1] === from[1] && previous[2]! > from[2]!)))).toBe(true);
       }
     }
   });
@@ -113,7 +115,8 @@ describe("对照表", () => {
 
   it("能定位某个游戏版本对应哪一行", () => {
     expect(tableRowFor("1.20.1")?.range).toBe("1.18 – 1.20.4");
-    expect(tableRowFor("1.21.10")?.range).toBe("1.20.5 及以后");
+    expect(tableRowFor("1.21.10")?.range).toBe("1.20.5 – 1.21.x");
+    expect(tableRowFor("26.1")?.major).toBe(25);
     expect(tableRowFor("1.8.9")?.range).toBe("1.8 – 1.16.5");
   });
 

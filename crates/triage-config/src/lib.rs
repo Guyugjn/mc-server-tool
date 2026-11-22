@@ -12,21 +12,26 @@
 //! 读写，不需要额外解析器，且字段增删时向后兼容最好处理——所有新字段
 //! 都带 `#[serde(default)]`，旧配置文件读到新版本程序里不会失败。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use triage_core::SideRequirement;
 use triage_core::rules::RuleSet;
 
 pub mod copyspec;
+mod overrides;
+pub use overrides::{OverrideEntry, OverrideScope, OverrideScopeError, OverrideTable};
 
 pub use copyspec::{CopySpec, defaults as default_copy_specs};
+
+/// 内置客户端名单在设置、扫描和证据中的来源标识。
+pub const BUILTIN_CLIENT_LIST_SOURCE_ID: &str = "builtin-client-list";
 
 /// 一个数据源的配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
-    /// 与 `RemoteSource::id` 对应
+    /// 来源的稳定标识
     pub id: String,
     /// 是否启用
     pub enabled: bool,
@@ -229,17 +234,10 @@ impl Skin {
         }
     }
 
-    /// 该皮肤的默认材质。液态玻璃只给冷白那套，其余是毛玻璃。
-    ///
-    /// 与皮肤绑定而不是全局固定：材质是气质的一部分，
-    /// 「霜白」的手感就建立在液态玻璃的强折射上。
-    /// 用户之后手动改过材质时，切皮肤**不会**把它覆盖掉。
+    /// 所有皮肤统一使用毛玻璃。
     #[must_use]
     pub fn default_material(self) -> Material {
-        match self {
-            Self::Frost => Material::Liquid,
-            _ => Material::Frosted,
-        }
+        Material::Frosted
     }
 }
 
@@ -260,29 +258,16 @@ fn read_fixed_density<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Den
     Ok(Density::Compact)
 }
 
-/// 玻璃材质：**两档**，只描述玻璃的质感风格，不描述透明度。
+/// 兼容历史配置的材质标识。
 ///
-/// ── 与旧的四档有什么区别 ──
-///
-/// 旧的四档（磨砂 / 水晶 / 轻玻璃 / 实色）混了三件不同的事：
-/// 「模糊多强」「边缘高光多亮」「壁纸透不透」。所以用户调一档，
-/// 同时变了三样东西，说不清自己在调什么。
-///
-/// 现在拆开：
-/// - **材质**只管玻璃的质感（模糊强度 + 边缘高光 + 折射）；
-/// - **透明不透明**由 `background.card_opacity` 管；
-/// - **要不要玻璃**由 `UiConfig::glass` 这个开关管。
-///
-/// 旧值必须仍能读：`glass` / `crystal` / `subtle` 归一成 `Frosted`
-/// 或 `Liquid`，`solid` 归一成 `Frosted` 并把 `glass` 开关关掉。
-/// 归一在 [`SurfaceStyle::migrate`] 里完成，`ConfigStore::load` 时跑一次。
+/// 材质标识保留用于读取历史配置；运行和保存统一为毛玻璃。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Material {
     /// 毛玻璃：细腻均匀的磨砂，柔和亮边（默认）
     #[default]
     Frosted,
-    /// 液态玻璃：强折射感的通透玻璃，边缘高光清晰
+    /// 旧液态玻璃标识，读入界面配置时统一为毛玻璃。
     Liquid,
 }
 
@@ -304,8 +289,8 @@ impl Material {
 /// 而 `ConfigStore::load` 对解析失败的处理是**整份回落到默认值**——
 /// 用户的路径记忆、数据源开关、覆写表会一起消失。
 ///
-/// 加载后由 [`migrate_surface`] 迁移成 [`Material`] + `glass` 开关，
-/// 下一次存盘就把旧字段彻底换掉。
+/// 加载后由 [`migrate_surface`] 消费旧字段并固定毛玻璃，
+/// 下一次正常存盘才移除旧字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SurfaceStyle {
@@ -323,19 +308,10 @@ pub enum SurfaceStyle {
 }
 
 impl SurfaceStyle {
-    /// 旧材质如何迁移：返回（材质，是否保留玻璃）。
-    ///
-    /// `solid` 是唯一会关掉玻璃的旧值——它当初的语义就是「不透图」。
-    /// 其余三档都是玻璃，只是质感不同：`crystal` 的高光最亮，
-    /// 与液态玻璃的观感最接近，所以迁到 `Liquid`；
-    /// `glass` 与 `subtle` 迁到 `Frosted`。
+    /// 所有旧材质统一为启用的毛玻璃。
     #[must_use]
     pub fn migrate(self) -> (Material, bool) {
-        match self {
-            Self::Crystal => (Material::Liquid, true),
-            Self::Glass | Self::Subtle | Self::Refined => (Material::Frosted, true),
-            Self::Solid => (Material::Frosted, false),
-        }
+        (Material::Frosted, true)
     }
 }
 
@@ -360,24 +336,7 @@ pub enum BackgroundFit {
 /// 因此这里存的是**程序自己的副本路径**，不是原图的路径。
 /// 用户之后移动或删除原图，背景照样能用。
 ///
-/// ── 五个显示参数各管什么，别混 ──
-///
-/// | 字段 | 作用对象 | 调大之后 |
-/// |---|---|---|
-/// | `opacity` | **图片自身**的不透明度 | 图更实；调小则透出画布底色 |
-/// | `dim` | 背景图上的**压暗遮罩** | 图更暗，文字更清楚 |
-/// | `backdrop_blur` | **背景图本身**的高斯模糊 | 图更虚，只当氛围层 |
-/// | `card_opacity` | **卡片/侧栏**的底色不透明度 | 卡片更实；调小则背景从卡片里透出来 |
-/// | `blur` | 背景层的额外磨砂 | 背景增加少量模糊 |
-///
-/// `blur` 为 0–20px 玻璃模糊，`backdrop_blur` 为背景图 0–40px 的模糊。
-///
-/// ⚠ `opacity` 与 `card_opacity` 是**两个不同的旋钮**，别合并：
-/// - `opacity` 决定「壁纸本身多醒目」——调到 0 等于关掉背景；
-/// - `card_opacity` 决定「卡片多实」——调到 1 卡片完全不透明，背景只剩缝里可见。
-///
-/// 两者相乘才是最终观感。合并成一个滑杆会让「想看清文字」和「想看壁纸」
-/// 这两个相反的诉求绑死，用户永远调不到中间态。
+/// 壁纸保留铺排、压暗、不透明度及图片模糊；卡片材质参数固定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackgroundConfig {
@@ -388,19 +347,15 @@ pub struct BackgroundConfig {
     pub fit: BackgroundFit,
     /// 0.0–1.0。背景图上的压暗遮罩，保证文字可读
     pub dim: f32,
-    /// 0.0–1.0。玻璃模糊强度，对应 0–20px
+    /// 旧配置兼容字段，固定为 0.12。
+    #[serde(deserialize_with = "read_fixed_blur")]
     pub blur: f32,
     /// 0.0–1.0。**图片自身**的不透明度。1 = 完全不透明，0 = 完全看不见
     pub opacity: f32,
     /// 0.0–1.0。背景图自身的高斯模糊，0 = 清晰
     pub backdrop_blur: f32,
-    /// 0.0–1.0。**卡片与侧栏**底色的不透明度。
-    ///
-    /// 1 = 完全不透明（卡片是实色块，背景只在卡片之间的空隙可见）；
-    /// 0.5 = 半透明（背景从卡片里透出来，是「磨砂玻璃」那种观感）；
-    /// 0 = 卡片完全透明（只剩文字与描边浮在背景上）。
-    ///
-    /// 默认 0.62：既能让背景透出来，又能保证卡片上的文字有稳定底色。
+    /// 旧配置兼容字段，固定为 0.62。
+    #[serde(deserialize_with = "read_fixed_card_opacity")]
     pub card_opacity: f32,
 }
 
@@ -430,7 +385,7 @@ impl BackgroundConfig {
     }
 
     pub fn effective_blur(&self) -> f32 {
-        clamp01(self.blur, Self::default().blur)
+        Self::default().blur
     }
 
     pub fn effective_opacity(&self) -> f32 {
@@ -441,14 +396,15 @@ impl BackgroundConfig {
         clamp01(self.backdrop_blur, Self::default().backdrop_blur)
     }
 
-    /// 卡片底色的最终不透明度。
-    ///
-    /// ⚠ 下限不是 0 而是 **0.12**：卡片完全透明时，表格文字会直接压在
-    /// 壁纸上——用户调到这里只会看到「界面坏了」，而不是「更通透」。
-    /// 0.12 仍然极透（背景几乎完全可见），但还能给文字一层最薄的底。
-    /// 这与 `opacity` 不同：那个允许 0（等于关掉背景图，是合法诉求）。
+    /// 卡片始终使用统一底色不透明度。
     pub fn effective_card_opacity(&self) -> f32 {
-        clamp01(self.card_opacity, Self::default().card_opacity).max(0.12)
+        Self::default().card_opacity
+    }
+
+    /// 固定卡片参数，不改壁纸显示偏好。
+    pub fn normalize_appearance(&mut self) {
+        self.blur = self.effective_blur();
+        self.card_opacity = self.effective_card_opacity();
     }
 
     /// 现在是否真的应该显示背景图。
@@ -468,7 +424,7 @@ impl BackgroundConfig {
 /// 把一个可手改的 f32 夹进 [0, 1]，非有限值回落到默认。
 ///
 /// 抽成自由函数而不是在每个 `effective_*` 里复制一遍：
-/// 四个字段用的是**同一条**规则，任何一处写漏 `is_finite` 都会让
+/// 壁纸显示参数用的是**同一条**规则，任何一处写漏 `is_finite` 都会让
 /// NaN 直接进 CSS 变量（`rgb(8 8 13 / NaN)` 是非法值，整条声明被丢弃）。
 fn clamp01(value: f32, fallback: f32) -> f32 {
     if value.is_finite() {
@@ -492,19 +448,14 @@ pub struct UiConfig {
     pub compact_layout: bool,
     /// 皮肤：一整套语义配色。见 [`Skin`]。
     pub skin: Skin,
-    /// 玻璃材质：毛玻璃 / 液态玻璃两档，见 [`Material`]。
+    /// 旧配置兼容字段，固定为毛玻璃。
+    #[serde(deserialize_with = "read_fixed_material")]
     pub material: Material,
-    /// 是否启用玻璃。关掉之后界面是**不透明的纯色**：
-    /// 壁纸被完全遮住、不做背景模糊、也不参与壁纸文字采样。
-    ///
-    /// ⚠ 它与 `material` 是**两件事**：
-    /// - `material` 管玻璃是磨砂还是液态（关掉玻璃时它仍然保留，下次打开就回来）；
-    /// - `glass` 管「要不要玻璃」。
-    ///
-    /// 这正是旧版 `solid` 那一档的语义，现在拆成独立开关，
-    /// 用户切到纯色再切回来不会丢掉自己挑的材质。
+    /// 旧配置兼容字段，固定开启。
+    #[serde(deserialize_with = "read_fixed_glass")]
     pub glass: bool,
-    /// 轻量模式只关闭昂贵视觉效果，不覆盖壁纸、材质及玻璃选择。
+    /// 旧配置兼容字段，固定关闭。
+    #[serde(deserialize_with = "read_fixed_lightweight")]
     pub lightweight: bool,
     /// 旧版材质字段，**只在读老配置时出现**。
     ///
@@ -538,6 +489,15 @@ fn read_scale_percent<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<u16
 }
 
 impl UiConfig {
+    /// 外观兼容字段不再提供可变模式；其余偏好完整保留。
+    pub fn normalize_appearance(&mut self) {
+        self.material = Material::Frosted;
+        self.glass = true;
+        self.lightweight = false;
+        self.surface = None;
+        self.background.normalize_appearance();
+    }
+
     /// 程序内直接构造的缩放值也必须位于有效区间。
     #[must_use]
     pub fn effective_scale_percent(&self) -> u16 {
@@ -545,17 +505,34 @@ impl UiConfig {
     }
 }
 
-/// 把旧配置里的 `surface` 迁移成 `material` + `glass`。
-///
-/// 幂等：迁移过一遍之后 `surface` 是 `None`，再调用什么都不做。
-/// 调用点：`ConfigStore::load`，在读盘之后、交给上层之前跑一次。
+/// 消费旧材质字段并统一固定毛玻璃；仅修改内存，不主动写盘。
 pub fn migrate_surface(ui: &mut UiConfig) {
-    let Some(old) = ui.surface.take() else {
-        return;
-    };
-    let (material, glass) = old.migrate();
-    ui.material = material;
-    ui.glass = glass;
+    ui.normalize_appearance();
+}
+
+fn read_fixed_material<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Material, D::Error> {
+    let _ = Material::deserialize(reader)?;
+    Ok(Material::Frosted)
+}
+
+fn read_fixed_glass<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
+    let _ = bool::deserialize(reader)?;
+    Ok(true)
+}
+
+fn read_fixed_lightweight<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
+    let _ = bool::deserialize(reader)?;
+    Ok(false)
+}
+
+fn read_fixed_blur<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<f32, D::Error> {
+    let _ = f32::deserialize(reader)?;
+    Ok(BackgroundConfig::default().blur)
+}
+
+fn read_fixed_card_opacity<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<f32, D::Error> {
+    let _ = f32::deserialize(reader)?;
+    Ok(BackgroundConfig::default().card_opacity)
 }
 
 impl Default for UiConfig {
@@ -580,64 +557,12 @@ impl Default for UiConfig {
     }
 }
 
-/// 分类结果的落地方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OutputMode {
-    /// 在 mods 目录内建子目录
-    #[default]
-    Subdir,
-    /// 与 mods 目录同级
-    Sibling,
-}
-
-/// 路径记忆。
-///
-/// 每一项都是 `Option`：用户还没选过就是 `None`，由程序给默认值，
-/// 而不是写一个假的空字符串占位。
+/// 仅记住两个输入目录。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathConfig {
-    /// 上次扫描的 mods 目录
     pub last_mods_dir: Option<String>,
-    pub output_mode: OutputMode,
-    /// 三个落地目录。`None` 时按 `output_mode` 从 mods 目录推导
-    pub server_out_dir: Option<String>,
-    pub client_out_dir: Option<String>,
-    pub pending_out_dir: Option<String>,
-    /// 上次导出报告的目标目录
-    pub last_export_dir: Option<String>,
-    /// 上次搭服务端的输出目录
-    pub last_build_dir: Option<String>,
-    /// 上次选择的客户端实例目录
     pub last_client_root: Option<String>,
-}
-
-impl PathConfig {
-    /// 推导三个落地目录。
-    ///
-    /// 子目录模式放在 mods 里面，同级模式放在 mods 旁边。
-    /// 用户显式设过的路径优先。
-    pub fn resolve_output_dirs(&self, mods_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let base = if self.output_mode == OutputMode::Subdir {
-            mods_dir.to_path_buf()
-        } else {
-            mods_dir
-                .parent()
-                .map_or_else(|| mods_dir.to_path_buf(), std::path::Path::to_path_buf)
-        };
-
-        let pick = |explicit: &Option<String>, name: &str| match explicit {
-            Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-            _ => base.join(name),
-        };
-
-        (
-            pick(&self.server_out_dir, "服务端"),
-            pick(&self.client_out_dir, "客户端"),
-            pick(&self.pending_out_dir, "待确认"),
-        )
-    }
 }
 
 /// 扫描行为参数。
@@ -675,7 +600,7 @@ pub struct JvmConfig {
     pub xms: String,
     /// 最大堆，如 `8G`
     pub xmx: String,
-    /// 是否附加 G1GC 调优预设
+    /// 是否显式选择 G1GC；沿用已有配置字段名。
     pub use_preset: bool,
     /// 用户追加的参数，一行一个
     pub extra_args: Vec<String>,
@@ -692,45 +617,23 @@ impl Default for JvmConfig {
     }
 }
 
-impl JvmConfig {
-    /// G1GC + Aikar 风格调优参数。
-    ///
-    /// 这些参数针对 Minecraft 服务端的分配模式调过：大量短命对象、
-    /// 定期区块加载尖峰。参数本身是社区公开的通用配置，不含任何
-    /// 特定软件的私有内容。
-    pub const PRESET: &'static [&'static str] = &[
-        "-XX:+UseG1GC",
-        "-XX:+ParallelRefProcEnabled",
-        "-XX:MaxGCPauseMillis=150",
-        "-XX:+UnlockExperimentalVMOptions",
-        "-XX:+ExplicitGCInvokesConcurrent",
-        "-XX:+AlwaysPreTouch",
-        "-XX:G1NewSizePercent=30",
-        "-XX:G1MaxNewSizePercent=45",
-        "-XX:G1HeapRegionSize=8M",
-        "-XX:G1ReservePercent=15",
-        "-XX:G1HeapWastePercent=5",
-        "-XX:G1MixedGCCountTarget=4",
-        "-XX:InitiatingHeapOccupancyPercent=15",
-        "-XX:G1MixedGCLiveThresholdPercent=85",
-        "-XX:G1RSetUpdatingPauseTimePercent=5",
-        "-XX:SurvivorRatio=28",
-        "-XX:+PerfDisableSharedMem",
-        "-XX:MaxTenuringThreshold=2",
-        "-XX:+UseStringDeduplication",
-        "-Dfml.queryResult=confirm",
-        "-Dfml.readTimeout=180",
-        "-Djava.net.preferIPv4Stack=true",
-        "-Dio.netty.allocator.type=pooled",
-        "-Dio.netty.leakDetectionLevel=disabled",
-        "-Dlog4j2.formatMsgNoLookups=true",
-    ];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JvmPolicy {
+    g1gc_args: Vec<String>,
+}
 
-    /// 展开成最终要写入文件的参数列表。
+static JVM_POLICY: std::sync::LazyLock<JvmPolicy> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/lib/jvm-policy.json"))
+        .expect("编译内置的 JVM 策略声明必须符合 JvmPolicy 结构")
+});
+
+impl JvmConfig {
+    /// 顺序为初始堆、最大堆、可选 G1GC 选择参数、用户追加参数。
     pub fn expand(&self) -> Vec<String> {
         let mut out = vec![format!("-Xms{}", self.xms), format!("-Xmx{}", self.xmx)];
         if self.use_preset {
-            out.extend(Self::PRESET.iter().map(std::string::ToString::to_string));
+            out.extend(JVM_POLICY.g1gc_args.iter().cloned());
         }
         out.extend(
             self.extra_args
@@ -784,9 +687,30 @@ impl ServerPropertiesDefaults {
             self.view_distance,
             self.simulation_distance,
             self.online_mode,
-            self.motd
+            escape_properties_value(&self.motd)
         )
     }
+}
+
+/// 编码 Java properties 值，保留字面反斜杠、控制字符和前导空白。
+pub fn escape_properties_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut leading = true;
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{c}' => out.push_str("\\f"),
+            ' ' if leading => out.push_str("\\ "),
+            _ => out.push(ch),
+        }
+        if !matches!(ch, ' ' | '\t' | '\u{c}') {
+            leading = false;
+        }
+    }
+    out
 }
 
 /// 搭服务端配置。
@@ -795,6 +719,8 @@ impl ServerPropertiesDefaults {
 pub struct ServerBuildConfig {
     pub jvm: JvmConfig,
     pub properties: ServerPropertiesDefaults,
+    /// 优先从固定镜像下载有官方摘要的服务端资源；失败后回官方。保留原配置字段名。
+    pub installer_mirror: bool,
     /// 默认勾选复制哪些目录（**旧字段，保留兼容**）
     ///
     /// 新代码请读 [`ServerBuildConfig::effective_specs`]：
@@ -837,6 +763,7 @@ impl Default for ServerBuildConfig {
         Self {
             jvm: JvmConfig::default(),
             properties: ServerPropertiesDefaults::default(),
+            installer_mirror: true,
             copy_dirs: vec!["config".into(), "defaultconfigs".into()],
             copy_specs: Vec::new(),
             verify_launch: false,
@@ -845,197 +772,13 @@ impl Default for ServerBuildConfig {
     }
 }
 
-/// 一条手动改判记录。
-///
-/// 按模组 ID 记住，不按文件名——同一模组换个版本号文件名就变了，
-/// 但 ID 不变，用户的判断不该因为一次更新就丢失。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OverrideEntry {
-    pub mod_id: String,
-    pub requirement: SideRequirement,
-    /// 用户填的备注。改判时可以留空，但**修改已有改判时不能被清空**。
-    #[serde(default)]
-    pub note: String,
-    /// 记录时刻，ISO 8601
-    #[serde(default)]
-    pub created_at: String,
-    /// 最近一次被扫描命中的时刻，ISO 8601。从未命中时为 `None`。
-    ///
-    /// 用途是让「改判记录」页能按「最近还用得上」排序，也让用户看出
-    /// 哪些改判已经很久没在真实整合包里出现过了——可能是这个模组被移除了，
-    /// 也可能是 ID 变了（换版本后 ID 通常不变，但作者改包名就会）。
-    #[serde(default)]
-    pub last_used_at: Option<String>,
-}
-
-/// 覆写表。
-///
-/// 内部用 `BTreeMap`：查询按 ID 高频命中，插入低频，
-/// map 的 O(log n) 查找比线性扫描合适，且遍历顺序稳定。
-///
-/// **序列化成数组**（`[{...}, {...}]`），因为前端要直接
-/// `map` / `filter` / `length`；`BTreeMap` 默认序列化出的对象
-/// `{"jei": {...}}` 会让前端在 `overrides.map(...)` 处抛
-/// "not a function"，而且只在有改判记录时才触发。
-///
-/// **反序列化同时接受两种形状**：
-/// - 数组（新格式）
-/// - 对象（旧版本的 config.json，用户机器上可能就是这个）
-///
-/// 只做输出端转换、不做输入端兼容的话，升级后用户的改判记录会被
-/// `#[serde(default)]` 静默丢弃——那比报错更糟，用户不会发现。
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(into = "Vec<OverrideEntry>")]
-pub struct OverrideTable {
-    entries: BTreeMap<String, OverrideEntry>,
-}
-
-impl<'de> Deserialize<'de> for OverrideTable {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        /// 输入可能是数组，也可能是对象
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Shape {
-            List(Vec<OverrideEntry>),
-            Map(BTreeMap<String, OverrideEntry>),
-        }
-
-        let shape = Shape::deserialize(deserializer)?;
-        let mut table = OverrideTable::default();
-
-        match shape {
-            Shape::List(list) => {
-                for entry in list {
-                    table.entries.insert(entry.mod_id.clone(), entry);
-                }
-            }
-            Shape::Map(map) => {
-                for (key, mut entry) in map {
-                    // 旧格式里键就是 mod_id；若条目里的 mod_id 是空的，
-                    // 用键补上。两者都在就以条目里的为准。
-                    if entry.mod_id.is_empty() {
-                        entry.mod_id = key;
-                    }
-                    table.entries.insert(entry.mod_id.clone(), entry);
-                }
-            }
-        }
-
-        Ok(table)
-    }
-}
-
-impl From<OverrideTable> for Vec<OverrideEntry> {
-    fn from(table: OverrideTable) -> Self {
-        table.entries.into_values().collect()
-    }
-}
-
-impl From<Vec<OverrideEntry>> for OverrideTable {
-    fn from(list: Vec<OverrideEntry>) -> Self {
-        let mut table = Self::default();
-        for entry in list {
-            // 用 mod_id 做键，重复项后者覆盖前者
-            table.entries.insert(entry.mod_id.clone(), entry);
-        }
-        table
-    }
-}
-
-impl OverrideTable {
-    pub fn insert(&mut self, mut entry: OverrideEntry) {
-        if entry.created_at.is_empty() {
-            entry.created_at = now_iso8601();
-        }
-        self.entries.insert(entry.mod_id.clone(), entry);
-    }
-
-    /// 写入一条改判，**保留旧备注**。
-    ///
-    /// 规则很简单，但必须由后端保证：`note` 为空字符串时，
-    /// 若已有同 ID 的记录，就沿用旧备注。理由是这个字段是可选的：
-    /// 用户只想改分类、不重填备注，是很正常的一次操作；
-    /// 而整份配置是覆盖写的，一次「没传备注」就会把之前写下的依据永久抹掉。
-    ///
-    /// `created_at` 同样保留首次记录的时刻——它表示「这个判断是什么时候下的」，
-    /// 不该因为改了结论就被刷新。
-    ///
-    /// 返回落盘后实际生效的条目。
-    pub fn upsert_keeping_note(&mut self, entry: OverrideEntry) -> OverrideEntry {
-        let mut next = entry;
-
-        // 用 `clone_from` 而不是 `= x.clone()`：前者复用已有的 String 缓冲区，
-        // 后者会先丢弃分配再新分配一次。这条是 clippy 的
-        // `assigning_clones`（默认 warn，本项目 `-D warnings` 直接卡门禁）。
-        //
-        // 语义完全等价，只是少了两次分配；这里刻意不用
-        // `#[allow(clippy::assigning_clones)]` 压掉——那条 lint 是真的在报浪费。
-        if let Some(old) = self.entries.get(&next.mod_id) {
-            if next.note.is_empty() && !old.note.is_empty() {
-                next.note.clone_from(&old.note);
-            }
-            if next.created_at.is_empty() {
-                next.created_at.clone_from(&old.created_at);
-            }
-            // 上次使用时刻跟着记录走，不该因为改结论被清空
-            if next.last_used_at.is_none() {
-                next.last_used_at.clone_from(&old.last_used_at);
-            }
-        }
-
-        self.insert(next.clone());
-        // insert 可能补了时间戳，回读一次拿最终值
-        self.entries.get(&next.mod_id).cloned().unwrap_or(next)
-    }
-
-    /// 批量更新「最近使用时刻」。
-    ///
-    /// 只碰命中集合里的条目，其余原样不动；`touched` 用于回报实际改了条。
-    /// 扫描结束时调**一次**，而不是每命中一条调一次——
-    /// 配置落盘是整份序列化 + 写临时文件 + 改名，几十次下来代价可观。
-    pub fn touch_used(
-        &mut self,
-        used: &std::collections::HashSet<&str>,
-        now: &str,
-        touched: &std::sync::atomic::AtomicUsize,
-    ) {
-        for (id, entry) in &mut self.entries {
-            if used.contains(id.as_str()) {
-                entry.last_used_at = Some(now.to_string());
-                touched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    pub fn get(&self, mod_id: &str) -> Option<&OverrideEntry> {
-        self.entries.get(mod_id)
-    }
-
-    pub fn remove(&mut self, mod_id: &str) -> bool {
-        self.entries.remove(mod_id).is_some()
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// 按记录时间倒序，新的在前。
-    pub fn list(&self) -> Vec<&OverrideEntry> {
-        let mut all: Vec<&OverrideEntry> = self.entries.values().collect();
-        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        all
-    }
+/// 兼容旧配置的扫描模式字段；当前分类不再用该值切换来源策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanMode {
+    #[default]
+    Fast,
+    Full,
 }
 
 /// 应用的全部配置。
@@ -1045,6 +788,7 @@ pub struct Config {
     /// 配置格式版本，将来迁移用
     pub version: u32,
 
+    #[serde(default = "default_network_sources")]
     pub sources: Vec<SourceConfig>,
     pub recheck: RecheckConfig,
     pub output: OutputConfig,
@@ -1068,22 +812,21 @@ pub struct Config {
     pub ui: UiConfig,
     pub paths: PathConfig,
     pub scan: ScanConfig,
+    pub scan_mode: ScanMode,
     pub server: ServerBuildConfig,
     pub overrides: OverrideTable,
-    /// 内置客户端模组名单的开关。
-    ///
-    /// 只有 `enabled` 一个字段：名单内容本身存在数据目录的
-    /// `client-mods.json` 里（可编辑、可更新），不该塞进配置文件——
-    /// 那份文件会随名单更新而变，混进配置会让「改一个开关」
-    /// 变成「重写几百条名单」。
+    /// 旧版名单开关的兼容镜像；新配置由 `sources` 内的名单条目决定。
     pub client_list: ClientListConfig,
+    /// 更早的平面开关只用于反序列化迁移，不再输出。
+    #[serde(skip_serializing)]
+    pub use_client_list: Option<bool>,
 }
 
 /// 内置客户端名单的配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientListConfig {
-    /// 是否启用。默认开启——它只产 Hint 证据，不会替用户下结论
+    /// 旧版启用开关，历史默认开启。
     pub enabled: bool,
 }
 
@@ -1093,33 +836,22 @@ impl Default for ClientListConfig {
     }
 }
 
+fn default_network_sources() -> Vec<SourceConfig> {
+    vec![
+        SourceConfig::new("mcmod", true, 1),
+        SourceConfig::new("minekuai", true, 2),
+        SourceConfig::new("modrinth", true, 3),
+        SourceConfig::new("curseforge", false, 4),
+    ]
+}
+
 impl Default for Config {
     fn default() -> Self {
+        let mut sources = default_network_sources();
+        sources.push(SourceConfig::new(BUILTIN_CLIENT_LIST_SOURCE_ID, true, 5));
         Self {
             version: 2,
-            sources: vec![
-                // 默认开三个。
-                //
-                // ⚠ MC百科从「默认关闭」改成「默认开启」是 2026-11-05 用户明确
-                // 拍板的决定，理由记在这里，免得以后有人按老规矩把它改回去：
-                //
-                // jar 里的 `[[dependencies.X]] side=` 描述的是**被依赖方**要在
-                // 哪一侧，不表达本模组属于哪一侧；`minecraft` 依赖几乎恒写
-                // `BOTH`。所以本地元数据**结构上**判不出「服务端能不能装」，
-                // 而 MC百科的「运行环境」字段正是那个答案（原文形如
-                // `客户端需装, 服务端无效`）。关掉它等于放弃唯一的主判据。
-                //
-                // 代价是每个待确认模组多两次请求（搜索页 + 详情页），
-                // 且站点可能有反爬。用户接受这个代价（「宁可慢一点，也要判对」）。
-                //
-                // 排在第一位：它给的是最直接的结论，先拿到它能让后面
-                // 两个来源的证据都变成佐证而不是主力。
-                SourceConfig::new("mcmod", true, 1),
-                SourceConfig::new("minekuai", true, 2),
-                SourceConfig::new("modrinth", true, 3),
-                // CurseForge 仍默认关闭：国内通常需要代理，且官方接口要 Key。
-                SourceConfig::new("curseforge", false, 4),
-            ],
+            sources,
             recheck: RecheckConfig::default(),
             output: OutputConfig::default(),
             rules: RuleSet::default(),
@@ -1128,23 +860,74 @@ impl Default for Config {
             ui: UiConfig::default(),
             paths: PathConfig::default(),
             scan: ScanConfig::default(),
+            scan_mode: ScanMode::default(),
             server: ServerBuildConfig::default(),
             overrides: OverrideTable::default(),
             client_list: ClientListConfig::default(),
+            use_client_list: None,
         }
     }
 }
 
 impl Config {
+    /// 从旧开关补齐名单来源，由已存在的来源条目优先决定开关。
+    pub fn normalize_client_list_source(&mut self) {
+        let legacy = self.use_client_list.take().unwrap_or(true) && self.client_list.enabled;
+        let mut listed = false;
+        self.sources.retain(|source| {
+            source.id != BUILTIN_CLIENT_LIST_SOURCE_ID || !std::mem::replace(&mut listed, true)
+        });
+        if let Some(source) = self
+            .sources
+            .iter_mut()
+            .find(|s| s.id == BUILTIN_CLIENT_LIST_SOURCE_ID)
+        {
+            source.concurrency = None;
+            self.client_list.enabled = source.enabled;
+        } else {
+            self.sources
+                .push(SourceConfig::new(BUILTIN_CLIENT_LIST_SOURCE_ID, legacy, 5));
+            self.client_list.enabled = legacy;
+        }
+    }
+
+    /// 名单的当前开关，兼容尚未迁移的配置。
+    pub fn client_list_enabled(&self) -> bool {
+        self.sources
+            .iter()
+            .find(|s| s.id == BUILTIN_CLIENT_LIST_SOURCE_ID)
+            .map_or_else(
+                || self.use_client_list.unwrap_or(true) && self.client_list.enabled,
+                |s| s.enabled,
+            )
+    }
+
     /// 按顺序取启用的来源 ID。
     pub fn enabled_sources(&self) -> Vec<String> {
-        let mut list: Vec<&SourceConfig> = self.sources.iter().filter(|s| s.enabled).collect();
-        list.sort_by_key(|s| s.order);
-        list.into_iter().map(|s| s.id.clone()).collect()
+        let mut list: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|s| s.enabled && s.id != BUILTIN_CLIENT_LIST_SOURCE_ID)
+            .map(|s| (s.order, s.id.as_str()))
+            .collect();
+        if self.client_list_enabled() {
+            let order = self
+                .sources
+                .iter()
+                .find(|s| s.id == BUILTIN_CLIENT_LIST_SOURCE_ID)
+                .map_or(5, |s| s.order);
+            list.push((order, BUILTIN_CLIENT_LIST_SOURCE_ID));
+        }
+        list.sort_by_key(|&(order, _)| order);
+        list.into_iter().map(|(_, id)| id.to_owned()).collect()
     }
 
     /// 切换某个来源的启用状态。
     pub fn set_source_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if id == BUILTIN_CLIENT_LIST_SOURCE_ID {
+            self.normalize_client_list_source();
+            self.client_list.enabled = enabled;
+        }
         match self.sources.iter_mut().find(|s| s.id == id) {
             Some(s) => {
                 s.enabled = enabled;
@@ -1217,11 +1000,17 @@ fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 /// 配置读写。
 pub struct ConfigStore {
     path: PathBuf,
+    load_failure: std::sync::Mutex<Option<String>>,
+    observed_existing: std::sync::atomic::AtomicBool,
 }
 
 impl ConfigStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            load_failure: std::sync::Mutex::new(None),
+            observed_existing: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// 默认位置：用户配置目录下的 `config.json`。
@@ -1233,11 +1022,72 @@ impl ConfigStore {
         &self.path
     }
 
-    /// 读配置。文件不存在或损坏时返回默认值而不是报错——
-    /// 配置文件坏掉不该让程序打不开。
+    /// 兼容读取入口；已有文件故障时仅提供关闭全部来源的临时配置。
+    /// 生产初始化使用 `try_load`，将具体故障交给用户处理。
     pub fn load(&self) -> Config {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Config::default();
+        self.try_load().unwrap_or_else(|error| {
+            tracing::warn!(%error, "配置不可用，已阻止覆盖并关闭全部来源");
+            Self::recovery_config()
+        })
+    }
+
+    /// 故障期间的临时配置，不允许发起默认来源请求。
+    pub fn recovery_config() -> Config {
+        let mut config = Config::default();
+        for source in &mut config.sources {
+            source.enabled = false;
+        }
+        config.normalize_client_list_source();
+        config
+    }
+
+    pub fn load_failure(&self) -> Option<String> {
+        self.load_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 只有初次缺失可直接使用默认配置；已有文件读取或解析错误必须可见。
+    pub fn try_load(&self) -> Result<Config, ConfigLoadError> {
+        let result = self.read_config();
+        *self
+            .load_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            result.as_ref().err().map(std::string::ToString::to_string);
+        result
+    }
+
+    fn read_config(&self) -> Result<Config, ConfigLoadError> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                self.observed_existing
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                text
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                // 悬空链接不是首次缺失，不得把其当作可覆盖的新配置。
+                if self.load_failure().is_none()
+                    && !self
+                        .observed_existing
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    && std::fs::symlink_metadata(&self.path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(Config::default());
+                }
+                return Err(ConfigLoadError::Read {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+            Err(source) => {
+                return Err(ConfigLoadError::Read {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
         };
         match serde_json::from_str::<Config>(&text) {
             Ok(mut cfg) => {
@@ -1248,6 +1098,7 @@ impl ConfigStore {
                 // 这里把它消费掉，调用方拿到的永远是当前形态；
                 // 下一次存盘旧键自然消失（`skip_serializing_if`）。
                 migrate_surface(&mut cfg.ui);
+                cfg.normalize_client_list_source();
                 cfg.ui.scale_percent = cfg.ui.effective_scale_percent();
                 let has_skin = serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
@@ -1261,17 +1112,72 @@ impl ConfigStore {
                 } else {
                     Theme::Dark
                 };
-                cfg
+                Ok(cfg)
             }
-            Err(e) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %e,
-                    "配置文件解析失败，使用默认配置"
-                );
-                Config::default()
+            Err(source) => Err(ConfigLoadError::Parse {
+                path: self.path.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// 明确重置前独占复制原件；备份失败不删除或移动原件。
+    pub fn backup_before_reset(&self) -> Result<Option<PathBuf>, ConfigError> {
+        use std::io::Write;
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && self.load_failure().is_none()
+                    && !self
+                        .observed_existing
+                        .load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(ConfigError::Io(error)),
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..128 {
+            let backup = self.path.with_extension(format!(
+                "json.backup-{stamp}-{}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&backup);
+                        return Err(ConfigError::Io(error));
+                    }
+                    return Ok(Some(backup));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(ConfigError::Io(error)),
             }
         }
+        Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "无法创建独占配置备份",
+        )))
+    }
+
+    /// 兼容入口：明确备份并移除原路径后，解除故障写入保护。
+    /// 完整出厂重置应使用 `commit_reset_after_backup`，仅在默认配置落盘成功后解除保护。
+    pub fn allow_reset_after_backup(&self) {
+        self.observed_existing
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .load_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 保存配置。
@@ -1279,21 +1185,70 @@ impl ConfigStore {
     /// 先写临时文件再改名，避免写一半断电留下半个 JSON——
     /// 那种文件下次启动会解析失败，等于把用户的设置全丢了。
     pub fn save(&self, config: &Config) -> Result<(), ConfigError> {
+        if let Some(detail) = self.load_failure() {
+            return Err(ConfigError::LoadBlocked(detail));
+        }
+        // 保存前也检查原件，覆盖运行期间才损坏或变为不可读的配置。
+        self.try_load()
+            .map_err(|error| ConfigError::LoadBlocked(error.to_string()))?;
+        self.write_config(config)
+    }
+
+    /// 原件已备份且其余重置清理成功后，安全替换配置；失败保留原件与故障保护。
+    pub fn commit_reset_after_backup(&self, config: &Config) -> Result<(), ConfigError> {
+        self.write_config(config)?;
+        *self
+            .load_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(())
+    }
+
+    fn write_config(&self, config: &Config) -> Result<(), ConfigError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(config)
+        let mut normalized = config.clone();
+        normalized.ui.normalize_appearance();
+        normalized.normalize_client_list_source();
+        let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| ConfigError::Serialize(e.to_string()))?;
 
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
+        self.observed_existing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum ConfigLoadError {
+    #[error("无法读取已有配置 {}：{source}；原件已保留，请修复文件后重试或明确恢复出厂设置", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("已有配置 {} 格式损坏：{source}；原件已保留，请修复文件后重试或明确恢复出厂设置", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("配置加载故障尚未解决，禁止覆盖原件：{0}")]
+    LoadBlocked(String),
+
     #[error("写入配置失败：{0}")]
     Io(#[from] std::io::Error),
 
@@ -1304,6 +1259,34 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 服务端镜像缺省开启但保留已保存的关闭选项() {
+        for old in ["{}", r#"{"server":{}}"#] {
+            assert!(
+                serde_json::from_str::<Config>(old)
+                    .unwrap()
+                    .server
+                    .installer_mirror
+            );
+        }
+        let config: Config =
+            serde_json::from_str(r#"{"server":{"installer_mirror":false}}"#).unwrap();
+        assert!(!config.server.installer_mirror);
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["server"]["installer_mirror"],
+            false
+        );
+    }
+
+    #[test]
+    fn 扫描模式默认快速且完整可往返() {
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.scan_mode, ScanMode::Fast);
+        let full: Config = serde_json::from_str(r#"{"scan_mode":"full"}"#).unwrap();
+        assert_eq!(full.scan_mode, ScanMode::Full);
+        assert_eq!(serde_json::to_value(full).unwrap()["scan_mode"], "full");
+    }
 
     #[test]
     fn 旧来源配置并发默认值及边界() {
@@ -1329,9 +1312,17 @@ mod tests {
     }
 
     #[test]
-    fn 默认启用三个结构化来源() {
+    fn 默认启用三个联网来源及内置名单() {
         let cfg = Config::default();
-        assert_eq!(cfg.enabled_sources(), vec!["mcmod", "minekuai", "modrinth"]);
+        assert_eq!(
+            cfg.enabled_sources(),
+            [
+                "mcmod",
+                "minekuai",
+                "modrinth",
+                BUILTIN_CLIENT_LIST_SOURCE_ID
+            ]
+        );
     }
 
     /// ⚠ 这条测试的含义在 2026-11-05 变了，别再按老版本理解。
@@ -1405,10 +1396,16 @@ mod tests {
     fn 来源按_order_排序() {
         let mut cfg = Config::default();
         cfg.set_source_enabled("curseforge", true);
-        // 四个全开，顺序完全由 order 决定
+        // 顺序字段仍向旧调用方兼容。
         assert_eq!(
             cfg.enabled_sources(),
-            vec!["mcmod", "minekuai", "modrinth", "curseforge"]
+            vec![
+                "mcmod",
+                "minekuai",
+                "modrinth",
+                "curseforge",
+                BUILTIN_CLIENT_LIST_SOURCE_ID
+            ]
         );
     }
 
@@ -1416,6 +1413,45 @@ mod tests {
     fn 切换不存在的来源返回_false() {
         let mut cfg = Config::default();
         assert!(!cfg.set_source_enabled("不存在", true));
+    }
+
+    #[test]
+    fn 旧名单开关关闭状态迁移且不修改联网来源() {
+        for raw in [
+            r#"{"client_list":{"enabled":false}}"#,
+            r#"{"use_client_list":false}"#,
+            r#"{"use_client_list":false,"client_list":{"enabled":true}}"#,
+            r#"{"use_client_list":true,"client_list":{"enabled":false}}"#,
+        ] {
+            let mut config: Config = serde_json::from_str(raw).unwrap();
+            config.normalize_client_list_source();
+            assert!(!config.client_list_enabled());
+            assert!(!config.client_list.enabled);
+            assert_eq!(config.enabled_sources(), ["mcmod", "minekuai", "modrinth"]);
+            assert!(
+                serde_json::to_value(&config)
+                    .unwrap()
+                    .get("use_client_list")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn 名单来源优先且旧字段不另行启用来源() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "sources":[{"id":BUILTIN_CLIENT_LIST_SOURCE_ID,"enabled":false,"order":9,"concurrency":12}],
+            "client_list":{"enabled":true},
+            "use_client_list":true
+        })).unwrap();
+        config.normalize_client_list_source();
+        assert!(!config.client_list_enabled());
+        assert_eq!(config.enabled_sources(), Vec::<String>::new());
+        assert_eq!(config.sources[0].order, 9);
+        assert_eq!(config.sources[0].effective_concurrency(), 1);
+        assert!(config.set_source_enabled(BUILTIN_CLIENT_LIST_SOURCE_ID, true));
+        assert!(config.client_list.enabled);
+        assert_eq!(config.enabled_sources(), [BUILTIN_CLIENT_LIST_SOURCE_ID]);
     }
 
     #[test]
@@ -1450,17 +1486,139 @@ mod tests {
     }
 
     #[test]
-    fn 损坏配置回退到默认() {
-        let dir = std::env::temp_dir().join(format!("modtriage_bad_{}", std::process::id()));
+    fn 损坏配置不得静默覆盖且禁用所有来源() {
+        let dir = 回归目录("损坏配置");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, "{ 这不是合法 json").unwrap();
 
         let store = ConfigStore::new(&path);
+        let original = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            store.try_load(),
+            Err(ConfigLoadError::Parse { .. })
+        ));
         let cfg = store.load();
-        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.enabled_sources().len(), 0);
+        assert!(store.save(&cfg).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!path.with_extension("json.tmp").exists());
+        let backup = store.backup_before_reset().unwrap().unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut restored = Config::default();
+        restored
+            .sources
+            .iter_mut()
+            .for_each(|source| source.enabled = false);
+        std::fs::write(&path, serde_json::to_vec(&restored).unwrap()).unwrap();
+        assert_eq!(store.try_load().unwrap().enabled_sources().len(), 0);
+        store.save(&restored).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    fn 回归目录(name: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp-test/logi-fixes-20261118/config")
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn 已读取配置随后缺失不能变成首次启动_明确备份重置才可覆盖() {
+        let dir = 回归目录("配置消失与重置");
+        let store = ConfigStore::default_location(&dir);
+        let mut original = Config::default();
+        original.scan.concurrency = 9;
+        store.save(&original).unwrap();
+        let backup = store.backup_before_reset().unwrap().unwrap();
+        std::fs::remove_file(store.path()).unwrap();
+        assert!(store.try_load().is_err());
+        assert!(store.save(&Config::default()).is_err());
+        assert_eq!(
+            serde_json::from_slice::<Config>(&std::fs::read(&backup).unwrap())
+                .unwrap()
+                .scan
+                .concurrency,
+            9
+        );
+        store.allow_reset_after_backup();
+        store.save(&Config::default()).unwrap();
+        assert_eq!(
+            store.try_load().unwrap().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert!(backup.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 不可读取已有配置不得当首次启动且备份失败不动原件() {
+        let dir = 回归目录("不可读配置");
+        let path = dir.join("config.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = ConfigStore::new(&path);
+        assert!(matches!(
+            store.try_load(),
+            Err(ConfigLoadError::Read { .. })
+        ));
+        assert_eq!(store.load().enabled_sources().len(), 0);
+        assert!(store.save(&Config::default()).is_err());
+        assert!(store.backup_before_reset().is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn 已有配置被独占占用时保留原件并阻止写入和重置() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = 回归目录("配置独占占用");
+        let path = dir.join("config.json");
+        let original = serde_json::to_vec(&Config::default()).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let store = ConfigStore::new(&path);
+        assert!(matches!(
+            store.try_load(),
+            Err(ConfigLoadError::Read { .. })
+        ));
+        assert_eq!(store.load().enabled_sources().len(), 0);
+        assert!(store.save(&Config::default()).is_err());
+        assert!(store.backup_before_reset().is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(store.try_load().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 首次属性转义保留中文反斜杠控制字符和前导空格() {
+        for (value, expected) in [
+            (r"我的服务器\n\t\u1234", r"我的服务器\\n\\t\\u1234"),
+            ("  中文'\"", r#"\ \ 中文'""#),
+            ("首行\n次行\r\t结束", r"首行\n次行\r\t结束"),
+            ("", ""),
+        ] {
+            let settings = ServerPropertiesDefaults {
+                motd: value.into(),
+                ..Default::default()
+            };
+            assert_eq!(escape_properties_value(value), expected);
+            assert!(settings.render().ends_with(&format!("motd={expected}\n")));
+        }
     }
 
     #[test]
@@ -1665,9 +1823,9 @@ mod tests {
         let back: Config = serde_json::from_str(&text).unwrap();
 
         assert_eq!(back.ui.skin, Skin::Frost);
-        assert_eq!(back.ui.material, Material::Liquid);
-        assert!(!back.ui.glass);
-        assert!(back.ui.lightweight);
+        assert_eq!(back.ui.material, Material::Frosted);
+        assert!(back.ui.glass);
+        assert!(!back.ui.lightweight);
         assert!(back.ui.background.enabled);
         assert_eq!(back.ui.background.fit, BackgroundFit::Tile);
         assert!((back.ui.background.dim - 0.7).abs() < 1e-6);
@@ -1692,29 +1850,35 @@ mod tests {
         }
     }
 
-    /// 皮肤的明暗归属必须与 `ALL` 里的定位自洽：前五深、后五浅。
-    ///
-    /// 这条守的是「选皮肤顺手同步主题」那一步的前提：
-    /// 若某套皮肤的 `is_light` 与它实际配色相反，切过去就会得到
-    /// 深色配色 + 浅色标题栏判定，看起来像只坏了一半。
     #[test]
-    fn 皮肤的明暗归属正确() {
-        for (idx, skin) in Skin::ALL.iter().enumerate() {
-            let expect_light = idx >= 5;
+    fn 皮肤的稳定标识顺序与明暗和前端一致() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Scheme {
+            Dark,
+            Light,
+        }
+        #[derive(Deserialize)]
+        struct SkinMetadata {
+            order: usize,
+            scheme: Scheme,
+        }
+
+        let metadata: std::collections::HashMap<String, SkinMetadata> =
+            serde_json::from_str(include_str!("../../../src/lib/skin-metadata.json"))
+                .expect("前端皮肤定义必须使用有效的顺序和明暗归属");
+        assert_eq!(metadata.len(), Skin::ALL.len());
+        for (order, skin) in Skin::ALL.into_iter().enumerate() {
+            let row = metadata.get(skin.id()).expect("前端必须定义此皮肤");
+            assert_eq!(row.order, order, "{skin:?} 的展示顺序不一致");
             assert_eq!(
+                row.scheme == Scheme::Light,
                 skin.is_light(),
-                expect_light,
-                "{skin:?} 的明暗归属与它在 ALL 里的位置不符"
+                "{skin:?} 的明暗归属不一致"
             );
         }
     }
 
-    /// 材质必须能被独立切换，且与「关不关玻璃」互不影响。
-    ///
-    /// ⚠ 这条守的是本轮最关键的一次语义拆分：
-    /// 旧版的 `solid` 同时表示「不透明」和「一种材质」，所以用户
-    /// 关掉玻璃就丢了自己挑的玻璃质感。现在两者独立，
-    /// 关玻璃之后 `material` 必须原样保留。
     #[test]
     fn 新浅色皮肤使用准确的持久化标识() {
         for (skin, id) in [(Skin::Cream, "cream"), (Skin::Lavender, "lavender")] {
@@ -1764,32 +1928,75 @@ mod tests {
     }
 
     #[test]
-    fn 材质与玻璃开关互相独立() {
-        let mut cfg = Config::default();
-        cfg.ui.material = Material::Liquid;
-        cfg.ui.glass = false;
-
-        let text = serde_json::to_string(&cfg).unwrap();
-        let back: Config = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.ui.material, Material::Liquid, "关玻璃不得改写材质");
-        assert!(!back.ui.glass);
-
-        // 再打开，材质还在
-        let mut again = back;
-        again.ui.glass = true;
-        let text = serde_json::to_string(&again).unwrap();
-        let back2: Config = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            back2.ui.material,
-            Material::Liquid,
-            "重开玻璃后材质必须还在"
-        );
-        assert!(back2.ui.glass);
+    fn 旧可变外观加载保存固定且不主动迁移磁盘() {
+        let dir =
+            std::env::temp_dir().join(format!("modtriage_fixed_glass_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let store = ConfigStore::new(&path);
+        for surface in ["glass", "crystal", "subtle", "solid", "refined"] {
+            let original = format!(
+                r#"{{"ui":{{"surface":"{surface}","material":"liquid","glass":false,"lightweight":true,"skin":"frost","scale_percent":80,"first_run_done":true,"allow_drag_drop":false,"background":{{"enabled":true,"file":"隔离壁纸.png","fit":"tile","dim":0.3,"opacity":0.7,"backdrop_blur":0.4,"blur":1,"card_opacity":0}}}},"paths":{{"last_mods_dir":"隔离实例/mods"}},"cache_ttl_secs":1234}}"#
+            );
+            std::fs::write(&path, &original).unwrap();
+            let loaded = store.load();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original,
+                "加载不得为迁移写盘"
+            );
+            assert_eq!(loaded.ui.material, Material::Frosted);
+            assert!(loaded.ui.glass);
+            assert!(!loaded.ui.lightweight);
+            assert_eq!(loaded.ui.skin, Skin::Frost);
+            assert_eq!(loaded.ui.scale_percent, 80);
+            assert!(loaded.ui.first_run_done);
+            assert!(!loaded.ui.allow_drag_drop);
+            assert_eq!(loaded.cache_ttl_secs, 1234);
+            assert_eq!(loaded.ui.background.file.as_deref(), Some("隔离壁纸.png"));
+            assert_eq!(loaded.ui.background.fit, BackgroundFit::Tile);
+            assert_eq!(loaded.ui.background.blur.to_bits(), 0.12_f32.to_bits());
+            assert_eq!(
+                loaded.ui.background.card_opacity.to_bits(),
+                0.62_f32.to_bits()
+            );
+            let mut changed = loaded.clone();
+            changed.ui.material = Material::Liquid;
+            changed.ui.glass = false;
+            changed.ui.lightweight = true;
+            changed.ui.background.blur = 0.0;
+            changed.ui.background.card_opacity = 1.0;
+            store.save(&changed).unwrap();
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(written["ui"]["material"], "frosted");
+            assert_eq!(written["ui"]["glass"], true);
+            assert_eq!(written["ui"]["lightweight"], false);
+            assert!(written["ui"].get("surface").is_none());
+            assert_eq!(
+                (written["ui"]["background"]["blur"].as_f64().unwrap() as f32).to_bits(),
+                0.12_f32.to_bits()
+            );
+            assert_eq!(
+                (written["ui"]["background"]["card_opacity"]
+                    .as_f64()
+                    .unwrap() as f32)
+                    .to_bits(),
+                0.62_f32.to_bits()
+            );
+            assert_eq!(changed.ui.material, Material::Liquid, "保存不改调用方快照");
+            let restored = store.load();
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::to_value(loaded).unwrap()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 两种材质都能往返，且序列化值是小写标识。
+    /// 历史材质标识可读取，界面统一固定毛玻璃。
     #[test]
-    fn 两种材质都能序列化往返() {
+    fn 历史材质标识可读且界面固定毛玻璃() {
         for (material, name) in [(Material::Frosted, "frosted"), (Material::Liquid, "liquid")] {
             let mut cfg = Config::default();
             cfg.ui.material = material;
@@ -1797,15 +2004,15 @@ mod tests {
             let value = serde_json::to_value(&cfg).expect("材质配置必须能序列化");
             assert_eq!(value["ui"]["material"], name);
             let back: Config = serde_json::from_value(value).expect("材质配置必须能读回");
-            assert_eq!(back.ui.material, material);
+            assert_eq!(back.ui.material, Material::Frosted);
             assert_eq!(
                 back.ui.background.card_opacity.to_bits(),
-                0.37_f32.to_bits()
+                0.62_f32.to_bits()
             );
         }
     }
 
-    /// ⚠ 旧的四档材质必须全部能读，并迁移成新的两档 + 玻璃开关。
+    /// 所有旧材质必须可读，并统一为固定毛玻璃。
     ///
     /// 这条守的是一次**真实会发生的升级事故**：如果直接删掉旧枚举，
     /// serde 遇到旧 JSON 里的 `"solid"` 会报「未知变体」，而
@@ -1819,8 +2026,8 @@ mod tests {
             ("glass", Material::Frosted, true),
             ("subtle", Material::Frosted, true),
             ("refined", Material::Frosted, true),
-            ("crystal", Material::Liquid, true),
-            ("solid", Material::Frosted, false),
+            ("crystal", Material::Frosted, true),
+            ("solid", Material::Frosted, true),
         ];
 
         for (old, material, glass) in cases {
@@ -1857,26 +2064,18 @@ mod tests {
         cfg.ui.glass = true;
 
         migrate_surface(&mut cfg.ui);
-        assert_eq!(cfg.ui.material, Material::Liquid);
+        assert_eq!(cfg.ui.material, Material::Frosted);
         assert!(cfg.ui.glass);
 
         migrate_surface(&mut cfg.ui);
-        assert_eq!(cfg.ui.material, Material::Liquid, "第二遍不得改写");
+        assert_eq!(cfg.ui.material, Material::Frosted, "第二遍保持固定");
         assert!(cfg.ui.glass);
     }
 
-    /// 每套皮肤自带的默认材质：只有「霜白」是液态玻璃。
     #[test]
-    fn 皮肤自带默认材质() {
-        assert_eq!(Skin::Frost.default_material(), Material::Liquid);
+    fn 所有皮肤默认材质固定毛玻璃() {
         for skin in Skin::ALL {
-            if skin != Skin::Frost {
-                assert_eq!(
-                    skin.default_material(),
-                    Material::Frosted,
-                    "{skin:?} 的默认材质应为毛玻璃"
-                );
-            }
+            assert_eq!(skin.default_material(), Material::Frosted);
         }
     }
 
@@ -1888,6 +2087,10 @@ mod tests {
         table.insert(OverrideEntry {
             mod_id: "jei".into(),
             requirement: SideRequirement::BothSides,
+            scope: OverrideScope::All,
+            mod_version: None,
+            loader: None,
+            file_sha256: None,
             note: "服务端需要物品注册".into(),
             created_at: String::new(),
             last_used_at: None,
@@ -1910,6 +2113,10 @@ mod tests {
             table.insert(OverrideEntry {
                 mod_id: id.into(),
                 requirement: SideRequirement::Unresolved,
+                scope: OverrideScope::All,
+                mod_version: None,
+                loader: None,
+                file_sha256: None,
                 note: String::new(),
                 created_at: ts.into(),
                 last_used_at: None,
@@ -1932,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn jvm_预设含关键参数() {
+    fn jvm_显式选择仅加入g1参数() {
         let jvm = JvmConfig {
             xms: "1G".into(),
             xmx: "1G".into(),
@@ -1940,37 +2147,28 @@ mod tests {
             extra_args: vec![],
         };
         let args = jvm.expand();
-        assert!(args.iter().any(|a| a == "-XX:+UseG1GC"));
-        assert!(args.iter().any(|a| a.starts_with("-Xms1G")));
+        assert_eq!(args, ["-Xms1G", "-Xmx1G", "-XX:+UseG1GC"]);
     }
 
     #[test]
-    fn 落地目录子目录模式() {
-        let paths = PathConfig::default();
-        let (s, c, p) = paths.resolve_output_dirs(Path::new("C:/game/mods"));
-        assert_eq!(s, PathBuf::from("C:/game/mods/服务端"));
-        assert_eq!(c, PathBuf::from("C:/game/mods/客户端"));
-        assert_eq!(p, PathBuf::from("C:/game/mods/待确认"));
-    }
-
-    #[test]
-    fn 落地目录同级模式() {
-        let paths = PathConfig {
-            output_mode: OutputMode::Sibling,
-            ..Default::default()
-        };
-        let (s, _, _) = paths.resolve_output_dirs(Path::new("C:/game/mods"));
-        assert_eq!(s, PathBuf::from("C:/game/服务端"));
-    }
-
-    #[test]
-    fn 显式路径优先于推导() {
-        let paths = PathConfig {
-            server_out_dir: Some("D:/我的服务端".into()),
-            ..Default::default()
-        };
-        let (s, _, _) = paths.resolve_output_dirs(Path::new("C:/game/mods"));
-        assert_eq!(s, PathBuf::from("D:/我的服务端"));
+    fn 旧输出配置不影响读取和保存输入目录() {
+        let paths: PathConfig = serde_json::from_value(serde_json::json!({
+            "last_mods_dir": "D:/客户端/mods",
+            "last_client_root": "D:/客户端",
+            "output_mode": "sibling",
+            "server_out_dir": "D:/旧分类输出",
+            "last_build_dir": "D:/旧生成输出",
+            "last_export_dir": "D:/旧报告输出",
+        }))
+        .unwrap();
+        let encoded = serde_json::to_value(paths).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "last_mods_dir": "D:/客户端/mods",
+                "last_client_root": "D:/客户端",
+            })
+        );
     }
 
     #[test]
@@ -2079,22 +2277,16 @@ mod tests {
         );
     }
 
-    /// 卡片透明度有 **0.12 下限**，图片不透明度没有下限。
-    ///
-    /// 这两个下限**刻意不同**，理由要分清楚：
-    /// - `opacity` 到 0 = 关掉背景图，是合法诉求（用户想看纯色界面）；
-    /// - `card_opacity` 到 0 = 表格文字直接压在壁纸上，用户只会觉得「界面坏了」。
-    ///
-    /// 把两者都设 0、或者都给 0.12，都会破坏其中一个语义。
+    /// 卡片透明度固定，壁纸透明度仍允许为零。
     #[test]
-    fn 卡片透明度有下限而图片不透明度没有() {
+    fn 卡片透明度固定而图片不透明度保留() {
         let bg = BackgroundConfig {
             card_opacity: 0.0,
             ..BackgroundConfig::default()
         };
         assert!(
-            (bg.effective_card_opacity() - 0.12).abs() < f32::EPSILON,
-            "card_opacity 到 0 时应被抬到 0.12，实际 {}",
+            (bg.effective_card_opacity() - 0.62).abs() < f32::EPSILON,
+            "card_opacity 必须固定为 0.62，实际 {}",
             bg.effective_card_opacity()
         );
 
@@ -2150,7 +2342,7 @@ mod tests {
         assert!(bg.enabled);
         assert_eq!(bg.file.as_deref(), Some("C:/data/background/abc.png"));
         assert!((bg.dim - 0.42).abs() < 1e-6);
-        assert!((bg.blur - 0.55).abs() < 1e-6);
+        assert!((bg.blur - 0.12).abs() < 1e-6);
         assert!((bg.opacity - 0.72).abs() < 1e-6);
         assert!((bg.backdrop_blur - 0.28).abs() < 1e-6);
     }

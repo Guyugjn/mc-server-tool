@@ -1,11 +1,14 @@
-/** 皮肤、材质与玻璃开关的即时反馈、配置持久化及异步文字采样隔离。 */
+/** 皮肤与固定毛玻璃契约、配置持久化及异步文字采样隔离。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Material, Skin } from "../lib/types";
+import type { PaletteTokens, Skin } from "../lib/types";
 
 vi.mock("../lib/bridge", () => ({
   IN_TAURI: true,
   saveConfig: vi.fn(async () => {}),
   getAdaptiveText: vi.fn(async () => null),
+  getAdaptivePalette: vi.fn(async () => null),
+  backgroundUrl: vi.fn(async () => null),
+  paletteFromAccent: vi.fn(),
   formatUserError: (error: unknown) => error instanceof Error ? error.message : String(error),
 }));
 
@@ -45,6 +48,7 @@ beforeEach(() => {
       },
       overrides: [],
     } as never,
+    paletteMode: "auto", palette: null, paletteSource: "default", customPaletteHex: null,
     adaptiveText: null,
     configError: null,
   });
@@ -53,6 +57,36 @@ beforeEach(() => {
 afterEach(async () => {
   await useApp.getState().flushConfig();
   vi.useRealTimers();
+});
+
+describe("实际应用的配色只接受当前请求", () => {
+  const tokens = (brand: string): PaletteTokens => ({ brand, brandSolid: brand, brandHover: brand, brandDim: brand, canvas: "#000000", surface: "#111111", surfaceRaised: "#222222", line: "#333333" });
+
+  it("手动请求逆序返回时，旧色不覆盖最新色和对应预览", async () => {
+    let resolveOld!: (value: PaletteTokens) => void;
+    vi.mocked(api.paletteFromAccent).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+      .mockResolvedValueOnce(tokens("#227722"));
+    useApp.getState().setPaletteMode("custom");
+    const old = useApp.getState().setCustomPalette("#FF0000");
+    await expect(useApp.getState().setCustomPalette("#00FF00")).resolves.toBe(true);
+    resolveOld(tokens("#772222"));
+    await expect(old).resolves.toBe(false);
+    expect(useApp.getState()).toMatchObject({ paletteSource: "custom", customPaletteHex: "#00FF00", palette: { brand: "#227722" } });
+    expect(document.documentElement.style.getPropertyValue("--color-brand")).toBe("#227722");
+  });
+
+  it("切回自动后过期手动结果只被丢弃，不覆盖自动色也不报失败", async () => {
+    let finish!: (value: PaletteTokens) => void;
+    vi.mocked(api.paletteFromAccent).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(api.getAdaptivePalette).mockResolvedValueOnce(tokens("#335577"));
+    useApp.getState().setPaletteMode("custom");
+    const custom = useApp.getState().setCustomPalette("#FFFF00");
+    useApp.getState().setPaletteMode("auto");
+    await vi.advanceTimersByTimeAsync(0);
+    finish(tokens("#887722"));
+    await expect(custom).resolves.toBe(false);
+    expect(useApp.getState()).toMatchObject({ paletteSource: "image", customPaletteHex: null, palette: { brand: "#335577" } });
+  });
 });
 
 describe("十套皮肤", () => {
@@ -117,29 +151,38 @@ describe("十套皮肤", () => {
   });
 });
 
-describe("玻璃材质", () => {
-  it.each<Material>(["frosted", "liquid"])("%s 在 DOM 与落盘中一致", async (材质) => {
-    const 切换 = useApp.getState().setMaterial(材质);
-    expect(document.documentElement.dataset.material).toBe(材质);
-    expect(useApp.getState().config?.ui.material).toBe(材质);
-
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
-
-    expect(api.saveConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ ui: expect.objectContaining({ material: 材质 }) }),
-    );
+describe("固定毛玻璃", () => {
+  it("不再暴露可切换材质、玻璃和轻量的动作", () => {
+    expect(useApp.getState()).not.toHaveProperty("setMaterial");
+    expect(useApp.getState()).not.toHaveProperty("setGlass");
+    expect(useApp.getState()).not.toHaveProperty("setLightweight");
   });
 
-  it("材质不动玻璃开关，也不重算字色", async () => {
-    const 切换 = useApp.getState().setMaterial("liquid");
+  it("旧外观值与卡片极值不能经通用保存重新启用，壁纸不变", async () => {
+    const 背景 = structuredClone(useApp.getState().config!.ui.background);
+    const 修改 = useApp.getState().patchConfig((c) => {
+      c.ui.material = "liquid";
+      c.ui.glass = false;
+      c.ui.lightweight = true;
+      c.ui.background.blur = 1;
+      c.ui.background.card_opacity = 0;
+    });
+    expect(useApp.getState().config!.ui).toMatchObject({ material: "frosted", glass: true, lightweight: false, background: 背景 });
     await vi.advanceTimersByTimeAsync(300);
-    await 切换;
+    await 修改;
+    expect(api.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ ui: expect.objectContaining({ material: "frosted", glass: true, lightweight: false, background: 背景 }) }));
+  });
 
-    expect(useApp.getState().config?.ui.glass).toBe(true);
+  it("换皮肤从旧配置恢复固定毛玻璃并清除轻量属性", async () => {
+    useApp.setState((state) => ({ config: { ...state.config!, ui: { ...state.config!.ui, material: "liquid", glass: false, lightweight: true } } }));
+    document.documentElement.dataset.lightweight = "true";
+    const 修改 = useApp.getState().setSkin("frost");
+    expect(document.documentElement.dataset.material).toBe("frosted");
     expect(document.documentElement.classList.contains("panel-glass")).toBe(true);
-    // 材质只影响模糊与高光，不该触发壁纸采样
-    expect(api.getAdaptiveText).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset.lightweight).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(300);
+    await 修改;
+    expect(useApp.getState().config!.ui).toMatchObject({ material: "frosted", glass: true, lightweight: false });
   });
 });
 
@@ -158,81 +201,7 @@ describe("全窗口文字颜色", () => {
   });
 });
 
-describe("玻璃开关", () => {
-  it("关掉玻璃后 DOM 不再有 panel-glass，但材质保留", async () => {
-    const 切换 = useApp.getState().setGlass(false);
-    expect(document.documentElement.classList.contains("panel-glass")).toBe(false);
-    // ⚠ 这是本轮最关键的一条：关玻璃**不得**顺手把材质也改掉
-    expect(document.documentElement.dataset.material).toBe("frosted");
-    expect(useApp.getState().config?.ui.material).toBe("frosted");
-
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
-
-    expect(useApp.getState().config?.ui.glass).toBe(false);
-    expect(api.saveConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ ui: expect.objectContaining({ glass: false }) }),
-    );
-  });
-
-  it("关掉玻璃立即清除自适应字色与低对比度标记", async () => {
-    document.documentElement.style.setProperty("--app-ink", "#FFFFFF");
-    document.documentElement.classList.add("adaptive-text", "ink-contrast-low");
-    const 切换 = useApp.getState().setGlass(false);
-
-    expect(document.documentElement.style.getPropertyValue("--app-ink")).toBe("");
-    expect(document.documentElement.classList.contains("ink-contrast-low")).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
-    // 纯色界面不读壁纸
-    expect(api.getAdaptiveText).not.toHaveBeenCalled();
-  });
-
-  it("重新打开玻璃后材质仍是之前挑的那档", async () => {
-    const 关 = useApp.getState().setGlass(false);
-    await vi.advanceTimersByTimeAsync(300);
-    await 关;
-
-     const 换材质 = useApp.getState().setMaterial("liquid");
-    await vi.advanceTimersByTimeAsync(300);
-    await 换材质;
-
-     const 开 = useApp.getState().setGlass(true);
-    await vi.advanceTimersByTimeAsync(300);
-    await 开;
-
-    expect(document.documentElement.classList.contains("panel-glass")).toBe(true);
-    expect(document.documentElement.dataset.material).toBe("liquid");
-    expect(useApp.getState().config?.ui.material).toBe("liquid");
-  });
-
-  it("旧玻璃字色请求晚到不能覆盖纯色界面", async () => {
-    let 完成!: (value: typeof 文字结果) => void;
-    vi.mocked(api.getAdaptiveText).mockReturnValueOnce(new Promise((resolve) => { 完成 = resolve; }));
-    const 旧采样 = useApp.getState().refreshAdaptiveTextOnly();
-    const 切换 = useApp.getState().setGlass(false);
-    完成(文字结果);
-    await 旧采样;
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
-    expect(useApp.getState().adaptiveText).toBeNull();
-    expect(document.documentElement.style.getPropertyValue("--app-ink")).toBe("");
-  });
-});
-
 describe("保存失败回滚", () => {
-  it("材质保存失败时 DOM 和选中值一起退回原材质", async () => {
-    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
-    const 切换 = useApp.getState().setMaterial("liquid");
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
-
-    expect(useApp.getState().config?.ui.material).toBe("frosted");
-    expect(document.documentElement.dataset.material).toBe("frosted");
-    expect(useApp.getState().configError).toBe("磁盘不可写");
-  });
-
   it("皮肤保存失败时 DOM 和选中值一起退回原皮肤", async () => {
     vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
     const 切换 = useApp.getState().setSkin("blush");
@@ -243,15 +212,7 @@ describe("保存失败回滚", () => {
     expect(document.documentElement.dataset.skin).toBe("paper");
   });
 
-  it("玻璃保存失败时 DOM 和选中值一起退回开", async () => {
-    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
-    const 切换 = useApp.getState().setGlass(false);
-    await vi.advanceTimersByTimeAsync(300);
-    await 切换;
 
-    expect(useApp.getState().config?.ui.glass).toBe(true);
-    expect(document.documentElement.classList.contains("panel-glass")).toBe(true);
-  });
 });
 
 describe("快速连切", () => {
@@ -269,35 +230,7 @@ describe("快速连切", () => {
 });
 
 
-describe("轻量模式", () => {
-  it("持久化轻量开关但保留壁纸、玻璃、材质，换皮肤也不覆盖独立选择", async () => {
-    const before = structuredClone(useApp.getState().config!.ui);
-    const enable = useApp.getState().setLightweight(true);
-    expect(document.documentElement.dataset.lightweight).toBe("true");
-    expect(useApp.getState().config!.ui).toMatchObject({ lightweight: true, glass: before.glass, material: before.material, background: before.background });
-    await vi.advanceTimersByTimeAsync(300); await enable;
-    expect(api.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ ui: expect.objectContaining({ lightweight: true }) }));
-    const material = useApp.getState().setMaterial("liquid");
-    await vi.advanceTimersByTimeAsync(300); await material;
-    const glass = useApp.getState().setGlass(false);
-    await vi.advanceTimersByTimeAsync(300); await glass;
-    const skin = useApp.getState().setSkin("carbon");
-    await vi.advanceTimersByTimeAsync(300); await skin;
-    expect(useApp.getState().config!.ui).toMatchObject({ lightweight: true, glass: false, material: "liquid", background: before.background });
-    expect(document.documentElement.dataset.material).toBe("liquid");
-    const disable = useApp.getState().setLightweight(false);
-    expect(document.documentElement.dataset.lightweight).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(300); await disable;
-  });
-
-  it("轻量开关写盘失败时DOM与配置一起回滚", async () => {
-    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
-    const change = useApp.getState().setLightweight(true);
-    await vi.advanceTimersByTimeAsync(300); await change;
-    expect(useApp.getState().config!.ui.lightweight).toBe(false);
-    expect(document.documentElement.dataset.lightweight).toBeUndefined();
-  });
-
+describe("视觉生命周期隔离", () => {
   it("隐藏时不发采样请求，隐藏前的迟到结果不能落到界面", async () => {
     let finish!: (value: typeof 文字结果) => void;
     vi.mocked(api.getAdaptiveText).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));

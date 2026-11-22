@@ -15,7 +15,6 @@ import {
   FolderOpen,
   ListFilter,
   ScanLine,
-  Sparkles,
   X,
   XCircle,
 } from "lucide-react";
@@ -27,6 +26,7 @@ import { useApp } from "../store/app";
 import { IN_TAURI } from "../lib/bridge";
 import { checkPath } from "../lib/path-check";
 import { t } from "../i18n";
+import { AppMark } from "./AppMark";
 import { 时长, 缓动 } from "../lib/motion";
 
 const STEPS = [
@@ -97,9 +97,7 @@ export function Wizard() {
           </button>
 
           <div className="flex items-center gap-2.5">
-            <div className="brand-mark flex size-9 items-center justify-center rounded-[10px] text-white">
-              <Sparkles size={20} strokeWidth={2.2} />
-            </div>
+            <AppMark size={32} />
             <div>
               <h1 className="text-title font-semibold text-ink">{t("wizard.title")}</h1>
               <p className="text-meta text-ink-muted">

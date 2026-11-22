@@ -4,20 +4,25 @@ import { useApp } from "../../store/app";
 import { SourcesSettings } from "./Sources";
 import * as api from "../../lib/bridge";
 
-vi.mock("../../lib/bridge", () => ({ IN_TAURI: true, formatUserError: String, saveConfig: vi.fn() }));
+vi.mock("../../lib/bridge", () => ({
+  IN_TAURI: true,
+  formatUserError: String,
+  saveConfig: vi.fn(),
+  getCurseForgeCredentialStatus: vi.fn(async () => ({ configured: false, scan_allowed: false })),
+}));
 
 const patch = vi.fn();
 const realPatch = useApp.getState().patchConfig;
 const sources = [
-  { id: "minekuai", label: "麦块", enabled: true, order: 1, prerequisite: null, concurrency: 3 },
-  { id: "modrinth", label: "Modrinth", enabled: true, order: 2, prerequisite: null, concurrency: 4 },
+  { id: "minekuai", label: "麦块", enabled: true, order: 1, concurrency: 3, note: "公开中文来源", default_enabled: true, local: false, verdict_priority: "curated" as const, proxy_may_be_needed: false, may_require_verification: false },
+  { id: "modrinth", label: "Modrinth", enabled: true, order: 2, concurrency: 4, note: "文件身份来源", default_enabled: true, local: false, verdict_priority: "verified" as const, proxy_may_be_needed: false, may_require_verification: false },
 ];
 
 beforeEach(() => {
   patch.mockReset();
   useApp.setState({
     sources,
-    config: { sources: [
+    config: { ui: { material: "frosted", glass: true, lightweight: false, background: { blur: 0.12, card_opacity: 0.62 } }, sources: [
       { id: "minekuai", enabled: true, order: 1, concurrency: null },
       { id: "modrinth", enabled: true, order: 2, concurrency: 4 },
     ] } as never,
@@ -28,6 +33,48 @@ beforeEach(() => {
   });
 });
 afterEach(cleanup);
+
+it("实际开关和出厂标记分别读取后端数据，不按站点标识推断", () => {
+  useApp.setState({ sources: [{ ...sources[0]!, default_enabled: false, proxy_may_be_needed: true, may_require_verification: true }] });
+  render(<SourcesSettings />);
+  expect(screen.getByText("已启用")).toBeTruthy();
+  expect(screen.getByText("默认关闭")).toBeTruthy();
+  expect(screen.getByText("可能需要代理")).toBeTruthy();
+  expect(screen.getByText("可能遇到验证码")).toBeTruthy();
+  expect(screen.getByText("公开中文来源")).toBeTruthy();
+});
+
+it("CurseForge 只显示身份核对，未配置密钥也能开启来源", async () => {
+  const toggleSource = vi.fn(async () => {});
+  useApp.setState({ toggleSource, sources: [{
+    ...sources[1]!, id: "curseforge", label: "CurseForge", enabled: false,
+    note: "网页核查无需密钥；官方指纹只核对文件身份。", verdict_priority: "hint",
+    default_enabled: false, may_require_verification: true,
+  }] });
+  render(<SourcesSettings />);
+  await act(async () => {});
+  expect(screen.getByText("仅供核对")).toBeTruthy();
+  expect(screen.queryByText("最高联网档")).toBeNull();
+  expect(screen.getByText("可能遇到验证码")).toBeTruthy();
+  expect(screen.getByText("网页核查无需密钥；官方指纹只核对文件身份。")).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "允许分类时使用此密钥查询官方文件指纹" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(screen.getByRole("switch", { name: "启用 CurseForge" }));
+  expect(toggleSource).toHaveBeenCalledWith("curseforge", true);
+});
+
+it("本地名单加入来源列表并有独立开关，不显示联网并发", () => {
+  const toggleSource = vi.fn(async () => {});
+  useApp.setState({ toggleSource, sources: [...sources, {
+    ...sources[0]!, id: "builtin-client-list", label: "内置客户端模组名单", local: true,
+  }] });
+  render(<SourcesSettings />);
+  expect(screen.getByText("本地，不联网")).toBeTruthy();
+  expect(screen.getAllByText("高优先级")).toHaveLength(2);
+  expect(screen.getByText("最高联网档")).toBeTruthy();
+  expect(screen.queryByRole("spinbutton", { name: "内置客户端模组名单 并发数" })).toBeNull();
+  fireEvent.click(screen.getByRole("switch", { name: "启用 内置客户端模组名单" }));
+  expect(toggleSource).toHaveBeenCalledWith("builtin-client-list", false);
+});
 
 describe("数据源并发", () => {
   it("显示各来源有效值，失焦只更新对应来源", async () => {

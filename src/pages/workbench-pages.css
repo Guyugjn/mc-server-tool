@@ -1,0 +1,94 @@
+.build-workspace-stage {
+  container: build-stage / inline-size;
+  min-inline-size: 0;
+}
+
+.build-workspace-stage > .build-stage-heading.build-phase-heading,
+.build-phase-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-block: 8px 12px;
+  border-block-end: 1px solid var(--surface-line, var(--color-hairline));
+}
+
+.build-phase-heading-main,
+.build-phase-copy {
+  flex: 1 1 16rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.build-workspace-stage .build-phase-heading h2 {
+  font-size: var(--text-page);
+  line-height: 1.4;
+}
+
+.build-stage-summary {
+  margin-block: 3px 0;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+  overflow-wrap: anywhere;
+}
+.build-stage-summary:empty { margin: 0; }
+
+.build-phase-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-block-start: 3px;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--color-ink-muted);
+}
+.build-phase-state[data-state="done"] { color: var(--color-keep); }
+.build-phase-state[data-state="current"] { color: var(--color-ink); }
+
+.build-phase-row,
+.build-phase-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+.build-phase-row { justify-content: space-between; }
+.build-phase-row > p { flex: 1 1 16rem; min-inline-size: 0; }
+.build-phase-block { padding-block: 8px; }
+.build-option-group { display: grid; gap: 8px; }
+.build-stage-content > .build-phase-row + .build-phase-row,
+.build-stage-content > .build-option-group + .build-phase-row {
+  border-block-start: 1px solid var(--surface-line, var(--color-hairline));
+}
+.build-directory-grid { display: grid; column-gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.build-directory-grid > div { border-block-start: 1px solid var(--surface-line, var(--color-hairline)); }
+.build-switch-list > .ui-setting-row + .ui-setting-row { border-block-start: 1px solid var(--surface-line, var(--color-hairline)); }
+.build-select { flex: 0 1 16rem; min-inline-size: min(12rem, 100%); max-inline-size: 100%; }
+
+.build-status-stack { display: grid; gap: 12px; min-inline-size: 0; }
+.build-status-stack:empty { display: none; }
+.build-inline-details { padding-block: 8px; border-block-end: 1px solid var(--surface-line, var(--color-hairline)); }
+.build-inline-details > summary { cursor: pointer; }
+.build-finish { min-inline-size: 0; }
+.build-finish-heading { display: flex; align-items: start; gap: 8px; }
+.build-result-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 0;
+  padding-block: 12px;
+}
+.build-result-facts dt { color: var(--color-ink-muted); font-size: var(--text-meta); }
+.build-result-facts dd { margin: 2px 0 0; font-size: var(--text-body); overflow-wrap: anywhere; }
+.build-result-fact-wide { grid-column: 1 / -1; }
+
+@container build-stage (max-width: 34rem) {
+  .build-select { flex-basis: 100%; }
+}
+@media (max-width: 680px) {
+  .build-result-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

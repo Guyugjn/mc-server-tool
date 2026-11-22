@@ -12,11 +12,10 @@
  *
  *   1. 解析样式表，按 CSS 的层叠规则求出两套主题各自的最终令牌值：
  *        优先级 html.light 块 > html 块 > @theme 块（同级内按文档顺序，后写覆盖先写）
- *   2. 解析 var(--token) 引用链（--color-primary → --color-brand-solid）。
- *   3. 解析 #rgb / #rrggbb / rgb(r g b / a) / rgba(r, g, b, a)，
- *      带 alpha 的颜色先与背景做**合成**再算对比度——半透明色直接当不透明算
- *      会得出明显偏高的比值。
- *   4. 逐条判定，全部通过 exit 0，否则列出未通过项与实测比值并 exit 1。
+ *   2. 解析 var(--token) 引用链，直接检查项目表面、文字和品牌令牌。
+ *   3. 解析十六进制、rgb/rgba 及 sRGB 混色；将半透明前景合成到已知底色再验收。
+ *   4. 检查实际绘制的控件令牌：纯色的十套皮肤，以及壁纸或自选强调色覆盖的明暗组合。
+ *      全部通过 exit 0，否则列出未通过项与实测比值并 exit 1。
  *
  * 用法：
  *   node scripts/check-contrast.mjs
@@ -32,6 +31,8 @@ import { fileURLToPath } from "node:url";
 
 const 脚本目录 = dirname(fileURLToPath(import.meta.url));
 const 项目根 = resolve(脚本目录, "..");
+const 皮肤元数据 = JSON.parse(readFileSync(resolve(项目根, "src/lib/skin-metadata.json"), "utf8"));
+const 期望皮肤 = Object.keys(皮肤元数据).sort((a, b) => 皮肤元数据[a].order - 皮肤元数据[b].order);
 
 /** 定位样式表：优先当前工作目录，其次脚本所在项目的上一级 */
 function 找样式表() {
@@ -85,9 +86,12 @@ function 解析(文本) {
     if (
       !s ||
       !(
+        /^color-scheme\s*:/.test(s) ||
         s.startsWith("--color-") ||
         s.startsWith("--bg-") ||
         s.startsWith("--surface-") ||
+        s.startsWith("--control-") ||
+        s.startsWith("--global-text-") ||
         // ⚠ 弹层字色用的是 `--popup-` 前缀（实底浮层的独立字色，
         // 不继承壁纸自适应）。皮肤化之后每套皮肤各自给一份，
         // 不收集就会被判成「缺失」。
@@ -159,8 +163,7 @@ const 令牌块 = 收集令牌块();
  * tree-shake，而它们不生成工具类）。只认 `html` 的话，
  * 暗色档会读不到这两个令牌，检查全部失败。
  *
- * ⚠ `:root` 与 `html` 在 CSS 里是同一元素（特异性都是 0,1,0），
- * 同档处理不会改变层叠结论。
+ * `:root` 特异性高于 `html`；不同来源如有同名定义，按选择器优先级合并。
  */
 function 是暗色根块(选择器) {
   return 选择器
@@ -202,25 +205,25 @@ for (const 块 of 令牌块) {
     主题档.push(块);
     continue;
   }
-  // 形如 html[data-skin="abyss"]，可能带逗号分隔的多个选择器
-  const 皮肤名 = 取皮肤名(块.选择器);
-  if (皮肤名) {
-    if (!皮肤档.has(皮肤名)) 皮肤档.set(皮肤名, []);
-    皮肤档.get(皮肤名).push(块);
+  const 皮肤名列表 = 取皮肤名列表(块.选择器);
+  if (皮肤名列表.length) {
+    for (const 皮肤名 of 皮肤名列表) {
+      if (!皮肤档.has(皮肤名)) 皮肤档.set(皮肤名, []);
+      皮肤档.get(皮肤名).push(块);
+    }
     continue;
   }
   if (是明色根块(块.选择器)) 明色档.push(块);
   else if (是暗色根块(块.选择器)) 暗色档.push(块);
 }
 
-/** 从选择器列表里认出皮肤块，返回皮肤 id 或 null */
-function 取皮肤名(选择器) {
-  const 匹配 = 选择器.match(/html\[data-skin="([a-z]+)"\]/);
-  return 匹配 ? 匹配[1] : null;
+/** 只匹配皮肤自身的根选择器，不把条件或子级覆盖当成整套皮肤。 */
+function 取皮肤名列表(选择器) {
+  return 选择器.split(",").flatMap((项) => {
+    const 匹配 = /^html\[data-skin="([^"]+)"\]$/.exec(项.trim());
+    return 匹配 ? [匹配[1]] : [];
+  });
 }
-
-/** 皮肤的明暗归属：与 Rust `Skin::is_light()`、前端 `SKIN_IS_LIGHT` 一致 */
-const 浅色皮肤 = new Set(["paper", "frost", "blush", "cream", "lavender"]);
 
 /** 合并：@theme → :root 兜底 → （浅色皮肤的 html.light 兜底）→ 该皮肤自己的令牌 */
 function 合并(...档位们) {
@@ -235,14 +238,32 @@ function 合并(...档位们) {
 
 /** 每套皮肤一张最终令牌表 */
 const 皮肤令牌 = new Map();
-for (const [名, 档] of 皮肤档) {
-  const 兜底 = 浅色皮肤.has(名) ? 明色档 : [];
+for (const 名 of 期望皮肤) {
+  const 档 = 皮肤档.get(名);
+  if (!档) continue;
+  const 兜底 = 皮肤元数据[名].scheme === "light" ? 明色档 : [];
   皮肤令牌.set(名, 合并(主题档, 暗色档, 兜底, 档));
 }
 
 /** 没有皮肤属性时的兜底表（首帧 / 极端情况） */
-const 暗色令牌 = 合并(主题档, 暗色档);
-const 明色令牌 = 合并(主题档, 暗色档, 明色档);
+/* 控件令牌额外处理最终文字属性、无属性的浅色选择器及内联强调色。 */
+function 控件令牌(基础表, 浅色, 覆盖字色, 强调色) {
+  const 控件档 = [[], [], [], []];
+  for (const 块 of 令牌块) {
+    if (块.祖先.length > 0 || ![...块.声明.keys()].some((名) => /^(--control-|--global-text-)/.test(名))) continue;
+    let 优先级 = -1;
+    for (const 选择器 of 块.选择器.split(",").map((项) => 项.trim())) {
+      if (选择器 === "html") 优先级 = Math.max(优先级, 0);
+      if (选择器 === ":root") 优先级 = Math.max(优先级, 1);
+      if (覆盖字色 && 选择器 === `html[data-global-ink="${覆盖字色}"]`) 优先级 = Math.max(优先级, 2);
+      if (浅色 && !覆盖字色 && 选择器 === "html.light:not([data-global-ink])") 优先级 = Math.max(优先级, 3);
+    }
+    if (优先级 >= 0) 控件档[优先级].push(块);
+  }
+  const 表 = new Map([...基础表, ...合并(...控件档)]);
+  if (强调色) 表.set("--color-brand", 强调色);
+  return 表;
+}
 
 /* ───────────────────────── 第二步：解析颜色 ───────────────────────── */
 
@@ -274,6 +295,22 @@ function 解析颜色(表, 原始值, 见过 = new Set()) {
     }
     见过.add(名);
     return 解析颜色(表, 下一个, 见过);
+  }
+
+  if (值 === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+
+  // 当前控件令牌只使用两色 sRGB 混合，透明色按预乘 alpha 插值。
+  const 混色 = /^color-mix\(in srgb,\s*(.+)\s+(\d+(?:\.\d+)?)%,\s*(.+)\)$/.exec(值);
+  if (混色) {
+    const 第一 = 解析颜色(表, 混色[1], new Set(见过));
+    const 第二 = 解析颜色(表, 混色[3], new Set(见过));
+    const 权重 = Number(混色[2]) / 100;
+    if (!第一 || !第二 || 权重 > 1) return null;
+    const 左 = 第一.a * 权重;
+    const 右 = 第二.a * (1 - 权重);
+    const a = 左 + 右;
+    const 通道 = (名) => a ? (第一[名] * 左 + 第二[名] * 右) / a : 0;
+    return { r: 通道("r"), g: 通道("g"), b: 通道("b"), a };
   }
 
   // #rgb / #rrggbb
@@ -461,8 +498,6 @@ const 取值问题 = [];
 /* 最终文字由全局纯黑白规则绘制，不能继续拿已被覆盖的彩色文字令牌验收。 */
 const 检查项 = [
   ...["--color-canvas", "--bg-solid", "--bg-chrome-solid", "--bg-card-solid", "--color-surface", "--color-surface-raised", "--color-surface-hover", "--color-surface-active"].map((底) => ["全局文字 / " + 底, "--color-ink", 底, 4.5]),
-  ["全局文字 / 主按钮", "--color-ink", "--color-brand-solid", 4.5],
-  ["全局文字 / 主按钮悬停", "--color-ink", "--color-brand-hover", 4.5],
   ["弹层文字 / 弹层", "--popup-ink", "--bg-card-solid", 4.5],
 ];
 
@@ -513,8 +548,9 @@ for (const 必需规则 of [
     `html.light ${明色档.length} 块 · 皮肤 ${皮肤档.size} 套`,
 );
 
-/* 十套兼容标识缺一即失败。 */
-const 期望皮肤 = ["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush", "cream", "lavender"];
+for (const 名 of 皮肤档.keys()) {
+  if (!Object.hasOwn(皮肤元数据, 名)) 未通过.push(`${名} 的皮肤规则未登记到元数据`);
+}
 const 缺失皮肤 = 期望皮肤.filter((名) => !皮肤档.has(名));
 if (缺失皮肤.length) {
   行.push("");
@@ -542,9 +578,8 @@ const 必须存在 = [
   "--color-drop",
   "--color-unsure",
   "--color-danger",
-  "--color-primary",
-  "--color-primary-foreground",
-  "--color-ring",
+  "--color-brand-ink",
+  "--color-brand-dim",
   "--color-line",
   "--color-line-strong",
   "--bg-solid",
@@ -571,9 +606,71 @@ if (缺失.length) {
 }
 
 let 总检查 = 0;
+let 控件检查总数 = 0;
+const 控件下限 = new Map();
+
+function 检查控件(场景, 标签, 前景, 背景, 门限, 有效底色) {
+  总检查 += 1;
+  控件检查总数 += 1;
+  const 比值 = 前景 && 背景 && (背景.a === 1 || 有效底色?.a === 1)
+    ? 对比度(前景, 有效底色 ? 合成(背景, 有效底色) : 背景)
+    : 0;
+  if (比值 < 门限) {
+    未通过.push(`${场景} ${标签}：实测 ${比值.toFixed(2)}:1，要求 ≥ ${门限}`);
+  }
+  const 现有 = 控件下限.get(标签);
+  if (!现有 || 比值 < 现有.比值) 控件下限.set(标签, { 比值, 门限, 场景 });
+}
+
+const 默认字色 = { black: "#000", white: "#fff" };
+const 受控强调色 = ["#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#00FFFF", "#FF00FF"];
+const 主状态 = [
+  ["主按钮文字 / 常态", "--control-primary"],
+  ["主按钮文字 / 悬停", "--control-primary-hover"],
+  ["主按钮文字 / 按下", "--control-primary-active"],
+];
+
+function 检查肤色控件(基础表, 皮肤, 浅色, 覆盖字色, 强调色) {
+  const 场景 = [皮肤, 覆盖字色 ? `${覆盖字色 === "black" ? "黑" : "白"}字壁纸` : "皮肤默认", 强调色].filter(Boolean).join(" · ");
+  const 表 = 控件令牌(基础表, 浅色, 覆盖字色, 强调色);
+  const 取色 = (名) => 取(表, 名, 场景);
+  const 字色 = 取色("--global-text-ink");
+  const 期望字色 = 默认字色[覆盖字色 ?? (浅色 ? "black" : "white")];
+  if (字色 && 转十六进制(字色) !== 转十六进制(解析颜色(表, 期望字色))) {
+    未通过.push(`${场景} 控件文字未维持预期的纯黑白字色`);
+  }
+  const 边界 = 取色("--control-edge");
+  const 焦点外圈 = 取色("--control-focus-edge");
+  const 焦点内圈 = 取色("--control-focus-back");
+  for (const [标签, 名] of 主状态) {
+    const 填充 = 取色(名);
+    检查控件(场景, 标签, 字色, 填充, 4.5);
+    检查控件(场景, "主按钮边界 / 填充", 边界, 填充, 3);
+  }
+  检查控件(场景, "键盘焦点及选中标记 / 深浅双色", 焦点外圈, 焦点内圈, 3);
+  检查控件(场景, "壁纸下次按钮及输入边界 / 双边", 边界, 焦点内圈, 3);
+
+  if (!覆盖字色) {
+    const 悬停 = 取色("--control-hover");
+    const 选中 = 取色("--control-active");
+    for (const 名 of ["--bg-solid", "--bg-card-solid", "--bg-chrome-solid"]) {
+      const 底色 = 取色(名);
+      检查控件(场景, "次按钮及输入边界 / 皮肤表面", 边界, 底色, 3);
+      检查控件(场景, "次按钮边界 / 悬停表面", 边界, 悬停, 3, 底色);
+      检查控件(场景, "选中标记 / 选中表面", 焦点外圈, 选中, 3, 底色);
+      检查控件(场景, "次按钮文字 / 悬停表面", 字色, 悬停, 4.5, 底色);
+      检查控件(场景, "选中文字 / 选中表面", 字色, 选中, 4.5, 底色);
+    }
+  }
+}
 
 for (const [皮肤, 表] of 皮肤令牌) {
-  const 浅 = 浅色皮肤.has(皮肤);
+  const { scheme } = 皮肤元数据[皮肤];
+  const 浅 = scheme === "light";
+  总检查 += 1;
+  if (合并(皮肤档.get(皮肤)).get("color-scheme") !== scheme) {
+    未通过.push(`${皮肤} 必须显式声明 color-scheme: ${scheme}，与皮肤元数据一致`);
+  }
   const 预期文字 = 浅 ? "#000000" : "#ffffff";
   for (const 名 of ["--color-ink", "--color-ink-muted", "--color-ink-faint", "--popup-ink", "--popup-ink-muted", "--popup-ink-faint", "--color-brand-ink"]) {
     总检查 += 1;
@@ -631,42 +728,36 @@ for (const [皮肤, 表] of 皮肤令牌) {
     );
   }
 
-  /* 结构性断言：主按钮底色必须真的指向 brand-solid，
-     焦点环必须指向 brand。每套皮肤都要成立。 */
-  const 主色 = 取(表, "--color-primary", 皮肤);
-  const 主色实心 = 取(表, "--color-brand-solid", 皮肤);
-  const 焦点环 = 取(表, "--color-ring", 皮肤);
-  const 主色亮 = 取(表, "--color-brand", 皮肤);
-  总检查 += 2;
-  if (同色(主色, 主色实心)) {
-    行.push(`  PASS  ${"--color-primary → brand-solid".padEnd(22)}       (结构性检查)`);
-  } else {
-    未通过.push(`${皮肤}：--color-primary 必须指向 --color-brand-solid`);
-    行.push(`  FAIL  ${"--color-primary → brand-solid".padEnd(22)}       (结构性检查)`);
+  /* 直接校验按下填充与控件文字，不依赖中间色彩别名。 */
+  for (const [标签, 前景名, 背景名] of [
+    ["控件文字 / 实心填充", "--color-brand-ink", "--color-brand-solid"],
+    ["控件文字 / 按下填充", "--color-brand-ink", "--color-brand-dim"],
+  ]) {
+    总检查 += 1;
+    const 前景 = 取(表, 前景名, 皮肤);
+    const 背景 = 取(表, 背景名, 皮肤);
+    const 比值 = 前景 && 背景 ? 对比度(前景, 背景) : 0;
+    if (比值 < 4.5) 未通过.push(`${皮肤} ${标签}：实测 ${比值.toFixed(2)}:1，要求 ≥ 4.5`);
+    行.push(`  ${比值 >= 4.5 ? "PASS" : "FAIL"}  ${标签.padEnd(22)} ${比值.toFixed(2).padStart(5)}  (要求 ≥ 4.5)`);
   }
-  if (同色(焦点环, 主色亮)) {
-    行.push(`  PASS  ${"--color-ring → brand".padEnd(22)}       (结构性检查)`);
-  } else {
-    未通过.push(`${皮肤}：--color-ring 必须指向 --color-brand`);
-    行.push(`  FAIL  ${"--color-ring → brand".padEnd(22)}       (结构性检查)`);
+
+  检查肤色控件(表, 皮肤, 浅);
+  for (const 覆盖 of ["black", "white"]) {
+    检查肤色控件(表, 皮肤, 浅, 覆盖);
+    for (const 强调色 of 受控强调色) 检查肤色控件(表, 皮肤, 浅, 覆盖, 强调色);
   }
+  for (const 强调色 of 受控强调色) 检查肤色控件(表, 皮肤, 浅, undefined, 强调色);
 }
 
-function 同色(a, b) {
-  if (!a || !b) return false;
-  return (
-    Math.abs(a.r - b.r) < 0.004 &&
-    Math.abs(a.g - b.g) < 0.004 &&
-    Math.abs(a.b - b.b) < 0.004
-  );
+行.push("", "── 实际控件最不利样本 ──");
+for (const [标签, { 比值, 门限, 场景 }] of 控件下限) {
+  行.push(`  ${比值 >= 门限 ? "PASS" : "FAIL"}  ${标签} ${比值.toFixed(2)}:1（要求 ≥ ${门限}；${场景}）`);
 }
-
-行.push("");
-行.push(`共 ${皮肤档.size} 套皮肤、${总检查} 项检查。`);
+行.push("", `共 ${皮肤档.size} 套皮肤、${总检查} 项检查，其中 ${控件检查总数} 项为控件对比度。`);
 console.log(行.join("\n"));
 
-console.log("\n⚠ 静态检查覆盖无壁纸的默认黑白文字；不保证任意壁纸或手动反色达到 AA。");
-console.log("   液态 url backdrop-filter 的实际位移、降级与 DPI 仍需原生 WebView 像素验证。");
+console.log("\n静态检查覆盖纯色主题、壁纸黑白字切换、八个 sRGB 极端强调色及控件双色边界。");
+console.log("透明控件文字随原界面全局字色；任意壁纸的实际像素、磨砂合成和不同 DPI 仍需原生 WebView 实测。");
 
 if (未通过.length === 0) {
   console.log("");

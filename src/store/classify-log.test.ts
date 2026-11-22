@@ -3,6 +3,7 @@ import { ClassifyLogBuffer } from "./classify-log";
 import type { ClassifyLogEntry } from "../lib/bridge";
 
 const entry = (seq: number, message = `日志${seq}`): ClassifyLogEntry => ({
+  run_id: 1,
   seq, elapsed_ms: seq, level: "info", category: "query", mod_id: "", file_name: "", source: "", message,
 });
 
@@ -82,6 +83,15 @@ describe("PRF-39A30：日志序号索引", () => {
     expect(buffer.snapshot().classifyLogDropped).toBe(6);
     buffer.merge([entry(6), entry(7)], 6);
     expect(buffer.snapshot().classifyLogDropped).toBe(6);
+  });
+
+  it("元数据确认后端淘汰前缀时，移除界面曾收到的旧记录并拒绝迟到副本", () => {
+    const buffer = new ClassifyLogBuffer(4);
+    for (const seq of [0, 1, 2]) buffer.add(entry(seq));
+    expect(buffer.snapshot().classifyLog.map((item) => item.seq)).toEqual([0, 1, 2]);
+    buffer.merge([], 2);
+    expect(buffer.add(entry(1))).toBe(false);
+    expect(buffer.snapshot()).toEqual({ classifyLog: [entry(2)], classifyLogDropped: 2, classifyLogDroppedAtLeast: false });
   });
 
   it("本地和后端淘汰计数不叠加重复计算", () => {

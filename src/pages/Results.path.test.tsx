@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { checkPath, wasPathWarningAccepted } from "../lib/path-check";
 import * as api from "../lib/bridge";
@@ -28,33 +28,33 @@ it("不选格式时禁用导出，不打开目录选择器", () => {
   useApp.setState({ config: { output: { write_csv: false, write_json: false, write_summary: false, write_html: false, write_markdown: false } } as never });
   render(<Results />);
   fireEvent.click(screen.getAllByRole("button", { name: t("results.export") })[0]!);
-  const button = screen.getByRole("button", { name: /选择目录并导出/ }) as HTMLButtonElement;
+  const button = within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") }) as HTMLButtonElement;
   expect(button.disabled).toBe(true);
   fireEvent.click(button);
   expect(open).not.toHaveBeenCalled();
 });
 
-it("目录选择器失败时显示持久错误并恢复导出按钮", async () => {
-  vi.mocked(open).mockRejectedValue(new Error("目录对话框不可用"));
+it("导出失败时显示持久错误并恢复导出按钮", async () => {
+  vi.mocked(api.exportReport).mockRejectedValueOnce(new Error("输出目录不可写"));
   render(<Results />);
   fireEvent.click(screen.getAllByRole("button", { name: t("results.export") })[0]!);
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /选择目录并导出/ })); });
-  expect(screen.getByText("目录对话框不可用")).toBeTruthy();
-  expect((screen.getByRole("button", { name: /选择目录并导出/ }) as HTMLButtonElement).disabled).toBe(false);
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  expect(screen.getByText("输出目录不可写")).toBeTruthy();
+  expect((within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") }) as HTMLButtonElement).disabled).toBe(false);
 });
 
-it("正在选目录时阻止重复点击，取消后可以重试", async () => {
-  let resolve!: (value: null) => void;
-  vi.mocked(open).mockReturnValue(new Promise((done) => { resolve = done; }));
+it("正在导出时防止重复提交，结束后可再次导出", async () => {
+  let resolve!: (value: api.ExportResult) => void;
+  vi.mocked(api.exportReport).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
   render(<Results />);
-  fireEvent.click(screen.getAllByRole("button", { name: t("results.export") })[0]!);
-  const button = screen.getByRole("button", { name: /选择目录并导出/ }) as HTMLButtonElement;
+  fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
+  const button = within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>("button", { name: t("results.exportNow") });
   fireEvent.click(button);
   fireEvent.click(button);
-  expect(open).toHaveBeenCalledTimes(1);
+  expect(api.exportReport).toHaveBeenCalledTimes(1);
   expect(button.disabled).toBe(true);
-  await act(async () => { resolve(null); });
-  await waitFor(() => expect(button.disabled).toBe(false));
+  await act(async () => { resolve({ directory: null, files: [], failures: [] }); });
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("新一轮扫描中禁用复制摘要，避免复制上一轮结果", () => {
@@ -84,10 +84,10 @@ it("同批次改判不清导出草稿，新扫描批次会清草稿且不替换�
 
 it("新结果批次清除旧导出成功反馈", async () => {
   vi.mocked(checkPath).mockResolvedValue(true);
-  vi.mocked(api.exportReport).mockResolvedValueOnce(["D:/报告/旧批次.csv"]);
+  vi.mocked(api.exportReport).mockResolvedValueOnce({ directory: "D:/报告", files: ["D:/报告/旧批次.csv"], failures: [] });
   render(<Results />);
   fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("results.exportPickDir") })); });
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
   expect(screen.getByText(t("results.exported", { count: 1 }))).toBeTruthy();
   act(() => useApp.setState({ result: { ...useApp.getState().result!, run_id: 2 } }));
   expect(screen.queryByText(t("results.exported", { count: 1 }))).toBeNull();
@@ -95,49 +95,103 @@ it("新结果批次清除旧导出成功反馈", async () => {
 
 it("重扫后迟到的旧导出响应不回填完成反馈", async () => {
   vi.mocked(checkPath).mockResolvedValue(true);
-  let finish!: (files: string[]) => void;
+  let finish!: (batch: api.ExportResult) => void;
   vi.mocked(api.exportReport).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   render(<Results />);
   fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("results.exportPickDir") })); });
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
   await waitFor(() => expect(finish).toBeDefined());
   act(() => useApp.setState({ scanning: true, result: null, live: [] }));
-  await act(async () => { finish(["D:/报告/旧批次.csv"]); });
+  await act(async () => { finish({ directory: "D:/报告", files: ["D:/报告/旧批次.csv"], failures: [] }); });
   expect(screen.queryByText(t("results.exported", { count: 1 }))).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("旧代导出的finally不能解锁新代正在执行的导出", async () => {
   vi.mocked(checkPath).mockResolvedValue(true);
-  let finishOld!: (files: string[]) => void;
-  let finishNew!: (files: string[]) => void;
+  let finishOld!: (batch: api.ExportResult) => void;
+  let finishNew!: (batch: api.ExportResult) => void;
   vi.mocked(api.exportReport)
     .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
     .mockImplementationOnce(() => new Promise((resolve) => { finishNew = resolve; }));
   render(<Results />);
   fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("results.exportPickDir") })); });
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
   await waitFor(() => expect(finishOld).toBeDefined());
   act(() => useApp.setState({ result: { ...useApp.getState().result!, run_id: 2 } }));
   fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("results.exportPickDir") })); });
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
   await waitFor(() => expect(finishNew).toBeDefined());
-  const submit = screen.getByRole("button", { name: t("results.exportPickDir") }) as HTMLButtonElement;
+  const submit = within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") }) as HTMLButtonElement;
   expect(submit.disabled).toBe(true);
-  await act(async () => { finishOld(["D:/报告/旧批次.csv"]); });
+  await act(async () => { finishOld({ directory: "D:/报告", files: ["D:/报告/旧批次.csv"], failures: [] }); });
   expect(submit.disabled).toBe(true);
   expect(screen.queryByText(t("results.exported", { count: 1 }))).toBeNull();
-  await act(async () => { finishNew(["D:/报告/新批次.csv"]); });
+  await act(async () => { finishNew({ directory: "D:/报告", files: ["D:/报告/新批次.csv"], failures: [] }); });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByText(t("results.exported", { count: 1 }))).toBeTruthy();
 });
 
-it("报告导出目标确认被拒绝时不写报告", async () => {
+it("默认使用分享版，显式选诊断后才提交诊断模式", async () => {
+  vi.mocked(checkPath).mockResolvedValue(true);
+  vi.mocked(api.exportReport).mockResolvedValue({ directory: "D:/报告", files: ["D:/报告/批次/报告.csv"], failures: [] });
   render(<Results />);
-  fireEvent.click(screen.getAllByRole("button", { name: t("results.export") })[0]!);
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /选择目录并导出/ })); });
-  expect(checkPath).toHaveBeenCalledWith("D:/报告", "output", { scope: "results-report-output", sourcePath: "D:/实例/mods" });
-  expect(api.exportReport).not.toHaveBeenCalled();
+  const exportButton = screen.getByRole("button", { name: t("results.export") });
+  fireEvent.click(exportButton);
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  expect(api.exportReport).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "share" }));
+  fireEvent.click(exportButton);
+  fireEvent.click(screen.getByRole("checkbox", { name: t("results.exportDiagnostic") }));
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  expect(api.exportReport).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "diagnostic" }));
+  fireEvent.click(exportButton);
+  expect(screen.getByRole("checkbox", { name: t("results.exportDiagnostic") }).getAttribute("aria-checked")).toBe("false");
+});
+
+it("写入开始后不能关闭对话框而丢失部分结果", async () => {
+  vi.mocked(checkPath).mockResolvedValue(true);
+  let finish!: (batch: api.ExportResult) => void;
+  vi.mocked(api.exportReport).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  render(<Results />);
+  fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  const cancel = screen.getByRole("button", { name: t("common.cancel") }) as HTMLButtonElement;
+  expect(cancel.disabled).toBe(true);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  await act(async () => { finish({ directory: null, files: [], failures: [{ format: "csv", reason: "写入未完成" }] }); });
+  expect(screen.getByRole("alert").textContent).toContain("写入未完成");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("部分完成显示实际文件和失败格式，且不弹成功通知", async () => {
+  vi.mocked(checkPath).mockResolvedValue(true);
+  const notify = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
+  useApp.setState({ notify: notify as never });
+  vi.mocked(api.exportReport).mockResolvedValueOnce({ directory: "D:/报告", files: ["D:/报告/批次/报告.csv"], failures: [{ format: "json", reason: "无法写入" }] });
+  render(<Results />);
+  fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  expect(screen.getByRole("alert").textContent).toContain("JSON");
+  expect(screen.getByRole("alert").textContent).toContain("无法写入");
+  expect(screen.getByText("D:/报告/批次/报告.csv")).toBeTruthy();
+  expect(notify.warning).toHaveBeenCalled();
+  expect(notify.success).not.toHaveBeenCalled();
+});
+
+it("报告直接导出，不提交目标目录并能打开后端回执目录", async () => {
+  const directory = "D:/便携/data/输出/分类报告/本批";
+  const openPathSafe = vi.fn(async () => true);
+  useApp.setState({ openPathSafe });
+  vi.mocked(api.exportReport).mockResolvedValueOnce({ directory, files: [`${directory}/报告.csv`], failures: [] });
+  render(<Results />);
+  fireEvent.click(screen.getByRole("button", { name: t("results.export") }));
+  await act(async () => { fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("results.exportNow") })); });
+  expect(open).not.toHaveBeenCalled();
+  expect(checkPath).not.toHaveBeenCalled();
+  expect(vi.mocked(api.exportReport).mock.calls[0]![0]).not.toHaveProperty("directory");
+  fireEvent.click(screen.getByRole("button", { name: t("export.openFolder") }));
+  expect(openPathSafe).toHaveBeenCalledExactlyOnceWith(directory);
 });
 
 it.each([false, true])("客户端目录通过检查时仅按确认状态传参 %s", async (warningAccepted) => {

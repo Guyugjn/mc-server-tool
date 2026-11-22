@@ -7,7 +7,7 @@ vi.mock("../lib/bridge", () => ({
   onScanProgress: vi.fn(async () => vi.fn()), onScanRow: vi.fn(async () => vi.fn()),
   onClassifyLog: vi.fn(async () => vi.fn()), readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0, total: 0 })),
   startScan: vi.fn(), cancelScan: vi.fn(async () => true), formatUserError: String,
-  describeStage: vi.fn(() => "扫描中"), stagePercent: vi.fn(() => 0),
+  describeStage: vi.fn(() => "扫描中"),
 }));
 
 const profile = { id: "a", mod_id: "a", readable: true, verdict: { requirement: "unresolved", supporting: [], dissenting: [], inconclusive: [] } } as unknown as ModProfile;
@@ -20,13 +20,27 @@ beforeEach(() => {
   vi.clearAllMocks();
   useApp.setState({
     selectedDir: "D:/mods", config: { recheck: { enabled: true } } as Config,
-    result: result(1, ["旧轮警告"]), live: [profile], scanning: false, taskWarnings: [], taskWarningSeen: [], taskWarningDetails: {},
+    result: result(1, ["旧轮警告"]), live: [profile], scanning: false, scanEventRunId: 0,
+    taskWarnings: [], taskWarningSeen: [], taskWarningDetails: {},
     notify: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
   });
 });
 afterEach(() => { useApp.setState({ notify }); });
 
 describe("扫描保存警告传播", () => {
+  it("仅独立分类明确启用自动输出，副本错误不抹去成功分类", async () => {
+    const saved = { ...result(2), output_error: "磁盘空间不足" };
+    vi.mocked(api.startScan).mockResolvedValueOnce(saved);
+    await useApp.getState().runScan({ autoOutput: true });
+    expect(api.startScan).toHaveBeenLastCalledWith({ directory: "D:/mods", recheck: true, auto_output: true });
+    expect(useApp.getState().scanTask.status).toBe("success");
+    expect(useApp.getState().result).toBe(saved);
+
+    vi.mocked(api.startScan).mockResolvedValueOnce(result(3));
+    await useApp.getState().runScan();
+    expect(api.startScan).toHaveBeenLastCalledWith({ directory: "D:/mods", recheck: true });
+  });
+
   it("完整扫描成功仍可通知警告，并保留可供界面持续显示的结果字段", async () => {
     vi.mocked(api.startScan).mockResolvedValueOnce(result(2, ["配置保存失败", "结果保存失败"]));
     await useApp.getState().runScan();
@@ -39,15 +53,17 @@ describe("扫描保存警告传播", () => {
     expect(useApp.getState().result?.warnings).toBeUndefined();
   });
 
-  it("局部重扫合并本代警告，无警告的新代不会残留旧警告", async () => {
-    vi.mocked(api.startScan).mockResolvedValueOnce(result(2, ["局部结果保存失败"]));
+  it("局部重扫显示后端本代警告，无警告的新完整快照不继承旧警告", async () => {
+    vi.mocked(api.startScan).mockResolvedValueOnce({ ...result(2, ["局部结果保存失败"]), partial: true });
     await useApp.getState().recheckPending();
     expect(useApp.getState().result?.profiles).toHaveLength(1);
     expect(useApp.getState().result?.warnings).toEqual(["局部结果保存失败"]);
     expect(useApp.getState().notify.warning).toHaveBeenCalledWith("局部结果保存失败");
-    vi.mocked(api.startScan).mockResolvedValueOnce(result(3));
+    const fresh = { ...result(3), partial: true };
+    vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
     await useApp.getState().recheckPending();
-    expect(useApp.getState().result?.warnings).toEqual([]);
+    expect(useApp.getState().result).toBe(fresh);
+    expect(useApp.getState().result?.warnings).toBeUndefined();
     expect(useApp.getState().notify.warning).not.toHaveBeenCalledWith("旧轮警告");
   });
 
@@ -59,7 +75,19 @@ describe("扫描保存警告传播", () => {
     expect(useApp.getState().notify.success).not.toHaveBeenCalled();
   });
 
-  it("局部请求回退为实际全量时，磁盘旧B与内存A均不参与旧结果合并", async () => {
+  it("局部重扫发现历史基线不可用时保留旧完整结果，失败提示要求重新扫描", async () => {
+    const saved = useApp.getState().result;
+    const live = useApp.getState().live;
+    vi.mocked(api.startScan).mockRejectedValueOnce(new Error("完整分类记录已不可用，请重新完整分类"));
+    await useApp.getState().recheckPending();
+    expect(useApp.getState().result).toBe(saved);
+    expect(useApp.getState().live).toBe(live);
+    expect(useApp.getState().scanTask.status).toBe("failed");
+    expect(useApp.getState().scanTask.error).toContain("请重新完整分类");
+    expect(useApp.getState().notify.success).not.toHaveBeenCalled();
+  });
+
+  it("局部请求回退为实际全量时，直接采用后端完整快照而不合并内存旧行", async () => {
     const replacement = { ...profile, id: "b", mod_id: "b" };
     const fresh = { ...result(9), partial: false, profiles: [replacement], summary: { ...result(9).summary, elapsed_ms: 99 } };
     vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
@@ -111,7 +139,7 @@ describe("扫描保存警告传播", () => {
     await vi.waitFor(() => expect(finish).toBeDefined());
     await useApp.getState().cancel();
     expect(api.cancelScan).not.toHaveBeenCalled();
-    const preparing: ProgressPayload = { run_id: 23, stage: { kind: "enumerating", found: 0 } };
+    const preparing: ProgressPayload = { run_id: 23, stage: { kind: "preparing" } };
     progress(preparing);
     await vi.waitFor(() => expect(api.cancelScan).toHaveBeenCalledTimes(1));
     expect(useApp.getState().stage).toEqual(preparing.stage);
@@ -128,10 +156,9 @@ describe("扫描保存警告传播", () => {
 
   it("准备事件可以由真实阶段文案与进度映射消费，且不会显示完成", async () => {
     const bridge = await vi.importActual<typeof import("../lib/bridge")>("../lib/bridge");
-    const stage: ProgressPayload["stage"] = { kind: "enumerating", found: 0 };
-    expect(bridge.describeStage(stage)).toContain("0");
-    expect(bridge.describeStage(stage)).not.toContain("完成");
-    expect(bridge.stagePercent(stage)).toBe(3);
+    const stage: ProgressPayload["stage"] = { kind: "preparing" };
+    expect(bridge.describeStage(stage)).toBe("正在检查目录与文件");
+    expect(bridge.describeStage({ kind: "finished", total: 12 })).not.toContain("完成");
   });
 
   it("取消扫描 IPC 失败必须确认且扫描仍运行", async () => {

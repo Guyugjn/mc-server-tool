@@ -17,6 +17,7 @@ import type {
   BuildProgressPayload,
   BuildRequest,
   BuildResult,
+  LaunchRepairView,
   CacheInfo,
   CacheClearReport,
   ClientInstance,
@@ -25,7 +26,7 @@ import type {
   CopyItem,
   JavaRuntime,
   ModProfile,
-  OutputPlan,
+  OutputRequest,
   OutputPreview,
   OutputReport,
   OverrideEntry,
@@ -39,6 +40,11 @@ import type {
   SelfCheckReport,
   SideRequirement,
   UiConfig,
+  OverrideContext,
+  PackImportProgress,
+  PackImportResult,
+  DependencyPreflightReport,
+  CredentialStatus,
 } from "./types";
 import { t } from "../i18n";
 
@@ -126,8 +132,7 @@ export function initStatus(): Promise<InitStatus> {
 /**
  * 重试初始化。`true` 表示这次成功了。
  *
- * ⚠ 只重试网络客户端，不重试缓存目录——后者失败原因几乎只有权限，
- * 重试同样是失败，只会让用户反复点。
+ * 重新尝试读取故障配置并初始化后台服务；成功后调用方须重新读取权威配置。
  */
 export function retryInit(): Promise<boolean> {
   return call<boolean>("retry_init");
@@ -165,6 +170,7 @@ export interface ScanParams {
    * 一个意图标记就够——不要把筛选规则复制到前端来。
    */
   only_unresolved?: boolean;
+  auto_output?: boolean;
 }
 
 export function startScan(params: ScanParams): Promise<ScanResult> {
@@ -200,24 +206,65 @@ export async function onScanRow(
   return listen<ScanRowEvent>("scan-row", (e) => handler(e.payload));
 }
 
+export function importPack(archivePath: string): Promise<PackImportResult> {
+  return call<PackImportResult>("import_pack", { archive_path: archivePath });
+}
+
+export function cancelPackImport(): Promise<boolean> {
+  return call<boolean>("cancel_pack_import");
+}
+
+export async function onPackImportProgress(handler: (payload: PackImportProgress) => void): Promise<UnlistenFn> {
+  if (!IN_TAURI) return () => {};
+  return listen<PackImportProgress>("pack-import-progress", (event) => handler(event.payload));
+}
+
+export function preflightDependencies(clientRoot: string, includeUnresolved: boolean, includeOptional = true): Promise<DependencyPreflightReport> {
+  return call<DependencyPreflightReport>("preflight_dependencies", { clientRoot, includeUnresolved, includeOptional });
+}
+
+export function getCurseForgeCredentialStatus(): Promise<CredentialStatus> {
+  return call<CredentialStatus>("curseforge_credential_status");
+}
+
+export function setCurseForgeCredential(apiKey: string): Promise<CredentialStatus> {
+  return call<CredentialStatus>("set_curseforge_credential", { api_key: apiKey });
+}
+
+export function setCurseForgeScanConsent(allowed: boolean): Promise<CredentialStatus> {
+  return call<CredentialStatus>("set_curseforge_scan_consent", { allowed });
+}
+
+export function clearCurseForgeCredential(): Promise<CredentialStatus> {
+  return call<CredentialStatus>("clear_curseforge_credential");
+}
+
 /* ───────────────────────── 手动改判 ───────────────────────── */
+
+export interface OverrideUpdate {
+  entry: OverrideEntry;
+  result: ScanResult | null;
+}
 
 export function setOverride(
   modId: string,
   requirement: SideRequirement,
   note: string,
-): Promise<OverrideEntry> {
-  // 后端落盘后把整条记录回传：前端要把它同步进 config.overrides，
-  // 否则设置页看不到，下一次整份保存配置还会把它覆盖掉。
-  return call<OverrideEntry>("set_override", { modId, requirement, note });
+  context?: OverrideContext,
+): Promise<OverrideUpdate> {
+  return call<OverrideUpdate>("set_override", { modId, requirement, note,
+    scope: context?.scope ?? "version-loader", modVersion: context?.mod_version ?? null,
+    loader: context?.loader ?? null, fileSha256: context?.file_sha256 ?? null,
+    profileId: context?.profile_id ?? null,
+  });
 }
 
-export function clearOverride(modId: string): Promise<void> {
-  return call<void>("clear_override", { modId });
+export function clearOverride(modId: string, recordKey?: string): Promise<ScanResult | null> {
+  return call<ScanResult | null>("clear_override", { modId, recordKey: recordKey ?? null });
 }
 
-export function clearAllOverrides(): Promise<void> {
-  return call<void>("clear_all_overrides");
+export function clearAllOverrides(): Promise<ScanResult | null> {
+  return call<ScanResult | null>("clear_all_overrides");
 }
 
 /* ───────────────────────── 数据目录探测 ───────────────────────── */
@@ -291,18 +338,16 @@ export function resetClientList(): Promise<void> {
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
-export function previewOutput(
-  plan: OutputPlan,
-  profiles: ModProfile[],
-): Promise<OutputPreview> {
-  return call<OutputPreview>("preview_output", { plan, profiles });
+export function previewOutput(request: OutputRequest, profiles: ModProfile[]): Promise<OutputPreview> {
+  return call<OutputPreview>("preview_output", { request, profiles });
 }
 
-export function applyOutput(
-  plan: OutputPlan,
-  profiles: ModProfile[],
-): Promise<OutputReport> {
-  return call<OutputReport>("apply_output", { plan, profiles });
+export function applyOutput(request: OutputRequest, profiles: ModProfile[]): Promise<OutputReport> {
+  return call<OutputReport>("apply_output", { request, profiles });
+}
+
+export function openOutputRoot(): Promise<void> {
+  return call<void>("open_output_root");
 }
 
 /* ───────────────────────── 报告导出 ───────────────────────── */
@@ -315,17 +360,27 @@ export interface ExportFormats {
   markdown: boolean;
 }
 
+export type ExportMode = "share" | "diagnostic";
+export interface ExportResult {
+  directory: string | null;
+  files: string[];
+  failures: {
+    format: "csv" | "json" | "summary" | "html" | "markdown" | "text" | "jsonl";
+    reason: string;
+  }[];
+}
+
 export interface ExportParams {
-  directory: string;
   profiles: ModProfile[];
   summary: ScanSummary;
   formats: ExportFormats;
   /** 导出后的文件名前缀，空则用默认 */
   prefix?: string;
+  mode?: ExportMode;
 }
 
-export function exportReport(params: ExportParams): Promise<string[]> {
-  return call<string[]>("export_report", { params });
+export function exportReport(params: ExportParams): Promise<ExportResult> {
+  return call<ExportResult>("export_report", { params });
 }
 
 /* ───────────────────────── 分类过程日志 ───────────────────────── */
@@ -345,6 +400,7 @@ export type ClassifyLogCategory =
 
 /** 一条分类日志 */
 export interface ClassifyLogEntry {
+  run_id: number | null;
   seq: number;
   /** 相对扫描开始的毫秒数 */
   elapsed_ms: number;
@@ -358,24 +414,28 @@ export interface ClassifyLogEntry {
 
 /** 日志快照 */
 export interface ClassifyLogSnapshot {
+  run_id: number | null;
+  first_seq: number;
+  next_seq: number;
+  complete: boolean;
   entries: ClassifyLogEntry[];
-  /** 因超出上限被丢弃的条数 */
   dropped: number;
   total: number;
 }
 
-/**
- * 读取分类过程日志。
- *
- * `after` 传已有记录的最后序号即可拿增量；不传则取全部。
- */
-export function readClassifyLog(after?: number): Promise<ClassifyLogSnapshot> {
-  return call<ClassifyLogSnapshot>("read_classify_log", { after: after ?? null });
+export interface ClassifyLogRead {
+  runId?: number | null;
+  fromSeq?: number | null;
+  toSeq?: number | null;
+  metadataOnly?: boolean;
 }
 
-/** 导出分类日志到目录，返回写出的文件路径（.txt 与 .jsonl） */
-export function exportClassifyLog(directory: string): Promise<string[]> {
-  return call<string[]>("export_classify_log", { directory });
+export function readClassifyLog(options: ClassifyLogRead = {}): Promise<ClassifyLogSnapshot> {
+  return call<ClassifyLogSnapshot>("read_classify_log", { ...options });
+}
+
+export function exportClassifyLog(mode: ExportMode = "share", runId?: number): Promise<ExportResult> {
+  return call<ExportResult>("export_classify_log", { mode, runId });
 }
 
 /** 订阅实时分类日志 */
@@ -567,6 +627,18 @@ export function startBuild(request: BuildRequest): Promise<BuildResult> {
   return call<BuildResult>("start_build", { request });
 }
 
+export function previewLaunchRepair(runId: number, attemptId: string): Promise<LaunchRepairView> {
+  return call<LaunchRepairView>("preview_launch_repair", { runId, attemptId });
+}
+
+export function applyLaunchRepair(runId: number, attemptId: string, planId: string): Promise<LaunchRepairView> {
+  return call<LaunchRepairView>("apply_launch_repair", { runId, attemptId, planId });
+}
+
+export function undoLaunchRepair(runId: number, attemptId: string, planId: string): Promise<LaunchRepairView> {
+  return call<LaunchRepairView>("undo_launch_repair", { runId, attemptId, planId });
+}
+
 export function cancelBuild(): Promise<boolean> {
   return call<boolean>("cancel_build");
 }
@@ -668,6 +740,8 @@ export function copyToClipboard(text: string): Promise<void> {
 /** 把扫描进度事件转成一句人话 */
 export function describeStage(p: ProgressPayload["stage"]): string {
   switch (p.kind) {
+    case "preparing":
+      return t("stage.preparingScan");
     case "enumerating":
       return t("stage.enumerating", { count: p.found });
     case "reading-metadata":
@@ -684,6 +758,8 @@ export function describeStage(p: ProgressPayload["stage"]): string {
         done: p.done,
         total: p.total,
       });
+    case "online-progress":
+      return t("stage.onlineProgress", { done: p.done, total: p.total });
     case "retrying":
       return t("stage.retrying", {
         attempt: p.attempt,
@@ -693,34 +769,13 @@ export function describeStage(p: ProgressPayload["stage"]): string {
     case "rechecking":
       return t("stage.rechecking", { done: p.done, total: p.total });
     case "finished":
-      return t("stage.finished", { count: p.total });
+      return t("stage.finished");
+    case "finalizing":
+      return t("stage.finalizing");
     default: {
       const unknown = p as { kind?: string };
       return String(unknown.kind ?? "");
     }
-  }
-}
-
-/** 计算扫描进度百分比 */
-export function stagePercent(p: ProgressPayload["stage"]): number | null {
-  switch (p.kind) {
-    case "enumerating":
-      return 3;
-    case "reading-metadata":
-      return p.total === 0 ? 10 : 5 + (p.done / p.total) * 45;
-    case "local-verdict":
-      return 50;
-    case "querying-source":
-      return p.total === 0 ? 55 : 50 + (p.done / p.total) * 45;
-    case "retrying":
-      return null;
-    case "rechecking":
-      return p.total === 0 ? 92 : 88 + (p.done / p.total) * 8;
-    case "finished":
-      return 100;
-    default:
-      // 同 describeBuildStage：新增阶段时不要让调用处拿到 undefined
-      return null;
   }
 }
 
@@ -730,6 +785,8 @@ export function describeBuildStage(
 ): { text: string; percent: number | null } {
   switch (p.kind) {    case "precheck":
       return { text: t("bstage.precheck", { message: p.message }), percent: 2 };
+    case "advisory":
+      return { text: p.message, percent: 2 };
     case "resolve-loader":
       return { text: t("bstage.resolveLoader"), percent: 8 };
     case "download-installer":
@@ -789,7 +846,7 @@ export function describeBuildStage(
   }
 }
 
-export type { CopyItem, OutputPlan };
+export type { CopyItem, OutputRequest };
 
 /* ───────────────────────── 错误归一化 ───────────────────────── */
 

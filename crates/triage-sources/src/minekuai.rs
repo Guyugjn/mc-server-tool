@@ -9,7 +9,7 @@
 //! - 详情：`GET /panel/public/mc-mods/detail/{slug}`
 //!
 //! 返回的 `items` 数组里每项含 `slug` / `title` / `title_zh` /
-//! `client_side` / `server_side` / `loaders` / `game_versions`。
+//! `client_side` / `server_side`；其余字段不参与身份或侧别判定。
 //!
 //! 侧别取值与 Modrinth 一致：`required` / `optional` / `unsupported`。
 
@@ -48,31 +48,12 @@ struct Item {
     title: String,
     #[serde(default)]
     title_zh: String,
-    /// 简介（中文）。接口会返回，但当前判定链用不到——见下方
-    /// `# [allow(dead_code)]` 段落的说明。这里保留反序列化，
-    /// 是为了将来要在证据里附简介时不必再改结构体。
-    #[serde(default)]
-    #[allow(dead_code)]
-    description_zh: String,
-    /// 简介（英文），同上
-    #[serde(default)]
-    #[allow(dead_code)]
-    description_en: String,
     /// 客户端需求程度
     #[serde(default)]
     client_side: SideTag,
     /// 服务端需求程度
     #[serde(default)]
     server_side: SideTag,
-    /// 支持的加载器列表。当前不参与判定（判定只看 client_side / server_side），
-    /// 但接口有返回，保留字段便于排查「为什么这个模组没被识别」。
-    #[serde(default)]
-    #[allow(dead_code)]
-    loaders: Vec<String>,
-    /// 支持的游戏版本列表，同上
-    #[serde(default)]
-    #[allow(dead_code)]
-    game_versions: Vec<String>,
 }
 
 /// 侧别取值。与 Modrinth 同义，未知值统一落到 `Unknown`，
@@ -117,7 +98,10 @@ impl RemoteSource for MinekuaiSource {
 
         for query in queries.iter().take(QUERY_ATTEMPTS) {
             tried.push(query);
-            let url = format!("{BASE}/panel/public/mc-mods?q={}&limit=5", urlencode(query));
+            let url = format!(
+                "{BASE}/panel/public/mc-mods?q={}&limit=5",
+                percent_query(query)
+            );
 
             let list = match http
                 .get_json_versioned::<ListResponse>(SITE, "minekuai", &url, &profile.version)
@@ -128,12 +112,12 @@ impl RemoteSource for MinekuaiSource {
                 // 但保持穷尽），接口返回空也一样——两种都只意味着「这个词没结果」，
                 // 换下一个查询词再试。
                 Ok(FetchOutcome::FromCache(_) | FetchOutcome::NotFound) => continue,
-                Ok(FetchOutcome::RateLimited { .. }) => {
+                Ok(FetchOutcome::RateLimited { retry_after }) => {
                     return vec![inconclusive_kind(
                         "minekuai",
                         "麦块",
                         EvidenceKind::RateLimited,
-                        "请求过于频繁，本轮跳过",
+                        triage_net::rate_limit_reason(retry_after),
                     )];
                 }
                 Ok(FetchOutcome::Failed(msg)) => {
@@ -203,6 +187,7 @@ fn from_item(item: &Item, url: &str, matched_query: &str) -> Evidence {
     }
     let requirement = match item.server_side {
         SideTag::Required => Some(SideRequirement::BothSides),
+        SideTag::Optional => Some(SideRequirement::ServerOptional),
         SideTag::Unsupported if item.client_side != SideTag::Unsupported => {
             Some(SideRequirement::DisplayOnly)
         }
@@ -211,7 +196,7 @@ fn from_item(item: &Item, url: &str, matched_query: &str) -> Evidence {
 
     let name = display_name(item);
     let rationale = match requirement {
-        Some(SideRequirement::BothSides) => {
+        Some(SideRequirement::BothSides | SideRequirement::ServerOptional) => {
             format!("麦块标记服务端为{}（{name}）", side_label(item.server_side))
         }
         Some(SideRequirement::DisplayOnly) => {
@@ -221,7 +206,7 @@ fn from_item(item: &Item, url: &str, matched_query: &str) -> Evidence {
     };
 
     let confidence = if requirement.is_some() {
-        Confidence::Probable
+        Confidence::Curated
     } else {
         Confidence::Hint
     };
@@ -255,18 +240,7 @@ fn side_label(tag: SideTag) -> &'static str {
     }
 }
 
-fn urlencode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+use crate::url_encoding::percent_query;
 
 #[cfg(test)]
 mod tests {
@@ -277,12 +251,8 @@ mod tests {
             slug: slug.into(),
             title: title.into(),
             title_zh: title_zh.into(),
-            description_zh: String::new(),
-            description_en: String::new(),
             client_side: client,
             server_side: server,
-            loaders: vec![],
-            game_versions: vec![],
         }
     }
 
@@ -295,6 +265,20 @@ mod tests {
         assert_eq!(resp.items.len(), 1);
         assert_eq!(resp.items[0].server_side, SideTag::Optional);
         assert_eq!(resp.items[0].title_zh, "应有尽有");
+    }
+
+    #[test]
+    fn 未使用的附加字段变动不影响身份与侧别判定() {
+        let raw = r#"{"items":[{"slug":"create","title":"Create","title_zh":"机械动力",
+            "client_side":"optional","server_side":"required","description_zh":null,
+            "description_en":[],"loaders":{"fabric":true},"game_versions":"1.20.1"}]}"#;
+        let response: ListResponse = serde_json::from_str(raw).unwrap();
+        let item = pick_best(&response.items, "机械动力").unwrap();
+        let result = from_item(item, "u", "机械动力");
+        assert_eq!(result.supports, Some(SideRequirement::BothSides));
+        assert_eq!(result.confidence, Confidence::Curated);
+        assert!(serde_json::from_str::<ListResponse>(r#"{"items":[{"slug":0}]}"#).is_err());
+        assert!(serde_json::from_str::<ListResponse>(r#"{"items":[{"server_side":0}]}"#).is_err());
     }
 
     #[test]
@@ -329,7 +313,7 @@ mod tests {
         );
         let e = from_item(&it, "u", "机械动力");
         assert_eq!(e.supports, Some(SideRequirement::BothSides));
-        assert_eq!(e.confidence, Confidence::Probable);
+        assert_eq!(e.confidence, Confidence::Curated);
     }
 
     #[test]
@@ -343,14 +327,16 @@ mod tests {
     fn 服务端可选不等于必需() {
         let it = item("x", "X", "", SideTag::Optional, SideTag::Required);
         let e = from_item(&it, "u", "x");
-        assert_eq!(e.supports, None);
+        assert_eq!(e.supports, Some(SideRequirement::ServerOptional));
     }
 
     #[test]
-    fn 两边都可选时不给结论() {
+    fn 独立可选有明确结论且身份不符不投票() {
         let it = item("jei", "JEI", "", SideTag::Optional, SideTag::Optional);
         let e = from_item(&it, "u", "jei");
-        assert!(e.supports.is_none());
+        assert_eq!(e.supports, Some(SideRequirement::ServerOptional));
+        assert_eq!(e.confidence, Confidence::Curated);
+        assert!(from_item(&it, "u", "其他模组").supports.is_none());
     }
 
     #[test]
@@ -457,7 +443,7 @@ mod tests {
 
     #[test]
     fn url_编码中文() {
-        let encoded = urlencode("机械动力");
+        let encoded = percent_query("机械动力");
         assert!(!encoded.contains('机'));
         assert!(encoded.starts_with('%'));
     }

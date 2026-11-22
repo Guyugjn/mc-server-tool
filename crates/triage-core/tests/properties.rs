@@ -39,6 +39,12 @@ fn mod_like_name() -> impl Strategy<Value = String> {
     proptest::collection::vec(alphabet, 0..24).prop_map(|v| v.into_iter().collect())
 }
 
+#[test]
+fn fold_支持unicode小写展开() {
+    assert_eq!(fold("İ"), "i\u{307}");
+    assert_eq!(fold(&fold("İ")), "i\u{307}");
+}
+
 proptest! {
     /// fold 必须幂等：对已归一化的串再归一化，结果不能再变。
     ///
@@ -68,13 +74,9 @@ proptest! {
         );
     }
 
-    /// fold 不得让字符串变长。
-    ///
-    /// 归一化只做「变小写、全角转半角、折叠空白」三种操作，
-    /// 它们都不会扩张长度。长度膨胀意味着出现了重复追加，
-    /// 那是折叠逻辑写错（例如 prev_space 状态没重置）的典型症状。
+    /// ASCII、CJK与所列分隔符的小写不会展开，归一化不增加该输入域字符数。
     #[test]
-    fn fold_never_grows(input in any_text()) {
+    fn fold_never_grows(input in mod_like_name()) {
         let folded = fold(&input);
         prop_assert!(
             folded.chars().count() <= input.chars().count(),

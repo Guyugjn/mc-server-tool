@@ -41,6 +41,9 @@ fn profile(file: &str, req: SideRequirement) -> ModProfile {
         dependency_sides: vec![],
         depends_on: vec![],
         provides: vec![],
+        dependency_details: Vec::new(),
+        bundled_mods: Vec::new(),
+        file_sha256: None,
         nested_jars: 0,
         readable: true,
         read_error: None,
@@ -69,6 +72,7 @@ fn 存盘再读回结构一致() {
         profile("create", SideRequirement::BothSides),
         profile("sodium", SideRequirement::DisplayOnly),
         profile("mystery", SideRequirement::Unresolved),
+        profile("optional", SideRequirement::ServerOptional),
     ];
     let summary = ScanSummary::tally(&profiles, 4321);
 
@@ -92,8 +96,13 @@ fn 存盘再读回结构一致() {
     assert_eq!(parsed["run_id"], 7);
     assert_eq!(parsed["finished_at"], "2026-10-30T10:07:51Z");
     assert_eq!(parsed["directory"], "D:/mods");
-    assert_eq!(parsed["profiles"].as_array().unwrap().len(), 3);
-    assert_eq!(parsed["summary"]["total"], 3);
+    assert_eq!(parsed["profiles"].as_array().unwrap().len(), 4);
+    assert_eq!(parsed["summary"]["total"], 4);
+    assert_eq!(
+        parsed["profiles"][3]["verdict"]["requirement"],
+        "server-optional"
+    );
+    assert_eq!(parsed["summary"]["server_optional"], 1);
     assert_eq!(parsed["summary"]["both_sides"], 1);
     assert_eq!(parsed["summary"]["display_only"], 1);
     assert_eq!(parsed["summary"]["unresolved"], 1);
@@ -168,6 +177,9 @@ fn 结果文件能被前端类型完整解析() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
 
+    let old_summary: ScanSummary = serde_json::from_value(v["summary"].clone()).unwrap();
+    assert_eq!(old_summary.server_optional, 0);
+
     // 逐字段核对前端会读到的名字
     let p = &v["profiles"][0];
     for field in [
@@ -224,6 +236,10 @@ fn 覆写表能覆盖已存结果的结论() {
     cfg.overrides.insert(triage_config::OverrideEntry {
         mod_id: "sodium".into(),
         requirement: SideRequirement::BothSides,
+        scope: triage_config::OverrideScope::All,
+        mod_version: None,
+        loader: None,
+        file_sha256: None,
         note: String::new(),
         created_at: String::new(),
         last_used_at: None,

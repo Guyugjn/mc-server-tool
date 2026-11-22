@@ -8,7 +8,7 @@ import javaRequirements from "./java-requirements.rules.json";
 
 /** 一条对照记录。 */
 export interface JavaRecommendation {
-  /** 游戏版本区间，用于展示，如 "1.20.5 及以后" */
+  /** 游戏版本区间，用于展示，如 "1.18 – 1.20.4" */
   range: string;
   /** 推荐（也是最低要求）的 Java 主版本 */
   major: number;
@@ -52,17 +52,15 @@ export function parseVersion(v: string): [number, number, number] | null {
 /**
  * 某个游戏版本需要的 Java 主版本。解析不出来返回 null（不猜）。
  *
- * 规则按次版本、补丁版本阈值从新到旧排列；其他主版本使用共享默认要求。
+ * 在同一游戏主版本内匹配阈值；未登记的主版本沿用默认要求。
  */
 export function requiredJavaFor(gameVersion: string): number | null {
   const parsed = parseVersion(gameVersion);
   if (!parsed) return null;
   const [major, minor, patch] = parsed;
 
-  if (major !== javaRequirements.version_major) return javaRequirements.default_java;
-
   return javaRequirements.rules.find(({ from }) =>
-    minor > from[0]! || (minor === from[0]! && patch >= from[1]!),
+    major === from[0] && (minor > from[1]! || (minor === from[1]! && patch >= from[2]!)),
   )?.major ?? javaRequirements.default_java;
 }
 

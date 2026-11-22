@@ -20,21 +20,45 @@
 //! 判定原则是**宁可报失败，不可假报成功**：没看到完成标志就不算起来；进程
 //! 提前退出时把退出码和日志路径一起交出去，而不是猜。
 
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, mpsc};
 
-use triage_core::Loader;
+use crate::installer::RuntimeLaunch;
 
-/// 启动验证日志的文件名，写在输出目录下，随 zip 一起交给用户。
-const LOG_NAME: &str = "启动验证日志.txt";
+/// 每次验证生成独立日志与观察记录，历史轮次不共享写入额度。
+const LOG_NAME: &str = "启动验证日志";
+static ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 本轮验证的用途，不代表增加启动次数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LaunchPhase {
+    Configuration,
+    Verification,
+}
+
+/// 本轮进程结束的结构化原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminationReason {
+    Ready,
+    ConfigurationGenerated,
+    ExitedBeforeReady,
+    AbnormalExit,
+    TimedOut,
+    ForcedStop,
+    Cancelled,
+    InfrastructureError,
+}
 
 /// 日志文件最大字节数。
 ///
@@ -82,6 +106,18 @@ const CHANNEL_CAPACITY: usize = 256;
 /// 能不能打包交给用户；这里误报成功，用户拿到手的就是一个开不起来的服务端。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LaunchOutcome {
+    /// 本轮独立标识，同时用于日志和观察记录文件名。
+    pub attempt_id: String,
+    pub phase: LaunchPhase,
+    pub duration_ms: u64,
+    /// 系统没有提供退出码时为 None，不以零代替。
+    pub exit_code: Option<i32>,
+    pub termination_reason: TerminationReason,
+    /// 包含单行、总大小或读流收尾超时导致的截断。
+    pub log_truncated: bool,
+    /// 由本轮输出流计算，不信任事后被替换的同名日志。
+    pub log_sha256: String,
+    pub observation_path: String,
     /// 日志里出现过完成标志
     pub reached_done: bool,
     /// 本次运行结束时，输出目录下存在 eula.txt
@@ -99,6 +135,40 @@ pub struct LaunchOutcome {
     pub failure: Option<String>,
 }
 
+/// 启动取消与基础设施失败分开传递，中文详情仅用于展示。
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error("{0}")]
+    Cancelled(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("{detail}")]
+    Observed {
+        detail: String,
+        cancelled: bool,
+        observation: Box<LaunchOutcome>,
+    },
+}
+
+impl LaunchError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled(_)
+                | Self::Observed {
+                    cancelled: true,
+                    ..
+                }
+        )
+    }
+}
+
+impl From<String> for LaunchError {
+    fn from(detail: String) -> Self {
+        Self::Failed(detail)
+    }
+}
+
 /// 启动一次服务端，直到出现完成标志或进程结束。
 ///
 /// `wait_for_done = true`：等到日志出现完成标志才算成功，随后发 `stop` 让它
@@ -109,38 +179,42 @@ pub struct LaunchOutcome {
 ///
 /// `cancel` 与 `progress` 都是同步回调：前者每 250 毫秒问一次，后者每条日志调
 /// 一次。两个都不进后台线程，调用方可以放心传闭包。
-pub async fn run_once(
-    java: &std::path::Path,
-    out_dir: &std::path::Path,
-    loader: triage_core::Loader,
-    wait_for_done: bool,
-    cancel: &(dyn Fn() -> bool + Send + Sync),
-    progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<LaunchOutcome, String> {
-    run_once_with_budget(java, out_dir, loader, wait_for_done, cancel, progress, None).await
-}
-
 /// 缺省预算用于生产；测试可缩短等待，但不替换进程监督与日志链路。
 pub(crate) async fn run_once_with_budget(
     java: &Path,
     out_dir: &Path,
-    loader: Loader,
+    launch: &RuntimeLaunch,
     wait_for_done: bool,
     cancel: &(dyn Fn() -> bool + Send + Sync),
     progress: &(dyn Fn(&str) + Send + Sync),
     budget: Option<Duration>,
-) -> Result<LaunchOutcome, String> {
+) -> Result<LaunchOutcome, LaunchError> {
     if !out_dir.is_dir() {
-        return Err(format!(
+        return Err(LaunchError::Failed(format!(
             "服务端目录不存在：{}。下一步：先完成前面的构建步骤，再重试验证。",
             out_dir.display()
-        ));
+        )));
     }
 
     // 参数先算清楚。找不到 win_args.txt 这类问题应该在拉起进程之前就发现，
     // 否则用户看到的是「跑两秒就退出」，而真正原因是安装器没跑完。
-    let args = launch_args(out_dir, loader)?;
+    let mut args = launch_args(out_dir, launch)?;
+    let loader_label = launch.loader().label();
+    #[cfg(windows)]
+    let native_args = {
+        let temporary = crate::scripts::native_argfile::prepare(java, out_dir).await?;
+        args[0] = temporary.argument();
+        temporary
+    };
+    #[cfg(not(windows))]
+    let _ = &mut args;
     let paths = RunPaths::new(out_dir);
+    let started = Instant::now();
+    let phase = if wait_for_done {
+        LaunchPhase::Verification
+    } else {
+        LaunchPhase::Configuration
+    };
     let log_display = paths.log.display().to_string();
 
     let sink = Arc::new(Mutex::new(LogSink::open(&paths.log).await?));
@@ -170,40 +244,46 @@ pub(crate) async fn run_once_with_budget(
     tracing::info!(
         java = %java.display(),
         dir = %out_dir.display(),
-        loader = loader.label(),
+        loader = loader_label,
         wait_for_done,
         "开始启动验证"
     );
-    progress(&format!("正在启动 {} 服务端…", loader.label()));
+    progress(&format!("正在启动 {loader_label} 服务端…"));
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "无法启动 Java（{}）：{e}。下一步：确认这个路径指向可用的 java.exe，且是 64 位版本。",
-            java.display()
-        )
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let message = format!(
+                "无法启动 Java（{}）：{error}。下一步：确认这个路径指向可用的 java.exe，且是 64 位版本。",
+                java.display()
+            );
+            return Err(persist_early_failure(&paths, phase, started, &message).await?);
+        }
+    };
 
     let mut stdin = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
-        kill_and_reap(&mut child).await;
-        return Err("没能接管服务端的标准输出，无法判断是否启动成功。".into());
+        kill_and_reap(&mut child).await?;
+        let message = "没能接管服务端的标准输出，无法判断是否启动成功。";
+        return Err(persist_early_failure(&paths, phase, started, message).await?);
     };
     let Some(stderr) = child.stderr.take() else {
-        kill_and_reap(&mut child).await;
-        return Err("没能接管服务端的错误输出，无法判断是否启动成功。".into());
+        kill_and_reap(&mut child).await?;
+        let message = "没能接管服务端的错误输出，无法判断是否启动成功。";
+        return Err(persist_early_failure(&paths, phase, started, message).await?);
     };
 
     // 读流与判定拆成两件事：写盘要等磁盘，不能让它拖慢对完成标志的观察
     let (line_tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let out_task = tokio::spawn(pump(stdout, sink.clone(), flags.clone(), line_tx.clone()));
-    let err_task = tokio::spawn(pump(stderr, sink, flags.clone(), line_tx));
+    let mut out_task = tokio::spawn(pump(stdout, sink.clone(), flags.clone(), line_tx.clone()));
+    let mut err_task = tokio::spawn(pump(stderr, sink.clone(), flags.clone(), line_tx));
 
     let watch = Watch {
         wait_for_done,
         cancel,
         progress,
-        eula: paths.eula,
-        properties: paths.properties,
+        eula: paths.eula.clone(),
+        properties: paths.properties.clone(),
         // 这两个标志决定「首次启动」什么时候算跑完，见上面 spawn 前的说明
         eula_preexisting,
         properties_preexisting,
@@ -211,25 +291,101 @@ pub(crate) async fn run_once_with_budget(
         budget,
     };
 
-    let result = supervise(&mut child, &mut stdin, &mut rx, flags.as_ref(), &watch).await;
+    let mut result = supervise(&mut child, &mut stdin, &mut rx, flags.as_ref(), &watch).await;
 
-    // 收尾：丢掉接收端让读取任务退出，再给它们两秒把日志尾巴写进文件。
-    // 失败原因常常就在最后几行，这里偷懒等于让用户拿着半截日志去猜。
+    // 读取任务始终由本轮持有；收尾超时后中止并等待，不留下继续写旧轮日志的任务。
     drop(rx);
     drop(stdin.take());
-    let _ = tokio::time::timeout(DRAIN_GRACE, async {
-        let _ = out_task.await;
-        let _ = err_task.await;
+    let mut out_joined = false;
+    let mut err_joined = false;
+    let drained = tokio::time::timeout(DRAIN_GRACE, async {
+        if (&mut out_task).await.is_err() {
+            flags.io_failed.store(true, Ordering::Relaxed);
+        }
+        out_joined = true;
+        if (&mut err_task).await.is_err() {
+            flags.io_failed.store(true, Ordering::Relaxed);
+        }
+        err_joined = true;
     })
-    .await;
-
-    if flags.io_failed.load(Ordering::Relaxed) {
-        return Err(format!(
-            "读取服务端输出或写入启动验证日志失败，无法完成可靠验证。日志：{}",
-            paths.log.display()
-        ));
+    .await
+    .is_ok();
+    if !drained {
+        out_task.abort();
+        err_task.abort();
+        if !out_joined {
+            let _ = out_task.await;
+        }
+        if !err_joined {
+            let _ = err_task.await;
+        }
     }
-    result
+    let mut sink_guard = sink.lock().await;
+    if sink_guard.file.flush().await.is_err() {
+        flags.io_failed.store(true, Ordering::Relaxed);
+    }
+    let log_truncated =
+        !drained || flags.line_truncated.load(Ordering::Relaxed) || sink_guard.capped;
+    let log_sha256 = crate::output::digest_hex(&sink_guard.hash.clone().finalize());
+    drop(sink_guard);
+    result = prefer_log_failure(
+        result,
+        flags.io_failed.load(Ordering::Relaxed) || !drained,
+        &paths.log,
+    );
+    #[cfg(windows)]
+    if let Err(error) = native_args.cleanup() {
+        result = Err(LaunchError::Failed(error));
+    }
+    let exit_code = child
+        .try_wait()
+        .ok()
+        .flatten()
+        .and_then(|status| status.code());
+    let mut observation = match &result {
+        Ok(outcome) => outcome.clone(),
+        Err(message) => {
+            let mut outcome = build_failure(&watch, message.to_string());
+            outcome.termination_reason = if message.is_cancelled() {
+                TerminationReason::Cancelled
+            } else {
+                TerminationReason::InfrastructureError
+            };
+            outcome
+        }
+    };
+    observation.attempt_id = paths.attempt_id.clone();
+    observation.phase = phase;
+    observation.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    observation.exit_code = exit_code;
+    observation.reached_done = flags.reached_done.load(Ordering::Relaxed);
+    observation.log_truncated = log_truncated;
+    observation.log_sha256 = log_sha256;
+    observation.observation_path = paths.observation.display().to_string();
+    persist_observation(&paths.observation, &observation).await?;
+    match result {
+        Ok(_) => Ok(observation),
+        Err(e) => Err(LaunchError::Observed {
+            detail: e.to_string(),
+            cancelled: e.is_cancelled(),
+            observation: Box::new(observation),
+        }),
+    }
+}
+
+fn prefer_log_failure(
+    result: Result<LaunchOutcome, LaunchError>,
+    io_failed: bool,
+    log: &Path,
+) -> Result<LaunchOutcome, LaunchError> {
+    if io_failed {
+        Err(LaunchError::Failed(format!(
+            "读取服务端输出或写入启动验证日志失败，无法完成可靠验证。日志：{}",
+            log.display()
+        )))
+    } else {
+        result
+    }
 }
 
 /* ───────────────────────── 判定规则 ───────────────────────── */
@@ -283,14 +439,23 @@ struct RunPaths {
     eula: PathBuf,
     properties: PathBuf,
     log: PathBuf,
+    observation: PathBuf,
+    attempt_id: String,
 }
 
 impl RunPaths {
     fn new(out_dir: &Path) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let attempt_id = format!("{stamp}-{}-{seq}", std::process::id());
         Self {
             eula: out_dir.join("eula.txt"),
             properties: out_dir.join("server.properties"),
-            log: out_dir.join(LOG_NAME),
+            log: out_dir.join(format!("{LOG_NAME}-{attempt_id}.txt")),
+            observation: out_dir.join(format!("启动验证记录-{attempt_id}.json")),
+            attempt_id,
         }
     }
 }
@@ -299,106 +464,39 @@ impl RunPaths {
 ///
 /// 全部用 `OsString`：路径要原样交给 Windows，不能中途转成 UTF-8 再转回来，
 /// 那会在非 UTF-8 目录上变成问号。
-fn launch_args(out_dir: &Path, loader: Loader) -> Result<Vec<OsString>, String> {
-    match loader {
-        // Fabric 的安装器生成 fabric-server-launch.jar，它自己不读 win_args
-        Loader::Fabric => Ok(vec![
-            OsString::from("@user_jvm_args.txt"),
-            OsString::from("-jar"),
-            OsString::from("fabric-server-launch.jar"),
-            OsString::from("nogui"),
-        ]),
-        // Forge / NeoForge 的官方 run.bat 就是这两行：先读用户的 JVM 参数，
-        // 再读安装器生成的 win_args.txt
-        Loader::Forge | Loader::NeoForge => {
-            let win_args = find_win_args(out_dir, loader)?;
-            let mut at = OsString::from("@");
-            at.push(win_args.as_os_str());
-            Ok(vec![
-                OsString::from("@user_jvm_args.txt"),
-                at,
-                OsString::from("nogui"),
-            ])
-        }
-        other => Err(format!(
-            "不支持的加载器：{}。目前只能启动并验证 Fabric / Forge / NeoForge 服务端。",
-            other.label()
-        )),
-    }
-}
-
-/// 在加载器自己的库目录里找 `win_args.txt`。
-///
-/// 搜索范围限定在 `libraries/net/minecraftforge/forge/` 或
-/// `libraries/net/neoforged/neoforge/` 之下：整个 `libraries` 里别的组件也可能
-/// 有同名文件，搜太宽会挑错参数文件，那种错误表现为「启动失败」，却极难定位。
-///
-/// 同一个目录下可能装着多个加载器版本（重装过、升级过），所以取**层级最深**的：
-/// 层级越深越靠近具体版本，`forge/1.20.1-47.4.0/win_args.txt` 比
-/// `forge/win_args.txt` 更可信。同层级时取路径字典序最大的，保证同样的目录结构
-/// 每次选到同一个文件——验证结果不该随机。
-///
-/// 这个函数同时被「启动验证」和「写启动脚本」使用。两处必须走同一份逻辑：
-/// 否则会出现「验证时用的是选中的 java，交付的脚本却让 PATH 去猜」，
-/// 结果是程序说验证通过、用户双击开不了服。
-pub(crate) fn find_win_args(out_dir: &Path, loader: Loader) -> Result<PathBuf, String> {
-    let base = match loader {
-        Loader::Forge => out_dir
-            .join("libraries")
-            .join("net")
-            .join("minecraftforge")
-            .join("forge"),
-        Loader::NeoForge => out_dir
-            .join("libraries")
-            .join("net")
-            .join("neoforged")
-            .join("neoforge"),
-        other => {
-            return Err(format!(
-                "{} 服务端没有 win_args.txt 这种启动方式。",
-                other.label()
-            ));
-        }
-    };
-
-    // 用栈而不是递归：库目录可能很深，不要把调用栈打爆
-    let mut best: Option<(usize, PathBuf)> = None;
-    let mut stack = vec![(base.clone(), 0usize)];
-
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                stack.push((path, depth + 1));
-            } else if file_type.is_file() && is_win_args_file(&path) {
-                let candidate = (depth, path);
-                if best.as_ref().is_none_or(|current| candidate > *current) {
-                    best = Some(candidate);
+fn launch_args(out_dir: &Path, launch: &RuntimeLaunch) -> Result<Vec<OsString>, String> {
+    let mut args = vec![OsString::from("@user_jvm_args.txt")];
+    match std::fs::read_to_string(out_dir.join("variables.txt")) {
+        Ok(text) => {
+            for (key, flag) in [("XMS", "-Xms"), ("XMX", "-Xmx")] {
+                if let Some(value) = crate::variables::read_key(&text, key)
+                    .and_then(|raw| crate::variables::normalize_memory(&raw))
+                {
+                    args.push(OsString::from(format!("{flag}{value}")));
                 }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("读取 variables.txt 失败：{error}")),
     }
-
-    match best {
-        Some((_, path)) => Ok(path),
-        None => Err(format!(
-            "在 {} 下找不到 win_args.txt。下一步：先在这个目录里运行一次 {} 安装器，装完才会生成启动参数文件，再重新验证。",
-            base.display(),
-            loader.label()
-        )),
+    match launch {
+        RuntimeLaunch::FabricJar(jar) => {
+            args.extend([
+                OsString::from("-jar"),
+                jar.as_os_str().to_owned(),
+                OsString::from("nogui"),
+            ]);
+        }
+        RuntimeLaunch::ArgFiles { .. } => {
+            let relative = launch
+                .arg_file(cfg!(not(windows)))
+                .ok_or("本次加载器安装没有生成当前平台的启动参数文件，请重新安装。")?;
+            let mut at = OsString::from("@");
+            at.push(out_dir.join(relative));
+            args.extend([at, OsString::from("nogui")]);
+        }
     }
-}
-
-fn is_win_args_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("win_args.txt"))
+    Ok(args)
 }
 
 /* ───────────────────────── 日志落盘 ───────────────────────── */
@@ -407,36 +505,24 @@ fn is_win_args_file(path: &Path) -> bool {
 struct LogSink {
     file: tokio::fs::File,
     written: u64,
+    hash: Sha256,
     /// 已经到上限（或写失败）：后续只读不写
     capped: bool,
 }
 
 impl LogSink {
     async fn open(path: &Path) -> Result<Self, String> {
-        // 追加而不是覆盖：同一个目录做过多次验证时，前几次的结果还能翻。
-        // 已经有 8 MB 的话，本次就只读不写。
-        let existing = tokio::fs::metadata(path).await.map_or(0, |meta| meta.len());
-
         let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+            .create_new(true)
+            .write(true)
             .open(path)
             .await
-            .map_err(|e| format!("打开启动验证日志失败（{}）：{e}", path.display()))?;
-
-        let capped = existing >= LOG_LIMIT_BYTES;
-        if capped {
-            tracing::warn!(
-                path = %path.display(),
-                bytes = existing,
-                "启动验证日志已达上限，本次不再写入新内容"
-            );
-        }
-
+            .map_err(|e| format!("创建本轮启动验证日志失败（{}）：{e}", path.display()))?;
         Ok(Self {
             file,
-            written: existing,
-            capped,
+            written: 0,
+            hash: Sha256::new(),
+            capped: false,
         })
     }
 
@@ -461,6 +547,7 @@ impl LogSink {
             return Err(());
         }
 
+        self.hash.update(row.as_bytes());
         self.written += add;
         Ok(())
     }
@@ -477,6 +564,7 @@ struct ReadFlags {
     reached_done: AtomicBool,
     eula_hint: AtomicBool,
     io_failed: AtomicBool,
+    line_truncated: AtomicBool,
 }
 
 /// 读完一路输出：写日志、记录标志、再转给判定循环做进度展示。
@@ -527,6 +615,9 @@ async fn pump<R>(
             }
         }
 
+        if truncated {
+            flags.line_truncated.store(true, Ordering::Relaxed);
+        }
         if eof {
             // 最后一行可能没有换行符（进程被 kill 时很常见），别丢
             if !line.is_empty() {
@@ -607,8 +698,7 @@ enum StopAction {
     /// 也就是说「继续等」这个状态是真实存在的，只是它的判定在计时器那一层
     /// （`Instant::now() >= stop_at` 为假时循环自然继续），不在这个枚举的
     /// 返回值里。删掉这个变体，后来的人就看不出「宽限期」是一个独立状态，
-    /// 会误以为设计上从来不需要它——本项目已经因为语义漂移出过事
-    /// （见 memory.md 第五节 5.3 与十三节）。
+    /// 会误以为设计上不需要独立的宽限期状态。
     ///
     /// 保留成本为零：`Copy` 枚举，不构造就不占内存。
     #[allow(dead_code)]
@@ -692,7 +782,7 @@ async fn supervise(
     rx: &mut mpsc::Receiver<String>,
     flags: &ReadFlags,
     watch: &Watch<'_>,
-) -> Result<LaunchOutcome, String> {
+) -> Result<LaunchOutcome, LaunchError> {
     let expects_ready =
         watch.wait_for_done || (watch.eula_preexisting && watch.properties_preexisting);
     let budget = watch.budget.unwrap_or(if expects_ready {
@@ -724,7 +814,7 @@ async fn supervise(
     // 落后时不要「补发」积压的 tick：我们要的是节奏，不是次数
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let outcome: Result<LaunchOutcome, String> = 'supervise: loop {
+    let outcome: Result<LaunchOutcome, LaunchError> = 'supervise: loop {
         tokio::select! {
             biased;
             // 日志要持续读：管道读满会把服务端自己卡住
@@ -742,11 +832,11 @@ async fn supervise(
 
         // 1. 取消优先于一切。用户点了取消就该立刻停，不用等到超时
         if (watch.cancel)() {
-            kill_and_reap(child).await;
-            break 'supervise Err(format!(
+            kill_and_reap(child).await?;
+            break 'supervise Err(LaunchError::Cancelled(format!(
                 "已取消启动验证。日志：{}。下一步：需要验证时重新发起，或直接双击「启动服务器.bat」自己看。",
                 watch.log_display
-            ));
+            )));
         }
 
         // 2. 进程自己退出了吗（try_wait 不阻塞，也不与子进程的借用冲突）
@@ -755,8 +845,10 @@ async fn supervise(
                 Ok(Some(status)) => exit = Some(status),
                 Ok(None) => {}
                 Err(e) => {
-                    kill_and_reap(child).await;
-                    break 'supervise Err(format!("查询服务端进程状态失败：{e}"));
+                    kill_and_reap(child).await?;
+                    break 'supervise Err(LaunchError::Failed(format!(
+                        "查询服务端进程状态失败：{e}"
+                    )));
                 }
             }
         }
@@ -795,7 +887,7 @@ async fn supervise(
                         // 确实关不掉：强制结束，并且**如实告知**。
                         // 之前这里只推一句 progress，用户看不到，结果照旧报成功，
                         // 他不知道自己拿到的目录可能带着半写好的存档。
-                        kill_and_reap(child).await;
+                        kill_and_reap(child).await?;
                         tracing::warn!(
                             log = %watch.log_display,
                             "服务端已报告就绪，但多次 stop 后仍未退出，已强制结束"
@@ -816,11 +908,11 @@ async fn supervise(
 
         // 4. 超时
         if Instant::now() >= deadline {
-            kill_and_reap(child).await;
-            break 'supervise Ok(build_failure(
-                watch,
-                timeout_message(expects_ready, &watch.log_display),
-            ));
+            kill_and_reap(child).await?;
+            let mut failure =
+                build_failure(watch, timeout_message(expects_ready, &watch.log_display));
+            failure.termination_reason = TerminationReason::TimedOut;
+            break 'supervise Ok(failure);
         }
 
         if exit.is_some() && readers_open {
@@ -862,7 +954,9 @@ async fn supervise(
                 if eula_hint {
                     message.push_str("日志里提到 EULA，先写好 eula=true 再重试。");
                 }
-                break 'supervise Ok(build_failure(watch, message));
+                let mut failure = build_failure(watch, message);
+                failure.termination_reason = TerminationReason::ExitedBeforeReady;
+                break 'supervise Ok(failure);
             }
             continue;
         }
@@ -943,10 +1037,18 @@ async fn write_stop(stdin: &mut Option<ChildStdin>) -> bool {
 ///
 /// `start_kill` 只是发信号，一定要再 `wait` 一次：否则进程变成僵尸，在 Windows
 /// 上表现为句柄泄漏、输出目录删不掉。
-async fn kill_and_reap(child: &mut Child) {
-    let _ = child.start_kill();
-    // 回收也必须有上限：极端情况下 wait 迟迟不返回，不能因此挂住整条验证
-    let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
+async fn kill_and_reap(child: &mut Child) -> Result<(), LaunchError> {
+    let kill_error = child.start_kill().err();
+    // 已自然退出时 start_kill 可能失败，但 wait 成功仍确认直接子进程已回收。
+    match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(LaunchError::Failed(format!(
+            "回收服务端进程失败：{error}；终止请求：{kill_error:?}"
+        ))),
+        Err(_) => Err(LaunchError::Failed(format!(
+            "回收服务端进程超时，无法确认退出；终止请求：{kill_error:?}"
+        ))),
+    }
 }
 
 fn describe_exit(status: &ExitStatus) -> String {
@@ -959,6 +1061,24 @@ fn describe_exit(status: &ExitStatus) -> String {
 
 fn build_outcome(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
     LaunchOutcome {
+        attempt_id: String::new(),
+        phase: if watch.wait_for_done {
+            LaunchPhase::Verification
+        } else {
+            LaunchPhase::Configuration
+        },
+        duration_ms: 0,
+        exit_code: None,
+        termination_reason: if reached_done {
+            TerminationReason::Ready
+        } else if watch.eula.is_file() && watch.properties.is_file() {
+            TerminationReason::ConfigurationGenerated
+        } else {
+            TerminationReason::ExitedBeforeReady
+        },
+        log_truncated: false,
+        log_sha256: String::new(),
+        observation_path: String::new(),
         reached_done,
         eula_generated: watch.eula.is_file(),
         properties_generated: watch.properties.is_file(),
@@ -970,6 +1090,7 @@ fn build_outcome(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
 
 fn build_failure(watch: &Watch<'_>, message: String) -> LaunchOutcome {
     let mut outcome = build_outcome(false, watch);
+    outcome.termination_reason = TerminationReason::AbnormalExit;
     outcome.failure = Some(message);
     outcome
 }
@@ -980,16 +1101,59 @@ fn build_failure(watch: &Watch<'_>, message: String) -> LaunchOutcome {
 /// 但 `forced_stop` 为 true，让上层能把「可能丢了未保存数据」写进警告里，
 /// 而不是让用户以为一切正常。
 fn build_outcome_forced(reached_done: bool, watch: &Watch<'_>) -> LaunchOutcome {
-    LaunchOutcome {
-        reached_done,
-        eula_generated: watch.eula.is_file(),
-        properties_generated: watch.properties.is_file(),
-        forced_stop: true,
-        log_path: watch.log_display.clone(),
-        failure: Some(
-            "服务端已就绪，但多次 stop 后仍未正常关闭，已强制结束；请检查日志与世界完整性。".into(),
-        ),
-    }
+    let mut outcome = build_outcome(reached_done, watch);
+    outcome.forced_stop = true;
+    outcome.termination_reason = TerminationReason::ForcedStop;
+    outcome.failure =
+        Some("服务端多次 stop 后仍未正常关闭，已强制结束；请检查日志与世界完整性。".into());
+    outcome
+}
+
+async fn persist_observation(path: &Path, outcome: &LaunchOutcome) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec_pretty(outcome).map_err(|e| format!("编码启动验证记录失败：{e}"))?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|e| format!("创建启动验证记录失败（{}）：{e}", path.display()))?;
+    file.write_all(&bytes)
+        .await
+        .map_err(|e| format!("写入启动验证记录失败：{e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("刷新启动验证记录失败：{e}"))
+}
+
+async fn persist_early_failure(
+    paths: &RunPaths,
+    phase: LaunchPhase,
+    started: Instant,
+    message: &str,
+) -> Result<LaunchError, String> {
+    let observation = LaunchOutcome {
+        attempt_id: paths.attempt_id.clone(),
+        phase,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        exit_code: None,
+        termination_reason: TerminationReason::InfrastructureError,
+        log_truncated: false,
+        log_sha256: String::new(),
+        observation_path: paths.observation.display().to_string(),
+        reached_done: false,
+        eula_generated: paths.eula.is_file(),
+        properties_generated: paths.properties.is_file(),
+        forced_stop: false,
+        log_path: paths.log.display().to_string(),
+        failure: Some(message.to_owned()),
+    };
+    persist_observation(&paths.observation, &observation).await?;
+    Ok(LaunchError::Observed {
+        detail: message.to_owned(),
+        cancelled: false,
+        observation: Box::new(observation),
+    })
 }
 
 #[cfg(test)]
@@ -1007,6 +1171,7 @@ pub(crate) mod controlled_process {
 use std::{fs, io::{self, BufRead, Write}, path::Path};
 fn main() {
     if std::env::args().any(|arg| arg == "-version") {
+        eprintln!("    native.encoding = UTF-8");
         eprintln!("openjdk version \"17.0.1\"");
         return;
     }
@@ -1016,6 +1181,16 @@ fn main() {
     if (mode.trim() == "zero_first" && count == 1) || (mode.trim() == "zero_second" && count == 2) {
         println!("[Server thread/INFO]: startup ended before readiness");
         return;
+    }
+    if mode.trim() == "repair_move" && Path::new("mods/clientmod.jar").exists() {
+        eprintln!("java.lang.RuntimeException: Could not execute entrypoint stage 'main' due to errors, provided by 'clientmod' at 'example.Entry'!");
+        eprintln!("Caused by: java.lang.NoClassDefFoundError: net/minecraft/client/Minecraft"); std::process::exit(1);
+    }
+    if mode.trim() == "repair_restore" && !Path::new("mods/missinglib.jar").exists() {
+        eprintln!("Mod 'Host' (hostmod) 1.0 requires any version of missinglib, which is missing!"); std::process::exit(1);
+    }
+    if mode.trim() == "repair_script" && Path::new("kubejs/server_scripts/broken.js").exists() {
+        eprintln!("[KubeJS/ERROR] server_scripts:broken.js#7: TypeError: x"); std::process::exit(1);
     }
     if mode.trim() == "fail" || (mode.trim() == "fail_second" && count == 2) {
         eprintln!("[Server thread/ERROR]: Missing or unsupported mandatory dependencies: examplelib not installed");
@@ -1033,10 +1208,10 @@ fn main() {
         println!("[Server thread/INFO]: configuration generated");
         return;
     }
-    if mode.trim() != "timeout" {
-        println!("[Server thread/INFO]: Done (0.100s)! For help, type \"help\"");
-    } else {
-        println!("[Server thread/INFO]: preparing world");
+    match mode.trim() {
+        "silent_timeout" => {}
+        "timeout" => println!("[Server thread/INFO]: preparing world"),
+        _ => println!("[Server thread/INFO]: Done (0.100s)! For help, type \"help\""),
     }
     io::stdout().flush().unwrap();
     for line in io::stdin().lock().lines() {
@@ -1064,11 +1239,27 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn fabric_launch() -> RuntimeLaunch {
+        RuntimeLaunch::FabricJar(PathBuf::from(crate::installer::FABRIC_LAUNCH_JAR))
+    }
+
+    async fn run_once(
+        java: &Path,
+        out_dir: &Path,
+        launch: &RuntimeLaunch,
+        wait_for_done: bool,
+        cancel: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<LaunchOutcome, LaunchError> {
+        run_once_with_budget(java, out_dir, launch, wait_for_done, cancel, progress, None).await
+    }
+
     fn 临时目录(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("modtriage_launch_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("user_jvm_args.txt"), "").unwrap();
         dir
     }
 
@@ -1088,7 +1279,7 @@ mod tests {
             run_once(
                 controlled_process::java(),
                 &dir,
-                Loader::Fabric,
+                &fabric_launch(),
                 false,
                 &|| false,
                 &|_| {},
@@ -1114,7 +1305,7 @@ mod tests {
         let result = run_once(
             controlled_process::java(),
             &dir,
-            Loader::Fabric,
+            &fabric_launch(),
             true,
             &|| false,
             &|_| {},
@@ -1132,58 +1323,136 @@ mod tests {
                 .contains("examplelib")
         );
         std::fs::write(dir.join("mode"), "timeout").unwrap();
+        let error = run_once(
+            controlled_process::java(),
+            &dir,
+            &fabric_launch(),
+            true,
+            &|| true,
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is_cancelled(), "必须传递结构化取消：{error:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 启动日志或收尾失败优先于取消且不读中文详情() {
+        assert!(!LaunchError::Failed("取消目录不存在".into()).is_cancelled());
+        let cancel = || Err(LaunchError::Cancelled("用户停止".into()));
         assert!(
-            run_once(
-                controlled_process::java(),
-                &dir,
-                Loader::Fabric,
-                true,
-                &|| true,
-                &|_| {}
-            )
-            .await
-            .is_err()
+            prefer_log_failure(cancel(), false, Path::new("日志"))
+                .unwrap_err()
+                .is_cancelled()
         );
+        assert!(
+            !prefer_log_failure(cancel(), true, Path::new("日志"))
+                .unwrap_err()
+                .is_cancelled()
+        );
+    }
+
+    fn 确认正式超时(outcome: &LaunchOutcome) {
+        assert_eq!(outcome.termination_reason, TerminationReason::TimedOut);
+        assert!(!outcome.reached_done);
+        let reason = outcome.failure.as_deref().unwrap();
+        assert!(reason.contains("没有报告就绪") && reason.contains(&outcome.log_path));
+    }
+
+    #[tokio::test]
+    async fn 受控进程_正式超时保留已经收到的输出并回收进程() {
+        let dir = 临时目录("controlled_output_timeout");
+        std::fs::write(dir.join("mode"), "timeout").unwrap();
+        let paths = RunPaths::new(&dir);
+        let sink = Arc::new(Mutex::new(LogSink::open(&paths.log).await.unwrap()));
+        let flags = Arc::new(ReadFlags::default());
+        let mut child = crate::proc::hidden_tokio(controlled_process::java())
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take();
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let pump_task = tokio::spawn(pump(
+            child.stdout.take().unwrap(),
+            sink.clone(),
+            flags.clone(),
+            tx,
+        ));
+        // 先从真实管道收到首行，再验证截止分支；外层时限只用于报告夹具故障。
+        let first = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("受控进程未在测试保护时限内输出首行")
+            .expect("首行前管道已关闭");
+        assert!(first.contains("preparing world"));
+        let watch = Watch {
+            wait_for_done: true,
+            cancel: &|| false,
+            progress: &|_| {},
+            eula: paths.eula,
+            properties: paths.properties,
+            eula_preexisting: false,
+            properties_preexisting: false,
+            log_display: paths.log.display().to_string(),
+            budget: Some(Duration::ZERO),
+        };
+        let outcome = supervise(&mut child, &mut stdin, &mut rx, &flags, &watch)
+            .await
+            .unwrap();
+        确认正式超时(&outcome);
+        assert!(child.try_wait().unwrap().is_some());
+        pump_task.await.unwrap();
+        sink.lock().await.file.flush().await.unwrap();
+        assert!(std::fs::read_to_string(paths.log).unwrap().contains(&first));
+        assert!(!dir.join("stopped-1").exists());
+        drop(sink);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
-    async fn 受控进程_正式超时有失败原因且创建失败仍为错误() {
-        let dir = 临时目录("controlled_timeout");
-        std::fs::write(dir.join("mode"), "timeout").unwrap();
+    async fn 受控进程_正式超时没有输出仍记录失败() {
+        let dir = 临时目录("controlled_silent_timeout");
+        std::fs::write(dir.join("mode"), "silent_timeout").unwrap();
         let outcome = run_once_with_budget(
             controlled_process::java(),
             &dir,
-            Loader::Fabric,
+            &fabric_launch(),
             true,
             &|| false,
             &|_| {},
-            Some(Duration::from_millis(350)),
+            Some(Duration::ZERO),
         )
         .await
         .unwrap();
-        assert!(!outcome.reached_done);
-        assert!(outcome.failure.unwrap().contains("没有报告就绪"));
-        assert!(
-            std::fs::read_to_string(&outcome.log_path)
-                .unwrap()
-                .contains("preparing world")
-        );
-        assert!(
-            !dir.join("stopped-1").exists(),
-            "超时进程应被结束而非误报正常stop"
-        );
+        确认正式超时(&outcome);
+        assert!(!outcome.log_truncated);
+        assert_eq!(std::fs::metadata(&outcome.log_path).unwrap().len(), 0);
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&outcome.observation_path).unwrap()).unwrap();
+        assert_eq!(record["termination_reason"], "timed-out");
+        assert_eq!(record["failure"].as_str(), outcome.failure.as_deref());
+        assert!(!dir.join("stopped-1").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 受控进程_创建失败仍为基础设施错误() {
+        let dir = 临时目录("controlled_spawn_failure");
         let error = run_once(
             &dir.join("不存在的java.exe"),
             &dir,
-            Loader::Fabric,
+            &fabric_launch(),
             true,
             &|| false,
             &|_| {},
         )
         .await
         .unwrap_err();
-        assert!(error.contains("无法启动 Java"));
+        assert!(!error.is_cancelled());
+        assert!(error.to_string().contains("无法启动 Java"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1196,7 +1465,7 @@ mod tests {
         let outcome = run_once(
             controlled_process::java(),
             &dir,
-            Loader::Fabric,
+            &fabric_launch(),
             false,
             &|| false,
             &|_| {},
@@ -1231,7 +1500,7 @@ mod tests {
             let outcome = run_once(
                 controlled_process::java(),
                 &dir,
-                Loader::Fabric,
+                &fabric_launch(),
                 false,
                 &|| false,
                 &|_| {},
@@ -1247,6 +1516,123 @@ mod tests {
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn 每轮独立日志和记录包含真实终止原因() {
+        let dir = 临时目录("independent_attempts");
+        std::fs::write(dir.join("mode"), "fail").unwrap();
+        let first = run_once(
+            controlled_process::java(),
+            &dir,
+            &fabric_launch(),
+            true,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        std::fs::write(dir.join("mode"), "zero_second").unwrap();
+        let second = run_once(
+            controlled_process::java(),
+            &dir,
+            &fabric_launch(),
+            true,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_ne!(first.attempt_id, second.attempt_id);
+        assert_ne!(first.log_path, second.log_path);
+        assert_eq!(first.exit_code, Some(1));
+        assert_eq!(second.exit_code, Some(0));
+        assert_eq!(
+            second.termination_reason,
+            TerminationReason::ExitedBeforeReady
+        );
+        assert!(!second.log_truncated);
+        assert!(second.duration_ms > 0);
+        let first_text = std::fs::read_to_string(first.log_path).unwrap();
+        let second_text = std::fs::read_to_string(second.log_path).unwrap();
+        assert!(first_text.contains("examplelib"));
+        assert!(!second_text.contains("examplelib"));
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(second.observation_path).unwrap()).unwrap();
+        assert_eq!(record["termination_reason"], "exited-before-ready");
+        assert_eq!(record["exit_code"], 0);
+        assert_eq!(record["attempt_id"], second.attempt_id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 取消和超时保留各自独立观察记录() {
+        let dir = 临时目录("attempt_termination");
+        std::fs::write(dir.join("mode"), "timeout").unwrap();
+        let timed_out = run_once_with_budget(
+            controlled_process::java(),
+            &dir,
+            &fabric_launch(),
+            true,
+            &|| false,
+            &|_| {},
+            Some(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(timed_out.termination_reason, TerminationReason::TimedOut);
+        assert!(
+            run_once(
+                controlled_process::java(),
+                &dir,
+                &fabric_launch(),
+                true,
+                &|| true,
+                &|_| {}
+            )
+            .await
+            .is_err()
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("启动验证记录-")
+            })
+            .map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|record| record["termination_reason"] == "cancelled")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 日志总量和单行截断可观察且不污染其他轮() {
+        let dir = 临时目录("attempt_caps");
+        let first_path = RunPaths::new(&dir).log;
+        let mut first = LogSink::open(&first_path).await.unwrap();
+        first.written = LOG_LIMIT_BYTES;
+        first.append("被截断的旧轮").await.unwrap();
+        assert!(first.capped);
+        let second_path = RunPaths::new(&dir).log;
+        let second = Arc::new(Mutex::new(LogSink::open(&second_path).await.unwrap()));
+        let flags = Arc::new(ReadFlags::default());
+        let (tx, mut rx) = mpsc::channel(2);
+        let input = vec![b'x'; LINE_LIMIT_BYTES + 100];
+        pump(input.as_slice(), second.clone(), flags.clone(), tx).await;
+        assert!(flags.line_truncated.load(Ordering::Relaxed));
+        assert_eq!(rx.recv().await.unwrap().len(), LINE_LIMIT_BYTES);
+        assert!(!second.lock().await.capped);
+        drop(first);
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /* ── 完成标志 ── */
@@ -1344,132 +1730,12 @@ mod tests {
 
     /* ── win_args.txt 查找 ── */
 
-    #[test]
-    fn 找得到_forge_的_win_args() {
-        let dir = 临时目录("winargs_forge");
-        let win = dir
-            .join("libraries")
-            .join("net")
-            .join("minecraftforge")
-            .join("forge")
-            .join("1.20.1-47.4.0")
-            .join("win_args.txt");
-        造文件(&win);
-
-        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), win);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 找得到_neoforge_的_win_args() {
-        let dir = 临时目录("winargs_neoforge");
-        let win = dir
-            .join("libraries")
-            .join("net")
-            .join("neoforged")
-            .join("neoforge")
-            .join("21.1.0")
-            .join("win_args.txt");
-        造文件(&win);
-
-        assert_eq!(find_win_args(&dir, Loader::NeoForge).unwrap(), win);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 多个_win_args_取层级最深的() {
-        let dir = 临时目录("winargs_depth");
-        let base = dir
-            .join("libraries")
-            .join("net")
-            .join("minecraftforge")
-            .join("forge");
-
-        let shallow = base.join("win_args.txt");
-        let deeper = base.join("1.20.1-47.4.0").join("win_args.txt");
-        let deepest = base
-            .join("1.20.1-47.4.0")
-            .join("nested")
-            .join("win_args.txt");
-        造文件(&shallow);
-        造文件(&deeper);
-        造文件(&deepest);
-
-        // 浅层那个字典序更大，但它离具体版本更远，必须让位给更深的
-        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), deepest);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 同层级_win_args_取路径字典序最大的() {
-        let dir = 临时目录("winargs_order");
-        let base = dir
-            .join("libraries")
-            .join("net")
-            .join("minecraftforge")
-            .join("forge");
-
-        let older = base.join("1.20.1-47.2.0").join("win_args.txt");
-        let newer = base.join("1.20.1-47.4.0").join("win_args.txt");
-        造文件(&older);
-        造文件(&newer);
-
-        // 同样的目录结构必须每次选到同一个文件，否则验证结果不可复现
-        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), newer);
-        assert_eq!(find_win_args(&dir, Loader::Forge).unwrap(), newer);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 别的组件的同名文件不会被误取() {
-        let dir = 临时目录("winargs_scope");
-
-        // libraries 里别的组件也有 win_args.txt，层级还更深——但不在加载器目录下
-        let decoy = dir
-            .join("libraries")
-            .join("com")
-            .join("example")
-            .join("a")
-            .join("b")
-            .join("win_args.txt");
-        造文件(&decoy);
-
-        let err = find_win_args(&dir, Loader::Forge).unwrap_err();
-        assert!(
-            err.contains("win_args.txt"),
-            "错误信息要指出找的是什么：{err}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 没有_win_args_时报错要说明先跑安装器() {
-        let dir = 临时目录("winargs_missing");
-
-        let err = find_win_args(&dir, Loader::NeoForge).unwrap_err();
-        assert!(
-            err.contains("win_args.txt"),
-            "错误信息要指出找的是什么：{err}"
-        );
-        assert!(
-            err.contains("安装器"),
-            "错误信息要告诉用户下一步做什么：{err}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /* ── 启动参数 ── */
 
     #[test]
     fn fabric_参数顺序固定() {
         let dir = 临时目录("args_fabric");
-        let args = launch_args(&dir, Loader::Fabric).unwrap();
+        let args = launch_args(&dir, &fabric_launch()).unwrap();
         let joined: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1489,6 +1755,32 @@ mod tests {
     }
 
     #[test]
+    fn 原生验证同样在基线后按_variables_覆盖合法内存() {
+        let dir = 临时目录("args_variables_memory");
+        std::fs::write(
+            dir.join("variables.txt"),
+            "XMS=00032m\nXMX=64M\nEXTRA_JVM_ARGS=-D旧配置=不执行\n",
+        )
+        .unwrap();
+        let args = launch_args(&dir, &fabric_launch()).unwrap();
+        assert_eq!(
+            args,
+            [
+                "@user_jvm_args.txt",
+                "-Xms32M",
+                "-Xmx64M",
+                "-jar",
+                "fabric-server-launch.jar",
+                "nogui",
+            ]
+            .map(OsString::from)
+        );
+        std::fs::write(dir.join("variables.txt"), "XMS=非法\nXMX=\n").unwrap();
+        assert_eq!(launch_args(&dir, &fabric_launch()).unwrap().len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn forge_参数用绝对路径引用_win_args() {
         let dir = 临时目录("args_forge");
         let win = dir
@@ -1500,7 +1792,13 @@ mod tests {
             .join("win_args.txt");
         造文件(&win);
 
-        let args = launch_args(&dir, Loader::Forge).unwrap();
+        let relative = win.strip_prefix(&dir).unwrap();
+        let launch = RuntimeLaunch::ArgFiles {
+            loader: triage_core::Loader::Forge,
+            windows: relative.to_owned(),
+            unix: Some(relative.to_owned()),
+        };
+        let args = launch_args(&dir, &launch).unwrap();
         assert_eq!(args.len(), 3);
         assert_eq!(args[0], OsString::from("@user_jvm_args.txt"));
         assert_eq!(args[2], OsString::from("nogui"));
@@ -1513,21 +1811,6 @@ mod tests {
         let path = Path::new(&second[1..]);
         assert!(path.is_absolute(), "win_args 必须给绝对路径：{second}");
         assert_eq!(path, win);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 不支持的加载器直接报错() {
-        let dir = 临时目录("args_unsupported");
-
-        for loader in [Loader::Quilt, Loader::Unknown] {
-            let err = launch_args(&dir, loader).unwrap_err();
-            assert!(
-                err.contains("不支持的加载器"),
-                "{loader:?} 应被明确拒绝：{err}"
-            );
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1702,7 +1985,12 @@ mod tests {
         );
         assert!(!outcome.reached_done);
         assert!(!outcome.forced_stop, "没走强制结束路径时不该标记");
-        assert!(outcome.log_path.ends_with(LOG_NAME));
+        assert!(outcome.log_path.contains(LOG_NAME));
+        assert!(
+            Path::new(&outcome.log_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

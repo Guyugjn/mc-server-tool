@@ -5,13 +5,29 @@ use crate::{builder::ClientInstance, java::JavaRuntime};
 /* ───────────────────────── 搭服务端 ───────────────────────── */
 
 #[tauri::command]
-pub fn probe_client_instance(
+pub async fn probe_client_instance(
     root: String,
     allow_unrecognized: Option<bool>,
 ) -> Result<ClientInstance, String> {
+    run_blocking_probe("实例探测", move || {
+        probe_instance(&root, allow_unrecognized)
+    })
+    .await
+}
+
+async fn run_blocking_probe<T: Send + 'static>(
+    label: &'static str,
+    probe: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(probe)
+        .await
+        .map_err(|error| format!("{label}任务失败：{error}"))?
+}
+
+fn probe_instance(root: &str, allow_unrecognized: Option<bool>) -> Result<ClientInstance, String> {
     // 必须是已存在的目录：`probe` 会去读它下面的目录结构，
     // 传一个不存在的路径只会得到一堆空字段，看起来像「没装加载器」。
-    let path = crate::validate::existing_dir(&root)?;
+    let path = crate::validate::existing_dir(root)?;
     let mut instance = if allow_unrecognized.unwrap_or(false) {
         crate::builder::probe_with_confirmation(&path, true)?
     } else {
@@ -26,6 +42,7 @@ pub fn probe_client_instance(
         }
     }
 
+    instance.loader_capabilities = crate::builder::LoaderCapabilities::for_loader(instance.loader);
     Ok(instance)
 }
 
@@ -48,13 +65,14 @@ pub async fn find_java_runtimes(force: Option<bool>) -> Result<Vec<JavaRuntime>,
 }
 
 #[tauri::command]
-pub fn inspect_java(path: String) -> Result<JavaRuntime, String> {
-    // 必须是已存在的文件：`inspect` 会去跑 `java -version`，
-    // 传一个不存在的路径时子进程启动失败，错误信息是系统级的
-    // 「系统找不到指定的文件」，用户看不懂那是路径错了。
-    let path = crate::validate::existing_file(&path)?;
-    crate::java::inspect(&path, "manual")
-        .ok_or_else(|| format!("这个文件不是可用的 Java：{}", path.display()))
+pub async fn inspect_java(path: String) -> Result<JavaRuntime, String> {
+    run_blocking_probe("Java 探测", move || {
+        // 路径校验和子进程等待都在阻塞线程池完成。
+        let path = crate::validate::existing_file(&path)?;
+        crate::java::inspect(&path, "manual")
+            .ok_or_else(|| format!("这个文件不是可用的 Java：{}", path.display()))
+    })
+    .await
 }
 
 /// 按游戏版本从已发现的 Java 里挑一个最合适的。
@@ -99,4 +117,75 @@ pub async fn list_client_worlds(client_root: String) -> Result<Vec<String>, Stri
     })
     .await
     .map_err(|e| format!("读取存档列表失败：{e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn 阻塞探测不占调用线程且等待期间仍执行心跳() {
+        let caller = std::thread::current().id();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let probe = run_blocking_probe("受控探测", move || {
+            assert_ne!(std::thread::current().id(), caller);
+            started_tx.send(()).unwrap();
+            continue_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|error| format!("心跳未执行：{error}"))?;
+            Ok("探测完成")
+        });
+        let heartbeat = async move {
+            started_rx.await.unwrap();
+            tokio::task::yield_now().await;
+            continue_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(probe, heartbeat);
+        assert_eq!(result.unwrap(), "探测完成");
+    }
+
+    #[tokio::test]
+    async fn 探测路径错误仍通过原有结果契约返回() {
+        let missing = std::env::temp_dir()
+            .join(format!(
+                "modtriage_missing_probe_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+            .display()
+            .to_string();
+        let expected_java = crate::validate::existing_file(&missing).unwrap_err();
+        assert_eq!(
+            inspect_java(missing.clone()).await.unwrap_err(),
+            expected_java
+        );
+        let expected_instance = crate::validate::existing_dir(&missing).unwrap_err();
+        assert_eq!(
+            probe_client_instance(missing, None).await.unwrap_err(),
+            expected_instance
+        );
+    }
+
+    #[tokio::test]
+    async fn 含五千文件实例异步入口保持同步探测结果() {
+        let root =
+            std::env::temp_dir().join(format!("modtriage_probe_5000_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        for index in 0..5000 {
+            std::fs::write(root.join("config").join(format!("配置{index}.txt")), b"x").unwrap();
+        }
+        let path = root.display().to_string();
+        let expected = probe_instance(&path, Some(true)).unwrap();
+        let actual = probe_client_instance(path, Some(true)).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

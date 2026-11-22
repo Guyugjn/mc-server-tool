@@ -81,6 +81,11 @@ __pycache__/
 *.pfx
 secrets.*
 credentials.*
+!src-tauri/src/credentials.rs
+!src-tauri/src/commands/credentials.rs
+local-credentials.json
+local-credentials.json.*
+/data/
 
 # ── 日志与调试 ──
 *.log
@@ -116,3 +121,12 @@ desktop.ini
 memory.md
 MEMORY.md
 NOTES.md
+
+# ── 本地代理认知层（索引、基线、事务账本仅本机留存） ──
+# 索引随每次改动重写，事务账本与观察快照有几十 MB，属于本机运行资产。
+/.aoci
+/aoci.txt
+/aoci.code.txt
+/aoci.meta.txt
+/aoci.database.txt
+/AGENTS.md

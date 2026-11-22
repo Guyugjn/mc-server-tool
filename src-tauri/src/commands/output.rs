@@ -2,102 +2,99 @@
 
 use crate::{
     AppState,
-    output::{OutputPlan, OutputPreview, OutputReport},
+    output::{OutputPlan, OutputPreview, OutputReport, PreparedCopy},
 };
+use serde::Deserialize;
 use std::sync::atomic::Ordering;
-use tauri::State;
+use tauri::{Manager, State};
+use triage_core::ModProfile;
+
+#[derive(Deserialize)]
+pub struct OutputRequest {
+    pub mods_dir: String,
+    pub overwrite: bool,
+}
+
+static PREVIEW_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
-pub(super) fn remember_output_paths(
-    paths: &mut triage_config::PathConfig,
-    original: &triage_config::PathConfig,
-    plan: &OutputPlan,
-) {
-    if paths.output_mode == original.output_mode
-        && paths.server_out_dir == original.server_out_dir
-        && paths.client_out_dir == original.client_out_dir
-        && paths.pending_out_dir == original.pending_out_dir
-    {
-        paths.output_mode = plan.mode;
-        paths.server_out_dir = Some(plan.server_dir.clone());
-        paths.client_out_dir = Some(plan.client_dir.clone());
-        paths.pending_out_dir = Some(plan.pending_dir.clone());
-    }
+fn prepare_batch(
+    state: &AppState,
+    request: OutputRequest,
+    requested: &[ModProfile],
+    dry_run: bool,
+) -> Result<(OutputPlan, Vec<PreparedCopy>), String> {
+    crate::validate::openable_path(&request.mods_dir)
+        .map_err(|e| format!("扫描目录：{}", e.message()))?;
+    let saved = state
+        .store()
+        .load_effective_result(&state.config().overrides)
+        .map_err(|error| format!("读取完整分类结果失败：{error}。请重新完整分类后再复制。"))?
+        .ok_or("没有可用的完整分类结果，请重新完整分类后再复制。")?;
+    let plan = OutputPlan::managed(
+        state.data_dir(),
+        &saved,
+        request.mods_dir,
+        request.overwrite,
+        dry_run,
+    )?;
+    let batch =
+        crate::output::prepare(&plan, &saved, requested, super::scan::current_scan_run_id())?;
+    Ok((plan, batch))
 }
 
 #[tauri::command]
-pub fn preview_output(
-    plan: OutputPlan,
-    profiles: Vec<triage_core::ModProfile>,
+pub async fn preview_output(
+    app: tauri::AppHandle,
+    request: OutputRequest,
+    profiles: Vec<ModProfile>,
 ) -> Result<OutputPreview, String> {
-    crate::output::validate(&plan)?;
-    Ok(crate::output::preview(&plan, &profiles))
-}
-
-/// 执行落地复制。
-///
-/// **必须是 async**：同步命令跑在 Tauri 的主线程上，复制几百个 jar
-/// （几百 MB 到几 GB）会把整个窗口冻住——进度条不动、取消按钮点不到，
-/// 连 `cancel_scan` 这种同步命令也排不上队。用户除了等就只能强杀。
-///
-/// 阻塞的文件操作放进 `spawn_blocking`，不占运行时线程。
-///
-/// ## 输入校验
-///
-/// 三个目标目录与扫描目录都要过 `validate::openable_path`：
-/// 它们是**会被写入**的路径，`\\?\` 设备路径或 UNC 共享写起来会以
-/// 一种极难归因的方式失败（权限、延迟、部分成功）。提前拒掉，
-/// 用户至少知道是哪一条不通过。
-///
-/// `output::validate` 仍然照常调用：它管的是「三个目录之间不能重叠」
-/// 这类**语义**约束，与这里的**形状**校验互补，不能互相替代。
-#[tauri::command]
-pub async fn apply_output(
-    state: State<'_, AppState>,
-    plan: OutputPlan,
-    profiles: Vec<triage_core::ModProfile>,
-) -> Result<OutputReport, String> {
-    /*
-     * ⚠ **重入保护**，理由同 `start_build`：前端按钮的禁用只依赖前端
-     * 状态，双击或重开窗口后会并发复制同一批文件。而 copy + rename 的
-     * 临时文件名不带序号，两个任务会互相覆盖，最终目录内容不确定。
-     */
-    let Some(_apply_running) = crate::ApplyRunningGuard::try_acquire(state.apply_running()) else {
-        return Err("上一次复制还没结束，请等它完成或先点「停止」。".into());
-    };
-
-    crate::output::validate(&plan)?;
-
-    // 形状校验：失败时把「哪一条不通过」原样交给用户。
-    for (label, dir) in [
-        ("扫描目录", &plan.mods_dir),
-        ("服务端目录", &plan.server_dir),
-        ("客户端目录", &plan.client_dir),
-        ("待确认目录", &plan.pending_dir),
-    ] {
-        crate::validate::openable_path(dir).map_err(|e| format!("{label}：{}", e.message()))?;
-    }
-
-    let original_paths = state.config().paths;
-    state.apply_cancel().store(false, Ordering::SeqCst);
-    let cancel_flag = std::sync::Arc::clone(state.apply_cancel());
-
-    let plan_for_copy = plan.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        crate::output::apply(
-            &plan_for_copy,
-            &profiles,
-            Box::new(move || cancel_flag.load(Ordering::SeqCst)),
-            |_, _, _| {},
-        )
+    let slot = PREVIEW_SLOT
+        .try_acquire()
+        .map_err(|_| "上一次预览尚未结束，请稍后重试。")?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let state = app.state::<AppState>();
+        if state.scan_running().load(Ordering::SeqCst) {
+            return Err("正在分类或更新分类结果，请稍后重新预览。".into());
+        }
+        let (plan, batch) = prepare_batch(&state, request, &profiles, true)?;
+        Ok(crate::output::preview(&plan, batch))
     })
     .await
-    .map_err(|e| format!("复制过程出错：{e}"))?;
+    .map_err(|error| format!("预览过程出错：{error}"))?
+}
 
-    state.mutate_config(|c| remember_output_paths(&mut c.paths, &original_paths, &plan));
+/// 执行落地复制，持有应用复制与分类结果写入守卫直到后台任务收尾。
+#[tauri::command]
+pub async fn apply_output(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: OutputRequest,
+    profiles: Vec<ModProfile>,
+) -> Result<OutputReport, String> {
+    let apply_guard = crate::ApplyRunningGuard::try_acquire(state.apply_running())
+        .ok_or("上一次复制还没结束，请等它完成或先点「停止」。")?;
+    let scan_guard = crate::ScanRunningGuard::try_acquire(state.scan_running())
+        .ok_or("正在分类或执行其他任务，请稍后重新预览并复制。")?;
+    state.apply_cancel().store(false, Ordering::SeqCst);
+    let cancel = std::sync::Arc::clone(state.apply_cancel());
 
-    Ok(report)
+    tokio::task::spawn_blocking(move || {
+        let (_apply_guard, _scan_guard) = (apply_guard, scan_guard);
+        let state = app.state::<AppState>();
+        let (plan, batch) = prepare_batch(&state, request, &profiles, false)?;
+        let report = crate::output::apply(
+            &plan,
+            batch,
+            &|| cancel.load(Ordering::SeqCst),
+            |_, _, _| {},
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|error| format!("复制过程出错：{error}"))?
 }
 
 /// 取消「分类落地」。

@@ -64,32 +64,19 @@ describe("玻璃骨架与数据卡", () => {
     expect(container.firstElementChild?.classList.contains("surface-card")).toBe(false);
   });
 
-  it("从关闭玻璃切换后等待保存完成才读取标题栏明暗", async () => {
-    vi.useFakeTimers();
+  it("固定磨砂下标题栏随壁纸图片参数重新采样明暗", async () => {
     vi.clearAllMocks();
     clearConfigSaveError();
-    let 完成写盘!: () => void;
-    vi.mocked(api.saveConfig).mockReturnValueOnce(new Promise((resolve) => { 完成写盘 = resolve; }));
     useApp.setState({
-      config: { ui: { glass: false, skin: "abyss", material: "frosted", theme: "dark", background: { enabled: true, opacity: 0.85, dim: 0.28, card_opacity: 0.62 } }, overrides: [] } as never,
+      config: { ui: { glass: true, skin: "graphite", material: "frosted", theme: "dark", background: { enabled: true, opacity: 0.85, dim: 0.28, card_opacity: 0.62 } }, overrides: [] } as never,
       backgroundUrl: "http://bg.localhost/test.png",
       appInfo: null,
     });
-    render(<TitleBar />);
-    let 切换!: Promise<void>;
-    await act(async () => {
-      切换 = useApp.getState().setGlass(true);
-    });
-    try {
-      expect(api.getTitlebarTone).not.toHaveBeenCalled();
-      expect(api.saveConfig).toHaveBeenCalledTimes(1);
-    } finally {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(300);
-        完成写盘();
-        await 切换;
-      });
-    }
+    await act(async () => { render(<TitleBar />); });
     expect(api.getTitlebarTone).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      useApp.setState((s) => ({ config: s.config ? { ...s.config, ui: { ...s.config.ui, background: { ...s.config.ui.background, opacity: 0.3 } } } : null }));
+    });
+    expect(api.getTitlebarTone).toHaveBeenCalledTimes(2);
   });
 });

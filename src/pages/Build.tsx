@@ -1,23 +1,14 @@
-/**
- * 生成服务端页。
+/** 生成服务端：实例、分类、Java、生成选项与执行。 */
 
- * 流程：选客户端实例 → 分类模组 → 选 Java → 勾选复制目录
- * → 选输出位置 → 开始生成。
-
- * 每一步都把探测到的事实摆在用户面前，而不是让他盲填。
-
- * ── 为什么改成分步折叠 ──
- * 四段全部展开时页面很长，用户滚到最下面的「开始生成」时已经忘了
- * 上面选的是什么；构建结果又落在最底下，成功与否要往下翻才看得见。
- * 现在：已完成的步骤收成一行摘要，当前步骤完整展开，未开始的只留一句
- * 「为什么还不能做」；构建结果与失败摘要都提到页面顶部。
- */
-
-import { Children, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BuildWorkspace } from "../components/BuildWorkspace";
+import { LauncherScene } from "../components/LauncherScene";
 import { Results } from "./Results";
 import { ServerSettings } from "./settings/Server";
+import "./workbench-pages.css";
 import { PackDropHint } from "../components/PackDropHint";
+import { PackImportPanel } from "../components/PackImportPanel";
+import { DependencyPreflightPanel } from "../components/DependencyPreflightPanel";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -40,18 +31,19 @@ import {
   Button,
   Callout,
   Checkbox,
-  Input,
-  KV,
   Radio,
-  Section,
+
   SwitchField,
   TaskBar,
 } from "../components/ui";
+import { ScanProgress } from "../components/ScanProgress";
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
-import { IN_TAURI, listClientWorlds } from "../lib/bridge";
+import { IN_TAURI, listClientWorlds, preflightDependencies } from "../lib/bridge";
 import { LaunchDiagnosisPanel } from "../components/LaunchDiagnosisPanel";
-import { loaderLabel, type BuildResult } from "../lib/types";
+import { LaunchAttemptsPanel } from "../components/LaunchAttemptsPanel";
+import { LaunchRepairPanel } from "../components/LaunchRepairPanel";
+import { loaderLabel, type BuildResult, type DependencyPreflightReport } from "../lib/types";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 import { JAVA_TABLE, requiredJavaFor } from "../lib/java";
@@ -61,32 +53,18 @@ import {
   FLOWS,
   canGenerate,
   isCompleteScanFor,
-  currentStepIndex,
   stepStates,
   type FlowInput,
 } from "../lib/flow";
 
-/**
- * 本程序能自动装起来的服务端加载器。
- * Quilt 。unknown 在后端会被拒绝，前端也必须一致地阻断—— * 只靠后端拒绝的话，用户会先把整套流程走完，最后一步才被告知不行。 * 前端置灰是体验层，真正的拦截在后端（那边会返回可读错误） */
-const SUPPORTED_LOADERS = new Set(["fabric", "forge", "neo-forge"]);
-
 const CLIENT_DIRS = new Set([
-  "assets", "libraries", "versions", "resourcepacks", "shaderpacks", "screenshots",
+  "assets", "resourcepacks", "shaderpacks", "screenshots",
   "logs", "crash-reports", "pcl", "webcache", "saves",
 ]);
 const isModsDir = (name: string) => name.toLowerCase() === "mods";
 
-/** 已完成的步骤折叠成一行时的摘要样式。 */
 function SummaryLine({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="flex items-start gap-1.5 text-meta leading-relaxed text-muted-foreground">
-      <span className="mt-px shrink-0 text-ink-faint" aria-hidden>
-        └
-      </span>
-      <span className="min-w-0 flex-1">{children}</span>
-    </p>
-  );
+  return <p className="build-stage-summary">{children}</p>;
 }
 
 /**
@@ -195,106 +173,50 @@ function JavaVersionTable({
 /** 步骤状态：已完成 / 当前 / 待开始。 */
 type StepState = "done" | "current" | "pending";
 
-/** 独立定义的阶段面板；非当前阶段隐藏但不卸载，避免切换或输入时丢草稿与焦点。 */
-function StepShell({
-  n,
-  title,
-  state,
-  isOpen,
-  summary,
-  lockedReason,
-  children,
-}: {
+/** 非当前阶段隐藏但不卸载，保留表单草稿。 */
+function StepShell({ n, title, state, isOpen, summary, lockedReason, children }: {
   n: number;
   title: string;
   state: StepState;
   isOpen: boolean;
-  onToggle: () => void;
   summary?: React.ReactNode;
   lockedReason?: string;
-  /** 最后一步：步骤轴不再向下延伸。 */
-  last?: boolean;
-  /**
-   * 是否可展开。
-   *
-   * `false` 时只画标题行：**内容始终可见**、不画折叠箭头、不响应点击——
-   * 用于「这一步没有可折叠的内容，它就是一张事实清单」的场合（步骤 1）。
-   * 不这么做的话，会留下一个点了没反应的空箭头，看起来像坏了。
-   */
-  expandable?: boolean;
   children: React.ReactNode;
 }) {
-  const stateLabel =
-    state === "done"
-      ? t("build.status.done")
-      : state === "current"
-        ? t("build.status.current")
-        : t("build.status.locked");
-
-  // `Children.toArray` 会剔掉 null / undefined / false
-  // 所以「条件渲染出一个空步骤」时这里是 0，分隔线就不会画出来
-  const hasChildren = Children.toArray(children).length > 0;
-
+  const stateLabel = state === "done" ? t("build.status.done")
+    : state === "current" ? t("build.status.current") : t("build.status.locked");
+  const headingId = `build-stage-${n}-heading`;
   return (
-    <section
-      id={`build-stage-${n}`}
-      hidden={!isOpen}
-      aria-label={title}
-      className="build-workspace-stage"
-    >
-      <div className="flex items-start gap-2.5 px-4 py-3">
-        <HeadInner
-          title={title}
-          state={state}
-          stateLabel={stateLabel}
-          summary={summary}
-          lockedReason={lockedReason}
-        />
-      </div>
-      {hasChildren && <div className="divide-y divide-hairline">{children}</div>}
+    <section id={`build-stage-${n}`} hidden={!isOpen} aria-labelledby={headingId} className="build-workspace-stage">
+      <header className="build-stage-heading build-phase-heading">
+        <div className="build-phase-heading-main">
+          <h2 id={headingId} className="font-semibold text-ink">{title}</h2>
+          {summary ?? (state === "pending" && lockedReason && <SummaryLine>{lockedReason}</SummaryLine>)}
+        </div>
+        <span className="build-phase-state" data-state={state}>
+          {state === "done" ? <CheckCircle2 size={14} aria-hidden /> :
+            state === "pending" ? <Lock size={14} aria-hidden /> : null}
+          {stateLabel}
+        </span>
+      </header>
+      <div className="build-stage-content">{children}</div>
     </section>
   );
 }
 
-/** 步骤卡标题行的左半部分（标题 + 状态徽章 + 摘要 / 锁定原因）。 */
-function HeadInner({
-  title,
-  state,
-  stateLabel,
-  summary,
-  lockedReason,
-}: {
-  title: string;
-  state: StepState;
-  stateLabel: string;
-  summary?: React.ReactNode;
-  lockedReason?: string;
-}) {
+function BuildScanTask({ onRetry }: { onRetry?: () => void }) {
+  const task = useApp((s) => s.scanTask);
+  const cancelScan = useApp((s) => s.cancel);
+  if (task.status === "idle") return null;
   return (
-    <div className="min-w-0 flex-1">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <h2
-          className={clsx(
-            "text-title font-semibold",
-            state === "pending" ? "text-ink-faint" : "text-ink",
-          )}
-        >
-          {title}
-        </h2>
-        <Badge
-          tone={state === "done" ? "keep" : state === "current" ? "brand" : "neutral"}
-        >
-          {stateLabel}
-        </Badge>
-      </div>
-
-      {/* 折叠时显示摘要；展开时摘要仍然有价值（用户改完要看到结果），保。*/}
-      {summary && <span className="mt-1 block">{summary}</span>}
-      {state === "pending" && lockedReason && !summary && (
-        <span className="mt-1 block text-micro leading-relaxed text-ink-faint">
-          {lockedReason}
-        </span>
-      )}
+    <div className="px-4 py-2.5">
+      <TaskBar
+        task={task}
+        title={t("task.scanTitle")}
+        progressContent={<ScanProgress className="mt-1.5" />}
+        onCancel={task.status === "running" || task.status === "cancelling" ? () => void cancelScan() : undefined}
+        onRetry={onRetry}
+      />
     </div>
   );
 }
@@ -310,7 +232,10 @@ export function Build() {
   const javaLoading = useApp((s) => s.javaLoading);
   const buildTask = useApp((s) => s.buildTask);
   const buildResult = useApp((s) => s.buildResult);
+  const repairBusy = useApp((s) => Boolean(s.launchRepair?.busy));
+  const hasRepairHistory = useApp((s) => s.launchRepair?.runId === s.buildResult?.run_id && Boolean(s.launchRepair?.view?.history.length));
   const buildError = useApp((s) => s.buildError);
+  const failureDir = useApp((s) => s.buildFailureDir);
   const config = useApp((s) => s.config);
   const startBuild = useApp((s) => s.startBuild);
   const cancelBuild = useApp((s) => s.cancelBuild);
@@ -321,10 +246,9 @@ export function Build() {
   const javaPath = useApp((s) => s.javaPath);
   const setJavaPath = useApp((s) => s.setJavaPath);
   const javaPickSeq = useRef(0);
-  const outputPickSeq = useRef(0);
   const iconPickSeq = useRef(0);
   const submittingBuild = useRef(false);
-  const [checkingBuildPath, setCheckingBuildPath] = useState(false);
+  const [checkingDependencies, setCheckingDependencies] = useState(false);
 
   /* ── 分类步骤所需的 store 状态 ──
      「生成服务端」这条线自己就带分类，所以本页要能读扫描结果、
@@ -335,11 +259,18 @@ export function Build() {
   const scanning = useApp((s) => s.scanning);
   const result = useApp((s) => s.result);
   const runScan = useApp((s) => s.runScan);
-  const scanTask = useApp((s) => s.scanTask);
-  const cancelScan = useApp((s) => s.cancel);
   const building = useApp((s) => s.building);
+  const importBusy = useApp((s) => s.importBusy);
+  const applying = useApp((s) => s.applyTask.status === "running" || s.applyTask.status === "cancelling");
+  const [preflight, setPreflight] = useState<{
+    intent: string;
+    scan: typeof result;
+    overrides: unknown;
+    report: DependencyPreflightReport;
+  } | null>(null);
+  const [dependencyConfirmed, setDependencyConfirmed] = useState(false);
+  const preflightEpoch = useRef(0);
 
-  const [outDir, setOutDir] = useState<string | null>(null);
   // `null` 表示「用户还没动过」，与「用户明确取消全部勾选」必须区分开
   // 曾经用 `[]` 同时表示这两件事，导致用户取消掉最后一个勾选后
   // 立刻被回退成推荐项——看起来像点击无效，也永远生不成不带配置目录的服务端
@@ -416,10 +347,8 @@ export function Build() {
     return () => {
       mounted.current = false;
       javaPickSeq.current++;
-      outputPickSeq.current++;
       iconPickSeq.current++;
       invalidatePathCheck("build-java");
-      invalidatePathCheck("build-output");
       invalidatePathCheck("build-icon");
     };
   }, []);
@@ -452,13 +381,12 @@ export function Build() {
     setJavaRiskAccepted(false);
     setCopyDirs(null);
     setAcceptedScan(null);
+    setExcludedOptionalScan(null);
     if (previousRoot.current !== clientInstance?.root) {
       previousRoot.current = clientInstance?.root;
       javaPickSeq.current++;
-      outputPickSeq.current++;
       iconPickSeq.current++;
       invalidatePathCheck("build-java");
-      invalidatePathCheck("build-output");
       invalidatePathCheck("build-icon");
       setActiveStep(1);
     }
@@ -473,21 +401,21 @@ export function Build() {
   // 构建成功后把结果滚进视野。结果区在页面顶部，但用户此时可能停
   // 页面底部点了「开始搭建」，不滚一下会以为没反应
   useEffect(() => {
-    if (buildResult && resultRef.current) {
+    if ((buildResult || failureDir) && resultRef.current) {
       resultRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-  }, [buildResult]);
+  }, [buildResult, failureDir]);
 
   // 探测到实例后，按「用户明确选过的 → 设置页默认值 → 推荐项」逐级回落
-  const knownDirs = clientInstance?.dirs.map((d) => d.name) ?? [];
+  const selectableDirs = clientInstance?.dirs.filter((d) => !d.loader_managed && !isModsDir(d.name)) ?? [];
+  const knownDirs = selectableDirs.map((d) => d.name);
   const requestedCopyDirs: string[] = (
     copyDirs ??
     (config?.server.copy_dirs?.length
       ? config.server.copy_dirs.filter((n) => knownDirs.includes(n))
       : null) ??
-    clientInstance?.dirs.filter((d) => d.recommended).map((d) => d.name) ??
-    []
-  ).filter((name) => knownDirs.includes(name) && !isModsDir(name));
+    selectableDirs.filter((d) => d.recommended).map((d) => d.name)
+  ).filter((name) => knownDirs.includes(name));
   const effectiveCopyDirs = requestedCopyDirs.filter((name) =>
     !(currentWorld?.selected != null && name.toLowerCase() === "saves"));
 
@@ -497,12 +425,6 @@ export function Build() {
   // 开服检测默认关闭：它会真的跑一次服务端，属于「慢操作」，
   // 不该在用户没明确要求时拖慢每一次搭建
   const effectiveCheckLaunch = checkLaunch ?? false;
-
-  const effectiveOut = outDir ?? config?.paths.last_build_dir ?? "";
-  const outputRef = useRef(effectiveOut);
-  outputRef.current = effectiveOut;
-  /** 输出目录是「沿用上次」还是用户这次填的，提示文案要区。*/
-  const reusingOutDir = outDir === null && Boolean(config?.paths.last_build_dir);
 
   /* ── 逐步就绪判定 ── */
 
@@ -535,15 +457,14 @@ export function Build() {
 
   const javaRisky = javaTooLow || java32Bit;
 
-  const loaderSupported = clientInstance
-    ? SUPPORTED_LOADERS.has(clientInstance.loader)
-    : false;
+  const installationCapability = clientInstance?.loader_capabilities.auto_install;
+  const loaderSupported = installationCapability === "supported";
 
   /** 每个阻断原因一条，按优先级排列；空数组表示不阻。*/
   const blockers: string[] = [];
   if (clientInstance && !loaderSupported) {
     blockers.push(
-      clientInstance.loader === "quilt"
+      installationCapability === "unsupported-quilt"
         ? t("build.loaderBlocked.quilt")
         : t("build.loaderBlocked.unknown"),
     );
@@ -559,10 +480,12 @@ export function Build() {
     );
   }
 
+  const [excludedOptionalScan, setExcludedOptionalScan] = useState<string | null>(null);
   const [acceptedScan, setAcceptedScan] = useState<string | null>(null);
   const scanKey = result
     ? `${clientInstance?.root}:${result.directory}:${result.run_id}:${result.finished_at}:${result.summary.unresolved}`
     : null;
+  const includeOptional = !scanKey || excludedOptionalScan !== scanKey;
   const acceptUnresolved = !scanning && scanKey !== null && acceptedScan === scanKey;
   const instanceMods = clientInstance ? normalizeDirPath(modsDirOf(clientInstance.root)) : "";
   const selectedInstanceMods = Boolean(instanceMods && normalizeDirPath(selectedDir) === instanceMods);
@@ -577,6 +500,7 @@ export function Build() {
   // 同一目录重扫也需要重新确认，不能把上一轮对待确认项的同意沿用过来。
   useEffect(() => {
     setAcceptedScan(null);
+    setExcludedOptionalScan(null);
   }, [scanning, selectedDir, clientInstance?.root, result]);
 
   const flowInput: FlowInput = {
@@ -586,7 +510,7 @@ export function Build() {
     unresolved: result?.summary.unresolved ?? 0,
     hasInstance,
     hasJava: Boolean(javaPath),
-    hasOutDir: Boolean(effectiveOut.trim()),
+    optionsReviewed: activeStep === 5,
     hasBuildResult: Boolean(buildResult),
     acceptUnresolved,
   };
@@ -604,10 +528,11 @@ export function Build() {
   const canBuild =
     hasInstance &&
     Boolean(javaPath) &&
-    Boolean(effectiveOut.trim()) &&
     hasClassification &&
     canGenerate(flowInput) &&
     !building &&
+    !importBusy &&
+    !applying &&
     !pickingInstance &&
     !javaLoading &&
     blockers.length === 0 &&
@@ -617,14 +542,22 @@ export function Build() {
 
   const buildIntentKey = JSON.stringify({
     source: clientInstance?.root, javaPath, selectedMajor, copyDirs: effectiveCopyDirs,
-    worldName: currentWorld?.selected ?? null, outDir: effectiveOut,
+    worldName: currentWorld?.selected ?? null,
     verifyLaunch: effectiveVerifyLaunch, checkLaunch: effectiveCheckLaunch,
     zipAfter: effectiveZipAfter, zipOnly, serverIcon, acceptEula, javaRiskAccepted,
-    scanKey, selectedDir, acceptUnresolved, jvm: config?.server.jvm,
+    scanKey, selectedDir, acceptUnresolved, includeOptional, overrides: config?.overrides, jvm: config?.server.jvm,
     properties: config?.server.properties,
   });
   const latestBuild = useRef({ key: buildIntentKey, canBuild });
   latestBuild.current = { key: buildIntentKey, canBuild };
+  const currentPreflight = preflight?.intent === buildIntentKey && preflight.scan === result &&
+    preflight.overrides === config?.overrides ? preflight : null;
+  const requiredOptionalFiles = currentPreflight?.report.required_optional_files ?? [];
+  useEffect(() => {
+    preflightEpoch.current++;
+    setPreflight(null);
+    setDependencyConfirmed(false);
+  }, [buildIntentKey, result, config?.overrides, scanning, importBusy]);
 
   /* ── 步骤状。──
      全部交给 `flow.ts` 算，页内不再自己维护一套「第几步」的判断。     两套判断并存时必然出现「进度条。2/5、卡片说。3 步」这种矛盾。*/
@@ -632,7 +565,6 @@ export function Build() {
   // 序号。FLOWS.build 的步骤一一对应
   //   1 实例 · 2 分类 · 3 Java · 4 选项 · 5 生成
   const states = stepStates("build", flowInput);
-  const flowStep = currentStepIndex("build", flowInput) + 1;
   // 流程事实沿用纯函数；导航还必须在决策所在阶段完成风险确认。
   const reachableStep = !hasInstance
     ? 1
@@ -640,8 +572,8 @@ export function Build() {
       ? 2
       : !javaPath || javaLoading || (javaRisky && !javaRiskAccepted)
         ? 3
-        : Math.min(flowStep, 5);
-  const currentStep = Math.min(activeStep ?? reachableStep, reachableStep);
+        : 5;
+  const currentStep = Math.min(activeStep ?? Math.min(reachableStep, 4), reachableStep);
 
   useEffect(() => {
     if (activeStep !== null && activeStep > reachableStep) {
@@ -665,7 +597,7 @@ export function Build() {
     title: stageTitles[index]!,
     state: (index + 1 > reachableStep
       ? "pending"
-      : index + 1 < reachableStep
+      : index + 1 < currentStep || (index < 3 && states[index] === "done")
         ? "done"
         : states[index] === "done" && buildResult
           ? "done"
@@ -687,14 +619,12 @@ export function Build() {
             ? t("common.loading")
             : javaRisky && !javaRiskAccepted
               ? blockers[0] ?? t("build.needJava")
-              : !effectiveOut.trim()
-                ? t("build.needOutDir")
-                : t("build.workspace.stepHint");
+               : t("build.workspace.stepHint");
 
   /* ── 动作 ── */
 
   async function pickInstance() {
-    if (!IN_TAURI || building || pickingInstance || scanning) return;
+    if (!IN_TAURI || building || importBusy || applying || pickingInstance || scanning) return;
     setPickingInstance(true);
     try {
       const picked = await open({ directory: true, multiple: false });
@@ -735,26 +665,10 @@ export function Build() {
     }
   }
 
-  async function pickOut() {
-    if (!IN_TAURI || building) return;
-    const seq = ++outputPickSeq.current;
-    const source = clientInstance?.root;
-    try {
-      const picked = await open({ directory: true, multiple: false });
-      if (typeof picked === "string" && seq === outputPickSeq.current &&
-          await checkPath(picked, "server-output", { scope: "build-output", sourcePath: source }) &&
-          seq === outputPickSeq.current && useApp.getState().clientInstance?.root === source) {
-        outputRef.current = picked;
-        setOutDir(picked);
-      }
-    } catch (error) {
-      if (seq === outputPickSeq.current) reportActionError(error);
-    }
-  }
-
   async function scanInstanceMods() {
     const current = useApp.getState();
-    if (!IN_TAURI || !current.clientInstance || current.scanning || current.building || pickingInstance) return;
+    if (!IN_TAURI || !current.clientInstance?.loader_capabilities.can_classify || current.scanning || current.building || current.importBusy ||
+        current.applyTask.status === "running" || current.applyTask.status === "cancelling" || pickingInstance) return;
     setSelectedDir(modsDirOf(current.clientInstance.root));
     setActiveStep(2);
     try {
@@ -784,27 +698,43 @@ export function Build() {
   async function doBuild() {
     if (!clientInstance || !canBuild || submittingBuild.current || pickingInstance) return;
     submittingBuild.current = true;
-    setCheckingBuildPath(true);
-    const output = effectiveOut;
+    setCheckingDependencies(true);
     const source = clientInstance.root;
     const selectedWorld = currentWorld?.selected ?? null;
     const intent = buildIntentKey;
     const scan = result;
-    try {
-      const accepted = await checkPath(output, "server-output", { scope: "build-output", sourcePath: source });
+    const overrides = config?.overrides;
+    const epoch = preflightEpoch.current;
+    const isCurrentIntent = () => {
       const current = useApp.getState();
-      if (!accepted || !mounted.current || !latestBuild.current.canBuild ||
-          latestBuild.current.key !== intent || outputRef.current !== output ||
-          current.clientInstance?.root !== source || current.result !== scan || current.scanning || current.building ||
-          current.javaPath !== javaPath || (worldRef.current?.selected ?? null) !== selectedWorld) return;
+      return mounted.current && preflightEpoch.current === epoch && latestBuild.current.canBuild && latestBuild.current.key === intent &&
+        current.clientInstance?.root === source && current.result === scan &&
+        current.config?.overrides === overrides && !current.scanning && !current.building && !current.importBusy &&
+        current.applyTask.status !== "running" && current.applyTask.status !== "cancelling" &&
+        current.javaPath === javaPath && (worldRef.current?.selected ?? null) === selectedWorld;
+    };
+    try {
+      let dependencyToken: string | undefined;
+      const previous = currentPreflight;
+      if (previous && previous.report.findings.length > 0) {
+        if (!dependencyConfirmed) return;
+        dependencyToken = previous.report.token;
+      } else {
+        const report = await preflightDependencies(source, acceptUnresolved, includeOptional);
+        if (!isCurrentIntent()) return;
+        setPreflight({ intent, scan, overrides, report });
+        setDependencyConfirmed(false);
+        if (report.findings.length > 0) return;
+        dependencyToken = report.token;
+      }
+      if (!isCurrentIntent()) return;
       // 启动验证与开服检测都会真正启动服务端，结果应按本次请求解释。
       builtVerifyRef.current = effectiveVerifyLaunch || effectiveCheckLaunch;
       setDismissedDiagnosis(false);
-      setCheckingBuildPath(false);
+      setCheckingDependencies(false);
       await startBuild({
         clientRoot: source,
         worldName: selectedWorld,
-        outDir: output,
         javaPath,
         copyDirs: effectiveCopyDirs,
         verifyLaunch: effectiveVerifyLaunch,
@@ -815,12 +745,14 @@ export function Build() {
         acceptEula,
         acceptJavaRisk: javaRisky && javaRiskAccepted,
         acceptUnresolved,
+        includeOptional,
+        dependencyPreflightToken: dependencyToken,
       });
     } catch (error) {
-      reportActionError(error);
+      if (isCurrentIntent()) reportActionError(error);
     } finally {
       submittingBuild.current = false;
-      if (mounted.current) setCheckingBuildPath(false);
+      if (mounted.current) setCheckingDependencies(false);
     }
   }
 
@@ -849,13 +781,34 @@ export function Build() {
             </div>
           )}
           <p>{t("build.workspace.sourceHint")}</p>
-          <p>{t("build.packDropHint")}</p>
+          <p>{t("packImport.description")}</p>
         </>
       }
     >
         <PackDropHint />
+        <PackImportPanel />
+        {requiredOptionalFiles.length > 0 && (
+          <details className="build-inline-details text-meta">
+            <summary>{t("dependency.optionalRetained", { count: requiredOptionalFiles.length })}</summary>
+            <ul className="mt-2 space-y-1 break-all font-mono text-micro text-ink-muted">
+              {requiredOptionalFiles.map((name) => <li key={name}>{name}</li>)}
+            </ul>
+          </details>
+        )}
+        {currentPreflight && currentPreflight.report.findings.length > 0 && (
+          <DependencyPreflightPanel
+            report={currentPreflight.report}
+            confirmed={dependencyConfirmed}
+            disabled={!canBuild}
+            checking={checkingDependencies}
+            onConfirmChange={setDependencyConfirmed}
+            onContinue={() => void doBuild()}
+          />
+        )}
         {/* ════顶部：构建结。/ 任务状态（不再藏在页面底部。════*/}
-        <div ref={resultRef} className="scroll-mt-4 space-y-3">
+        <div ref={resultRef} className="build-status-stack scroll-mt-4">
+          {buildResult?.launch_failed && <LaunchRepairPanel result={buildResult} />}
+          {hasRepairHistory && <p className="text-meta text-ink-muted">{t("repair.initialResult")}</p>}
           {/* 诊断页排在结果卡**之前**：开服检测失败时它是用户最该先看的东西。              而且它自带一份完整日志，比结果卡里那行路径有用得多。*/}
           {buildResult?.diagnosis && !dismissedDiagnosis && (
             <LaunchDiagnosisPanel
@@ -870,6 +823,12 @@ export function Build() {
           )}
 
           {buildResult && (
+            <LaunchAttemptsPanel
+              attempts={buildResult.launch_attempts ?? []}
+              onOpenPath={(path) => { void openPathSafe(path); }}
+            />
+          )}
+          {buildResult && (
             <DonePanel
               result={buildResult}
               verifyWasOn={builtVerifyRef.current ?? effectiveVerifyLaunch}
@@ -877,13 +836,16 @@ export function Build() {
               onOpenLog={() => {
                 if (buildResult.launch_log) void openPathSafe(buildResult.launch_log);
               }}
+              onOpenInstallLog={() => {
+                if (buildResult.install_log) void openPathSafe(buildResult.install_log);
+              }}
               onOpenZip={() => {
                 if (buildResult.zip_path) void openPathSafe(buildResult.zip_path);
               }}
             />
           )}
 
-          <条件区块 show={taskVisible}>
+          <条件区块 show={taskVisible && !repairBusy && !hasRepairHistory}>
             <TaskBar
               task={buildTask}
               title={t("task.buildTitle")}
@@ -891,15 +853,19 @@ export function Build() {
                 buildTask.status === "running" ? () => void cancelBuild() : undefined
               }
               onRetry={buildFailed && buildTask.retryable && canBuild ? doBuild : undefined}
-              onViewLog={
-                buildFailed && buildTask.logPath
-                  ? () => void openPathSafe(buildTask.logPath!)
-                  : undefined
-              }
-              onOpenDir={
-                buildResult ? () => void openPathSafe(buildResult.out_dir) : undefined
-              }
             />
+            {failureDir && !buildResult && (
+              <div className="build-phase-actions">
+                <Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} onClick={() => void openPathSafe(failureDir)}>
+                  {t("build.openBatch")}
+                </Button>
+                {buildTask.logPath && (
+                  <Button size="sm" variant="ghost" icon={<FileText size={12} />} onClick={() => void openPathSafe(buildTask.logPath!)}>
+                    {t("build.openInstallLog")}
+                  </Button>
+                )}
+              </div>
+            )}
           </条件区块>
         </div>
 
@@ -923,7 +889,7 @@ export function Build() {
             **必须放在折叠步骤之外**：这三类失败都写进同一个 buildError，
             而步骤 1 在选过实例之后是折叠状态——把错误留在里面会出现
             「进度条消失、按钮又能点了，页面上没有任何错误文字」，
-            也就是 memory.md 记过的「点了没反应」。
+            导致失败原因对用户不可见。
             条件刻意与「有没有选过实例」无关。
             任务已进入 failed 态时**不再渲染这一条**：上面的 TaskBar
             已经把同一句错误显示出来了，两处各画一遍会让用户以为
@@ -935,38 +901,39 @@ export function Build() {
           </Callout>
         )}
 
-        {/* ════ 步骤 1：选择客户端实例 ════
-            「选择目录」这个动作**全屏只留一个入口**——顶栏那条目录行
-            （它同时承载路径显示与「浏览…」）。这里因此不再放按钮。
-            同一个动作出现两次，用户会以为两个按钮行为不同。
-            说明文字同理，只在顶栏副标题出现一次（同一个 i18n 键）。
-            步骤卡在这一步只承担「进度状态 + 已探测到的事实」，
-            没选实例时它就是一张纯状态行，没有可展开的内容。 */}
+        {/* 实例入口与探测事实共用一个选择区，浏览动作仅保留一个入口。 */}
         <StepShell
           n={1}
           isOpen={isExpanded(1)}
-          onToggle={() => toggleStep(1)}
           title={t("build.section.pick")}
           state={hasInstance ? "done" : "current"}
         >
-          <div className="space-y-3 px-4 py-4">
-            <p className="text-meta leading-relaxed text-ink-faint">{t("build.section.pickDesc")}</p>
-            <div className="flex items-center gap-2">
-              <div
-                aria-label={t("build.workspace.directoryLabel")}
-                title={clientInstance?.root ?? ""}
-                className="build-workspace-directory flex h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-control)] bg-faint px-2.5"
-              >
-                <FolderOpen size={14} className="shrink-0 text-ink-faint" aria-hidden />
-                <span className="selectable min-w-0 flex-1 truncate font-mono text-meta text-ink-muted">
-                  {clientInstance?.root ?? t("build.dirPlaceholder")}
-                </span>
-              </div>
+          <div className="build-instance-selector" data-selected={hasInstance ? "true" : undefined}>
+            <div className="build-instance-art" aria-hidden="true">
+              <LauncherScene />
+            </div>
+            <div className="build-instance-copy">
+              <p className="build-instance-name">
+                {clientInstance
+                  ? clientInstance.root.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? clientInstance.root
+                  : t("build.dirPlaceholder")}
+              </p>
+              <p className="build-instance-description">{t("build.section.pickDesc")}</p>
+              {clientInstance && (
+                <div
+                  aria-label={t("build.workspace.directoryLabel")}
+                  title={clientInstance.root}
+                  className="build-workspace-directory"
+                >
+                  <FolderOpen size={14} aria-hidden="true" />
+                  <span className="selectable font-mono">{clientInstance.root}</span>
+                </div>
+              )}
               <Button
                 variant="primary"
                 icon={<FolderOpen size={14} />}
                 loading={pickingInstance}
-                disabled={!IN_TAURI || building || scanning || pickingInstance}
+                disabled={!IN_TAURI || building || scanning || importBusy || applying || pickingInstance}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
                 onClick={() => void pickInstance()}
               >
@@ -978,67 +945,39 @@ export function Build() {
               同一。buildError 渲染两遍，用户会以为出了两次错。*/}
           {clientInstance && (
             <>
-              {/*
-                这一节只展示**探测到的事实**，不再放「选择目录」按钮——
-                那个动作全屏只有一个入口（顶栏的目录行）。
-                目录这一行保留：顶栏那条会把长路径截断，这里给完整路径。
-              */}
-              <div className="space-y-1.5 px-4 py-2.5">
-                <KV
-                  label={t("build.kv.dir")}
-                  value={clientInstance.root}
-                  mono
-                  wrap
-                />
-                <KV
-                  label={t("build.kv.loader")}
-                  value={
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      <Badge
-                        tone={
-                          clientInstance.loader === "unknown" ? "unsure" : "brand"
-                        }
-                      >
-                        {loaderLabel(clientInstance.loader)}
-                      </Badge>
-                      {clientInstance.loader_version && (
-                        <span className="font-mono text-micro text-ink-faint">
-                          {clientInstance.loader_version}
-                        </span>
-                      )}
-                    </span>
-                  }
-                />
-                <KV
-                  label={t("build.kv.gameVersion")}
-                  value={clientInstance.game_version ?? t("build.gameVersionUnknown")}
-                  mono
-                />
-                <KV
-                  label={t("build.kv.modCount")}
-                  value={t("build.kv.modCountValue", {
-                    count: clientInstance.mods_count,
-                  })}
-                />
+              <dl className="build-instance-facts">
+                <div>
+                  <dt>{t("build.kv.loader")}</dt>
+                  <dd>
+                    {loaderLabel(clientInstance.loader)}
+                    {clientInstance.loader_version && <span className="font-mono"> {clientInstance.loader_version}</span>}
+                  </dd>
+                </div>
+                <div>
+                  <dt>{t("build.kv.gameVersion")}</dt>
+                  <dd className="font-mono">{clientInstance.game_version ?? t("build.gameVersionUnknown")}</dd>
+                </div>
+                <div>
+                  <dt>{t("build.kv.modCount")}</dt>
+                  <dd>{t("build.kv.modCountValue", { count: clientInstance.mods_count })}</dd>
+                </div>
                 {clientInstance.required_java && (
-                  <KV
-                    label={t("build.kv.requiredJava")}
-                    value={
-                      <span className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="brand">
-                          Java {clientInstance.required_java}
-                        </Badge>
-                        <span className="text-micro text-ink-faint">
-                          {t("build.javaFromVersion")}
-                        </span>
-                      </span>
-                    }
-                  />
+                  <div>
+                    <dt>{t("build.kv.requiredJava")}</dt>
+                    <dd><span className="font-mono">Java {clientInstance.required_java}</span></dd>
+                    <dd className="build-instance-fact-hint">{t("build.javaFromVersion")}</dd>
+                  </div>
                 )}
-              </div>
+              </dl>
+
+              {clientInstance.warnings.map((warning) => (
+                <div key={warning} className="px-4 py-2.5">
+                  <Callout tone="warning">{warning}</Callout>
+                </div>
+              ))}
 
               {/* 不支持的加载器：说明 + 明确告知只能复制 */}
-              {clientInstance.loader === "unknown" && (
+              {installationCapability === "unknown-loader" && (
                 <div className="px-4 py-2.5">
                   <Callout tone="warning">
                     <p>{t("build.loaderUnknown")}</p>
@@ -1048,7 +987,7 @@ export function Build() {
                   </Callout>
                 </div>
               )}
-              {clientInstance.loader === "quilt" && (
+              {installationCapability === "unsupported-quilt" && (
                 <div className="px-4 py-2.5">
                   <Callout tone="warning">
                     <p>{t("build.loaderQuilt")}</p>
@@ -1075,7 +1014,7 @@ export function Build() {
               {/* 提示是一次性的：看过了就收起，否则换几次实例会堆一。*/}
               <button
                 onClick={dismissClientSwitched}
-                className="shrink-0 rounded p-0.5 text-ink-faint transition-colors hover:text-ink"
+                className="shrink-0 rounded-[var(--radius-control)] p-0.5 text-ink-faint transition-colors hover:text-ink"
                 aria-label={t("common.close")}
                 title={t("common.close")}
               >
@@ -1087,12 +1026,11 @@ export function Build() {
 
         {/* ════ 步骤 2：分类模组 ════
             这一步是「生成服务端」这条线自己的环节，不是去别的页面看结果。
-            用户原话：「生成服务器的时候也会分类 MOD」。 */}
+            生成阶段使用当前实例的完整分类结果。 */}
         {hasInstance && (
           <StepShell
             n={2}
             isOpen={isExpanded(2)}
-            onToggle={() => toggleStep(2)}
             title={t("build.section.classify")}
             state={stepClassify}
             summary={
@@ -1105,15 +1043,16 @@ export function Build() {
                   {t("build.classify.summary", {
                     both: instanceResult.summary.both_sides,
                     client: instanceResult.summary.display_only,
+                    optional: instanceResult.summary.server_optional ?? 0,
                     unresolved: instanceResult.summary.unresolved,
                   })}
                 </SummaryLine>
               ) : undefined
             }
           >
-            <div className="flex items-start justify-between gap-3 px-4 py-2.5">
+            <div className="build-phase-row build-phase-block">
               <div className="min-w-0 flex-1">
-                <p className="text-micro leading-relaxed text-muted-foreground">
+                <p className="text-micro leading-relaxed text-ink-muted">
                   {t("build.section.classifyDesc")}
                 </p>
                 <p className="mt-1 break-all font-mono text-micro text-ink-faint">
@@ -1125,7 +1064,7 @@ export function Build() {
                 variant={instanceResult ? "ghost" : "primary"}
                 icon={<ListFilter size={12} />}
                 loading={scanning && selectedInstanceMods}
-                disabled={scanning || building || pickingInstance || !IN_TAURI}
+                disabled={scanning || building || importBusy || applying || pickingInstance || !IN_TAURI}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
                 onClick={() => void scanInstanceMods()}
               >
@@ -1133,20 +1072,8 @@ export function Build() {
               </Button>
             </div>
 
-            {/* 失败与取消也保留任务反馈，并提供本页内的恢复入口。 */}
-            {selectedInstanceMods && scanTask.status !== "idle" && scanTask.status !== "success" && (
-              <div className="px-4 py-2.5">
-                <TaskBar
-                  task={scanTask}
-                  title={t("task.scanTitle")}
-                  onCancel={scanTask.status === "running" || scanTask.status === "cancelling" ? () => void cancelScan() : undefined}
-                  onRetry={
-                    scanTask.status === "failed" && scanTask.retryable && !scanning && !building && !pickingInstance && IN_TAURI
-                      ? () => void scanInstanceMods()
-                      : undefined
-                  }
-                />
-              </div>
+            {selectedInstanceMods && (
+              <BuildScanTask onRetry={!scanning && !building && !pickingInstance && IN_TAURI ? () => void scanInstanceMods() : undefined} />
             )}
 
             {result && !scanning && !hasClassification && (
@@ -1158,6 +1085,14 @@ export function Build() {
                       ? t("build.classify.empty")
                       : t("build.classify.needScan")}
                 </Callout>
+              </div>
+            )}
+
+            {hasClassification && !scanning && (instanceResult?.summary.server_optional ?? 0) > 0 && (
+              <div className="px-4 py-2.5">
+                <Checkbox checked={includeOptional} onChange={(keep) => setExcludedOptionalScan(keep ? null : scanKey)}
+                  disabled={building} label={t("build.classify.includeOptional", { count: instanceResult?.summary.server_optional ?? 0 })}
+                  hint={t("build.classify.optionalHint")} />
               </div>
             )}
 
@@ -1188,7 +1123,6 @@ export function Build() {
           <StepShell
             n={3}
             isOpen={isExpanded(3)}
-            onToggle={() => toggleStep(3)}
             title={t("build.section.java")}
             state={stepJava}
             summary={
@@ -1205,8 +1139,8 @@ export function Build() {
             }
           >
             {/* 说明行：一句说。+ 重新扫描。两者同属一行，不各自占一。*/}
-            <div className="flex items-start justify-between gap-3 px-4 py-2.5">
-              <p className="text-micro leading-relaxed text-muted-foreground">
+            <div className="build-phase-row build-phase-block">
+              <p className="text-micro leading-relaxed text-ink-muted">
                 {t("build.section.javaDesc")}
               </p>
               <Button
@@ -1222,7 +1156,7 @@ export function Build() {
 
             {javaRuntimes.length === 0 && !javaLoading && (
               <div className="px-4 py-2.5">
-                <p className="text-meta text-muted-foreground">
+                <p className="text-meta text-ink-muted">
                   {t("build.noJava")}
                 </p>
                 <p className="mt-0.5 text-micro leading-relaxed text-ink-faint">
@@ -1287,7 +1221,7 @@ export function Build() {
                             <Badge tone="unsure">{t("build.javaTooLow")}</Badge>
                           )}
                         </span>
-                        <span className="mt-0.5 block truncate font-mono text-micro text-ink-faint">
+                        <span className="mt-0.5 block wrap-anywhere font-mono text-micro text-ink-muted">
                           {j.path}
                         </span>
                       </span>
@@ -1297,7 +1231,7 @@ export function Build() {
               );
             })}
 
-            <div className="flex items-center gap-2 px-4 py-2.5">
+            <div className="build-phase-row build-phase-block">
               <Button
                 size="sm"
                 variant="ghost"
@@ -1307,7 +1241,7 @@ export function Build() {
                 {t("build.pickJavaManually")}
               </Button>
               {javaPath && !javaRuntimes.some((j) => j.path === javaPath) && (
-                <span className="truncate font-mono text-micro text-ink-faint">
+                <span className="min-w-0 wrap-anywhere font-mono text-micro text-ink-muted">
                   {javaPath}
                 </span>
               )}
@@ -1351,7 +1285,6 @@ export function Build() {
           <StepShell
             n={4}
             isOpen={isExpanded(4)}
-            onToggle={() => toggleStep(4)}
             title={t("build.section.options")}
             state={stepDirs}
             summary={
@@ -1368,73 +1301,73 @@ export function Build() {
                 </Callout>
               </div>
             ) : (
-              <>
-                <p className="px-4 py-2.5 text-micro leading-relaxed text-muted-foreground">
+              <div className="build-option-group build-phase-block">
+                <p className="text-meta leading-relaxed text-ink-muted">
                   {t("build.section.dirsDesc")}
                 </p>
 
                 {/* 全。/ 全部不。+ 计数。全部不选是**明确的选择**。                    不能把它当成「还没动过」而回落到推荐项。*/}
-                <div className="flex flex-wrap items-center gap-1.5 px-4 py-2.5">
-                  <div className="button-group-surface flex flex-wrap items-center gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setCopyDirs(clientInstance.dirs.filter((d) => !isModsDir(d.name)).map((d) => d.name))}
-                  >
-                    {t("build.dirs.selectAll")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setCopyDirs([])}
-                  >
-                    {t("build.dirs.clearAll")}
-                  </Button>
+                <div className="build-phase-row">
+                  <div className="build-phase-actions">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setCopyDirs(knownDirs)}
+                    >
+                      {t("build.dirs.selectAll")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setCopyDirs([])}
+                    >
+                      {t("build.dirs.clearAll")}
+                    </Button>
                   </div>
-                  <span className="ml-auto font-mono text-micro text-ink-faint tabular-nums">
+                  <span className="font-mono text-meta text-ink-muted tabular-nums">
                     {t("build.dirs.selected", {
                       selected: effectiveCopyDirs.length,
-                      total: clientInstance.dirs.filter((d) => !isModsDir(d.name)).length,
+                      total: selectableDirs.length,
                     })}
                   </span>
                 </div>
 
-                <div className="grid gap-x-4 px-4 sm:grid-cols-2">
-                {clientInstance.dirs.map((d) => (
-                  <div key={d.name} className="min-w-0 py-2.5">
-                    <Checkbox
-                      checked={effectiveCopyDirs.includes(d.name)}
-                      disabled={isModsDir(d.name) || (currentWorld?.selected != null && d.name.toLowerCase() === "saves")}
-                      onChange={(v) =>
-                        setCopyDirs(
-                          v
-                            ? [...requestedCopyDirs, d.name]
-                            : requestedCopyDirs.filter((x) => x !== d.name),
-                        )
-                      }
-                      label={
-                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <span className="break-all font-mono">{d.name}</span>
-                          {isModsDir(d.name) ? (
-                            <Badge>{t("build.dirs.modsHandled")}</Badge>
-                          ) : CLIENT_DIRS.has(d.name.toLowerCase()) ? (
-                            <Badge>{t("build.dirs.usuallyNotNeeded")}</Badge>
-                          ) : d.recommended ? (
-                            <Badge tone="brand">{t("build.recommended")}</Badge>
-                          ) : null}
-                        </span>
-                      }
-                      hint={t("build.dirStat", {
-                        count: d.file_count,
-                        size: formatSize(d.bytes),
-                      })}
-                    />
-                  </div>
-                ))}
+                <div className="build-directory-grid">
+                  {clientInstance.dirs.map((d) => (
+                    <div key={d.name} className="min-w-0 py-2">
+                      <Checkbox
+                        checked={effectiveCopyDirs.includes(d.name)}
+                        disabled={d.loader_managed || isModsDir(d.name) || (currentWorld?.selected != null && d.name.toLowerCase() === "saves")}
+                        onChange={(v) =>
+                          setCopyDirs(
+                            v
+                              ? [...requestedCopyDirs, d.name]
+                              : requestedCopyDirs.filter((x) => x !== d.name),
+                          )
+                        }
+                        label={
+                          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="break-all font-mono">{d.name}</span>
+                            {isModsDir(d.name) ? (
+                              <Badge>{t("build.dirs.modsHandled")}</Badge>
+                            ) : CLIENT_DIRS.has(d.name.toLowerCase()) ? (
+                              <Badge>{t("build.dirs.usuallyNotNeeded")}</Badge>
+                            ) : d.recommended ? (
+                              <Badge tone="brand">{t("build.recommended")}</Badge>
+                            ) : null}
+                          </span>
+                        }
+                        hint={d.loader_managed ? t("build.copyDirs.loaderManaged") : t("build.dirStat", {
+                          count: d.file_count,
+                          size: formatSize(d.bytes),
+                        })}
+                      />
+                    </div>
+                  ))}
                 </div>
 
                 {/* 合计：勾了几个、一共多。*/}
-                <p className="px-4 py-2.5 font-mono text-micro text-ink-muted tabular-nums">
+                <p className="font-mono text-meta text-ink-muted tabular-nums">
                   {t("build.dirs.total", {
                     count: clientInstance.dirs
                       .filter((d) => effectiveCopyDirs.includes(d.name))
@@ -1447,21 +1380,34 @@ export function Build() {
                   })}
                 </p>
 
-                <div className="px-4 py-2.5">
+                <div>
                   <Callout tone="info" icon={<Package size={12} />}>
                     {t("build.modsNotNeeded")}
                   </Callout>
                 </div>
-              </>
+              </div>
             )}
 
-            <div className="space-y-2 px-4 py-2.5">
-              <label htmlFor="build-world" className="block text-meta font-medium text-ink">
-                {t("build.world.label")}
-              </label>
+            <div className="build-phase-row build-phase-block">
+              <div className="build-phase-copy">
+                <label htmlFor="build-world" className="block text-body font-medium text-ink">
+                  {t("build.world.label")}
+                </label>
+                <p id="build-world-hint" className="build-stage-summary">{t("build.world.hint")}</p>
+                <p id="build-world-status" role="status" className="build-stage-summary">
+                  {!currentWorld || currentWorld.status === "loading"
+                    ? t("build.world.loading")
+                    : currentWorld.status === "error"
+                      ? t("build.world.error", { detail: currentWorld.error ?? "" })
+                      : currentWorld.names.length === 0 ? t("build.world.empty") : null}
+                </p>
+                {currentWorld?.selected != null && (
+                  <p className="build-stage-summary">{t("build.world.savesExcluded")}</p>
+                )}
+              </div>
               <select
                 id="build-world"
-                className="w-full rounded-[var(--radius-control)] border border-line bg-surface px-3 py-2 text-meta text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand disabled:opacity-60"
+                className="build-select rounded-[var(--radius-control)] border border-line bg-surface px-3 py-2 text-meta text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand disabled:opacity-60"
                 value={currentWorld?.selected === null || !currentWorld ? "" : String(currentWorld.names.indexOf(currentWorld.selected) + 1)}
                 disabled={!currentWorld || currentWorld.status !== "ready" || building}
                 aria-describedby="build-world-hint build-world-status"
@@ -1478,79 +1424,22 @@ export function Build() {
                   <option value={String(index + 1)} key={`${index}:${name}`}>{name}</option>
                 ))}
               </select>
-              <p id="build-world-status" role="status" className="text-micro text-ink-muted">
-                {!currentWorld || currentWorld.status === "loading"
-                  ? t("build.world.loading")
-                  : currentWorld.status === "error"
-                    ? t("build.world.error", { detail: currentWorld.error ?? "" })
-                    : currentWorld.names.length === 0 ? t("build.world.empty") : null}
-              </p>
-              <p id="build-world-hint" className="text-micro leading-relaxed text-muted-foreground">
-                {t("build.world.hint")}
-              </p>
-              {currentWorld?.selected != null && (
-                <p className="text-micro text-ink-muted">{t("build.world.savesExcluded")}</p>
-              )}
             </div>
 
-            {/* 输出位置同属选项步骤，不能藏到尚未开始的生成步骤。 */}
-            <div className="flex items-center gap-2 px-4 py-2.5">
-              {/* 这里原来自己套了一层 `min-w-0 flex-1`，但 `Input` 的
-                  包装盒现在默认就是 `flex-1 min-w-0`——两层 flex-1 会让
-                  宽度算法多绕一层，也就没必要了。直接交给 Input。 */}
-              <Input
-                value={effectiveOut}
-                aria-label={t("build.kv.outDir")}
-                disabled={building}
-                onChange={(e) => {
-                  outputPickSeq.current++;
-                  invalidatePathCheck("build-output");
-                  outputRef.current = e.target.value;
-                  setOutDir(e.target.value);
-                  setActiveStep(4);
-                }}
-                placeholder={t("build.outPlaceholder")}
-                className="font-mono text-micro"
-              />
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<FolderOpen size={12} />}
-                disabled={!IN_TAURI || building}
-                disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
-                onClick={() => void pickOut()}
-              >
-                {t("common.browse")}
-              </Button>
-            </div>
-
-            <div className="px-4 py-2.5">
-              <p className="text-micro leading-relaxed text-muted-foreground">
-                {t("build.section.outDesc")}
-              </p>
-              {reusingOutDir && (
-                <p className="mt-1 text-micro text-ink-faint">
-                  {t("build.reusedOutDir")}
-                </p>
-              )}
-            </div>
-
-            {/* 三个开关按「风险逐渐增加」排列：zip 。EULA 。启动验证。                统一。`SwitchField`（左标签右开关），行间分隔线由外。                `divide-y` 给，所以这里三个都。`last` 不再自己画底线。                原来三处各写一。`flex items-start justify-between`。                行距、对齐、分割线各写各的，三行看起来高度不一致。*/}
             {/* 服务端图标：可选。不选就不生成——刻意不内置默认图，
                 因为作者没选图标说明他不在乎，塞一张无关的默认图反而误导。*/}
-            <div className="px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <p className="text-micro font-medium text-ink">
+            <div className="build-phase-block build-phase-row">
+              <div className="build-phase-copy">
+                <p className="text-body font-medium text-ink">
                     {t("build.serverIcon")}
-                  </p>
-                  <p className="mt-0.5 text-micro leading-relaxed text-muted-foreground">
-                    {serverIcon
-                      ? t("build.serverIconChosen", { file: serverIcon })
-                      : t("build.serverIconHint")}
-                  </p>
-                </div>
-                <div className={serverIcon ? "button-group-surface flex flex-wrap items-center gap-2" : "flex flex-wrap items-center gap-2"}>
+                </p>
+                <p className="build-stage-summary">
+                  {serverIcon
+                    ? t("build.serverIconChosen", { file: serverIcon })
+                    : t("build.serverIconHint")}
+                </p>
+              </div>
+              <div className="build-phase-actions">
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1574,17 +1463,17 @@ export function Build() {
                     {t("common.clear")}
                   </Button>
                 )}
-                </div>
               </div>
             </div>
 
-            <div className="px-4">
+            <div className="build-phase-block build-switch-list">
               <SwitchField
                 label={t("build.zipAfter")}
                 hint={t("build.zipAfterHint")}
                 checked={effectiveZipAfter || zipOnly}
                 onChange={setZipAfter}
                 disabled={zipOnly}
+                last
               />
               <SwitchField
                 label={t("build.zipOnly")}
@@ -1593,9 +1482,6 @@ export function Build() {
                 onChange={setZipOnly}
                 last
               />
-            </div>
-
-            <div className="px-4">
               <SwitchField
                 label={t("build.acceptEula")}
                 hint={t("build.acceptEulaHint")}
@@ -1604,16 +1490,13 @@ export function Build() {
                   setAcceptEula(v);
                   // 撤销 EULA 同意时同时关掉启动验证与开服检测：
                   // 不写 eula=true 的情况下启动必然停在同意提示
-  if (!v) {
+                  if (!v) {
                     setVerifyLaunch(false);
                     setCheckLaunch(false);
                   }
                 }}
                 last
               />
-            </div>
-
-            <div className="px-4">
               <SwitchField
                 label={t("build.verifyLaunch")}
                 hint={
@@ -1626,10 +1509,6 @@ export function Build() {
                 disabled={!acceptEula}
                 last
               />
-            </div>
-
-            {/* 开服检测：与启动验证共用同一次启动，区别在失败后交出的东西。                它不写配置、不改目录，所以和启动验证并列而不是二选一。*/}
-            <div className="px-4">
               <SwitchField
                 label={t("build.checkLaunch")}
                 hint={
@@ -1642,13 +1521,15 @@ export function Build() {
                 disabled={!acceptEula}
                 last
               />
+              <p className="build-stage-summary">
+                {t("build.optionOrderHint")}
+              </p>
             </div>
-
-            <p className="px-4 py-2.5 text-micro leading-relaxed text-ink-faint">
-              {t("build.optionOrderHint")}
-            </p>
-            <div className="px-4 py-2.5">
+            <div className="build-phase-block">
               <ServerSettings />
+            </div>
+            <div className="build-phase-actions build-phase-block">
+              <Button variant="primary" onClick={() => toggleStep(5)}>{t("build.nextGenerate")}</Button>
             </div>
           </StepShell>
         )}
@@ -1658,15 +1539,13 @@ export function Build() {
           <StepShell
             n={5}
             isOpen={isExpanded(5)}
-            onToggle={() => toggleStep(5)}
             title={t("build.section.generate")}
             state={stepGenerate}
-            last
-            summary={effectiveOut ? <SummaryLine>{t("build.summary.out", { dir: effectiveOut })}</SummaryLine> : undefined}
+            summary={<SummaryLine>{t("build.section.outDesc")}</SummaryLine>}
           >
           <div className="space-y-2 px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              {buildTask.status === "running" || buildTask.status === "cancelling" ? (
+              {!repairBusy && (buildTask.status === "running" || buildTask.status === "cancelling") ? (
                 <Button
                   variant="danger"
                   size="lg"
@@ -1685,8 +1564,8 @@ export function Build() {
                   variant="primary"
                   size="lg"
                   icon={<Hammer size={14} />}
-                  disabled={!canBuild || checkingBuildPath}
-                  loading={checkingBuildPath}
+                  disabled={!canBuild || checkingDependencies}
+                  loading={checkingDependencies}
                   disabledReason={navigationReason}
                   onClick={() => void doBuild()}
                 >
@@ -1695,13 +1574,13 @@ export function Build() {
               )}
 
               {/* 。「重试」只。*失败**时出现。                  原来条件。`buildResult &&`，而成功与失败都会留下 buildResult。                  于是刚构建成功，按钮旁边又冒出一个「重试」——用户在成功。                  看到建议他重来的按钮，只会怀疑「是不是没成功」                  失败态的重试本来就在 TaskBar 里有一份，这里只是顺手补一。                  大按钮，不改变语义。*/}
-              {buildResult && buildTask.status === "failed" && (
+              {buildResult && buildTask.status === "failed" && !hasRepairHistory && (
                 <Button
                   size="lg"
                   variant="secondary"
                   icon={<RotateCcw size={14} />}
-                  disabled={!canBuild || checkingBuildPath}
-                  loading={checkingBuildPath}
+                  disabled={!canBuild || checkingDependencies}
+                  loading={checkingDependencies}
                   disabledReason={navigationReason}
                   onClick={() => void doBuild()}
                 >
@@ -1724,9 +1603,7 @@ export function Build() {
                             ? t("build.classify.needReview")
                             : !javaPath
                               ? t("build.needJava")
-                              : !effectiveOut.trim()
-                                ? t("build.needOutDir")
-                                : ""}
+               : ""}
                   </span>
                 )}
             </div>
@@ -1780,6 +1657,7 @@ function DonePanel({
   verifyWasOn,
   onOpenDir,
   onOpenLog,
+  onOpenInstallLog,
   onOpenZip,
 }: {
   result: BuildResult;
@@ -1787,6 +1665,7 @@ function DonePanel({
   verifyWasOn: boolean;
   onOpenDir: () => void;
   onOpenLog: () => void;
+  onOpenInstallLog: () => void;
   onOpenZip: () => void;
 }) {
   // 四种状态要能分开，不能只有「已验证 / 未验证」两档：
@@ -1804,121 +1683,102 @@ function DonePanel({
       : t("build.launchVerifiedSkipped");
 
   return (
-    /*
-     * 一节只允许一张卡（记忆库 11.11 四）。
-     * 原来用 `Section`（自带 card-module）里再套一层 `Card`——两层框。
-     * 现在 `panel={false}`，卡片由这里自己画一次，内容是一串行。
-     */
-    <Section title={t("build.section.done")} panel={false}>
-      {/*
-        一张卡（`card-module`）承载全部行。成功态那层极淡绿底放在**内层**，
-        不直接压 `bg-*` 到卡片上——那样会把卡片自己的表面色顶掉，
-        玻璃模式下就只剩一层绿膜、没有卡片边界了。
-      */}
-      <div className="card-module">
-        <div className="divide-y divide-hairline bg-keep/8">
-          <div className="flex items-start gap-2 px-4 py-2.5">
-            <CheckCircle2 size={20} className="mt-px shrink-0 text-keep" />
-            <div className="min-w-0 flex-1">
-              <p className="text-title font-semibold text-ink">
-                {t("build.doneTitle")}
-              </p>
-              <p className="mt-0.5 text-micro leading-relaxed text-muted-foreground">
-                {t("build.doneSubtitle")}
-              </p>
-            </div>
-          </div>
-
-          <div className="space-y-1.5 px-4 py-2.5">
-            <KV label={t("build.kv.outDir")} value={result.out_dir} mono wrap />
-            <KV
-              label={t("build.kv.copiedMods")}
-              value={t("build.copiedModsValue", {
-                count: result.copied_mods,
-              })}
-            />
-            <KV
-              label={t("build.kv.copiedConfigs")}
-              value={t("build.copiedConfigsValue", {
-                count: result.copied_configs,
-              })}
-            />
-            <KV
-              label={t("build.kv.launchVerified")}
-              value={<Badge tone={launchTone}>{launchLabel}</Badge>}
-            />
-            {result.launch_log && (
-              <KV
-                label={t("build.kv.launchLog")}
-                value={result.launch_log}
-                mono
-                wrap
-              />
-            )}
-            {result.zip_path && (
-              <KV label={t("build.kv.zip")} value={result.zip_path} mono wrap />
-            )}
-          </div>
-
-          {/* 验证失败要单独说一句：它不是「没验证」，而是「试了但没起来。*/}
-          {!result.launch_verified && launchWasAttempted && result.launch_log && (
-            <div className="px-4 py-2.5">
-              <Callout tone="warning" icon={<AlertTriangle size={12} />}>
-                <p>{t("build.launchVerifiedFailed")}</p>
-                <p className="mt-1 font-mono text-micro break-all">
-                  {result.launch_log}
-                </p>
-              </Callout>
-            </div>
-          )}
-
-          {result.warnings.length > 0 && (
-            <div className="space-y-1 px-4 py-2.5">
-              {result.warnings.map((w, i) => (
-                <p
-                  key={i}
-                  className="flex items-start gap-1.5 text-micro leading-relaxed text-unsure"
-                >
-                  <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-                  <span className="min-w-0">{w}</span>
-                </p>
-              ))}
-            </div>
-          )}
-
-          <div className="px-4 py-2.5">
-            <div className={result.launch_log || result.zip_path ? "button-group-surface flex w-fit max-w-full flex-wrap gap-1" : "flex w-fit max-w-full flex-wrap gap-1"}>
-            <Button
-              size="sm"
-              icon={<FolderOpen size={12} />}
-              onClick={onOpenDir}
-            >
-              {t("build.openDir")}
-            </Button>
-            {result.launch_log && (
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<FileText size={12} />}
-                onClick={onOpenLog}
-              >
-                {t("build.openLaunchLog")}
-              </Button>
-            )}
-            {result.zip_path && (
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<Package size={12} />}
-                onClick={onOpenZip}
-              >
-                {t("build.openZip")}
-              </Button>
-            )}
-            </div>
+    <section className="build-finish" aria-label={t("build.section.done")}>
+      <header className="build-phase-heading">
+        <div className="build-finish-heading build-phase-heading-main">
+          <CheckCircle2 size={18} className="shrink-0 text-keep" aria-hidden />
+          <div className="min-w-0">
+            <h2 className="text-title font-semibold text-ink">{t("build.doneTitle")}</h2>
+            <p className="build-stage-summary">{t("build.doneSubtitle")}</p>
           </div>
         </div>
+        <div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">
+          {t("build.kv.launchVerified")}
+          <Badge tone={launchTone}>{launchLabel}</Badge>
+        </div>
+      </header>
+
+      <dl className="build-result-facts">
+        <ResultFact label={t("build.kv.outDir")} value={result.out_dir} mono wide />
+        <ResultFact label={t("build.kv.copiedMods")} value={t("build.copiedModsValue", { count: result.copied_mods })} />
+        <ResultFact label={t("build.kv.copiedConfigs")} value={t("build.copiedConfigsValue", { count: result.copied_configs })} />
+        {result.included_unresolved != null && (
+          <ResultFact label={t("build.kv.pendingPolicy")} value={result.included_unresolved === 0
+            ? t("build.pendingNone") : t("build.pendingIncluded", { count: result.included_unresolved })} />
+        )}
+        {result.launch_log && <ResultFact label={t("build.kv.launchLog")} value={result.launch_log} mono wide />}
+        {result.zip_path && <ResultFact label={t("build.kv.zip")} value={result.zip_path} mono wide />}
+      </dl>
+
+      {/* 验证失败要单独说一句：它不是「没验证」，而是「试了但没起来。*/}
+      {!result.launch_verified && launchWasAttempted && result.launch_log && (
+        <div className="build-phase-block">
+          <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+            <p>{t("build.launchVerifiedFailed")}</p>
+            <p className="mt-1 font-mono text-micro break-all">
+              {result.launch_log}
+            </p>
+          </Callout>
+        </div>
+      )}
+
+      {result.warnings.length > 0 && (
+        <div className="build-phase-block space-y-1">
+          {result.warnings.map((w, i) => (
+            <p
+              key={i}
+              className="flex items-start gap-1.5 text-micro leading-relaxed text-unsure"
+            >
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span className="min-w-0">{w}</span>
+            </p>
+          ))}
+        </div>
+      )}
+
+      <div className="build-phase-actions build-phase-block">
+        <Button
+          size="sm"
+          icon={<FolderOpen size={12} />}
+          onClick={onOpenDir}
+        >
+          {t("build.openDir")}
+        </Button>
+        {result.install_log && (
+          <Button size="sm" variant="ghost" icon={<FileText size={12} />} onClick={onOpenInstallLog}>
+            {t("build.openInstallLog")}
+          </Button>
+        )}
+        {result.launch_log && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<FileText size={12} />}
+            onClick={onOpenLog}
+          >
+            {t("build.openLaunchLog")}
+          </Button>
+        )}
+        {result.zip_path && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Package size={12} />}
+            onClick={onOpenZip}
+          >
+            {t("build.openZip")}
+          </Button>
+        )}
       </div>
-    </Section>
+    </section>
+  );
+}
+
+function ResultFact({ label, value, mono, wide }: { label: string; value: string; mono?: boolean; wide?: boolean }) {
+  return (
+    <div className={wide ? "build-result-fact-wide" : undefined}>
+      <dt>{label}</dt>
+      <dd className={clsx("selectable", mono && "font-mono")}>{value}</dd>
+    </div>
   );
 }

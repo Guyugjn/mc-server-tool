@@ -1,14 +1,4 @@
-/* 扫描设置专用离散选项：墨色随全局覆盖，选中状态同时使用文字、勾选与轮廓。 */
-.scan-controls-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  min-inline-size: 0;
-  color: var(--color-ink);
-}
-
+/* 扫描设置专用离散选项：选中状态同时使用文字、勾选与轮廓。 */
 .scan-retries-summary,
 .scan-cache-heading {
   display: inline-flex;

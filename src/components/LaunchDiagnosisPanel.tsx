@@ -31,25 +31,39 @@ import type { LaunchDiagnosis } from "../lib/types";
 /** 生成一份可直接粘贴给他人的诊断报告文本。 */
 function buildReport(d: LaunchDiagnosis): string {
   const lines: string[] = [
-    "以下为 Minecraft 服务端启动失败的开服检测结果，请协助定位原因并给出修复步骤。",
+    t("diag.reportIntro"),
     "",
-    `【判定】${d.title}`,
-    `【说明】${d.summary}`,
+    `【${t("diag.kind")}】${d.title}`,
+    `【${t("diag.summary")}】${d.summary}`,
   ];
 
   if (d.mods.length > 0) {
-    lines.push(`【日志中提及的模组】${d.mods.join("、")}`);
+    lines.push(`【${t("diag.mods")}】${d.mods.join("、")}`);
   }
 
-  lines.push(`【建议】${d.advice}`);
+  lines.push(`【${t("diag.advice")}】${d.advice}`);
+
+  if (d.mixin_candidates?.length) {
+    lines.push("", `【${t("diag.mixinCandidates")}】`, t("diag.mixinHint"));
+    for (const candidate of d.mixin_candidates) {
+      lines.push(`${candidate.file_name} · ${candidate.config_path}`, `${matchLabel(candidate.match_kind)}: ${candidate.matched}`, candidate.rationale);
+    }
+  }
+  if (d.warnings?.length) lines.push("", `【${t("diag.warnings")}】`, ...d.warnings);
 
   if (d.highlights.length > 0) {
-    lines.push("", "【关键报错行】");
+    lines.push("", `【${t("diag.highlights")}】`);
     lines.push(...d.highlights);
   }
 
-  lines.push("", "【完整日志】", d.log_text);
+  lines.push("", `【${t("diag.fullLog")}】`, d.log_text);
   return lines.join("\n");
+}
+
+function matchLabel(kind: string): string {
+  if (kind === "configuration-name") return t("diag.mixinConfiguration");
+  if (kind === "mixin-class") return t("diag.mixinClass");
+  return t("diag.mixinUnknown");
 }
 
 export function LaunchDiagnosisPanel({
@@ -96,7 +110,7 @@ export function LaunchDiagnosisPanel({
             <ServerCrash size={20} className="mt-px shrink-0 text-danger" />
             <div className="min-w-0 flex-1">
               <p className="text-title font-semibold text-ink">{t("diag.title")}</p>
-              <p className="mt-0.5 text-micro leading-relaxed text-muted-foreground">
+              <p className="mt-0.5 text-micro leading-relaxed text-ink-muted">
                 {t("diag.subtitle")}
               </p>
             </div>
@@ -118,17 +132,42 @@ export function LaunchDiagnosisPanel({
             </Callout>
           </div>
 
+          {!!diagnosis.mixin_candidates?.length && (
+            <div className="space-y-2 px-4 py-2.5">
+              <h3 className="text-micro font-medium text-ink">{t("diag.mixinCandidates")}</h3>
+              <p className="text-micro leading-relaxed text-ink-muted">{t("diag.mixinHint")}</p>
+              <ul className="divide-y divide-hairline">
+                {diagnosis.mixin_candidates.map((candidate, index) => (
+                  <li key={`${candidate.file_name}:${candidate.config_path}:${index}`} className="space-y-1 py-2 first:pt-0 last:pb-0">
+                    <p className="break-all font-mono text-micro text-ink">{candidate.file_name}</p>
+                    <p className="break-all font-mono text-micro text-ink-muted">{candidate.config_path}</p>
+                    <p className="break-all text-micro text-ink"><span className="text-ink-muted">{matchLabel(candidate.match_kind)}: </span>{candidate.matched}</p>
+                    <p className="break-words text-micro leading-relaxed text-ink-muted">{candidate.rationale}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!!diagnosis.warnings?.length && (
+            <div className="space-y-2 px-4 py-2.5">
+              <h3 className="text-micro font-medium text-ink">{t("diag.warnings")}</h3>
+              <ul className="list-disc space-y-1 pl-4 text-micro leading-relaxed text-ink-muted">
+                {diagnosis.warnings.map((warning, index) => <li key={`${index}:${warning}`}>{warning}</li>)}
+              </ul>
+            </div>
+          )}
+
           {/* 关键行 */}
           <div className="space-y-1 px-4 py-2.5">
-            <p className="text-micro font-medium text-muted-foreground">
+            <p className="text-micro font-medium text-ink-muted">
               {t("diag.highlights")}
             </p>
             {diagnosis.highlights.length === 0 ? (
-              <p className="text-micro text-muted-foreground">
+              <p className="text-micro text-ink-muted">
                 {t("diag.noHighlights")}
               </p>
             ) : (
-              <pre className="max-h-72 overflow-auto rounded-sm bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
+              <pre className="max-h-72 overflow-auto rounded-[calc(var(--radius-control)-2px)] bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
                 {diagnosis.highlights.join("\n")}
               </pre>
             )}
@@ -137,7 +176,7 @@ export function LaunchDiagnosisPanel({
           {/* 全文：默认折叠，避免把关键行挤出视野 */}
           <div className="space-y-1.5 px-4 py-2.5">
             <div className="flex items-center gap-2">
-              <p className="text-micro font-medium text-muted-foreground">
+              <p className="text-micro font-medium text-ink-muted">
                 {t("diag.fullLog")}
               </p>
               <Button
@@ -145,11 +184,11 @@ export function LaunchDiagnosisPanel({
                 variant="ghost"
                 onClick={() => setShowFullLog((v) => !v)}
               >
-                {showFullLog ? "收起" : "展开"}
+                {showFullLog ? t("diag.collapse") : t("diag.expand")}
               </Button>
             </div>
             {showFullLog && (
-              <pre className="max-h-80 overflow-auto rounded-sm bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
+              <pre className="max-h-80 overflow-auto rounded-[calc(var(--radius-control)-2px)] bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
                 {diagnosis.log_text}
               </pre>
             )}
@@ -187,7 +226,7 @@ export function LaunchDiagnosisPanel({
                 {t("diag.dismiss")}
               </Button>
             </div>
-            <p className="flex items-start gap-1.5 text-micro leading-relaxed text-muted-foreground">
+            <p className="flex items-start gap-1.5 text-micro leading-relaxed text-ink-muted">
               <AlertTriangle size={12} className="mt-0.5 shrink-0" />
               <span>{t("diag.copyHint")}</span>
             </p>
@@ -210,7 +249,7 @@ function Row({
 }) {
   return (
     <div className="flex items-start gap-2 text-micro leading-relaxed">
-      <span className="w-20 shrink-0 text-muted-foreground">{label}</span>
+      <span className="w-20 shrink-0 text-ink-muted">{label}</span>
       <span
         className={
           mono ? "min-w-0 flex-1 font-mono break-all text-ink" : "min-w-0 flex-1 text-ink"

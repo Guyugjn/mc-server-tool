@@ -25,7 +25,7 @@ beforeEach(() => {
   vi.mocked(api.cacheInfo).mockResolvedValue({ dir: "D:/缓存", entries: 0, bytes: 0, ttl_secs: 259200 });
   vi.mocked(api.clientListStatus).mockResolvedValue({ active: 3, excepted: 0 } as never);
   vi.mocked(api.setCacheTtl).mockImplementation(async (days) => days * 86400);
-  vi.mocked(api.clearQueryCache).mockResolvedValue({ memory_entries: 2, disk_files: 3, disk_bytes: 1024 });
+  vi.mocked(api.clearQueryCache).mockResolvedValue({ memory_entries: 2, disk_files: 3, disk_bytes: 1024, disk_entries: 120 });
   useApp.setState({ config: config(3 * 86400), scanTask: idleTask(), patchConfig: vi.fn(async (update) => {
     const next = structuredClone(useApp.getState().config!);
     update(next);
@@ -74,6 +74,14 @@ describe("COR-BD03F：缓存时长精确显示", () => {
 });
 
 describe("扫描设置离散选项的可读状态", () => {
+  it.each(["fast", "full"] as const)("旧模式 %s 统一显示固定来源顺序且不改写配置", async (scan_mode) => {
+    useApp.setState({ config: { ...config(259200), scan_mode } });
+    await act(async () => { render(<ScanSettings />); });
+    expect(screen.getByRole("heading", { name: "分类查询顺序" })).toBeTruthy();
+    expect(screen.getByText("本地 → 麦块 → Modrinth → MC 百科 → CurseForge")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "完整核对" })).toBeNull();
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
   it("重试0至5次直接可选，当前次数及推荐保持完整，选中态不只靠颜色", async () => {
     await act(async () => { render(<ScanSettings />); });
     const retries = screen.getByRole("group", { name: "失败重试" });
@@ -145,6 +153,18 @@ describe("扫描设置离散选项的可读状态", () => {
   });
 });
 
+describe("旧复筛配置兼容", () => {
+  it("保留旧额外来源数据但不展示为生效策略，也不因渲染保存", async () => {
+    const old = config(259200);
+    old.recheck.extra_sources = ["历史额外来源测试标识"];
+    useApp.setState({ config: old });
+    await act(async () => { render(<ScanSettings />); });
+    expect(screen.queryByText(/历史额外来源测试标识/)).toBeNull();
+    expect(useApp.getState().config?.recheck.extra_sources).toEqual(["历史额外来源测试标识"]);
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+});
+
 describe("缓存清理结果", () => {
   it("磁盘为空也允许清理内存缓存，并如实展示结构化统计", async () => {
     await act(async () => { render(<ScanSettings />); });
@@ -165,4 +185,13 @@ describe("缓存清理结果", () => {
     await waitFor(() => expect(screen.getByText("磁盘缓存文件删除失败")).toBeTruthy());
     expect(useApp.getState().notify.success).not.toHaveBeenCalled();
   });
+});
+
+it("分开报告磁盘文件数量和清空的库内记录", async () => {
+  vi.mocked(api.cacheInfo).mockResolvedValue({ dir: "D:/缓存", entries: 1, bytes: 1024, ttl_secs: 259200 });
+  await act(async () => { render(<ScanSettings />); });
+  expect(screen.getByText(/1 个缓存文件/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "清空缓存" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
+  await waitFor(() => expect(useApp.getState().notify.success).toHaveBeenCalledWith(expect.stringContaining("120 条库内记录")));
 });

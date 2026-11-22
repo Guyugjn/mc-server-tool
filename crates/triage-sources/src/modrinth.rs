@@ -1,6 +1,8 @@
 //! Modrinth 数据源：文件哈希优先，镜像与官方共享同一证据身份。
 
-mod file_identity;
+mod batch;
+#[cfg(test)]
+use crate::file_identity;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -54,8 +56,9 @@ enum SideTag {
     Optional,
     Unsupported,
     #[default]
-    #[serde(other)]
     Unknown,
+    #[serde(other)]
+    Unrecognized,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +88,8 @@ impl Environment {
             // 可选服务端与两侧择一均不等于服务端必需，也不等于服务端无效。
             Self::ClientOnlyServerOptional
             | Self::ClientOrServer
-            | Self::ClientOrServerPrefersBoth
-            | Self::Unknown => None,
+            | Self::ClientOrServerPrefersBoth => Some(SideRequirement::ServerOptional),
+            Self::Unknown => None,
         }
     }
 }
@@ -146,21 +149,42 @@ impl RemoteSource for ModrinthSource {
         "Modrinth"
     }
 
+    async fn probe_batch(
+        &self,
+        profiles: &[ModProfile],
+        http: &HttpClient,
+    ) -> Vec<Option<Vec<Evidence>>> {
+        let context = crate::ProbeContext::new(http, std::sync::Arc::new(|| false));
+        self.batch_probe(profiles, http, &context).await
+    }
+
+    async fn probe_batch_with_context(
+        &self,
+        profiles: &[ModProfile],
+        http: &HttpClient,
+        context: &crate::ProbeContext,
+    ) -> Vec<Option<Vec<Evidence>>> {
+        self.batch_probe(profiles, http, context).await
+    }
+
     async fn probe(&self, profile: &ModProfile, http: &HttpClient) -> Vec<Evidence> {
-        let ticket = http.inflight().ticket();
+        let context = crate::ProbeContext::new(http, std::sync::Arc::new(|| false));
+        self.probe_with_context(profile, http, &context).await
+    }
+
+    async fn probe_with_context(
+        &self,
+        profile: &ModProfile,
+        http: &HttpClient,
+        context: &crate::ProbeContext,
+    ) -> Vec<Evidence> {
+        let ticket = context.ticket.clone();
         if ticket.is_closed() {
             return vec![cancelled()];
         }
-        let path = profile.file_path.clone();
-        let expected_size = profile.file_size;
-        let hash_ticket = ticket.clone();
-        let hash = match tokio::task::spawn_blocking(move || {
-            file_identity::hash_file(&path, expected_size, || hash_ticket.is_closed())
-        })
-        .await
-        {
-            Ok(Ok(hash)) => hash,
-            Ok(Err(reason)) => {
+        let hash = match context.sha512(profile).await {
+            Ok(hash) => hash,
+            Err(reason) => {
                 return vec![inconclusive_kind(
                     SITE,
                     "Modrinth",
@@ -168,33 +192,16 @@ impl RemoteSource for ModrinthSource {
                     reason,
                 )];
             }
-            Err(error) => {
-                return vec![inconclusive_kind(
-                    SITE,
-                    "Modrinth",
-                    EvidenceKind::LocalError,
-                    format!("文件哈希计算未完成：{error}"),
-                )];
-            }
         };
-        if ticket.is_closed() {
+        if context.is_cancelled() {
             return vec![cancelled()];
+        }
+        if context.modrinth_missing(&hash) {
+            return self.after_hash_miss(http, profile, &ticket).await;
         }
         match self.version_by_hash(http, profile, &hash, &ticket).await {
             Ok(Some(evidence)) | Err(evidence) => vec![evidence],
-            Ok(None) => {
-                let mut evidence = self.by_name(http, profile, &ticket).await;
-                evidence.insert(
-                    0,
-                    inconclusive_kind(
-                        SITE,
-                        "Modrinth",
-                        EvidenceKind::NotFound,
-                        "镜像与官方均未收录此文件哈希；已回退名称核查，不能确认当前文件版本",
-                    ),
-                );
-                evidence
-            }
+            Ok(None) => self.after_hash_miss(http, profile, &ticket).await,
         }
     }
 }
@@ -223,20 +230,30 @@ impl ModrinthSource {
                 "哈希查询的版本、文件大小或加载器身份不一致，未采信侧别声明",
             ))));
         }
-        let version = &fetched.data;
-        let requirement = environment_requirement(
-            version.environment,
-            version.server_side,
-            version.client_side,
+        Ok(Some(fetched.attach(version_side_evidence(
+            &fetched.data,
+            profile.loader,
+            "已通过 SHA-512 核实文件身份",
+        ))))
+    }
+
+    async fn after_hash_miss(
+        &self,
+        http: &HttpClient,
+        profile: &ModProfile,
+        ticket: &InflightTicket,
+    ) -> Vec<Evidence> {
+        let mut evidence = self.by_name(http, profile, ticket).await;
+        evidence.insert(
+            0,
+            inconclusive_kind(
+                SITE,
+                "Modrinth",
+                EvidenceKind::NotFound,
+                "镜像与官方均未收录此文件哈希；已回退名称核查，不能确认当前文件版本",
+            ),
         );
-        let rationale = format!(
-            "已通过 SHA-512 核实文件身份：项目 {}，版本 {}（{}）；{}",
-            version.project_id,
-            version.number,
-            version.id,
-            environment_explanation(requirement, version.environment.is_some())
-        );
-        Ok(Some(fetched.attach(side_evidence(requirement, rationale))))
+        evidence
     }
 
     async fn by_name(
@@ -245,18 +262,23 @@ impl ModrinthSource {
         profile: &ModProfile,
         ticket: &InflightTicket,
     ) -> Vec<Evidence> {
-        let queries = text::query_candidates(
+        let mut queries = text::query_candidates(
             &profile.display_name,
             &profile.mod_id,
             &profile.file_name,
             &[],
         );
+        queries.retain(|query| {
+            query.chars().count() > 2
+                || is_same_identity(query, [&profile.display_name, &profile.mod_id])
+        });
         if queries.is_empty() {
             return vec![inconclusive(SITE, "Modrinth", "没有可用的查询词")];
         }
+        let mut attempted = std::collections::BTreeSet::new();
         for query in queries.iter().take(3) {
             let slug = slugify(query);
-            if slug.is_empty() {
+            if slug.is_empty() || !attempted.insert(slug.clone()) {
                 continue;
             }
             let fetched = self
@@ -330,7 +352,7 @@ impl ModrinthSource {
         profile: &ModProfile,
         ticket: &InflightTicket,
     ) -> SearchAttempt {
-        let path = format!("/search?query={}&limit=5", urlencode(query));
+        let path = format!("/search?query={}&limit=5", form_query(query));
         let response = match self
             .fetch::<SearchResponse, _>(http, &path, &profile.version, ticket, |_| true)
             .await
@@ -355,7 +377,7 @@ impl ModrinthSource {
         let detail = match self
             .fetch::<Project, _>(
                 http,
-                &format!("/project/{}", urlencode(&best.slug)),
+                &format!("/project/{}", modrinth_path_segment(&best.slug)),
                 &profile.version,
                 ticket,
                 |project| {
@@ -408,7 +430,9 @@ fn version_matches(version: &Version, hash: &str, profile: &ModProfile) -> bool 
 
 fn legacy_requirement(server: SideTag, client: SideTag) -> Option<SideRequirement> {
     match (server, client) {
+        (SideTag::Unrecognized, _) | (_, SideTag::Unrecognized) => None,
         (SideTag::Required, _) => Some(SideRequirement::BothSides),
+        (SideTag::Optional, _) => Some(SideRequirement::ServerOptional),
         (SideTag::Unsupported, SideTag::Required | SideTag::Optional) => {
             Some(SideRequirement::DisplayOnly)
         }
@@ -428,7 +452,7 @@ fn environment_requirement(
     legacy_compatible(environment, server, client).then_some(requirement)
 }
 
-/// 比较原始侧别，不把“可选”压成无结论后当作没有反证。
+/// 缺省或平台的 unknown 不否定新环境；未识别的新取值不能冒充缺失字段。
 fn legacy_compatible(environment: Environment, server: SideTag, client: SideTag) -> bool {
     use Environment as E;
     use SideTag as S;
@@ -447,7 +471,13 @@ fn legacy_compatible(environment: Environment, server: SideTag, client: SideTag)
         E::ServerOnlyClientOptional => {
             matches!(server, S::Required | S::Unknown) && matches!(client, S::Optional | S::Unknown)
         }
-        _ => false,
+        E::ClientOnlyServerOptional => {
+            matches!(server, S::Optional | S::Unknown) && matches!(client, S::Required | S::Unknown)
+        }
+        E::ClientOrServer | E::ClientOrServerPrefersBoth => {
+            matches!(server, S::Optional | S::Unknown) && matches!(client, S::Optional | S::Unknown)
+        }
+        E::Unknown => false,
     }
 }
 
@@ -465,20 +495,67 @@ fn aggregate_requirement(project: &Project) -> Option<SideRequirement> {
         .then_some(first)
 }
 
-fn environment_explanation(requirement: Option<SideRequirement>, new_field: bool) -> &'static str {
-    match (requirement, new_field) {
-        (Some(SideRequirement::DisplayOnly), true) => {
-            "环境声明仅客户端或单人环境，专用服务端无需装配"
+fn environment_explanation(
+    requirement: Option<SideRequirement>,
+    environments: &[Environment],
+) -> &'static str {
+    match (requirement, environments) {
+        (Some(SideRequirement::ServerOptional), []) => "旧环境字段明确标记服务端可选",
+        (Some(SideRequirement::ServerOptional), [Environment::ClientOnlyServerOptional]) => {
+            "客户端使用，服务端可选装配"
         }
-        (Some(SideRequirement::BothSides), true) => "环境声明服务端必需，建议保留到服务端",
-        (Some(_), false) => "缺少新环境字段，依据旧侧别字段给出较可信提示",
-        _ => "环境缺失、可选、未知或新旧字段冲突，无法确定服务端需求",
+        (Some(SideRequirement::ServerOptional), [Environment::ClientOrServer]) => {
+            "客户端或服务端可独立使用，服务端可选装配"
+        }
+        (Some(SideRequirement::ServerOptional), [Environment::ClientOrServerPrefersBoth]) => {
+            "客户端或服务端可独立使用，服务端可选，推荐双端安装"
+        }
+        (Some(SideRequirement::ServerOptional), _) => "项目公布的各环境均为服务端可选",
+        (Some(_), []) => "缺少新环境字段，依据明确的旧侧别字段判断",
+        (Some(SideRequirement::DisplayOnly), _) => "环境声明仅客户端或单人环境，专用服务端无需装配",
+        (Some(SideRequirement::BothSides), _) => "环境声明服务端必需，建议保留到服务端",
+        _ => "环境缺失、未知或新旧字段冲突，无法确定服务端需求",
     }
 }
 
-fn side_evidence(requirement: Option<SideRequirement>, rationale: String) -> Evidence {
+fn version_side_evidence(
+    version: &Version,
+    loader: triage_core::Loader,
+    operation: &str,
+) -> Evidence {
+    let requirement = environment_requirement(
+        version.environment,
+        version.server_side,
+        version.client_side,
+    );
+    let evidence = side_evidence(
+        requirement,
+        format!(
+            "{operation}：项目 {}，版本 {}（{}）；{}",
+            version.project_id,
+            version.number,
+            version.id,
+            environment_explanation(requirement, version.environment.as_slice())
+        ),
+        Confidence::Verified,
+    );
+    if requirement.is_some()
+        && loader != triage_core::Loader::Unknown
+        && version.environment.is_some()
+    {
+        evidence.with_archive_scope()
+    } else {
+        evidence
+    }
+}
+
+fn side_evidence(
+    requirement: Option<SideRequirement>,
+    rationale: String,
+    decisive_confidence: Confidence,
+) -> Evidence {
     let confidence = if requirement.is_some() {
-        Confidence::Probable
+        decisive_confidence
     } else {
         Confidence::Hint
     };
@@ -494,9 +571,13 @@ fn from_project(project: &Project, matched_query: &str) -> Evidence {
         requirement,
         format!(
             "{}（{}）；这是项目级聚合声明，未核实当前文件版本",
-            environment_explanation(requirement, project.environment.is_some()),
+            environment_explanation(
+                requirement,
+                project.environment.as_deref().unwrap_or_default()
+            ),
             project.title
         ),
+        Confidence::Probable,
     );
     if !project.description.is_empty() {
         evidence.rationale.push_str(&format!(
@@ -545,9 +626,11 @@ fn identity_matches(project: &Project, query: &str) -> bool {
 }
 
 fn project_matches_identity(project: &Project, display_name: &str, mod_id: &str) -> bool {
-    [display_name, mod_id]
-        .iter()
-        .any(|identity| text::is_searchable(identity) && identity_matches(project, identity))
+    if text::is_searchable(display_name) {
+        identity_matches(project, display_name)
+    } else {
+        text::is_searchable(mod_id) && identity_matches(project, mod_id)
+    }
 }
 
 fn slugify(input: &str) -> String {
@@ -565,19 +648,7 @@ fn slugify(input: &str) -> String {
         .to_string()
 }
 
-fn urlencode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+use crate::url_encoding::{form_query, modrinth_path_segment};
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {

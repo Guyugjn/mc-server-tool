@@ -17,6 +17,7 @@
  */
 
 import clsx from "clsx";
+import { LauncherEmptyState } from "./LauncherScene";
 import { motion, useReducedMotion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -42,6 +43,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import {
   Badge,
@@ -60,6 +62,7 @@ import {
   primaryEvidence,
   type Evidence,
   type ModProfile,
+  type OverrideScope,
   type SideRequirement,
 } from "../lib/types";
 import { filterProfiles, useApp, type SideFilter } from "../store/app";
@@ -67,14 +70,40 @@ import * as api from "../lib/bridge";
 import { IN_TAURI } from "../lib/bridge";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
+import { matchesOverride, overrideRecordKey, resolveOverride } from "../lib/override-scope";
 import { 时长, 缓动 } from "../lib/motion";
 
 const NAME_COLLATOR = new Intl.Collator("zh-CN");
+const MCMOD_SEARCH_URL = "https://search.mcmod.cn/s";
+
+function modDisplayName(profile: ModProfile): string {
+  const name = profile.display_name?.trim();
+  if (!name) return profile.file_name;
+  const placeholder = /^[\s?？]+$/u.test(name) && name.replace(/\s/gu, "").length >= 3;
+  if (!name.includes("�") && !placeholder) return name;
+  const id = profile.mod_id.trim();
+  return id && !id.includes("�") && /[^\s?？]/u.test(id) ? id : profile.file_name;
+}
+
+function searchMcmod(name: string) {
+  const url = new URL(MCMOD_SEARCH_URL);
+  url.searchParams.set("key", name);
+  return useApp.getState().openPathSafe(url.href);
+}
+
+const RESULT_COLUMNS = [
+  ["expand", "table.col.expand"],
+  ["mod", "table.col.mod"],
+  ["verdict", "table.col.verdict"],
+  ["reason", "table.col.reason"],
+  ["source", "table.col.source"],
+] as const;
 
 const FILTERS: { id: SideFilter; label: string }[] = [
   { id: "all", label: t("table.filter.all") },
   { id: "both-sides", label: t("table.filter.both") },
   { id: "display-only", label: t("table.filter.client") },
+  { id: "server-optional", label: t("side.optional") },
   { id: "unresolved", label: t("table.filter.unresolved") },
 ];
 
@@ -82,15 +111,19 @@ const FILTERS: { id: SideFilter; label: string }[] = [
  * 结果表。
  *
  * `attentionOnly`（只看需要检查）由结果页持有并传入：异常汇总条在页面上方、
- * 表格在下方，两处必须操作同一个开关。它**不是**第四种 `SideFilter`，
+ * 表格在下方，两处必须操作同一个开关。它**不是**另一种 `SideFilter`，
  * 而是叠加在筛选之上的本地视图（不改 store 的类型）。
  */
 export function ResultsTable({
   attentionOnly = false,
   onAttentionOnlyChange,
+  viewOnly = false,
+  compactEmpty = false,
 }: {
   attentionOnly?: boolean;
   onAttentionOnlyChange?: (value: boolean) => void;
+  viewOnly?: boolean;
+  compactEmpty?: boolean;
 }) {
   const result = useApp((s) => s.result);
   const live = useApp((s) => s.live);
@@ -104,6 +137,26 @@ export function ResultsTable({
   const recheckPending = useApp((s) => s.recheckPending);
 
   const searchId = useId();
+  const filtersId = useId();
+  const panelId = useId();
+  const filterButtons = useRef<Array<HTMLButtonElement | null>>([]);
+
+  function navigateFilters(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    let next: number;
+    switch (event.key) {
+      case "Home": next = 0; break;
+      case "End": next = FILTERS.length - 1; break;
+      case "ArrowLeft": next = (index + FILTERS.length - 1) % FILTERS.length; break;
+      case "ArrowRight": next = (index + 1) % FILTERS.length; break;
+      default: return;
+    }
+    const item = FILTERS[next];
+    if (!item) return;
+    event.preventDefault();
+    setFilter(item.id);
+    filterButtons.current[next]?.focus();
+  }
 
   /**
    * 滚动容器。虚拟滚动要拿它的可视高度与滚动位置。
@@ -131,25 +184,29 @@ export function ResultsTable({
   // 这里必须 memo：`live.filter(Boolean)` 在渲染体里每渲染一次就是一个
   // 新数组引用，直接塞进下面 `useMemo` 的依赖数组会让它**永远失效**——
   // 后端每推一条 `scan-row`（几百个模组就是几百次）都会触发全量重算。
+  const completedProfiles = scanning ? undefined : result?.profiles;
+  const sourceRows = completedProfiles ?? live;
   const source = useMemo(
-    () => (scanning ? live.filter(Boolean) : (result?.profiles ?? live.filter(Boolean))),
-    [scanning, live, result],
+    () => completedProfiles ?? sourceRows.filter(Boolean),
+    [completedProfiles, sourceRows],
   );
-
+  const orderedRows = useMemo(
+    () => scanning ? source : [...source].sort(byRequirementThenName),
+    [source, scanning],
+  );
   const query = search.trim();
 
-  // 先按分类与搜索词过滤（与 store 的筛选口径完全一致），再叠加「只看需要检查」。
+  // 稳定过滤已排序结果；扫描中按原始索引，查询变化不触发重排。
   const rows = useMemo(() => {
-    const list = filterProfiles(source, filter, search);
-    const scoped = attentionOnly ? list.filter(needsAttention) : list;
-    // 扫描期保留源索引顺序，避免每条事件重排全表；结束后才进行分类与中文名称排序。
-    return scanning ? scoped : [...scoped].sort(byRequirementThenName);
-  }, [source, filter, search, attentionOnly, scanning]);
+    const list = filterProfiles(orderedRows, filter, search);
+    return attentionOnly ? list.filter(needsAttention) : list;
+  }, [orderedRows, filter, search, attentionOnly]);
 
   // 统计基于当前列表，而不是最终汇总——扫描中数字也要实时变
   const counts = useMemo(() => {
     let both = 0;
     let client = 0;
+    let optional = 0;
     let unresolved = 0;
     for (const p of source) {
       switch (p.verdict.requirement) {
@@ -159,12 +216,15 @@ export function ResultsTable({
         case "display-only":
           client += 1;
           break;
+        case "server-optional":
+          optional += 1;
+          break;
         case "unresolved":
           unresolved += 1;
           break;
       }
     }
-    return { all: source.length, "both-sides": both, "display-only": client, unresolved };
+    return { all: source.length, "both-sides": both, "display-only": client, "server-optional": optional, unresolved };
   }, [source]);
 
   const density = config?.ui.density ?? "comfortable";
@@ -179,93 +239,13 @@ export function ResultsTable({
   // 虚拟滚动。行数少时返回 null，表格走原路径。
   const windowed = useVirtualRows(bodyRef, rows, density);
 
-  /*
-   * 把「滚到第 N 行」的能力交给键盘导航。
-   *
-   * ⚠ 虚拟化之后，窗口外的行**根本不在 DOM 里**。键盘导航原来是靠
-   * `querySelectorAll("[data-expand-for]")` 找目标行再 `scrollIntoView`，
-   * 于是超过 120 行时：选中项继续往下走，表格却一动不动——
-   * 详情面板弹的是屏幕上看不见的那一条。用户会以为「按 ↓ 没反应」，
-   * 实际上选中已经跑到几百行之外了。
-   *
-   * ⚠ 用 `useRef` 而不是 `useCallback`：这个回调只被键盘事件调用，
-   * 不需要参与 React 的依赖比较；而 `useCallback` 会引入一个新的
-   * 依赖项，进而改变 `useTableKeyboard` 的 effect 重挂次数。
-   * 这里多一个 effect 重挂就会多挂一个 keydown 监听器——
-   * 表现为「按一次 ↓ 选中项走两格」。用 ref 就不存在这个问题。
-   */
-  const scrollToRowRef = useRef<(index: number) => void>(() => {});
-  scrollToRowRef.current = (index: number) => {
-    const box = bodyRef.current;
-    if (!box) return;
-    if (windowed) {
-      windowed.scrollToRow(index);
-      return;
-    }
-    const rowH = estimateRowHeight(density);
-    // 让目标行落在视口中部偏上，而不是紧贴边缘
-    const target = Math.max(0, index * rowH - box.clientHeight / 3);
-
-    /*
-     * ⚠ `scrollTo` 不是所有环境都有：jsdom（测试）只实现了
-     * `scrollTop` 赋值，没有这个方法。直接调会抛 TypeError，
-     * 而这段跑在键盘事件里，抛出去就是「按 ↓ 选中了但控制台报错」。
-     * 真实 WebView2 一定有，所以两条路都要能走。
-     */
-    if (typeof box.scrollTo === "function") {
-      box.scrollTo({ top: target, behavior: "auto" });
-    } else {
-      box.scrollTop = target;
-    }
-  };
+  const scrollVirtualRowRef = useRef<Windowed["scrollToRow"] | null>(null);
+  scrollVirtualRowRef.current = windowed?.scrollToRow ?? null;
 
   /** 当前按钮该用的筛选名（「只看需要检查」是叠加开关，优先显示） */
   const filterLabel = attentionOnly
     ? t("results.check.only")
     : (FILTERS.find((f) => f.id === filter)?.label ?? t("table.filter.all"));
-
-  /**
-   * 可见数量。
-   *
-   * **筛选与搜索是叠加关系，但必须分开说。**
-   *
-   * 原先只有一条「已叠加「X」筛选与搜索词」，纯点筛选（一个搜索字都没输）
-   * 时也会显示「与搜索词」，用户会以为自己输过什么、或者以为还留着一笔
-   * 没清掉的搜索。这是实机点验时发现的文案与事实不符——
-   * 正好属于文档第 11 节点名要避免的那类误导。
-   *
-   * 现在三种情况各说各的：
-   * - 只有筛选 → 「已叠加「待确认」筛选」
-   * - 只有搜索 → 「已叠加搜索词」
-   * - 两者都有 → 「已叠加「待确认」筛选与搜索词」
-   * - 都没有 → 只报数字
-   */
-  const hasFilter = filter !== "all" || attentionOnly;
-  const hasQuery = query.length > 0;
-
-  const visibleLabel = (() => {
-    const shown = rows.length;
-    const total = source.length;
-
-    if (hasQuery && hasFilter) {
-      return t("results.visibleCountFiltered", {
-        shown,
-        total,
-        filter: filterLabel,
-      });
-    }
-    if (hasQuery) {
-      return t("results.visibleCountSearchOnly", { shown, total });
-    }
-    if (hasFilter) {
-      return t("results.visibleCountFilterOnly", {
-        shown,
-        total,
-        filter: filterLabel,
-      });
-    }
-    return t("results.visibleCount", { shown, total });
-  })();
 
   const pendingCount = counts.unresolved;
 
@@ -279,30 +259,10 @@ export function ResultsTable({
   const waitingFirstRows = scanning && source.length === 0;
 
   // 键盘导航：Ctrl+F 聚焦搜索、↑↓ 移动选中行、Home/End 跳首尾
-  useTableKeyboard(rows, searchId, scrollToRowRef, bodyRef);
+  useTableKeyboard(rows, searchId, scrollVirtualRowRef, bodyRef);
 
   return (
     <div className="results-table flex min-h-0 min-w-0 flex-1 flex-col">
-      {/*
-        ── 筛选工具栏：拆成左右两部分，**不带背景容器** ──
-        左边是 Tabs（选中项下方主色下划线、取消背景块），右边是搜索框。
-        整条工具栏直接悬浮在表格上方，底部一条发丝线，不再套一个带底色的盒子。
-
-        ⚠ `.toolbar-row` 在窄档（<1100）会自动换行，并把搜索推到整行；
-        `.search-field` 负责搜索框的宽度。两处都不要再写 `w-*` 覆盖。
-      */}
-      {/*
-        ── 筛选工具栏：一行装下 Tabs + 可见计数 + 搜索 ──
-        ⚠ 第十九轮：原来这里是「工具栏」+「可见数量行」两层，
-        实测在 1024 宽下浪费掉 58px：
-          1. `.toolbar-row` 在 <1100 时 `flex-wrap: wrap`，把搜索框推到整行，
-             而 Tab 只占 288px，右侧约 500px 是空白 —— 白耗 37px；
-          2. 「当前显示 9 / 9」又单独占一行（21px），
-             而它与统计卡的「总数 9」说的是同一个数字。
-        现在：Tabs 在左、可见计数居中、搜索在右，同一行；
-        `.toolbar-row` 的窄档换行规则改成「只在真的放不下时才换」。
-        可见计数改成 `text-micro` 的弱化文字，它只是核对用的次要信息。
-      */}
       {!scanning && result?.warnings && result.warnings.length > 0 && (
         <div role="status" className="shrink-0 px-4 py-2">
           <Callout tone="warning" icon={<AlertTriangle size={12} />}>
@@ -314,15 +274,20 @@ export function ResultsTable({
         </div>
       )}
       <div className="toolbar-row shrink-0 border-b border-hairline px-4 py-2">
-        <div role="tablist" className="button-group-surface flex shrink-0 gap-0.5">
-          {FILTERS.map((f) => {
+        <div role="tablist" aria-label={t("table.filter.label")} className="button-group-surface flex shrink-0 gap-0.5">
+          {FILTERS.map((f, index) => {
             const active = filter === f.id;
             return (
               <button
                 key={f.id}
                 type="button"
                 role="tab"
+                id={`${filtersId}-${f.id}`}
                 aria-selected={active}
+                aria-controls={panelId}
+                tabIndex={active ? 0 : -1}
+                ref={(node) => { filterButtons.current[index] = node; }}
+                onKeyDown={(event) => navigateFilters(event, index)}
                 onClick={() => setFilter(f.id)}
                 className={clsx(
                   "relative flex h-7 items-center gap-1.5 px-2 text-meta font-medium transition-colors duration-150",
@@ -346,7 +311,7 @@ export function ResultsTable({
                 <span
                   aria-hidden
                   className={clsx(
-                    "absolute inset-x-1 bottom-0 h-[2px] rounded-t-full bg-brand",
+                    "results-filter-marker absolute inset-x-1 bottom-0 h-[2px] rounded-t-full bg-brand",
                     "transition-opacity duration-200",
                     active ? "opacity-100" : "opacity-0",
                   )}
@@ -356,14 +321,7 @@ export function ResultsTable({
           })}
         </div>
 
-        {/* 可见计数：次要信息，弱化成 micro 灰字，居中吸收剩余空间。
-            原来它独占一整行，而数字与统计卡的「总数」重复。
-            `truncate` + `min-w-0` 让它在极窄时先被压缩，不挤走搜索框。 */}
-        <p className="mx-1 min-w-0 flex-1 truncate text-right text-micro text-ink-faint tabular-nums">
-          {visibleLabel}
-        </p>
-
-        {filter === "unresolved" && (
+        {!viewOnly && filter === "unresolved" && (
           <Button
             size="sm"
             variant="ghost"
@@ -381,10 +339,7 @@ export function ResultsTable({
           </Button>
         )}
 
-        {/* 搜索框宽度交给 CSS 的 `.search-field`：
-            ≥1280 固定 240、1100–1279 弹性 clamp(160,22vw,240)、<1100 弹性不换行。
-            ⚠ 不要再加 `w-*` 工具类覆盖它。 */}
-        <div className="search-field shrink-0">
+        <div className="search-field ms-auto shrink-0">
           <Input
             id={searchId}
             dense
@@ -412,7 +367,7 @@ export function ResultsTable({
                   }}
                   aria-label={t("common.clearSearch")}
                   title={t("common.clearSearch")}
-                  className="flex size-6 items-center justify-center rounded text-ink-faint transition-colors hover:bg-faint hover:text-ink"
+                  className="flex size-6 items-center justify-center rounded-[var(--radius-control)] text-ink-faint transition-colors hover:bg-faint hover:text-ink"
                 >
                   <X size={12} />
                 </button>
@@ -422,97 +377,69 @@ export function ResultsTable({
         </div>
       </div>
 
-      {/*
-        表格骨架（第 9.8 节）。
-        `results-body` 供样式层做 `position: relative`——窄窗口下详情面板
-        变成覆盖层，需要一个定位上下文，否则会相对视口定位而错位。
-        最窄档保留横向滚动：表格自身带 min-width，不挤压列宽。
-      */}
       <div
         ref={bodyRef}
-        className="results-body relative min-h-0 flex-1 overflow-auto"
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={`${filtersId}-${filter}`}
+        tabIndex={0}
+        className="results-body min-h-0 flex-1 overflow-auto"
       >
-        <table className="table-flat w-full min-w-[720px] text-meta" aria-busy={scanning}>
-            {/*
-              ⚠ 表头**没有背景**（本轮去掉 `surface-chrome`）。
-              原来每个 `<th>` 都带 chrome 底色，拼起来就是表头那一整条灰带——
-              用户说的「表头背景」正是它。现在表头与内容同为实色面板，
-              只用一条极细底边分隔。
-            */}
-            {/*
-              ⚠ 表头**必须有实色底**，否则滚动时行内容会从表头数字之间穿过。
-              原来写的是 `bg-[var(--bg-solid)]`——那是**主面板**的实色，
-              在实色模式下没问题；但玻璃模式下主面板是半透明的，
-              而卡片比面板亮一档，于是表头成了「比卡片更暗的一条带」，
-              在滚动的行上压出一条突兀的深色横条。
-              改用卡片自身的表面变量，表头与卡片同色，只靠一条发丝线分隔。
-            */}
-            <thead
-              className="sticky top-0 z-10"
-              style={{ background: "var(--card-tint)" }}
-            >
-              <tr className="border-b border-hairline text-left">
-                <th className="w-9 px-1 py-2">
-                  <span className="sr-only">{t("table.col.expand")}</span>
+        <table className="table-flat results-grid text-meta" aria-busy={scanning} aria-rowcount={rows.length + 1}>
+          <colgroup>
+            {RESULT_COLUMNS.map(([column]) => <col key={column} className={`results-col-${column}`} />)}
+          </colgroup>
+          <thead>
+            <tr aria-rowindex={1}>
+              {RESULT_COLUMNS.map(([column, label]) => (
+                <th key={column} scope="col">
+                  <span className={column === "expand" ? "sr-only" : undefined}>{t(label)}</span>
                 </th>
-                <th className="w-[34%] px-2 py-2">
-                  {t("table.col.mod")}
-                </th>
-                <th className="w-[13%] px-2 py-2">
-                  {t("table.col.verdict")}
-                </th>
-                {/* 加载器是低优先级列：窄窗口下藏起来，改从详情面板看 */}
-                <th className="col-loader w-[9%] px-2 py-2">
-                  {t("table.col.loader")}
-                </th>
-                <th className="px-2 py-2">
-                  {t("table.col.reason")}
-                </th>
-                <th className="w-[11%] px-2 py-2">
-                  {t("table.col.source")}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="p-0">
-                    {waitingFirstRows ? (
-                      <div role="status" className="px-4 py-6 text-center text-meta text-ink-muted">{t("classify.preparing")}</div>
-                    ) : source.length === 0 ? (
-                      <EmptyState icon={<Search size={20} />} title={t("table.empty.title")} description={t("table.empty.desc")} compact />
-                    ) : (
-                      <NoMatchState query={query} filtered={filter !== "all" || attentionOnly} filterLabel={filterLabel} onClearSearch={() => setSearch("")} onViewAll={clearAll} />
-                    )}
-                  </td>
-                </tr>
-              )}
-              {/* 上方占位：把可视区起点之前的行高「空」出来 */}
-              {windowed && windowed.padTop > 0 && (
-                <tr aria-hidden>
-                  <td colSpan={6} style={{ height: windowed.padTop, padding: 0 }} />
-                </tr>
-              )}
-
-              {(windowed ? windowed.slice : rows).map((p, index) => (
-                <Row
-                  key={p.id}
-                  profile={p}
-                  active={inspectingId === p.id}
-                  onToggle={toggleInspect}
-                  rowPy={rowPy}
-                  rowIndex={windowed ? windowed.start + index : index}
-                  measureRow={windowed?.measureRow}
-                />
               ))}
-
-              {/* 下方占位：把剩余行高「空」出来，滚动条长度才是对的 */}
-              {windowed && windowed.padBottom > 0 && (
-                <tr aria-hidden>
-                  <td colSpan={6} style={{ height: windowed.padBottom, padding: 0 }} />
-                </tr>
-              )}
-            </tbody>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 && (
+              <tr>
+                <td colSpan={RESULT_COLUMNS.length} className="p-0">
+                  {waitingFirstRows ? (
+                    <div role="status" className="px-4 py-6 text-center text-meta text-ink-muted">{t("classify.preparing")}</div>
+                  ) : source.length === 0 ? (
+                    compactEmpty ? (
+                      <div className="classify-results-empty">
+                        <p className="text-title font-medium">{t("table.empty.title")}</p>
+                        {(!result || result.cancelled || result.summary.total !== 0) && <p className="text-meta text-ink-muted">{t("table.empty.desc")}</p>}
+                      </div>
+                    ) : <LauncherEmptyState title={t("table.empty.title")} description={t("table.empty.desc")} />
+                  ) : (
+                    <NoMatchState query={query} filtered={filter !== "all" || attentionOnly} filterLabel={filterLabel} onClearSearch={() => setSearch("")} onViewAll={clearAll} />
+                  )}
+                </td>
+              </tr>
+            )}
+            {windowed && windowed.padTop > 0 && (
+              <tr aria-hidden>
+                <td colSpan={RESULT_COLUMNS.length} style={{ height: windowed.padTop, padding: 0 }} />
+              </tr>
+            )}
+            {(windowed ? windowed.slice : rows).map((p, index) => (
+              <Row
+                key={p.id}
+                profile={p}
+                scanning={scanning}
+                active={inspectingId === p.id}
+                onToggle={toggleInspect}
+                rowPy={rowPy}
+                rowIndex={windowed ? windowed.start + index : index}
+                measureRow={windowed?.measureRow}
+              />
+            ))}
+            {windowed && windowed.padBottom > 0 && (
+              <tr aria-hidden>
+                <td colSpan={RESULT_COLUMNS.length} style={{ height: windowed.padBottom, padding: 0 }} />
+              </tr>
+            )}
+          </tbody>
         </table>
       </div>
     </div>
@@ -561,15 +488,14 @@ type Windowed = {
 /**
  * 只渲染可视区附近的行。
  *
- * 返回 `null` 表示「不用虚拟化，全部渲染」——行数少、容器还没测量出高度、
- * 或运行环境没有 `ResizeObserver`（jsdom）时都走这条路。
+ * 返回 `null` 只表示行数少、不用虚拟化。尚未测量或隐藏的容器也保留有界窗口。
  *
  * ── 为什么不用现成的 `<tbody>` 替换式虚拟列表 ──
  *
  * 本表格刻意保留原生 `<table>` 语义（见组件头注释：整行不加 `role="button"`，
  * 因为那会让屏幕阅读器丢失列结构）。把 tbody 换成绝对定位的 div 会直接
  * 破坏这一点。用「上下各垫一个占位 `<tr>`」的办法，DOM 结构仍是合法表格，
- * 列宽由 `<col>`/`th` 的百分比自然对齐，无障碍与视觉都不需要改。
+ * 列宽由 `<col>` 统一分配，不随当前可见行的内容改变。
  */
 function useVirtualRows(
   scrollRef: React.RefObject<HTMLDivElement | null>,
@@ -585,6 +511,7 @@ function useVirtualRows(
     estimateSize: () => rowHeight,
     measureElement: (element) => element.getBoundingClientRect().height || rowHeight,
     overscan: VIRTUAL_OVERSCAN,
+    initialRect: { width: 800, height: rowHeight * 16 },
     // 关闭时 `count` 给 0，库就不会订阅任何滚动事件
     enabled,
   });
@@ -599,9 +526,17 @@ function useVirtualRows(
 
   const items = virtualizer.getVirtualItems();
   if (items.length === 0) {
-    // 容器高度还没测出来（首帧）。先按「全部渲染」兜底，
-    // 避免用户看到一张空表——下一帧测量完成后自然会切到窗口化。
-    return null;
+    // 隐藏工作区和零高度首帧仍只挂载有限行，并保留滚动长度及导航入口。
+    const start = Math.max(0, Math.min(rows.length - 1, Math.floor((scrollRef.current?.scrollTop ?? 0) / rowHeight)));
+    const end = Math.min(rows.length, start + 24);
+    return {
+      scrollToRow: (index) => virtualizer.scrollToIndex(index, { align: "center" }),
+      measureRow: virtualizer.measureElement,
+      start,
+      slice: rows.slice(start, end),
+      padTop: start * rowHeight,
+      padBottom: (rows.length - end) * rowHeight,
+    };
   }
 
   const start = items[0]!.index;
@@ -621,30 +556,13 @@ function useVirtualRows(
 /**
  * 表格的键盘导航。
  *
- * 提供三件事（都在 `document` 上监听，所以焦点在哪都有效）：
- *
- * - **Ctrl/⌘ + F**：把焦点送进搜索框并选中已有文字。
- *   桌面工具的通用习惯；没有它，用户要先找到搜索框再用鼠标点。
- * - **↑ / ↓**：在当前可见列表里移动选中行，并在移动时把该行滚进视野。
- *   只移动「选中」而不展开详情——展开是 Enter / Space（行内按钮天然支持）。
- *   这样键盘用户能先浏览、再决定看哪一条。
- * - **Home / End**：跳到第一行 / 最后一行。
- *
- * ── 为什么不给 `<tr>` 加 tabIndex ──
- *
- * 见组件头注释：整行可聚焦会让行内按钮与行本身争夺 Enter 语义，且给整行
- * `role="button"` 会让表格失去 `row` 语义。所以导航走的是「应用级快捷键」，
- * 焦点仍在搜索框或行内按钮上，选中态由 store 的 `inspectingId` 表达。
- *
- * ── 什么时候不拦截 ──
- *
- * 焦点在输入框 / 文本域 / 可编辑区里时，↑↓ 属于文本编辑语义，不能抢。
- * Ctrl+F 例外：它在输入框里也该生效（用户想跳到搜索框重新输入）。
+ * Ctrl/⌘+F 在可见结果区查找。上下键和 Home/End 只由获得焦点的
+ * 结果面板及其行内控件处理；筛选标签、编辑区及模态框保留自己的按键语义。
  */
 function useTableKeyboard(
   rows: ModProfile[],
   searchId: string,
-  scrollToRowRef: React.RefObject<(index: number) => void>,
+  scrollVirtualRowRef: React.RefObject<Windowed["scrollToRow"] | null>,
   bodyRef: React.RefObject<HTMLDivElement | null>,
 ) {
   // 行列表会随扫描/筛选变化，用 ref 读最新值，避免把监听器频繁解绑重绑
@@ -659,17 +577,21 @@ function useTableKeyboard(
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !isAvailable(bodyRef.current)) return;
-      if (Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some(isAvailable)) return;
+      const body = bodyRef.current;
+      if (event.defaultPrevented || event.isComposing || !body) return;
+      const searchShortcut = (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f";
+      const rowShortcut = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+        && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
+      if (!searchShortcut && !rowShortcut) return;
       const target = event.target;
-      const inEditable =
-        target instanceof HTMLElement &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
+      if (!searchShortcut && (
+        !(target instanceof HTMLElement) || !body.contains(target)
+        || target.isContentEditable || target.closest("input, textarea, select, [contenteditable='true']")
+      )) return;
+      if (!isAvailable(body) || Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some(isAvailable)) return;
 
       // ── Ctrl/⌘ + F：聚焦搜索框 ──
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+      if (searchShortcut) {
         // 不 preventDefault 的话 WebView 会弹出自己的查找栏（Tauri 里通常没有，
         // 但保持行为一致：我们自己的搜索才是这个界面的搜索）
         event.preventDefault();
@@ -680,24 +602,6 @@ function useTableKeyboard(
         }
         return;
       }
-
-      // 下面这些只在「不在输入框里」时生效
-      if (inEditable) return;
-
-      /*
-       * ⚠ **详情模态打开时，↑↓ 不归这里管。**
-       *
-       * 详情面板里有一个「改判备注」输入框，而备注只在点改判时才落盘。
-       * 面板开着、用户敲了半句备注、此时按 ↓：原来会直接切到下一条模组，
-       * 面板整块重新挂载（`key={inspecting.id}`），备注**无声消失**——
-       * 没有任何提示，也没地方能找回来。
-       *
-       * 模态是「当前操作的上下文」，方向键在它开着时的语义应当是
-       * 「在面板内移动」（滚正文），而不是「换一条记录」。
-       * 用 `aria-modal` 判断而不是 store 标志：面板自己声明了
-       * `role="dialog" aria-modal="true"`，那是它对外承诺的契约，
-       * 让键盘逻辑读同一个事实，比再维护一个状态位可靠。
-       */
 
       const list = latestRows.current;
       if (list.length === 0) return;
@@ -724,32 +628,18 @@ function useTableKeyboard(
         // 这个缺陷被测试抓到过（连按 20 次 ↓ 停在 id-1 而不是 id-4）。
         store.inspect(target.id);
 
-        /*
-         * 先把目标行滚进视野。**按行号驱动，不查 DOM**：
-         * 虚拟化之后窗口外的行不在文档里，查 DOM 会静默失败
-         * （见上面 `scrollToRow` 的说明）。
-         */
-        scrollToRowRef.current(clamped);
-
-        /*
-         * 再补一次「若目标行恰好已渲染，用原生 scrollIntoView 微调」。
-         * 两种方式不冲突：前者保证「滚到大致位置」，后者在行已存在时
-         * 做到像素级贴合（`block: "nearest"` 不会把已在视野里的行顶到顶部）。
-         *
-         * ⚠ 这段在 `requestAnimationFrame` 里跑，**不在 React 的错误边界内**：
-         * 一旦抛异常就是未捕获错误，界面不会提示、日志里只有一行 stderr。
-         * 真实 WebView2 有这个 API，但 jsdom（测试）没有，
-         * 而且滚动失败本身不该让「按 ↓ 选中下一行」这个主行为失败。
-         */
-        requestAnimationFrame(() => {
-          const triggers = bodyRef.current?.querySelectorAll<HTMLElement>("[data-expand-for]") ?? [];
-          for (const el of triggers) {
-            if (el.dataset.expandFor === target.id && isAvailable(el)) {
-              el.scrollIntoView?.({ block: "nearest" });
-              return;
-            }
+        // 窗口外没有 DOM；虚拟列表先按索引定位，再用真实按钮避开粘性表头。
+        const scrollVirtualRow = scrollVirtualRowRef.current;
+        scrollVirtualRow?.(clamped);
+        const reveal = () => {
+          const row = bodyRef.current?.querySelector<HTMLTableRowElement>(`tr[data-index="${clamped}"]`);
+          const button = row?.querySelector<HTMLElement>("[data-expand-for]");
+          if (button?.dataset.expandFor === target.id && isAvailable(button)) {
+            button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
           }
-        });
+        };
+        if (scrollVirtualRow) requestAnimationFrame(reveal);
+        else reveal();
       };
 
       switch (event.key) {
@@ -774,10 +664,7 @@ function useTableKeyboard(
 
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-    // ⚠ 依赖只有 searchId：它是监听器的身份。滚动回调走 ref，
-    // 不进依赖——多一个依赖就多一次 effect 重挂，也就多挂一个监听器，
-    // 表现为「按一次 ↓ 选中项走两格」（键盘导航测试抓到过）。
-  }, [searchId, scrollToRowRef, bodyRef]);
+  }, [searchId, scrollVirtualRowRef, bodyRef]);
 }
 
 /** 常驻工作台隐藏后不再接收快捷键、抢焦点或充当活动模态。 */
@@ -841,21 +728,12 @@ function NoMatchState({
 /** 排序：待确认优先（要处理），然后按名字 */
 function byRequirementThenName(a: ModProfile, b: ModProfile): number {
   const rank = (r: SideRequirement) =>
-    r === "unresolved" ? 0 : r === "both-sides" ? 1 : 2;
+    r === "unresolved" ? 0 : r === "both-sides" ? 1 : r === "server-optional" ? 2 : 3;
 
   const d = rank(a.verdict.requirement) - rank(b.verdict.requirement);
   if (d !== 0) return d;
 
-  return NAME_COLLATOR.compare(a.display_name || a.file_name, b.display_name || b.file_name);
-}
-
-/** 分类 → 徽章语义色 */
-function toneOf(requirement: SideRequirement): "keep" | "drop" | "unsure" {
-  return requirement === "both-sides"
-    ? "keep"
-    : requirement === "display-only"
-      ? "drop"
-      : "unsure";
+  return NAME_COLLATOR.compare(modDisplayName(a), modDisplayName(b));
 }
 
 /**
@@ -867,6 +745,7 @@ function toneOf(requirement: SideRequirement): "keep" | "drop" | "unsure" {
  */
 const Row = memo(function Row({
   profile,
+  scanning,
   active,
   onToggle,
   rowPy,
@@ -874,6 +753,7 @@ const Row = memo(function Row({
   measureRow,
 }: {
   profile: ModProfile;
+  scanning: boolean;
   active: boolean;
   onToggle: (id: string) => void;
   rowPy: string;
@@ -885,45 +765,31 @@ const Row = memo(function Row({
   const contested = profile.verdict.dissenting.length > 0;
   const dependencyWarning = profile.verdict.inconclusive?.some((e) => e.provider === "dependency-rescue") ?? false;
   const damaged = !profile.readable;
-  const tone = toneOf(profile.verdict.requirement);
+  const tone = meta.badge;
 
-  // 判定依据默认单行截断，完整内容挂 title——悬停可读，且不改变行高
-  const reason = damaged
+  const name = modDisplayName(profile);
+  const copyLabel = t("table.action.copyName", { name });
+  const searchLabel = t("table.action.searchMcmod", { name });
+  const loader = loaderLabel(profile.loader);
+  const pending = pendingReasons(profile, scanning);
+  const reason = pending[0] ?? (damaged
     ? (profile.read_error ?? t("table.unreadable"))
-    : (evidence?.rationale ?? (contested ? t("table.contestedTitle") : t("table.noConclusion")));
+    : (evidence?.rationale ?? (contested ? t("table.contestedTitle") : t("table.noConclusion"))));
 
   return (
     <tr
       ref={measureRow}
       data-index={rowIndex}
+      aria-rowindex={rowIndex + 2}
       // 保留整行点击给鼠标用户；键盘用户走首列的展开按钮
       onClick={() => onToggle(profile.id)}
       // 当前行两种标记：aria-current 给屏幕阅读器，data-active 供样式选择
       aria-current={active ? "true" : undefined}
       data-active={active ? "true" : undefined}
-      /*
-       * ⚠ 行底边由 `.table-flat tbody tr` 统一给（发丝线），
-       * 这里**不要再写 `border-b`**——两处都写会叠成两条线。
-       *
-       * 选中态：极淡主色底 + 左侧 2px 分类色条。
-       * 原来用的是 `bg-brand/8` + 分类色 inset 阴影，同时带底色与色条；
-       * 现在底色统一成主色 6%，色条仍按分类走——「这一行被选中」由底色说，
-       * 「这一行是哪一类」由色条说，两件事分开表达。
-       */
-      className={clsx(
-        "cursor-pointer transition-colors duration-100",
-        active
-          ? clsx(
-              "bg-primary/8",
-              tone === "keep" && "shadow-[inset_2px_0_0_var(--color-keep)]",
-              tone === "drop" && "shadow-[inset_2px_0_0_var(--color-drop)]",
-              tone === "unsure" && "shadow-[inset_2px_0_0_var(--color-unsure)]",
-            )
-          : undefined,
-      )}
+      className="results-data-row cursor-pointer"
     >
       {/* 展开：独立按钮，`<button>` 天然支持 Enter / Space，且不抢整行的 Enter 语义 */}
-      <td className="px-1">
+      <td className="results-expand-cell">
         <button
           type="button"
           onClick={(event) => {
@@ -935,9 +801,8 @@ const Row = memo(function Row({
           aria-expanded={active}
           aria-label={active ? t("common.collapse") : t("common.expand")}
           title={active ? t("common.collapse") : t("common.expand")}
-          // 热区 32×32，图标 12：图标可以小，能点的范围不能小
           className={clsx(
-            "flex size-7 items-center justify-center rounded-md transition-colors duration-150",
+            "flex size-7 items-center justify-center rounded-[var(--radius-control)] transition-colors duration-150",
             "text-ink-faint hover:bg-faint hover:text-ink",
           )}
         >
@@ -952,67 +817,75 @@ const Row = memo(function Row({
         </button>
       </td>
 
-      {/*
-        模组名 + 文件名：**用字重区分层级**，不只靠颜色。
-        显示名 13px / 600（`font-semibold`），文件名 11px / 400 等宽灰字。
-        原来显示名是 `font-medium`(500)，与文件名的 400 只差一档，
-        再叠上颜色差异，整列读起来像两行同等重要的文字。
-      */}
-      <td className={clsx("px-2", rowPy)}>
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-body font-semibold text-ink">
-            {profile.display_name || profile.file_name}
-          </span>
-          {contested && (
-            <AlertTriangle
-              size={12}
-              className="shrink-0 text-unsure"
-              aria-label={t("table.contestedTitle")}
-            />
-          )}
-          {dependencyWarning && (
-            <AlertTriangle
-              size={12}
-              className="shrink-0 text-unsure"
-              aria-label={t("table.dependencyWarning")}
-            />
-          )}
-          {profile.overridden && (
-            <span
-              className="shrink-0 rounded-full bg-brand-soft px-1.5 text-micro text-brand"
-              title={t("detail.overridden")}
+      <td className={rowPy}>
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-body font-semibold text-ink" title={name}>{name}</span>
+              {contested && (
+                <AlertTriangle
+                  size={12}
+                  className="shrink-0 text-unsure"
+                  aria-label={t("table.contestedTitle")}
+                />
+              )}
+              {dependencyWarning && (
+                <AlertTriangle
+                  size={12}
+                  className="shrink-0 text-unsure"
+                  aria-label={t("table.dependencyWarning")}
+                />
+              )}
+              {profile.overridden && (
+                <span
+                  className="shrink-0 rounded-full bg-brand-soft px-1.5 text-micro text-brand"
+                  title={t("detail.overridden")}
+                >
+                  {t("table.badge.manual")}
+                </span>
+              )}
+            </div>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-mono text-micro text-ink-faint" title={profile.file_name}>{profile.file_name}</span>
+              <span className="results-loader shrink-0 whitespace-nowrap text-micro text-ink-muted" title={t("table.col.loader")}>
+                <span className="sr-only">{t("table.col.loader")}：</span>{loader}
+              </span>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
+            <button
+              type="button"
+              disabled={!IN_TAURI}
+              aria-label={copyLabel}
+              title={IN_TAURI ? copyLabel : t("error.browserPreview")}
+              className="results-row-action flex items-center justify-center rounded-[var(--radius-control)] text-ink-muted enabled:hover:bg-faint enabled:hover:text-ink disabled:opacity-50"
+              onClick={() => void useApp.getState().copyText(name)}
             >
-              {t("table.badge.manual")}
-            </span>
-          )}
+              <Copy size={14} aria-hidden />
+            </button>
+            <button
+              type="button"
+              disabled={!IN_TAURI}
+              aria-label={searchLabel}
+              title={IN_TAURI ? searchLabel : t("error.browserPreview")}
+              className="results-row-action flex items-center justify-center rounded-[var(--radius-control)] text-ink-muted enabled:hover:bg-faint enabled:hover:text-ink disabled:opacity-50"
+              onClick={() => void searchMcmod(name)}
+            >
+              <Search size={14} aria-hidden />
+            </button>
+          </div>
         </div>
-        <p className="truncate font-mono text-micro text-ink-faint">{profile.file_name}</p>
       </td>
-
-      {/* 分类 */}
-      <td className={clsx("px-2", rowPy)}>
-        <Badge tone={tone} dot>
-          {meta.label()}
-        </Badge>
+      <td className={rowPy}>
+        <Badge tone={tone} dot className="whitespace-nowrap">{meta.label()}</Badge>
       </td>
-
-      {/* 加载器（窄窗口隐藏） */}
-      <td className={clsx("col-loader px-2 text-ink-muted", rowPy)}>
-        {loaderLabel(profile.loader)}
+      <td className={rowPy}>
+        <p className="truncate text-ink-muted" title={reason}>{reason}</p>
       </td>
-
-      {/* 依据 */}
-      <td className={clsx("max-w-0 px-2", rowPy)}>
-        <p className="truncate text-ink-muted" title={reason}>
-          {reason}
-        </p>
-      </td>
-
-      {/* 来源 */}
-      <td className={clsx("px-2", rowPy)}>
+      <td className={rowPy}>
         {evidence ? (
-          <span className="flex items-center gap-1.5">
-            <span className="truncate text-ink-muted">{evidence.provider_label}</span>
+          <span className="results-source flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-ink-muted" title={evidence.provider_label}>{evidence.provider_label}</span>
             <ConfidenceTag confidence={evidence.confidence} />
           </span>
         ) : (
@@ -1022,6 +895,27 @@ const Row = memo(function Row({
     </tr>
   );
 });
+
+/** 仅解释现有证据，不改变分类；列表取首项，详情保留同时存在的原因。 */
+function pendingReasons(profile: ModProfile, scanning: boolean): string[] {
+  const verdict = profile.verdict;
+  if (verdict.requirement !== "unresolved") return [];
+  if (profile.overridden) return [t("table.pending.manual")];
+  if (!profile.readable) return [profile.read_error || t("table.unreadable")];
+  if (scanning) return [t("table.pending.inProgress")];
+
+  const reasons: string[] = [];
+  if (verdict.dissenting.length > 0) reasons.push(t("table.contestedTitle"));
+  if (verdict.inconclusive.some((item) => item.provider === "multi-mod-archive")) {
+    reasons.push(t("table.pending.archive"));
+  }
+  if (verdict.inconclusive.some((item) => item.kind === "network-error" || item.kind === "rate-limited" || item.kind === "captcha")) {
+    reasons.push(t("table.pending.source"));
+  }
+  if (!profile.descriptor_read) reasons.push(t("table.pending.metadata"));
+  if (reasons.length === 0) reasons.push(t("table.pending.evidence"));
+  return reasons;
+}
 
 /**
  * 详情面板。
@@ -1040,12 +934,22 @@ const Row = memo(function Row({
  * `role="complementary"` + `aria-labelledby`；打开时焦点进入标题；
  * Escape 关闭；关闭后焦点回到触发行（靠 `data-expand-for` 找回）。
  */
+const OVERRIDE_SCOPE_LABELS = {
+  "version-loader": "ov.scope.versionLoader",
+  file: "ov.scope.file",
+  all: "ov.scope.all",
+} as const satisfies Record<OverrideScope, string>;
+
 export function DetailPanel({
   profile,
   onClose,
+  active = true,
+  viewOnly = false,
 }: {
   profile: ModProfile;
   onClose: () => void;
+  active?: boolean;
+  viewOnly?: boolean;
 }) {
   const setOverride = useApp((s) => s.setOverride);
   const clearOverride = useApp((s) => s.clearOverride);
@@ -1053,42 +957,43 @@ export function DetailPanel({
   const copyFileName = useApp((s) => s.copyFileName);
   const config = useApp((s) => s.config);
   const notify = useApp((s) => s.notify);
+  const scanning = useApp((s) => s.scanning);
   const reduce = useReducedMotion();
 
   const headingId = useId();
   const noteId = useId();
+  const scopeId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const copiedTimer = useRef<number | null>(null);
 
   const meta = SIDE_META[profile.verdict.requirement];
-  const tone = toneOf(profile.verdict.requirement);
+  const tone = meta.badge;
+  const pending = pendingReasons(profile, scanning);
 
-  /**
-   * 已有改判的备注。
-   *
-   * `ModProfile` 上**没有** note 字段（后端只把结论贴回档案），
-   * 备注存在覆写表里，只能按 mod_id 去 `config.overrides` 查。
-   */
-  const savedNote = profile.mod_id
-    ? (config?.overrides.find((o) => o.mod_id === profile.mod_id)?.note ?? "")
-    : "";
-
-  const [note, setNote] = useState(savedNote);
+  const [scope, setScope] = useState<OverrideScope>("version-loader");
+  const overrides = config?.overrides ?? [];
+  const effectiveOverride = resolveOverride(overrides, profile);
+  const effectiveScope = effectiveOverride ? (effectiveOverride.scope ?? "all") : null;
+  const selectedOverride = overrides.find((record) =>
+    (record.scope ?? "all") === scope && matchesOverride(record, profile));
+  const savedNote = selectedOverride?.note ?? "";
+  const [noteDraft, setNoteDraft] = useState<{ profileId: string; scope: OverrideScope; value: string } | null>(null);
+  const note = noteDraft?.profileId === profile.id && noteDraft.scope === scope ? noteDraft.value : savedNote;
+  const [maskedSave, setMaskedSave] = useState<{ profileId: string; scope: OverrideScope; effective: OverrideScope } | null>(null);
+  const [overrideBusy, setOverrideBusy] = useState(false);
+  const overrideBusyRef = useRef(false);
   const [copied, setCopied] = useState(false);
 
-  // 换一条模组、或改判落盘后回来，输入框跟着已有备注走
-  useEffect(() => {
-    setNote(savedNote);
-  }, [profile.id, savedNote]);
+  useEffect(() => { setScope("version-loader"); }, [profile.id]);
 
   // 打开时焦点进入标题：屏幕阅读器立刻读出「这是哪一条」
   useEffect(() => {
-    if (!isAvailable(dialogRef.current)) return;
+    if (!active || !isAvailable(dialogRef.current)) return;
     returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     headingRef.current?.focus();
-  }, [profile.id]);
+  }, [active, profile.id]);
 
   // 卸载时清掉「已复制」的定时器，避免对已卸载组件 setState
   useEffect(
@@ -1132,7 +1037,7 @@ export function DetailPanel({
       if (Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some((modal) => modal !== dialogRef.current && isAvailable(modal))) return;
       if (event.key === "Tab") {
         const focusable = Array.from(dialogRef.current!.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]',
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]',
         )).filter(isAvailable);
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
@@ -1167,18 +1072,50 @@ export function DetailPanel({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [close]);
 
-  function handleOverride(requirement: SideRequirement) {
-    if (!profile.mod_id) return;
-
-    // 点已经生效的那一档 = 撤销改判，恢复自动判定
-    if (profile.verdict.requirement === requirement) {
-      void clearOverride(profile.mod_id);
-      return;
-    }
-
-    // 备注只在改判时写入；空备注就是没有备注
-    void setOverride(profile.mod_id, requirement, note.trim()).catch((error: unknown) => {
+  async function runOverride(change: () => Promise<void>) {
+    if (viewOnly || !profile.mod_id || overrideBusyRef.current) return;
+    overrideBusyRef.current = true;
+    setOverrideBusy(true);
+    setMaskedSave(null);
+    try {
+      await change();
+    } catch (error: unknown) {
       notify.error(t("error.saveFailed", { detail: api.formatUserError(error) }));
+    } finally {
+      overrideBusyRef.current = false;
+      setOverrideBusy(false);
+    }
+  }
+
+  function handleOverride(requirement: SideRequirement) {
+    return runOverride(async () => {
+      await setOverride(profile.mod_id, requirement, note.trim(), {
+        scope,
+        mod_version: profile.version,
+        loader: profile.loader,
+        file_sha256: profile.file_sha256 ?? null,
+        profile_id: profile.id,
+      });
+      setNoteDraft(null);
+      const effective = resolveOverride(useApp.getState().config?.overrides ?? [], profile);
+      if (effective && (effective.scope ?? "all") !== scope) {
+        setMaskedSave({ profileId: profile.id, scope, effective: effective.scope ?? "all" });
+      }
+    });
+  }
+
+  function revokeEffectiveOverride() {
+    if (!effectiveOverride) return;
+    return runOverride(async () => {
+      const recordKey = overrideRecordKey(effectiveOverride);
+      await clearOverride(profile.mod_id, recordKey);
+      const remains = useApp.getState().config?.overrides.some((record) => overrideRecordKey(record) === recordKey);
+      if (!remains && scope === effectiveScope) setNoteDraft(null);
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body && isAvailable(dialogRef.current)) {
+          document.getElementById(scopeId)?.focus();
+        }
+      });
     });
   }
 
@@ -1227,7 +1164,7 @@ export function DetailPanel({
      * 是项目里**唯一**保证「能盖住下面内容」的表面类。
      */
     <motion.div
-      className="detail-modal fixed inset-0 z-50 flex items-center justify-center p-6"
+      className="detail-modal absolute inset-0 flex items-center justify-center p-6"
       role="presentation"
       // 点遮罩关闭。用 mousedown 而不是 click：从面板内拖选文字、
       // 松手时落在遮罩上，click 会把面板误关掉。
@@ -1286,7 +1223,7 @@ export function DetailPanel({
               tabIndex={-1}
               className="truncate text-title font-semibold text-ink focus:outline-none"
             >
-              {profile.display_name || profile.file_name}
+              {modDisplayName(profile)}
             </h2>
             <p className="truncate font-mono text-micro text-ink-faint">
               {profile.file_name}
@@ -1297,7 +1234,7 @@ export function DetailPanel({
             onClick={close}
             aria-label={t("detail.close")}
             title={t("detail.close")}
-            className="flex size-8 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-surface-hover hover:text-ink"
+            className="flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-ink-faint transition-colors hover:bg-surface-hover hover:text-ink"
           >
             <X size={16} aria-hidden />
           </button>
@@ -1328,24 +1265,62 @@ export function DetailPanel({
                 <p className="text-meta leading-relaxed text-ink-muted">
                   {meta.advice()}
                 </p>
+                {pending.length > 0 && (
+                  <div className="space-y-1 text-meta text-ink-muted">
+                    <h3 className="font-semibold text-ink">{t("detail.pendingReason")}</h3>
+                    <ul className="list-disc space-y-1 pl-4">
+                      {pending.map((reason) => <li key={reason}>{reason}</li>)}
+                    </ul>
+                  </div>
+                )}
               </section>
 
         {/* ── 2. 改判（含备注） ── */}
-        {profile.mod_id && (
+        {!viewOnly && profile.mod_id && (
           <PanelSection icon={<Settings2 size={12} />} title={t("detail.override")}>
+            {effectiveScope && (
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <p className="text-micro text-ink-muted">
+                  {t("detail.overrideEffective", { scope: t(OVERRIDE_SCOPE_LABELS[effectiveScope]) })}
+                </p>
+                <Button size="sm" variant="ghost" disabled={overrideBusy} onClick={() => void revokeEffectiveOverride()}>
+                  {t("detail.overrideRevoke", { scope: t(OVERRIDE_SCOPE_LABELS[effectiveScope]) })}
+                </Button>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label htmlFor={scopeId} className="text-meta text-ink-muted">{t("detail.overrideScope")}</label>
+              <select
+                id={scopeId}
+                value={scope}
+                disabled={overrideBusy}
+                onChange={(event) => {
+                  setScope(event.target.value as OverrideScope);
+                  setNoteDraft(null);
+                  setMaskedSave(null);
+                }}
+                className="min-h-8 w-full rounded-[var(--radius-control)] border border-line bg-surface px-2 text-meta text-ink"
+              >
+                <option value="version-loader">{t("ov.scope.versionLoader")}</option>
+                <option value="file">{t("ov.scope.file")}</option>
+                <option value="all">{t("ov.scope.all")}</option>
+              </select>
+              <p className="text-micro leading-relaxed text-ink-faint">{t("detail.overrideScopeHint")}</p>
+            </div>
             <div className="button-group-surface flex w-fit max-w-full flex-wrap gap-1.5">
               {(
-                ["both-sides", "display-only", "unresolved"] as SideRequirement[]
+                ["both-sides", "display-only", "server-optional", "unresolved"] as SideRequirement[]
               ).map((req) => {
                 const active = profile.verdict.requirement === req;
                 return (
                   <button
                     key={req}
                     type="button"
-                    onClick={() => handleOverride(req)}
+                    onClick={() => void handleOverride(req)}
+                    disabled={overrideBusy}
                     aria-pressed={active}
                     className={clsx(
-                      "inline-flex items-center gap-1 rounded-md border px-2 py-1",
+                      "inline-flex items-center gap-1 rounded-[var(--radius-control)] border px-2 py-1",
                       "text-meta font-medium transition-all duration-150",
                       active
                         ? "border-brand bg-brand-soft text-brand"
@@ -1362,6 +1337,14 @@ export function DetailPanel({
             <p className="text-micro leading-relaxed text-ink-faint">
               {t("detail.overrideHint")}
             </p>
+            {maskedSave?.profileId === profile.id && maskedSave.scope === scope && maskedSave.effective === effectiveScope && (
+              <p role="status" className="text-micro leading-relaxed text-ink-muted">
+                {t("detail.overrideShadowed", {
+                  scope: t(OVERRIDE_SCOPE_LABELS[scope]),
+                  effective: t(OVERRIDE_SCOPE_LABELS[maskedSave.effective]),
+                })}
+              </p>
+            )}
 
             {/* 备注：可选，只在点改判时随记录一起写入 */}
             <div className="space-y-1 pt-0.5">
@@ -1380,7 +1363,8 @@ export function DetailPanel({
                 id={noteId}
                 rows={3}
                 value={note}
-                onChange={(e) => setNote(e.target.value)}
+                disabled={overrideBusy}
+                onChange={(e) => setNoteDraft({ profileId: profile.id, scope, value: e.target.value })}
                 placeholder={t("detail.note.placeholder")}
               />
               <p className="text-micro leading-relaxed text-ink-faint">
@@ -1547,7 +1531,7 @@ export function DetailPanel({
           icon={<FolderOpen size={12} />}
           title={t("detail.section.path")}
         >
-          <p className="selectable rounded-md bg-faint px-2.5 py-2 font-mono text-micro leading-relaxed break-all text-ink-muted">
+          <p className="selectable rounded-[var(--radius-control)] bg-faint px-2.5 py-2 font-mono text-micro leading-relaxed break-all text-ink-muted">
             {profile.file_path}
           </p>
         </PanelSection>
@@ -1606,7 +1590,7 @@ function EvidenceItem({
     // 与卡片同色，证据块会「融进」详情面板里，看不出是一条独立证据。
     <div
       className={clsx(
-        "rounded-r-md border-l-2 bg-faint py-1.5 pr-2 pl-2.5",
+        "rounded-r-[var(--radius-control)] border-l-2 bg-faint py-1.5 pr-2 pl-2.5",
         border,
       )}
     >

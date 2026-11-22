@@ -1,11 +1,14 @@
 /** 归集免安装 exe 到仓库根下的 release；不复制安装包，不触碰 data。 */
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   lstatSync,
+  openSync,
+  readSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -37,8 +40,18 @@ export function assertReleaseDirectory(projectRoot, releaseDir) {
   }
 }
 
-function sha256Of(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function sha256Of(path, buffer) {
+  const file = openSync(path, "r");
+  try {
+    const hash = createHash("sha256");
+    for (;;) {
+      const bytesRead = readSync(file, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) return hash.digest("hex");
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(file);
+  }
 }
 
 /** 可注入隔离仓库用于测试；命令行始终按脚本所在仓库定位。 */
@@ -69,7 +82,8 @@ export function collectArtifacts({ projectRoot = defaultRoot, dryRun = false, lo
     throw new Error(`找不到免安装 exe ${portableName}（已检查两处 target/release），请先构建`);
   }
   const portablePath = join(targetDir, portableName);
-  if (!statSync(portablePath).isFile()) {
+  const sourceInfo = statSync(portablePath);
+  if (!sourceInfo.isFile()) {
     throw new Error(`免安装产物不是文件：${portablePath}`);
   }
   // 已有目标也必须是普通文件；拒绝通过链接覆盖其他文件（包括 data）。
@@ -77,8 +91,10 @@ export function collectArtifacts({ projectRoot = defaultRoot, dryRun = false, lo
   if (destinationInfo && (!destinationInfo.isFile() || destinationInfo.nlink > 1)) {
     throw new Error("目标 exe 不是独立普通文件，已拒绝覆盖");
   }
-  const srcHash = sha256Of(portablePath);
-  const same = existsSync(releasePortable) && sha256Of(releasePortable) === srcHash;
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  const srcHash = sha256Of(portablePath, buffer);
+  const same = destinationInfo?.size === sourceInfo.size
+    && sha256Of(releasePortable, buffer) === srcHash;
   log.log(`[归集] 构建来源：${portablePath}`);
   log.log(`[归集] sha256：${srcHash}`);
 
@@ -96,7 +112,7 @@ export function collectArtifacts({ projectRoot = defaultRoot, dryRun = false, lo
     const stagedPortable = join(stagingDir, portableName);
     try {
       copyFileSync(portablePath, stagedPortable);
-      if (sha256Of(stagedPortable) !== srcHash) {
+      if (sha256Of(stagedPortable, buffer) !== srcHash) {
         throw new Error("归集暂存文件的 sha256 与构建来源不一致");
       }
       const current = lstatSync(releasePortable, { throwIfNoEntry: false });

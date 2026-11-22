@@ -88,6 +88,7 @@ pub(super) fn verdict_label(requirement: SideRequirement) -> &'static str {
     match requirement {
         SideRequirement::BothSides => "两端都需要",
         SideRequirement::DisplayOnly => "仅客户端",
+        SideRequirement::ServerOptional => "服务端可选",
         SideRequirement::Unresolved => "待确认",
     }
 }

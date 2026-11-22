@@ -1,50 +1,48 @@
-/* 仅服务于生成工作台步骤导航，颜色与圆角跟随现有十套皮肤令牌。 */
-.build-steps {
+/* 分类和生成共用连接轨道与单层工作区，保留各皮肤的语义颜色。 */
+.build-steps,
+html[data-compact-layout] .build-steps.build-steps {
   flex-shrink: 0;
   min-width: 0;
-  padding: 0 24px 16px;
+  padding: 0 24px 12px;
 }
 
 .build-steps-list {
   display: grid;
   width: 100%;
   min-width: 0;
-  gap: 8px;
+  gap: 16px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.build-steps-cell {
-  position: relative;
-  min-width: 0;
+.build-steps-cell { position: relative; min-width: 0; }
+.build-steps-cell:not(:last-child)::after {
+  position: absolute;
+  inset-inline-end: -12px;
+  inset-block-start: 25px;
+  width: 8px;
+  height: 1px;
+  background: var(--surface-line, var(--color-hairline-strong));
+  content: "";
+  pointer-events: none;
 }
 
 .build-steps-button {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   height: 100%;
   min-width: 0;
-  min-height: 80px;
-  padding: 12px;
-  border: 1px solid var(--color-hairline-strong);
-  border-block-end: 2px solid var(--color-line-strong);
+  min-height: 52px;
+  padding: 8px 4px;
+  border: 0;
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-ink);
   text-align: start;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.build-steps-topline {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  min-width: 0;
+  transition: background-color var(--ui-motion-fast, 120ms) var(--ui-motion-ease, ease);
 }
 
 .build-steps-number {
@@ -55,83 +53,128 @@
   width: 24px;
   height: 24px;
   border: 1px solid var(--color-line-strong);
-  border-radius: 50%;
+  border-radius: var(--radius-control);
   font-size: var(--text-micro);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
-.build-steps-status,
-.build-steps-viewing {
-  font-size: var(--text-micro);
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
+html[data-compact-layout] .build-steps .build-steps-button { min-height: 52px; padding: 8px 4px; gap: 8px; }
+html[data-compact-layout] .build-steps .build-steps-number { width: 24px; height: 24px; }
 
-.build-steps-title {
-  max-width: 100%;
-  font-size: var(--text-meta);
-  font-weight: 600;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
+.build-steps-copy { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.build-steps-meta { font-size: var(--text-micro); line-height: 1.35; overflow-wrap: anywhere; }
+.build-steps-title { font-size: var(--text-body); font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.build-steps-button[data-state="done"] .build-steps-number { border-color: var(--color-keep); }
+.build-steps-button[data-state="current"] .build-steps-number { border-color: var(--control-edge); }
+.build-steps-button:not(:disabled):hover { background: var(--surface-hover, var(--control-hover)); }
+.build-steps-button[data-active="true"] { position: relative; }
+.build-steps-button[data-active="true"]::after {
+  position: absolute;
+  inset-inline-start: 4px;
+  inset-block-end: 0;
+  inline-size: 24px;
+  block-size: 2px;
+  border: 1px solid var(--control-focus-back);
+  border-block-start-color: var(--control-focus-edge);
+  border-radius: 2px;
+  content: "";
+  pointer-events: none;
 }
-
-.build-steps-button[data-state="done"] .build-steps-number {
+.build-steps-button[data-active="true"] .build-steps-number {
+  border-color: var(--control-edge);
+  background: var(--control-hover);
+}
+.build-steps-button[data-active="true"][data-state="done"] .build-steps-number {
   border-color: var(--color-keep);
-  color: var(--color-ink);
 }
+.build-steps-button[data-active="true"] .build-steps-title { font-weight: 700; }
+.build-steps-button:disabled { cursor: not-allowed; color: var(--color-ink-faint); }
+.build-steps-blocked { margin: 6px 0 0; font-size: var(--text-micro); line-height: 1.4; color: var(--color-ink-muted); overflow-wrap: anywhere; }
 
-.build-steps-button[data-state="current"] {
-  border-block-end-color: var(--color-brand);
+.build-workspace-root.build-launcher-workspace .build-workspace-main {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
+html.panel-glass.has-bg .build-workspace-root.build-launcher-workspace .build-workspace-main {
+  background: transparent;
+}
+.build-workspace-root.build-launcher-workspace .build-workspace-scroll { padding: 8px 0 20px; }
+.build-workspace-root.build-launcher-workspace .build-workspace-footer {
+  min-height: 52px;
+  padding: 10px 0 0;
+  border-block-start: 0;
+  background: transparent;
+}
+.build-workspace-root.build-launcher-workspace .build-context-bar {
+  margin: 24px 0 0;
+  padding: 12px 0 0;
+  border-block-start: 1px solid var(--color-hairline);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.build-launcher-workspace .build-stage-heading { padding: 4px 0 16px; }
+.build-launcher-workspace .build-stage-content > :is(div, p) { padding-inline: 0; }
+.build-launcher-workspace .build-stage-content > div + div { margin-block-start: 8px; }
+.build-launcher-workspace .build-stage-content > .build-instance-selector { margin-block-start: 0; }
 
-.build-steps-button[data-active="true"] {
-  border-color: var(--color-brand);
-  background: var(--color-brand-soft);
+.build-instance-selector {
+  display: grid;
+  grid-template-columns: minmax(160px, 240px) minmax(0, 1fr);
+  align-items: center;
+  gap: 28px;
+  min-width: 0;
+  padding-block: 16px 24px;
 }
-
-.build-steps-button[data-active="true"] .build-steps-title {
-  font-weight: 700;
-}
-
-.build-steps-button:not(:disabled):hover {
-  background: var(--color-faint-strong);
-  border-color: var(--color-line-strong);
-}
-
-.build-steps-button:focus-visible {
-  outline: 2px solid var(--color-brand);
-  outline-offset: 2px;
-}
-
-.build-steps-button:disabled {
-  cursor: not-allowed;
-  border-color: var(--color-hairline);
-  color: var(--color-ink-faint);
-}
-
-.build-steps-blocked {
-  margin: 8px 0 0;
-  font-size: var(--text-micro);
-  line-height: 1.4;
-  color: var(--color-ink-muted);
-  overflow-wrap: anywhere;
-}
+.build-instance-art { min-width: 0; overflow: hidden; border-radius: 4px; background: var(--color-sunken); }
+.build-instance-art svg { display: block; width: 100%; height: auto; }
+.build-instance-copy { min-width: 0; }
+.build-instance-name { margin: 0; font-size: var(--text-page); font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+.build-instance-description { margin: 8px 0 16px; font-size: var(--text-body); line-height: 1.6; color: var(--color-ink-muted); }
+.build-launcher-workspace .build-workspace-directory { display: flex; align-items: flex-start; gap: 8px; min-width: 0; margin-block-end: 16px; font-size: var(--text-micro); line-height: 1.6; color: var(--color-ink-muted); }
+.build-workspace-directory > svg { flex-shrink: 0; margin-block-start: 2px; }
+.build-workspace-directory > span { min-width: 0; overflow-wrap: anywhere; }
+.build-instance-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; margin: 0; padding-block: 20px 8px; border-block-start: 1px solid var(--color-hairline); }
+.build-instance-facts > div { min-width: 0; }
+.build-instance-facts dt { margin-block-end: 6px; font-size: var(--text-micro); line-height: 1.5; color: var(--color-ink-faint); }
+.build-instance-facts dd { margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 1.6; overflow-wrap: anywhere; }
+.build-instance-facts .build-instance-fact-hint { margin-block-start: 4px; font-size: var(--text-micro); font-weight: 400; }
 
 @media (max-width: 1279px) {
-  .build-steps { padding-inline: 20px; }
+  .build-steps,
+  html[data-compact-layout] .build-steps.build-steps { padding-inline: 20px; }
 }
 
 @media (max-width: 1099px) {
-  .build-steps { padding-inline: 16px; padding-block-end: 12px; }
-  .build-steps-list { gap: 6px; }
-  .build-steps-button { padding-inline: 8px; }
+  .build-steps,
+  html[data-compact-layout] .build-steps.build-steps { padding-inline: 16px; }
+  .build-steps-list { gap: 12px; }
+  .build-steps-cell:not(:last-child)::after { inset-inline-end: -9px; width: 6px; }
+  .build-steps-button,
+  html[data-compact-layout] .build-steps .build-steps-button { gap: 6px; padding-inline: 2px; }
+  .build-steps-button[data-active="true"]::after { inset-inline-start: 2px; }
+  .build-instance-selector { grid-template-columns: minmax(120px, 180px) minmax(0, 1fr); gap: 20px; }
+  .build-instance-facts { gap: 12px; }
+}
+
+@media (max-width: 639px) {
+  .build-steps-button,
+  html[data-compact-layout] .build-steps .build-steps-button { flex-direction: column; align-items: flex-start; }
+  .build-steps-cell:not(:last-child)::after { inset-block-start: 20px; }
+  .build-instance-selector { grid-template-columns: minmax(0, 1fr); }
+  .build-instance-art { max-width: 240px; }
+  .build-instance-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .build-steps-button { transition: none; }
+  html[data-compact-layout] .build-steps .build-steps-button { transition: none; }
 }
 
 @media (forced-colors: active) {
   .build-steps-button[data-active="true"] { outline: 2px solid Highlight; outline-offset: -3px; }
+  .build-steps-cell:not(:last-child)::after { background: CanvasText; }
 }

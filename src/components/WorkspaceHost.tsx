@@ -1,7 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+
+export const WorkspaceActiveContext = createContext(true);
 
 /** 首次访问才挂载；隐藏时保留当前表单、滚动位置和在途任务上下文。 */
 export function WorkspaceHost({ active, children }: { active: boolean; children: ReactNode }) {
+  const parentActive = useContext(WorkspaceActiveContext);
   const [visited, setVisited] = useState(active);
 
   useEffect(() => {
@@ -19,7 +22,9 @@ export function WorkspaceHost({ active, children }: { active: boolean; children:
       className={active ? "workspace-host workspace-host-active" : "workspace-host"}
       style={{ display: active ? "flex" : "none" }}
     >
-      {children}
+      <WorkspaceActiveContext.Provider value={parentActive && active}>
+        {children}
+      </WorkspaceActiveContext.Provider>
     </div>
   );
 }

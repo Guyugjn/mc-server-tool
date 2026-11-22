@@ -6,6 +6,7 @@
 //!
 //! 这样加一种新加载器只要写一个 `Probe` 并注册，不用动已有代码。
 
+mod jarjar;
 mod limited;
 pub mod probes;
 pub mod sanitize;
@@ -44,21 +45,6 @@ pub enum ArchiveError {
     },
 }
 
-/// 元数据里声明的一条依赖。
-///
-/// 记下来是为了「依赖救援」：某个模组被判成仅客户端，但它其实是
-/// 另一个「两端都需要」模组的硬依赖时，要靠这张表把它捞回来。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Dependency {
-    /// 被依赖方的模组 ID
-    pub mod_id: String,
-    /// 是否是硬依赖。`optional = true` 的依赖**同样**参与救援——
-    /// 这是安全方向的过度包含：多救一个的代价远小于漏装。
-    pub mandatory: bool,
-    /// 依赖块里声明的 side 原文，没有则为 `None`
-    pub side: Option<String>,
-}
-
 /// 从 jar 中解析出来的、与判定相关的原始元数据。
 ///
 /// 刻意保留原始字段值（如 `environment` 原文、`dependency_sides` 原文），
@@ -92,13 +78,17 @@ pub struct RawMetadata {
     /// 客户端可选依赖；把那个 CLIENT 当成它自己的属性，就会把一个
     /// 服务端必需的模组判成「仅客户端」——正是本项目最怕的漏装。
     pub platform_sides: Vec<String>,
-    /// 声明的依赖列表，供依赖救援使用
-    pub dependencies: Vec<Dependency>,
+    /// 依赖、侧别、版本要求和负向声明的原始结构。
+    #[serde(default)]
+    pub dependency_details: Vec<triage_core::dependency::DependencyDetail>,
+    /// 同一归档内明确声明的其他模组 ID 和版本。
+    #[serde(default)]
+    pub bundled_mods: Vec<triage_core::dependency::BundledMod>,
     /// 本模组对外提供的别名。Fabric 生态里 `fabric-api` 会声明
     /// `provides: ["fabric"]`，别的模组写 `depends: {"fabric": "*"}`，
     /// 只比 ID 会把 Fabric API 剔出服务端，包能装、起不来。
     pub provides: Vec<String>,
-    /// jar 内 `META-INF/jars/` 下的嵌套模组数量。不展开判定，只用于提示。
+    /// jar 内任意路径的嵌套 JAR 数量，不代表这些内包已解析或需要独立安装。
     pub nested_jars: usize,
     /// 布尔标记字段名，如 `clientSideOnly`
     pub flags: Vec<String>,
@@ -153,7 +143,8 @@ impl RawMetadata {
             entrypoints: Vec::new(),
             dependency_sides: Vec::new(),
             platform_sides: Vec::new(),
-            dependencies: Vec::new(),
+            dependency_details: Vec::new(),
+            bundled_mods: Vec::new(),
             provides: Vec::new(),
             nested_jars: 0,
             flags: Vec::new(),
@@ -173,7 +164,10 @@ impl RawMetadata {
             flags: self.flags.clone(),
             // 所有依赖的 side 都描述被依赖方，只记录展示，不裁决自身。
             dependency_sides: Vec::new(),
-            environment: self.environment.clone(),
+            environment: match self.environment.as_deref() {
+                Some("dedicated_server") if self.loader == Loader::Quilt => Some("server".into()),
+                _ => self.environment.clone(),
+            },
             entrypoints: self.entrypoints.clone(),
             display_test: self.display_test.clone(),
         }
@@ -242,12 +236,10 @@ fn check_limit(resource: &'static str, actual: u64, limit: u64) -> Result<(), Ar
 ///
 /// 1. **限长**。先看 central directory 里声明的 `size()`，再用 `take()`
 ///    兜住——`size()` 来自文件头，是可以被伪造的。
-/// 2. **不因编码失败整份丢弃**。老 Forge 的 `mcmod.info`、国内整合包里
-///    的 `fabric.mod.json` 常是 GBK 编码，`read_to_string` 要求严格 UTF-8，
-///    一失败就整份丢掉，会导致本可以正确定位的模组退化成「只按文件名猜」，
-///    白白落进待确认。这里用 `from_utf8_lossy` 降级：中文可能变问号，
-///    但 ASCII 的 `id` / `modid` 字段一个都不丢。
-fn read_entry_text<R: Read>(entry: &mut zip::read::ZipFile<'_, R>) -> Result<String, EntryError> {
+/// 2. **不因编码失败整份丢弃**。保留可解析的字段并报告解码异常。
+fn read_entry_text<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+) -> Result<(String, bool), EntryError> {
     let declared = entry.size();
     if declared > MAX_ENTRY_BYTES {
         return Err(EntryError::TooLarge(declared));
@@ -264,9 +256,10 @@ fn read_entry_text<R: Read>(entry: &mut zip::read::ZipFile<'_, R>) -> Result<Str
         return Err(EntryError::TooLarge(bytes.len() as u64));
     }
 
-    // 有 BOM 就先剥掉，避免 BOM 混进第一个字段名
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(text)
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => (text, false),
+        Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
+    })
 }
 
 /// 读取元数据条目时可能出的问题。
@@ -308,7 +301,7 @@ pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, Arc
             continue;
         };
 
-        let text = match archive.by_name(&actual_name) {
+        let (text, lossy) = match archive.by_name(&actual_name) {
             Ok(mut entry) => match read_entry_text(&mut entry) {
                 Ok(t) => t,
                 Err(EntryError::TooLarge(n)) => {
@@ -329,11 +322,41 @@ pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, Arc
             }
         };
 
+        if lossy {
+            warnings.push(format!(
+                "{} 不是有效的 UTF-8，部分文本无法解码",
+                probe.entry_path()
+            ));
+        }
         let buf = sanitize::strip_bom(&text);
-        let Some(meta) = probe.parse(buf) else {
+        let Some(mut meta) = probe.parse(buf) else {
             warnings.push(format!("{} 存在但内容无法解析", probe.entry_path()));
             continue;
         };
+
+        let invalid_name = triage_core::text::has_damaged_text(&meta.display_name);
+        let invalid_description = triage_core::text::has_damaged_text(&meta.description);
+        if invalid_name || invalid_description {
+            warnings.push(format!(
+                "{} 的名称或描述包含损坏字符，已使用可读信息",
+                probe.entry_path()
+            ));
+            if invalid_name {
+                meta.display_name = if !meta.mod_id.is_empty()
+                    && !triage_core::text::has_damaged_text(&meta.mod_id)
+                {
+                    meta.mod_id.clone()
+                } else {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .into()
+                };
+            }
+            if invalid_description {
+                meta.description.clear();
+            }
+        }
 
         let score = metadata_score(&meta);
         if score == 0 {
@@ -371,10 +394,25 @@ pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, Arc
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string();
-    warnings.push("未找到可用的元数据文件，改用文件名推断".into());
-
     let mut meta = RawMetadata::from_filename_only(&file_name);
     meta.nested_jars = count_nested_jars(&archive);
+    // 外层描述符存在但损坏或为空壳时，不能由内层身份替它背书。
+    if warnings.is_empty() && meta.nested_jars != 0 {
+        match jarjar::providers(&mut archive, probes) {
+            Ok(Some((origin, providers))) => {
+                meta.origin = Some(origin);
+                meta.bundled_mods = providers;
+                meta.flags.push("multipleMods".into());
+                return Ok(ParsedJar {
+                    metadata: meta,
+                    warnings,
+                });
+            }
+            Ok(None) => {}
+            Err(reason) => warnings.push(format!("JarJar 提供者未采信：{reason}")),
+        }
+    }
+    warnings.push("未找到可用的元数据文件，改用文件名推断".into());
     Ok(ParsedJar {
         metadata: meta,
         warnings,
@@ -407,7 +445,11 @@ fn metadata_score(meta: &RawMetadata) -> u32 {
     if !meta.entrypoints.is_empty() {
         score += 3;
     }
-    if !meta.dependencies.is_empty() {
+    if meta
+        .dependency_details
+        .iter()
+        .any(triage_core::dependency::DependencyDetail::is_positive)
+    {
         score += 2;
     }
     if meta.environment.is_some() {
@@ -416,7 +458,7 @@ fn metadata_score(meta: &RawMetadata) -> u32 {
     score
 }
 
-/// 数一数 jar 里 `META-INF/jars/` 下有几个嵌套 jar。
+/// 数一数归档内的嵌套 JAR；不限定路径，以免漏掉 Fabric 自定义内嵌路径。
 ///
 /// 只数不读：嵌套模组随宿主 jar 一起复制，单独判定它们既无必要也容易出错
 /// （内层 jar 常常缺描述符）。这个数字只用于界面提示「此 jar 含 N 个内置模组」，
@@ -427,10 +469,9 @@ fn count_nested_jars<R: Read + std::io::Seek>(archive: &zip::ZipArchive<R>) -> u
         .filter_map(Result::ok)
         .filter(|n| {
             let lower = n.to_ascii_lowercase();
-            (lower.starts_with("meta-inf/jars/") || lower.contains("/meta-inf/jars/"))
-                && std::path::Path::new(&lower)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+            std::path::Path::new(&lower)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
         })
         .count()
 }
@@ -478,7 +519,9 @@ mod tests {
             let mut archive = zip::ZipArchive::new(metadata_zip(size as usize)).unwrap();
             let mut entry = archive.by_name("fabric.mod.json").unwrap();
             match (size, read_entry_text(&mut entry)) {
-                (MAX_ENTRY_BYTES, Ok(text)) => assert_eq!(text.len() as u64, MAX_ENTRY_BYTES),
+                (MAX_ENTRY_BYTES, Ok((text, false))) => {
+                    assert_eq!(text.len() as u64, MAX_ENTRY_BYTES);
+                }
                 (size, Err(EntryError::TooLarge(actual))) if size > MAX_ENTRY_BYTES => {
                     assert_eq!(actual, MAX_ENTRY_BYTES + 1);
                 }

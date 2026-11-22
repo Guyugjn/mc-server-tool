@@ -42,28 +42,30 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
     // 剔出服务端——包能装、起不来。这是依赖救援必须看 provides 的原因。
     meta.provides = str_array(json, "provides");
 
-    // 依赖表：`depends` 是硬依赖，`recommends` / `suggests` 是软依赖。
-    // 三者都收，`mandatory` 按语义标注；救援时软依赖同样参与
-    // （安全方向的过度包含：多救一个的代价远小于漏装）。
-    for (key, mandatory) in [
-        ("depends", true),
-        ("recommends", false),
-        ("suggests", false),
+    use triage_core::dependency::{DependencyDetail, DependencyRelation, VersionDialect};
+    // 冲突只进入详情，不能被旧的正向依赖救援当成需要保留的依赖。
+    for (key, relation) in [
+        ("depends", DependencyRelation::Required),
+        ("recommends", DependencyRelation::Recommended),
+        ("suggests", DependencyRelation::Suggested),
+        ("breaks", DependencyRelation::Breaks),
+        ("conflicts", DependencyRelation::Conflicts),
     ] {
         if let Some(map) = json.get(key).and_then(|v| v.as_object()) {
-            for id in map.keys() {
+            for (id, raw_requirement) in map {
                 let id = id.trim();
                 if id.is_empty() {
                     continue;
                 }
-                let dep = crate::Dependency {
+                let requirement = version_requirement(raw_requirement);
+                meta.dependency_details.push(DependencyDetail {
                     mod_id: id.to_string(),
-                    mandatory,
+                    owner_mod_id: Some(meta.mod_id.clone()),
+                    relation,
+                    requirement,
+                    dialect: VersionDialect::Fabric,
                     side: None,
-                };
-                if !meta.dependencies.contains(&dep) {
-                    meta.dependencies.push(dep);
-                }
+                });
             }
         }
     }
@@ -76,6 +78,30 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
     }
 
     meta
+}
+
+/// Fabric 数组表示或；异常结构保留原文，不当作任意版本。
+pub(crate) fn version_requirement(
+    raw: &serde_json::Value,
+) -> triage_core::dependency::VersionRequirement {
+    use triage_core::dependency::VersionRequirement;
+    if let Some(text) = raw.as_str() {
+        return if text.trim() == "*" {
+            VersionRequirement::Any
+        } else {
+            VersionRequirement::All(vec![text.to_string()])
+        };
+    }
+    if let Some(parts) = raw.as_array() {
+        let strings: Option<Vec<_>> = parts
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if let Some(strings) = strings.filter(|s| !s.is_empty()) {
+            return VersionRequirement::AnyOf(strings);
+        }
+    }
+    VersionRequirement::Unknown(raw.to_string())
 }
 
 pub(crate) fn str_field(json: &serde_json::Value, key: &str) -> String {
@@ -117,6 +143,33 @@ pub(crate) fn first_non_empty(values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 版本数组和冲突保留且冲突不进入救援() {
+        use triage_core::dependency::{DependencyRelation, VersionRequirement};
+        let meta = FabricProbe.parse(r#"{"id":"host","depends":{"lib":[">=1 <2",">=3"]},"recommends":{"soft":"*"},"breaks":{"bad":"1.x"}}"#).unwrap();
+        assert_eq!(meta.dependency_details.len(), 3);
+        let lib = meta
+            .dependency_details
+            .iter()
+            .find(|d| d.mod_id == "lib")
+            .unwrap();
+        assert_eq!(
+            lib.requirement,
+            VersionRequirement::AnyOf(vec![">=1 <2".into(), ">=3".into()])
+        );
+        assert_eq!(lib.relation, DependencyRelation::Required);
+        assert_eq!(
+            triage_core::dependency::rescue_dependency_ids(&meta.dependency_details)
+                .collect::<Vec<_>>(),
+            ["lib", "soft"]
+        );
+        assert!(
+            meta.dependency_details
+                .iter()
+                .any(|d| d.relation == DependencyRelation::Breaks)
+        );
+    }
 
     #[test]
     fn 解析基础字段() {

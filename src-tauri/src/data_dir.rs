@@ -45,6 +45,56 @@ use std::path::{Path, PathBuf};
 /// - 用户看到 exe 旁边一个 `data`，一眼就知道「数据在这儿」。
 pub const DATA_DIR_NAME: &str = "data";
 
+const OUTPUT_DIR_NAME: &str = "输出";
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputCategory {
+    Classification,
+    Servers,
+    Reports,
+    Logs,
+}
+
+impl OutputCategory {
+    pub(crate) fn path(self, data: &Path) -> PathBuf {
+        data.join(OUTPUT_DIR_NAME).join(match self {
+            Self::Classification => "分类模组",
+            Self::Servers => "服务端",
+            Self::Reports => "分类报告",
+            Self::Logs => "分类日志",
+        })
+    }
+}
+
+/// 创建固定输出层级，拒绝文件和重解析点，不回退到其他位置。
+fn ensure_output_dir(path: &Path) -> Result<(), String> {
+    crate::builder::reject_world_link_ancestors(path)?;
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("无法创建输出目录 {}：{error}", path.display())),
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("无法检查输出目录 {}：{error}", path.display()))?;
+    if !meta.is_dir() || crate::builder::world_is_link(&meta) {
+        return Err(format!("输出位置不是普通目录：{}", path.display()));
+    }
+    Ok(())
+}
+
+pub(crate) fn output_root(data: &Path) -> Result<PathBuf, String> {
+    let root = data.join(OUTPUT_DIR_NAME);
+    ensure_output_dir(&root)?;
+    Ok(root)
+}
+
+pub(crate) fn output_parent(data: &Path, category: OutputCategory) -> Result<PathBuf, String> {
+    output_root(data)?;
+    let path = category.path(data);
+    ensure_output_dir(&path)?;
+    Ok(path)
+}
+
 /// 数据目录探测失败的原因。每一种都要能直接告诉用户「怎么办」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirError {
@@ -155,6 +205,7 @@ pub const KNOWN_ENTRIES: &[&str] = &[
     "background",
     "整合包",
     "整合包下载",
+    OUTPUT_DIR_NAME,
     "client-list.json",
 ];
 
@@ -349,6 +400,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录失败");
         dir
+    }
+
+    #[test]
+    fn 自动输出路径固定且遇已有文件不覆盖() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join(DATA_DIR_NAME);
+        std::fs::create_dir(&data).unwrap();
+        let reports = output_parent(&data, OutputCategory::Reports).unwrap();
+        assert_eq!(reports, data.join("输出/分类报告"));
+        assert_eq!(output_root(&data).unwrap(), data.join("输出"));
+        let log = OutputCategory::Logs.path(&data);
+        std::fs::write(&log, b"existing").unwrap();
+        assert!(output_parent(&data, OutputCategory::Logs).is_err());
+        assert_eq!(std::fs::read(log).unwrap(), b"existing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 自动输出拒绝链接目录() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join(DATA_DIR_NAME);
+        let unrelated = root.path().join("其他目录");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        std::os::unix::fs::symlink(&unrelated, data.join(OUTPUT_DIR_NAME)).unwrap();
+        assert!(output_parent(&data, OutputCategory::Servers).is_err());
+        assert!(std::fs::read_dir(unrelated).unwrap().next().is_none());
     }
 
     #[test]

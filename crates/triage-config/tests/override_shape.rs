@@ -18,6 +18,10 @@ fn entry(id: &str, req: SideRequirement) -> OverrideEntry {
     OverrideEntry {
         mod_id: id.into(),
         requirement: req,
+        scope: triage_config::OverrideScope::All,
+        mod_version: None,
+        loader: None,
+        file_sha256: None,
         note: String::new(),
         created_at: "2026-10-30T06:17:19Z".into(),
         // 新字段：最近一次扫描命中该改判的时刻。这里造的是「尚未命中」的状态

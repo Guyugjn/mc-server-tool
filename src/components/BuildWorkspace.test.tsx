@@ -50,6 +50,8 @@ it("帮助默认收起并位于内容滚动区，不再独占侧栏", () => {
   const details = screen.getByText(t("build.workspace.helpTitle")).closest("details")!;
   expect(details.open).toBe(false);
   expect(details.closest(".build-workspace-scroll")).toBeTruthy();
+  expect(container.querySelector(".build-workspace-root")?.classList.contains("build-launcher-workspace")).toBe(true);
+  expect(screen.getByText("分类编辑区").compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(container.querySelector(".build-context-panel")).toBeNull();
   fireEvent.click(screen.getByText(t("build.workspace.helpTitle")));
   expect(details.open).toBe(true);

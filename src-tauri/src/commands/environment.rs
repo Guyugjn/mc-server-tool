@@ -70,16 +70,27 @@ pub async fn run_self_check(state: State<'_, AppState>) -> Result<SelfCheckRepor
     // **标题与文案不能写死某个站点名**。曾经这一项固定叫「网络可访问麦块」，
     // 而用户只启用 Modrinth 时实际探的是 Modrinth——界面在说一件没发生过的事。
     // 现在标题是中性的，来源名由 `check_any_endpoint` 按**实际探过的**来源拼出来。
-    let enabled_for_check = state.config().enabled_sources();
-    let outcome = if enabled_for_check.is_empty() {
+    let network_sources: Vec<_> = enabled
+        .into_iter()
+        .filter(|id| id != triage_config::BUILTIN_CLIENT_LIST_SOURCE_ID)
+        .collect();
+    let outcome = if network_sources.is_empty() {
         NetworkCheck {
-            ok: false,
-            detail: "没有启用任何数据源，跳过网络检查".to_string(),
+            ok: true,
+            detail: "没有启用网络来源，已跳过网络检查".to_string(),
             checked: Vec::new(),
             failed: Vec::new(),
         }
     } else {
-        check_any_endpoint(&enabled_for_check).await
+        match state.http() {
+            Ok(http) => check_any_endpoint(&network_sources, &http).await,
+            Err(reason) => NetworkCheck {
+                ok: false,
+                detail: reason,
+                checked: Vec::new(),
+                failed: Vec::new(),
+            },
+        }
     };
 
     items.push(SelfCheckItem {
@@ -90,11 +101,7 @@ pub async fn run_self_check(state: State<'_, AppState>) -> Result<SelfCheckRepor
         advice: if outcome.ok {
             None
         } else if outcome.checked.is_empty() {
-            // 一个都没探：说明启用列表里的 id 都不认识，这时给的建议该不同
-            Some(format!(
-                "已启用的来源（{}）没有可用的探活地址。请去设置页确认来源开关，或反馈这个问题。",
-                outcome.checked.join("、")
-            ))
+            Some("本次没有发送来源网络自检请求，请按上方原因检查设置或重新初始化。".into())
         } else {
             // 只列**实际连不上**的来源名，不写死任何一个站
             Some(format!(
@@ -159,7 +166,10 @@ pub(super) struct NetworkCheck {
 /// 成功时 `detail` 用 `"{label}：{detail}"` 的形式带上**实际通过的那个来源**，
 /// 而不是一句泛泛的「网络正常」：用户看到「Modrinth：响应正常（200 OK）」
 /// 才知道程序真的去敲了他选的那个站。
-pub(super) async fn check_any_endpoint(source_ids: &[String]) -> NetworkCheck {
+pub(super) async fn check_any_endpoint(
+    source_ids: &[String],
+    http: &triage_net::HttpClient,
+) -> NetworkCheck {
     let mut checked: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
@@ -170,13 +180,13 @@ pub(super) async fn check_any_endpoint(source_ids: &[String]) -> NetworkCheck {
         };
         checked.push(label.to_string());
 
-        let (mut ok, mut detail) = check_endpoint(url).await;
+        let (mut ok, mut detail) = http.check_endpoint(id, url).await;
         if !ok && id == "modrinth" {
             let official = format!(
                 "{}/search?query=jei&limit=1",
                 triage_sources::modrinth::OFFICIAL_API
             );
-            let (fallback_ok, fallback_detail) = check_endpoint(&official).await;
+            let (fallback_ok, fallback_detail) = http.check_endpoint(id, &official).await;
             ok = fallback_ok;
             detail = format!("MCIM 镜像：{detail}；官方备用：{fallback_detail}");
         }
@@ -220,34 +230,5 @@ pub(super) fn probe_endpoint_for(id: &str) -> Option<(&'static str, &'static str
         "mcmod" => Some(("MC百科", "https://www.mcmod.cn/")),
         "curseforge" => Some(("CurseForge", "https://www.curseforge.com/")),
         _ => None,
-    }
-}
-
-/// 检查一个 HTTP 端点是否可达。
-///
-/// **必须带与主客户端一致的 User-Agent**。之前这里用 `reqwest::Client::builder()`
-/// 裸建一个客户端，UA 是默认的 `reqwest/x.y`——而自检会对用户已启用的站点
-/// 各发一次请求。以「默认 reqwest UA + 无节流」的形态去敲门，与爬虫特征高度相似，
-/// 等于自检本身在给站点留下坏印象。限流不适用于单次探活，但 UA 必须统一。
-pub(super) async fn check_endpoint(url: &str) -> (bool, String) {
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .user_agent(concat!("modtriage/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, format!("无法创建连接：{e}")),
-    };
-
-    match client.get(url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if status.is_success() {
-                (true, format!("响应正常（{status}）"))
-            } else {
-                (false, format!("返回状态码 {status}"))
-            }
-        }
-        Err(e) => (false, format!("连接失败：{e}")),
     }
 }

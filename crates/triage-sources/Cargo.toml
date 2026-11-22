@@ -14,12 +14,16 @@ triage-core = { workspace = true }
 triage-net = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 async-trait = { workspace = true }
+base64 = "0.23"
 # 文件级识别使用既有 SHA-512 实现，流式计算不占用异步工作线程。
 sha2 = { workspace = true }
+# 仅用于比对 CurseForge 官方文件元数据，不用来验证下载安全。
+sha1 = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+triage-net = { workspace = true, features = ["test-support"] }
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。

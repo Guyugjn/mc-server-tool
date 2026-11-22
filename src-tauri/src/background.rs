@@ -263,35 +263,11 @@ fn reset_appearance_fields(cfg: &mut triage_config::Config) {
     cfg.ui.scale_percent = defaults.scale_percent;
     cfg.ui.compact_layout = defaults.compact_layout;
     cfg.ui.background = defaults.background;
+    cfg.ui.normalize_appearance();
 }
 
-/// 只改背景的显示参数（铺排 / 压暗 / 磨砂 / 透明度 / 背景模糊 / 卡片透明度），不碰文件。
-///
-/// 六个参数一起收：这些控件都在同一张卡片里，用户往往连着拖几个滑杆，
-/// 拆成多个命令只会让「一次拖动 = 一次往返」翻倍，而它们本来就该被当成
-/// 一组配置一次性写盘。
-///
-/// ⚠ `opacity` 与 `card_opacity` 是两个不同的旋钮：
-/// 前者管**壁纸多醒目**，后者管**卡片多实**。
-/// 合并成一个会让「想看清文字」与「想看壁纸」这两个相反诉求绑死。
-///
-/// ⚠ **必须显式 `rename_all = "snake_case"`。**
-/// `#[tauri::command]` 的默认值是 `rename_all = "camelCase"`：
-/// 前端传 `backdrop_blur` 时，Tauri 找的是 `backdropBlur`，**反序列化直接失败**，
-/// 整个命令被拒绝。表现是「拖滑杆毫无反应」，错误只落在控制台，
-/// 界面什么都不显示——这就是「背景设置改不了」的真因。
-///
-/// 本项目其余命令的参数名要么是单个单词（`path` / `config` / `params`），
-/// 要么本来就没有下划线，所以一直没暴露；`backdrop_blur` 是第一个带下划线的
-/// 多词参数，于是踩上了。
-/// **以后任何多词参数都必须让两侧命名对齐**：要么这里写 `snake_case`，
-/// 要么前端改传 camelCase。改一个之前先想清楚另一侧。
-///
-/// ⚠ `too_many_arguments`：这七个显示参数是**并列的独立旋钮**，
-/// 每个都直接对应设置页上一个滑杆。收成一个结构体只会把
-/// 「前端传什么」这个契约从签名里藏到结构体定义里，
-/// 而 `ipc_contract.rs` 里那条「前端发的键接不住」的测试正是靠签名可见性工作的。
-/// 拆成多条命令更糟：用户连着拖两个滑杆就是两次往返 + 两次整份配置写盘。
+/// 更新壁纸显示参数，不碰文件；旧卡片参数仍接收但统一固定。
+/// 下划线参数名必须保持 snake_case，与前端 IPC 契约一致。
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub fn update_background_options(
@@ -308,10 +284,10 @@ pub fn update_background_options(
         c.ui.background.enabled = enabled;
         c.ui.background.fit = fit;
         c.ui.background.dim = dim;
-        c.ui.background.blur = blur;
+        let _ = (blur, card_opacity);
         c.ui.background.opacity = opacity;
         c.ui.background.backdrop_blur = backdrop_blur;
-        c.ui.background.card_opacity = card_opacity;
+        c.ui.normalize_appearance();
     })?;
     Ok(cfg.ui.background)
 }
@@ -596,6 +572,11 @@ mod tests {
         cfg.ui.first_run_done = true;
         cfg.ui.allow_drag_drop = false;
         cfg.ui.lightweight = true;
+        cfg.ui.material = triage_config::Material::Liquid;
+        cfg.ui.glass = false;
+        cfg.ui.surface = Some(triage_config::SurfaceStyle::Solid);
+        cfg.ui.background.blur = 1.0;
+        cfg.ui.background.card_opacity = 0.0;
         cfg.ui.scale_percent = 80;
         cfg.ui.background.file = Some("旧图.png".into());
         cfg.ui.background.enabled = true;
@@ -604,6 +585,9 @@ mod tests {
         assert!(cfg.ui.first_run_done);
         assert!(!cfg.ui.allow_drag_drop);
         assert!(!cfg.ui.lightweight);
+        assert!(cfg.ui.glass);
+        assert_eq!(cfg.ui.material, triage_config::Material::Frosted);
+        assert!(cfg.ui.surface.is_none());
         assert_eq!(cfg.ui.scale_percent, 100);
         assert!(cfg.ui.compact_layout);
         assert!(cfg.ui.background.file.is_none());
@@ -865,7 +849,7 @@ mod tests {
             triage_config::BackgroundConfig::default().dim.to_bits()
         );
 
-        assert!(blur(9.0).total_cmp(&1.0).is_eq());
+        assert_eq!(blur(9.0).to_bits(), 0.12_f32.to_bits());
         // 负无穷同样要夹住，否则 CSS 会拿到 -inf
         assert_eq!(
             blur(f32::NEG_INFINITY).to_bits(),
@@ -933,7 +917,7 @@ mod tests {
             serde_json::from_str(json).expect("旧配置必须能读");
 
         assert!((bg.dim - 0.4).abs() < f32::EPSILON, "已有字段要保留原值");
-        assert!((bg.blur - 0.6).abs() < f32::EPSILON, "已有字段要保留原值");
+        assert!((bg.blur - 0.12).abs() < f32::EPSILON, "卡片磨砂必须固定");
 
         let d = triage_config::BackgroundConfig::default();
         assert_eq!(bg.opacity.to_bits(), d.opacity.to_bits(), "新字段补默认");

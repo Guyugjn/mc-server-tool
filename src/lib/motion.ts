@@ -61,11 +61,11 @@ export const 时长 = {
  */
 export const 缓动 = {
   /** 状态切换、位置变化 */
-  标准: [0.2, 0, 0, 1] as const,
-  /** 元素进入：结尾略慢 */
-  进入: [0.16, 1, 0.3, 1] as const,
-  /** 元素离开：直接加速走 */
-  离开: [0.4, 0, 1, 1] as const,
+  标准: [0.2, 0, 0.38, 0.9] as const,
+  /** 元素进入：结尾平稳收束 */
+  进入: [0, 0, 0.3, 1] as const,
+  /** 元素离开：加速离场 */
+  离开: [0.2, 0, 1, 0.9] as const,
 } as const;
 
 /** 位移距离（px）。统一到 4 / 8 两个档，不要出现 6、10、14 这些值 */
@@ -77,7 +77,7 @@ export const 位移 = {
 } as const;
 
 /** 导航指示器的有界滑移，不使用无固定收束时长的弹簧。 */
-export const 导航过渡 = { duration: 时长.base, ease: 缓动.进入 } as const;
+export const 导航过渡 = { duration: 时长.view, ease: 缓动.标准 } as const;
 
 /* ───────────────────────── 常用变体 ───────────────────────── */
 
@@ -143,9 +143,9 @@ export const 遮罩 = {
  * 这样「它从哪来」与「它在哪」对得上，用户不会觉得它凭空冒出来。
  */
 export const 滑入提示 = {
-  initial: { opacity: 0, x: 16, y: 位移.小, scale: 0.98 },
-  animate: { opacity: 1, x: 0, y: 0, scale: 1 },
-  exit: { opacity: 0, x: 12, scale: 0.98 },
+  initial: { opacity: 0, x: 位移.大 },
+  animate: { opacity: 1, x: 0 },
+  exit: { opacity: 0, x: 位移.小, transition: { duration: 时长.fast, ease: 缓动.离开 } },
   transition: { duration: 时长.base, ease: 缓动.进入 },
 };
 

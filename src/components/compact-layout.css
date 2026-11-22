@@ -26,15 +26,6 @@ html[data-compact-layout="true"] .ui-button.h-10 { height: 36px; padding-inline:
 html[data-compact-layout="true"] .ui-button.h-7 { height: 26px; padding-inline: 8px; }
 html[data-compact-layout="true"] input.h-9 { height: 32px; }
 
-html[data-compact-layout="true"] .app-navigation .app-module-nav {
-  gap: 4px;
-  padding-block: 2px;
-}
-html[data-compact-layout="true"] .app-navigation .app-module-nav > button {
-  height: 36px;
-  min-height: 36px;
-  padding-inline: 10px;
-}
 html[data-compact-layout="true"] .app-navigation .app-module-nav > button > svg {
   width: 14px;
   height: 14px;
@@ -56,20 +47,10 @@ html[data-compact-layout="true"] .page-pad { padding: 12px 20px; }
 html[data-compact-layout="true"] .page-pad-x { padding-inline: 20px; }
 html[data-compact-layout="true"] .module-stack { gap: 14px; }
 
-html[data-compact-layout="true"] .build-steps { padding: 0 20px 12px; }
-html[data-compact-layout="true"] .build-steps-button {
-  min-height: 68px;
-  padding: 8px 10px;
-  gap: 4px;
-}
-html[data-compact-layout="true"] .build-steps-number { width: 22px; height: 22px; }
-html[data-compact-layout="true"] .build-workspace-body { padding: 0 20px 16px; }
-html[data-compact-layout="true"] .build-workspace-scroll { padding: 16px; }
-html[data-compact-layout="true"] .build-workspace-footer { min-height: 52px; padding: 8px 16px; }
-html[data-compact-layout="true"] .build-context-bar { padding: 8px 10px; }
+html[data-compact-layout="true"] .build-workspace-body { padding: 0 20px 12px; }
+html[data-compact-layout="true"] .ui-setting-row { gap: 8px; padding-block: 8px; }
 
-html[data-compact-layout="true"] .skin-option-body,
-html[data-compact-layout="true"] .material-option-body { padding: 8px; gap: 6px; }
+html[data-compact-layout="true"] .skin-option-body { padding: 8px; gap: 6px; }
 html[data-compact-layout="true"] .skin-preview { height: 52px; }
 html[data-compact-layout="true"] .ui-empty-state { padding-block: 28px; }
 

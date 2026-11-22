@@ -49,9 +49,7 @@ pub struct RescueOutcome {
 ///
 /// 模组 ID 在生态里大小写不统一（`Fabric-API` / `fabric-api`），
 /// 所以匹配前一律折成小写并去空白。中文字符不受影响。
-fn key(s: &str) -> String {
-    s.trim().to_lowercase()
-}
+use crate::dependency::identity_key as key;
 
 /// 执行依赖救援。
 ///

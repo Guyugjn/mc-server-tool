@@ -18,20 +18,21 @@ import {
   Callout,
   EmptyState,
   Input,
-  Section,
 } from "../../components/ui";
+import { SettingGroup } from "./SettingGroup";
 import { useApp } from "../../store/app";
 import { SIDE_META } from "../../lib/types";
-import type { SideRequirement } from "../../lib/types";
+import type { OverrideEntry } from "../../lib/types";
+
+import { matchesOverride, overrideRecordKey } from "../../lib/override-scope";
+
+function scopeLabel(entry: OverrideEntry): string {
+  if (entry.scope === "file") return t("ov.scope.file");
+  if (entry.scope === "version-loader") return t("ov.scope.versionLoader");
+  return t("ov.scope.all");
+}
 import { t } from "../../i18n";
 import { formatWhen } from "../../lib/units";
-
-/** 结论 → 徽章色调，与结果页保持一致 */
-const TONE: Record<SideRequirement, "keep" | "drop" | "unsure"> = {
-  "both-sides": "keep",
-  "display-only": "drop",
-  unresolved: "unsure",
-};
 
 export function OverridesSettings() {
   const config = useApp((s) => s.config);
@@ -57,7 +58,7 @@ export function OverridesSettings() {
     const q = query.trim().toLowerCase();
     if (!q) return entries;
     return entries.filter((e) =>
-      `${e.mod_id} ${e.note}`.toLowerCase().includes(q),
+      `${e.mod_id} ${e.note} ${scopeLabel(e)} ${e.mod_version ?? ""} ${e.loader ?? ""} ${e.file_sha256 ?? ""}`.toLowerCase().includes(q),
     );
   }, [entries, query]);
 
@@ -79,9 +80,9 @@ export function OverridesSettings() {
    * 结果里找不到时不能静默——用户点了没反应会以为按钮坏了。
    * 找不到的常见原因是：那次扫描之后这个 jar 被删了，或结果已清空。
    */
-  function gotoResult(modId: string) {
+  function gotoResult(entry: OverrideEntry) {
     const profiles = (result?.profiles ?? live).filter(Boolean);
-    const target = profiles.find((p) => p.mod_id === modId);
+    const target = profiles.find((profile) => matchesOverride(entry, profile));
 
     if (!target) {
       notify.warning(t("ov.locateFailed"));
@@ -97,9 +98,9 @@ export function OverridesSettings() {
     setModule("classify");
   }
 
-  async function removeOne(modId: string) {
+  async function removeOne(entry: OverrideEntry) {
     try {
-      await clearOverride(modId);
+      await clearOverride(entry.mod_id, overrideRecordKey(entry));
       notify.success(t("ov.deleted"));
     } catch (e) {
       notify.error(
@@ -111,11 +112,10 @@ export function OverridesSettings() {
   }
 
   return (
-    <div className="module-stack">
-      <Section
+    <div className="settings-sections">
+      <SettingGroup
         title={t("ov.count", { count: entries.length })}
         description={t("ov.desc")}
-        panel={false}
         action={
           confirmAll ? (
             <div className="flex gap-1.5">
@@ -157,20 +157,12 @@ export function OverridesSettings() {
           </Callout>
         )}
 
-        {/* 搜索 */}
-        <Input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("ov.search")}
-          dense
-          leading={<Search size={12} />}
-        />
+        <div className="settings-block">
+          <Input value={query} onChange={(e) => setQuery(e.target.value)}
+            placeholder={t("ov.search")} aria-label={t("ov.search")} dense leading={<Search size={12} />} />
+        </div>
 
-        {/*
-          ── 改判记录：模块卡里的表格 ──
-          本节 `panel={false}`，这张 `card-module` 是唯一的卡片。
-        */}
-        <div className="card-module overflow-hidden">
+        <div className="settings-override-list">
           {/* 表头：列多了一列「最近命中」，用表格比一堆挤在一行的 span 清楚 */}
           <div className="flex items-center gap-2 border-b border-hairline-strong px-4 py-1.5 text-micro font-medium text-ink-faint">
             <span className="min-w-0 flex-1">{t("ov.col.mod")}</span>
@@ -188,7 +180,7 @@ export function OverridesSettings() {
               const meta = SIDE_META[e.requirement];
               return (
                 <div
-                  key={e.mod_id}
+                  key={overrideRecordKey(e)}
                   /*
                    * 行内 `px-4`：与同页其它行式列表同一条左边缘线。
                    * 纵向保持 `py-2`（不是别处的 `py-2.5`）——这一行本身就是
@@ -201,6 +193,11 @@ export function OverridesSettings() {
                     <p className="truncate font-mono text-meta text-ink">
                       {e.mod_id}
                     </p>
+                    <p className="mt-0.5 truncate text-micro text-ink-muted" title={e.scope === "file" ? e.file_sha256 ?? undefined : undefined}>
+                      {scopeLabel(e)}
+                      {e.scope === "version-loader" && t("ov.scope.context", { version: e.mod_version ?? t("common.dash"), loader: e.loader ?? t("common.dash") })}
+                      {e.scope === "file" && t("ov.scope.hash", { hash: e.file_sha256?.slice(0, 12) ?? t("common.dash") })}
+                    </p>
                     {e.note && (
                       <p
                         className="mt-0.5 truncate text-micro text-ink-faint"
@@ -212,7 +209,7 @@ export function OverridesSettings() {
                   </div>
 
                   <span className="w-20 shrink-0">
-                    <Badge tone={TONE[e.requirement]} dot>
+                    <Badge tone={meta.badge} dot>
                       {meta.label()}
                     </Badge>
                   </span>
@@ -238,10 +235,10 @@ export function OverridesSettings() {
 
                   <span className="flex w-7 shrink-0 items-center justify-end">
                     <button
-                      onClick={() => gotoResult(e.mod_id)}
+                      onClick={() => gotoResult(e)}
                       title={t("ov.gotoResult")}
                       aria-label={t("ov.gotoResult")}
-                      className="rounded p-1 text-ink-faint transition-colors hover:bg-primary/12 hover:text-primary"
+                      className="rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-brand-solid/12 hover:text-brand-solid"
                     >
                       <Search size={12} />
                     </button>
@@ -249,10 +246,10 @@ export function OverridesSettings() {
 
                   <span className="flex w-7 shrink-0 items-center justify-end">
                     <button
-                      onClick={() => void removeOne(e.mod_id)}
+                      onClick={() => void removeOne(e)}
                       title={t("ov.deleteOne")}
                       aria-label={t("ov.deleteOne")}
-                      className="rounded p-1 text-ink-faint transition-colors hover:bg-destructive/12 hover:text-destructive"
+                      className="rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-danger/12 hover:text-danger"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -262,15 +259,18 @@ export function OverridesSettings() {
             })}
 
             {filtered.length === 0 && (
-              <div className="px-4 py-6 text-center text-meta text-muted-foreground">
+              <div className="px-4 py-6 text-center text-meta text-ink-muted">
                 {t("table.noMatch.title")}
               </div>
             )}
           </div>
         </div>
-      </Section>
+      </SettingGroup>
 
       <Callout tone="info">{t("ov.hint")}</Callout>
+      {entries.some((entry) => !entry.scope || entry.scope === "all") && (
+        <Callout tone="info">{t("ov.scope.legacyHint")}</Callout>
+      )}
     </div>
   );
 }

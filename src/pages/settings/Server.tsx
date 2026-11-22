@@ -1,27 +1,12 @@
 /** 服务端生成时的 JVM 与服务器属性配置。 */
 
 import { MemoryStick } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import {
-  Input,
-  Section,
-  SwitchField,
-} from "../../components/ui";
+import { useEffect, useId, useRef, useState, type ComponentProps } from "react";
+import { Input, SwitchField } from "../../components/ui";
+import { SettingGroup, SettingRow } from "./SettingGroup";
 import { useApp } from "../../store/app";
 import { t } from "../../i18n";
-
-/** 与后端 JvmConfig::PRESET 保持一致，用于展示 */
-const PRESET_PREVIEW = [
-  "-XX:+UseG1GC",
-  "-XX:+ParallelRefProcEnabled",
-  "-XX:MaxGCPauseMillis=150",
-  "-XX:+AlwaysPreTouch",
-  "-XX:G1NewSizePercent=30",
-  "-XX:G1HeapRegionSize=8M",
-  "-XX:ReservePercent=15",
-  "-XX:+UseStringDeduplication",
-  t("srv.gc.previewTail"),
-];
+import jvmPolicy from "../../lib/jvm-policy.json";
 
 export function ServerSettings() {
   const config = useApp((s) => s.config);
@@ -40,213 +25,72 @@ export function ServerSettings() {
   const props = server.properties;
 
   return (
-    <div className="module-stack">
-      {/* JVM 内存 */}
-      <Section title={t("srv.jvm.title")} description={t("srv.jvm.desc")} panel>
-        <div className="divide-y divide-hairline">
-          <div className="px-4 py-2.5">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-meta text-ink-muted">
-                  {t("srv.jvm.xms")}
-                </label>
-                <Input
-                  value={jvm.xms}
-                  onChange={(e) =>
-                    void patchConfig((c) => {
-                      c.server.jvm.xms = e.target.value;
-                    })
-                  }
-                  placeholder="4G"
-                  className="font-mono"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-meta text-ink-muted">
-                  {t("srv.jvm.xmx")}
-                </label>
-                <Input
-                  value={jvm.xmx}
-                  onChange={(e) =>
-                    void patchConfig((c) => {
-                      c.server.jvm.xmx = e.target.value;
-                    })
-                  }
-                  placeholder="8G"
-                  className="font-mono"
-                />
-              </div>
-            </div>
-          </div>
+    <div className="settings-sections">
+      <SettingGroup title={t("srv.download.title")} headingLevel={3}>
+        <SwitchField label={t("srv.download.mirror")} hint={t("srv.download.hint")}
+          checked={server.installer_mirror ?? true}
+          onChange={(enabled) => void patchConfig((c) => { c.server.installer_mirror = enabled; })} last />
+      </SettingGroup>
 
-          <p className="px-4 py-2.5 text-micro leading-relaxed text-ink-faint">
-            <MemoryStick size={12} className="mr-1 inline align-[-1px]" />
-            {t("srv.jvm.hint")}
-          </p>
+      <SettingGroup title={t("srv.jvm.title")} description={t("srv.jvm.desc")} headingLevel={3}>
+        <FieldRow label={t("srv.jvm.xms")} value={jvm.xms} placeholder="4G" className="font-mono"
+          onChange={(e) => void patchConfig((c) => { c.server.jvm.xms = e.target.value; })} />
+        <FieldRow label={t("srv.jvm.xmx")} value={jvm.xmx} placeholder="8G" className="font-mono"
+          onChange={(e) => void patchConfig((c) => { c.server.jvm.xmx = e.target.value; })} />
+        <p className="settings-block text-meta leading-relaxed text-ink-muted">
+          <MemoryStick size={12} className="me-1 inline align-[-1px]" aria-hidden />
+          {t("srv.jvm.hint")}
+        </p>
+      </SettingGroup>
+
+      <SettingGroup title={t("srv.gc.title")} description={t("srv.gc.desc")} headingLevel={3}>
+        <SwitchField label={t("srv.gc.label")} hint={t("srv.gc.hint")} checked={jvm.use_preset}
+          onChange={(v) => void patchConfig((c) => { c.server.jvm.use_preset = v; })} last />
+        {jvm.use_preset && (
+          <div className="settings-block flex flex-wrap gap-1">
+            {jvmPolicy.g1gc_args.map((p) => (
+              <code key={p} className="rounded-[var(--radius-control)] bg-faint-strong px-1.5 py-0.5 font-mono text-meta text-ink-muted">
+                {p}
+              </code>
+            ))}
+          </div>
+        )}
+      </SettingGroup>
+
+      <SettingGroup title={t("srv.extra.title")} description={t("srv.extra.desc")} headingLevel={3}>
+        <div className="settings-block">
+          <ExtraArgsField value={jvm.extra_args} label={t("srv.extra.title")}
+            onChange={(next) => void patchConfig((c) => { c.server.jvm.extra_args = next; })} />
         </div>
-      </Section>
+      </SettingGroup>
 
-      {/* G1GC 预设 */}
-      <Section title={t("srv.gc.title")} description={t("srv.gc.desc")} panel>
-        <div className="divide-y divide-hairline">
-          <div className="px-4">
-            <SwitchField
-              label={t("srv.gc.label")}
-              hint={t("srv.gc.hint")}
-              checked={jvm.use_preset}
-              onChange={(v) =>
-                void patchConfig((c) => {
-                  c.server.jvm.use_preset = v;
-                })
-              }
-              last
-            />
-          </div>
-
-          {/* 预设参数清单：只在开关打开时出现，属于这张卡里的一行 */}
-          {jvm.use_preset && (
-            <div className="anim-page px-4 py-2.5">
-              <div className="flex flex-wrap gap-1">
-                {PRESET_PREVIEW.map((p) => (
-                  <code
-                    key={p}
-                    className="rounded bg-faint-strong px-1.5 py-0.5 font-mono text-micro text-ink-muted"
-                  >
-                    {p}
-                  </code>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </Section>
-
-      {/* 追加参数 */}
-      <Section
-        title={t("srv.extra.title")}
-        description={t("srv.extra.desc")}
-        panel
-      >
-        <div className="px-4 py-2.5">
-          <ExtraArgsField
-            value={jvm.extra_args}
-            onChange={(next) =>
-              void patchConfig((c) => {
-                c.server.jvm.extra_args = next;
-              })
-            }
-          />
-        </div>
-      </Section>
-
-      {/* server.properties */}
-      <Section
-        title={t("srv.props.title")}
-        description={t("srv.props.desc")}
-        panel
-      >
-        <div className="divide-y divide-hairline">
-          <div className="px-4 py-2.5">
-            <div className="grid grid-cols-3 gap-3">
-              <NumField
-                label={t("srv.props.port")}
-                value={props.port}
-                onChange={(v) =>
-                  void patchConfig((c) => {
-                    c.server.properties.port = v;
-                  })
-                }
-              />
-              <NumField
-                label={t("srv.props.maxPlayers")}
-                value={props.max_players}
-                onChange={(v) =>
-                  void patchConfig((c) => {
-                    c.server.properties.max_players = v;
-                  })
-                }
-              />
-              <NumField
-                label={t("srv.props.viewDistance")}
-                value={props.view_distance}
-                onChange={(v) =>
-                  void patchConfig((c) => {
-                    c.server.properties.view_distance = v;
-                  })
-                }
-              />
-            </div>
-          </div>
-
-          <div className="px-4 py-2.5">
-            <div className="grid grid-cols-2 gap-3">
-              <NumField
-                label={t("srv.props.simDistance")}
-                value={props.simulation_distance}
-                onChange={(v) =>
-                  void patchConfig((c) => {
-                    c.server.properties.simulation_distance = v;
-                  })
-                }
-              />
-              <div>
-                <label className="mb-1 block text-meta text-ink-muted">
-                  {t("srv.props.motd")}
-                </label>
-                <Input
-                  value={props.motd}
-                  onChange={(e) =>
-                    void patchConfig((c) => {
-                      c.server.properties.motd = e.target.value;
-                    })
-                  }
-                  placeholder={t("srv.props.motdPlaceholder")}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* 单一布尔项：与其它开关同一套形态（左标签右开关） */}
-          <div className="px-4">
-            <SwitchField
-              label={t("srv.props.onlineMode")}
-              hint={t("srv.props.onlineModeHint")}
-              checked={props.online_mode}
-              onChange={(v) =>
-                void patchConfig((c) => {
-                  c.server.properties.online_mode = v;
-                })
-              }
-              last
-            />
-          </div>
-        </div>
-      </Section>
-
+      <SettingGroup title={t("srv.props.title")} description={t("srv.props.desc")} headingLevel={3}>
+        <NumField label={t("srv.props.port")} value={props.port}
+          onChange={(v) => void patchConfig((c) => { c.server.properties.port = v; })} />
+        <NumField label={t("srv.props.maxPlayers")} value={props.max_players}
+          onChange={(v) => void patchConfig((c) => { c.server.properties.max_players = v; })} />
+        <NumField label={t("srv.props.viewDistance")} value={props.view_distance}
+          onChange={(v) => void patchConfig((c) => { c.server.properties.view_distance = v; })} />
+        <NumField label={t("srv.props.simDistance")} value={props.simulation_distance}
+          onChange={(v) => void patchConfig((c) => { c.server.properties.simulation_distance = v; })} />
+        <FieldRow label={t("srv.props.motd")} value={props.motd} placeholder={t("srv.props.motdPlaceholder")}
+          onChange={(e) => void patchConfig((c) => { c.server.properties.motd = e.target.value; })} />
+        <SwitchField label={t("srv.props.onlineMode")} hint={t("srv.props.onlineModeHint")} checked={props.online_mode}
+          onChange={(v) => void patchConfig((c) => { c.server.properties.online_mode = v; })} last />
+      </SettingGroup>
     </div>
   );
 }
 
-function NumField({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-}) {
-  return (
-    <div>
-      <label className="mb-1 block text-meta text-ink-muted">{label}</label>
-      <Input
-        type="number"
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value) || 0)}
-        className="font-mono"
-      />
-    </div>
-  );
+function FieldRow({ label, ...props }: { label: string } & ComponentProps<typeof Input>) {
+  const id = useId();
+  return <SettingRow title={<label htmlFor={id}>{label}</label>}
+    controlClassName="settings-control-field" controls={<Input {...props} id={id} />} />;
+}
+
+function NumField({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) {
+  return <FieldRow label={label} type="number" value={value} className="font-mono"
+    onChange={(e) => onChange(Number(e.target.value) || 0)} />;
 }
 
 /**
@@ -272,9 +116,11 @@ function NumField({
  * 会在下一帧被判定为外部变化，把光标位置冲掉。
  */
 function ExtraArgsField({
+  label,
   value,
   onChange,
 }: {
+  label: string;
   value: string[];
   onChange: (next: string[]) => void;
 }) {
@@ -292,6 +138,7 @@ function ExtraArgsField({
 
   return (
     <textarea
+      aria-label={label}
       rows={3}
       value={draft}
       onChange={(e) => {

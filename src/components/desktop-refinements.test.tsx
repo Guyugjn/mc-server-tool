@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { Button, EmptyState, Section } from "./ui";
+import { Button, EmptyState, Section, SettingRow } from "./ui";
 
 const 样式 = readFileSync("src/components/desktop-refinements.css", "utf8");
+const 交互 = readFileSync("src/components/launcher-theme.css", "utf8");
 const 主题 = readFileSync("src/styles.css", "utf8");
 afterEach(cleanup);
 
@@ -23,9 +24,9 @@ describe("桌面排版与视觉层级", () => {
     expect(按钮.classList.contains("ui-button")).toBe(true);
     expect(按钮.dataset.variant).toBe("primary");
     expect(按钮.disabled).toBe(true);
-    expect(样式).toContain('.ui-button[data-variant="primary"]:not(:disabled):hover');
-    expect(样式).toContain("border-color: var(--color-brand)");
-    expect(样式).not.toMatch(/(?:^|[;{])\s*(?:color|-webkit-text-fill-color)\s*:/);
+    expect(交互).toContain('.ui-button[data-variant="primary"]:not(:disabled):hover');
+    expect(交互).toContain("border-color: var(--control-edge)");
+    expect(交互).not.toMatch(/(?:^|[;{])\s*(?:color|-webkit-text-fill-color)\s*:/);
   });
 
   it("空状态与设置分区共用排版钩子且保留原内容", () => {
@@ -36,10 +37,18 @@ describe("桌面排版与视觉层级", () => {
   });
 
   it("保留皮肤令牌、高对比度选择和紧凑窗口样式", () => {
-    expect(样式).toContain("@media (forced-colors: active)");
+    expect(交互).toContain("@media (forced-colors: active)");
     expect(样式).toContain("@media (max-width: 1099px)");
-    expect(样式).toContain("var(--color-brand-soft)");
-    expect(样式).toContain(".app-navigation .app-module-nav > button[aria-current=\"page\"]");
+    expect(交互).toContain('.app-navigation nav .button-group-surface > button[aria-current="page"]');
+    expect(交互).toContain("border-block-end-color: var(--control-focus-edge)");
     expect(样式).not.toMatch(/#[\da-f]{3,8}\b/i);
+  });
+
+  it("设置行在共享层控制密度并保留窄窗的控件区域", () => {
+    const { container } = render(<SettingRow label="运行环境" hint="指定路径" controlWidth="w-48"><Button>浏览</Button></SettingRow>);
+    expect(container.querySelector(".ui-setting-row > .ui-setting-control")?.classList.contains("w-48")).toBe(true);
+    expect(样式).toContain("grid-template-columns: minmax(0, 1fr) auto");
+    expect(样式).toMatch(/@media \(max-width: 639px\)\s*\{\s*\.ui-setting-row:has/);
+    expect(screen.getByRole("button", { name: "浏览" })).toBeTruthy();
   });
 });

@@ -1,17 +1,4 @@
-/**
- * 扫描行为设置。
- *
- * 包含重试、缓存和扫描行为设置。
- *
- * ── 为什么复筛与拖放目录合成一张卡 ──
- * 两者各自只有一个开关，单独成节时「标题 + 一句话说明 + 一张卡」占掉的高度
- * 比开关本身还多，两节叠起来接近半屏。合成一张卡、两行发丝线之后，
- * 它们仍然是两个独立的开关，但纵向只花两行。
- *
- * 缓存这一块原来只有一行只读文字「保留 X 天」，改不了也清不掉：
- * 用户想清缓存只能自己去数据目录删文件夹，而那正是「功能缺口」而不是功能。
- * 现在占用、条目数、目录、清空都接上了后端已有能力。
- */
+/** 扫描顺序、重试、查询缓存与复筛偏好。 */
 
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -26,9 +13,9 @@ import {
 import {
   Button,
   Callout,
-  Section,
   SwitchField,
 } from "../../components/ui";
+import { SettingGroup, SettingRow } from "./SettingGroup";
 import { useApp } from "../../store/app";
 import * as api from "../../lib/bridge";
 import { IN_TAURI, formatUserError } from "../../lib/bridge";
@@ -64,8 +51,7 @@ export function ScanSettings() {
   //
   // ⚠ 用三态而不是「null = 没读到」的两态：两态下「读失败」与「正在读」
   // 共用同一句话，于是失败时界面永久显示「正在读取名单…」，用户以为卡住。
-  // 而失败其实已经发生了，没有任何提示。项目里同类问题踩过一次
-  // （见 memory.md「返回 None 的正常路径必须有日志」那一条）。
+  // 读取失败必须有独立错误状态，不能继续展示加载提示。
   const [listStatus, setListStatus] = useState<ClientListStatus | null>(null);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -121,7 +107,7 @@ export function ScanSettings() {
 
   if (!config) {
     return (
-      <div className="card-module px-4 py-2.5 text-meta text-muted-foreground">
+      <div className="card-module px-4 py-2.5 text-meta text-ink-muted">
         {t("common.loading")}
       </div>
     );
@@ -136,14 +122,6 @@ export function ScanSettings() {
   if (ttlValue === "custom") {
     ttlOptions.push({ id: "custom", label: t("scan.cache.custom", { seconds: config.cache_ttl_secs }) });
   }
-
-  /**
-   * 复筛额外来源。
-   *
-   * 只有真的配过才拼进说明——默认是空数组，而空的时候原来会补一句「（无）」，
-   * 读起来是「不会去访问你关掉的站点。（无）」，纯粹是噪音。
-   */
-  const extraSources = config.recheck.extra_sources;
 
   async function changeTtl(id: TtlId) {
     const days = toDays(id);
@@ -169,9 +147,10 @@ export function ScanSettings() {
       notify.success(t("scan.cache.clearedReport", {
         entries: report.memory_entries,
         files: report.disk_files,
+        diskEntries: report.disk_entries,
         size: formatSize(report.disk_bytes),
       }));
-      // 清完立刻重读，用户能马上看到条目归零——否则会怀疑到底删没删
+      // 清理后重读物理占用；空数据库文件仍可用于后续查询。
       await readCache();
     } catch (e) {
       const detail = formatUserError(e);
@@ -183,264 +162,121 @@ export function ScanSettings() {
   }
 
   return (
-    <div className="module-stack">
-      {/* ── 重试 ── */}
-      <Section
-        title={t("scan.retries.title")}
-        description={t("scan.retries.desc")}
-        panel
-      >
-        <div className="space-y-2 px-4 py-2.5">
-          <div className="scan-controls-row">
-            <div className="scan-retries-summary">
-              <RotateCw size={14} aria-hidden="true" />
-              <span>{t("scan.retries.count", { count: retries })}</span>
-              {retries === 2 && (
-                <span className="scan-controls-recommended">{t("common.recommended")}</span>
-              )}
-            </div>
-            <div className="scan-choice-group" role="group" aria-label={t("scan.retries.title")}>
-              {RETRY_CHOICES.map((count) => {
-                const label = t("scan.retries.count", { count });
-                const selected = retries === count;
-                return (
-                  <button
-                    key={count}
-                    type="button"
-                    className="scan-choice"
-                    aria-label={label}
-                    aria-pressed={selected}
-                    onClick={() => void patchConfig((c) => { c.scan.retries = count; })}
-                  >
-                    <span className="scan-choice-label">{label}</span>
-                    <span className="scan-choice-status" aria-hidden="true">
-                      {selected && <><Check size={12} /><span>{t("scan.controls.selected")}</span></>}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+    <div className="settings-sections">
+      <SettingGroup title={t("scan.mode.title")} description={t("scan.mode.hint")}>
+        <p className="settings-block text-body font-medium text-ink">{t("scan.mode.order")}</p>
+      </SettingGroup>
+
+      <SettingGroup title={t("scan.retries.title")} description={t("scan.retries.desc")}>
+        <SettingRow title={<span className="scan-retries-summary">
+          <RotateCw size={14} aria-hidden />
+          <span>{t("scan.retries.count", { count: retries })}</span>
+          {retries === 2 && <span className="scan-controls-recommended">{t("common.recommended")}</span>}
+        </span>} description={t("scan.retries.hint")} controls={
+          <div className="scan-choice-group" role="group" aria-label={t("scan.retries.title")}>
+            {RETRY_CHOICES.map((count) => (
+              <ScanChoice key={count} label={t("scan.retries.count", { count })} selected={retries === count}
+                onClick={() => void patchConfig((c) => { c.scan.retries = count; })} />
+            ))}
           </div>
-          <p className="text-micro leading-relaxed text-ink-faint">
-            {t("scan.retries.hint")}
-          </p>
-        </div>
-      </Section>
+        } />
+      </SettingGroup>
 
-      {/* ── 缓存 ── */}
-      <Section
-        title={t("scan.cache.title")}
-        description={t("scan.cache.desc")}
-        panel
-      >
-        <div className="divide-y divide-hairline">
-          {/* 保留时长 */}
-          <div className="space-y-1.5 px-4 py-2.5">
-            <div className="scan-controls-row">
-              <span className="scan-cache-heading">
-                <Database size={12} aria-hidden="true" />
-                {t("scan.cache.ttl")}
-                {ttlValue === "3" && (
-                  <span className="scan-controls-recommended">{t("common.recommended")}</span>
-                )}
-              </span>
-              <div className="scan-choice-group" role="group" aria-label={t("scan.cache.ttl")}>
-                {ttlOptions.map(({ id, label }) => {
-                  const selected = ttlValue === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`scan-choice${id === "custom" ? " scan-choice-custom" : ""}`}
-                      aria-label={label}
-                      aria-pressed={selected}
-                      onClick={() => { if (id !== "custom") void changeTtl(id); }}
-                    >
-                      <span className="scan-choice-label">{label}</span>
-                      <span className="scan-choice-status" aria-hidden="true">
-                        {selected && <><Check size={12} /><span>{t("scan.controls.selected")}</span></>}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <p className="text-micro leading-relaxed text-ink-faint">
-              {t("scan.cache.hint")}
-            </p>
+      <SettingGroup title={t("scan.cache.title")} description={t("scan.cache.desc")}>
+        <SettingRow title={<span className="scan-cache-heading">
+          <Database size={12} aria-hidden />
+          {t("scan.cache.ttl")}
+          {ttlValue === "3" && <span className="scan-controls-recommended">{t("common.recommended")}</span>}
+        </span>} description={t("scan.cache.hint")} controls={
+          <div className="scan-choice-group" role="group" aria-label={t("scan.cache.ttl")}>
+            {ttlOptions.map(({ id, label }) => (
+              <ScanChoice key={id} label={label} selected={ttlValue === id} custom={id === "custom"}
+                onClick={() => { if (id !== "custom") void changeTtl(id); }} />
+            ))}
           </div>
+        } />
 
-          {/* 占用与位置 */}
-          <div className="space-y-1 px-4 py-2.5">
-            <div className="flex items-baseline justify-between gap-3">
-              <span className="text-meta text-muted-foreground">
-                {t("scan.cache.usage")}
-              </span>
-              <span className="shrink-0 font-mono text-micro text-ink-muted tabular-nums">
-                {cache
-                  ? cache.entries === 0
-                    ? t("scan.cache.empty")
-                    : t("scan.cache.usageValue", {
-                        entries: cache.entries,
-                        size: formatSize(cache.bytes),
-                      })
-                  : t("common.dash")}
-              </span>
-            </div>
+        <SettingRow title={t("scan.cache.usage")} controls={
+          <span className="font-mono text-meta text-ink-muted tabular-nums">
+            {cache
+              ? cache.entries === 0
+                ? t("scan.cache.empty")
+                : t("scan.cache.usageValue", { entries: cache.entries, size: formatSize(cache.bytes) })
+              : t("common.dash")}
+          </span>
+        } />
+        <SettingRow title={t("scan.cache.location")} description={<span className="selectable font-mono">{cache?.dir ?? t("common.dash")}</span>}
+          controls={<Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} disabled={!IN_TAURI || !cache?.dir}
+            onClick={() => { if (cache?.dir) void openPathSafe(cache.dir); }}>
+            {t("scan.cache.openDir")}
+          </Button>} />
 
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 text-meta text-muted-foreground">
-                {t("scan.cache.location")}
-              </span>
-              <span
-                className="min-w-0 flex-1 truncate font-mono text-micro text-ink-faint"
-                title={cache?.dir}
-              >
-                {cache?.dir ?? t("common.dash")}
-              </span>
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<FolderOpen size={12} />}
-                disabled={!IN_TAURI || !cache?.dir}
-                onClick={() => {
-                  if (cache?.dir) void openPathSafe(cache.dir);
-                }}
-              >
-                {t("scan.cache.openDir")}
+        {cacheError && (
+          <div className="settings-block">
+            <Callout tone="danger" icon={<AlertTriangle size={12} />}>{cacheError}</Callout>
+          </div>
+        )}
+        {confirmClear ? (
+          <SettingRow title={<span className="text-danger">{t("scan.cache.clearConfirmTitle")}</span>}
+            description={t("scan.cache.clearConfirmBody")} controls={<>
+              <Button size="sm" variant="ghost" onClick={() => setConfirmClear(false)} disabled={clearing}>
+                {t("common.cancel")}
               </Button>
-            </div>
+              <Button size="sm" variant="danger" loading={clearing} onClick={() => void doClear()}>
+                {t("scan.cache.clearConfirmYes")}
+              </Button>
+            </>} />
+        ) : (
+          <div className="settings-block settings-controls">
+            <Button size="sm" variant="danger" icon={<Trash2 size={12} />}
+              disabled={!IN_TAURI || scanBusy || clearing}
+              title={scanBusy ? t("scan.cache.busy") : undefined}
+              onClick={() => setConfirmClear(true)}>
+              {clearing ? t("scan.cache.clearing") : t("scan.cache.clear")}
+            </Button>
           </div>
+        )}
+      </SettingGroup>
 
-          {cacheError && (
-            <div className="px-4 py-2.5">
-              <Callout tone="danger" icon={<AlertTriangle size={12} />}>
-                {cacheError}
-              </Callout>
-            </div>
-          )}
-
-          {/* 清空：破坏性操作，二次确认 + 说明后果 */}
-          <div className="px-4 py-2.5">
-            {confirmClear ? (
-              <div className="anim-page space-y-2 rounded-[var(--radius-control)] bg-destructive/10 p-3">
-                <p className="text-meta font-medium text-destructive">
-                  {t("scan.cache.clearConfirmTitle")}
-                </p>
-                <p className="text-micro leading-relaxed text-destructive/90">
-                  {t("scan.cache.clearConfirmBody")}
-                </p>
-                <div className="flex justify-end gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setConfirmClear(false)}
-                    disabled={clearing}
-                  >
-                    {t("common.cancel")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    loading={clearing}
-                    onClick={() => void doClear()}
-                  >
-                    {t("scan.cache.clearConfirmYes")}
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex justify-end">
-                <Button
-                  size="sm"
-                  variant="danger"
-                  icon={<Trash2 size={12} />}
-                  disabled={
-                    !IN_TAURI || scanBusy || clearing
-                  }
-                  // 扫描中禁用时用 title 说明原因，否则用户只看到一个灰按钮
-                  title={scanBusy ? t("scan.cache.busy") : undefined}
-                  onClick={() => setConfirmClear(true)}
-                >
-                  {clearing ? t("scan.cache.clearing") : t("scan.cache.clear")}
-                </Button>
-              </div>
-            )}
-          </div>
-        </div>
-      </Section>
-
-      {/*
-        ── 两个独立开关：复筛 / 拖放目录 ──
-        各自只有一个布尔项，分开成节时「标题 + 一句话说明 + 一张卡」比开关本身还高，
-        两节叠起来接近半屏。合成一张卡后仍是两个独立开关，纵向只花两行。
-
-        不套 `Section`：这两项没有共同的分组语义（一个是扫描策略，一个是交互方式），
-        硬起一个标题只会多一行字。行自己的标签已经说清了在开关什么。
-        同一页里 `Rules.tsx` 的说明卡也是这个形态。
-      */}
-      <div className="card-module px-4">
-        <SwitchField
-          label={t("scan.recheck.label")}
-          hint={
-            extraSources.length > 0
-              ? `${t("scan.recheck.hint")} ${extraSources.join("、")}`
-              : t("scan.recheck.hint")
-          }
-          checked={config.recheck.enabled}
-          onChange={(v) => void setRecheck(v)}
-        />
-        <SwitchField
-          label={t("scan.dropzone.label")}
-          hint={t("scan.dropzone.hint")}
+      <div className="settings-switches">
+        <SwitchField label={t("scan.recheck.label")} hint={t("scan.recheck.hint")}
+          checked={config.recheck.enabled} onChange={(v) => void setRecheck(v)} />
+        <SwitchField label={t("scan.dropzone.label")} hint={t("scan.dropzone.hint")}
           checked={config.ui.allow_drag_drop}
-          onChange={(v) =>
-            void patchConfig((c) => {
-              c.ui.allow_drag_drop = v;
-            })
-          }
-          last
-        />
+          onChange={(v) => void patchConfig((c) => { c.ui.allow_drag_drop = v; })} last />
       </div>
 
-      {/*
-        内置客户端名单：只产 Hint 证据，不替用户下结论。
-        所以这里给的说明必须让用户明白「它只是个提示，不是判定」——
-        否则用户会以为关掉它就能改变分类结果。
-      */}
-      <div className="card-module px-4">
-        <SwitchField
-          label={t("scan.clientList.label")}
-          hint={t("scan.clientList.hint")}
-          checked={config.client_list.enabled}
-          onChange={(v) =>
-            void patchConfig((c) => {
-              c.client_list.enabled = v;
-            })
-          }
-          last
-        />
-        <div className="flex flex-wrap items-center gap-2 py-2.5">
-          <p className="min-w-0 flex-1 text-micro leading-relaxed text-muted-foreground">
-            {listStatus
-              ? t("scan.clientList.stats", {
-                  active: listStatus.active,
-                  excepted: listStatus.excepted,
-                })
-              : listError
-                ? t("scan.clientList.unavailable", { detail: listError })
-                : t("scan.clientList.loading")}
-          </p>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<RotateCcw size={12} />}
-            onClick={() => void onResetList()}
-          >
-            {t("scan.clientList.reset")}
-          </Button>
+      <SettingGroup title={t("scan.clientList.label")} description={t("scan.clientList.hint")}
+        action={<Button size="sm" variant="ghost" icon={<RotateCcw size={12} />} onClick={() => void onResetList()}>
+          {t("scan.clientList.reset")}
+        </Button>}>
+        <div className="settings-block space-y-1 text-meta text-ink-muted">
+          <p>{listStatus
+            ? t("scan.clientList.stats", { active: listStatus.active, excepted: listStatus.excepted })
+            : listError
+              ? t("scan.clientList.unavailable", { detail: listError })
+              : t("scan.clientList.loading")}</p>
+          {listStatus && <p>{listStatus.source === "custom" ? t("scan.clientList.custom") : t("scan.clientList.builtin")}</p>}
+          {listStatus?.warning && <p role="status">{listStatus.warning}</p>}
         </div>
-      </div>
+      </SettingGroup>
     </div>
+  );
+}
+
+function ScanChoice({ label, selected, custom, onClick }: {
+  label: string;
+  selected: boolean;
+  custom?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className={custom ? "scan-choice scan-choice-custom" : "scan-choice"}
+      aria-label={label} aria-pressed={selected} onClick={onClick}>
+      <span className="scan-choice-label">{label}</span>
+      <span className="scan-choice-status" aria-hidden="true">
+        {selected && <><Check size={12} /><span>{t("scan.controls.selected")}</span></>}
+      </span>
+    </button>
   );
 }

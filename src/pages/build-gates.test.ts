@@ -31,11 +31,6 @@ function javaMeetsRequirement(
   return selected.major >= required;
 }
 
-/** 本程序能自动生成服务端的加载器。Quilt 与 unknown 都不行 */
-function loaderSupported(loader: Loader): boolean {
-  return loader === "fabric" || loader === "forge" || loader === "neo-forge";
-}
-
 function javaRuntime(major: number): JavaRuntime {
   return {
     path: `C:/java${major}/bin/java.exe`,
@@ -47,10 +42,17 @@ function javaRuntime(major: number): JavaRuntime {
   };
 }
 
-function instance(gameVersion: string, loader: Loader, required: number | null): ClientInstance {
+function instance(
+  gameVersion: string,
+  loader: Loader,
+  required: number | null,
+  autoInstall: ClientInstance["loader_capabilities"]["auto_install"] = "supported",
+): ClientInstance {
   return {
     root: "D:/整合包",
     loader,
+    loader_capabilities: { recognized: loader !== "unknown", can_classify: true, auto_install: autoInstall },
+    warnings: [],
     loader_version: "0.15.0",
     game_version: gameVersion,
     mods_count: 128,
@@ -83,7 +85,7 @@ describe("Java 版本门槛", () => {
     expect(javaMeetsRequirement(null, null)).toBe(true);
   });
 
-  it("整张 Java 版本表逐条对照（memory.md 第七节的硬事实）", () => {
+  it("整张 Java 版本表逐条对照游戏版本要求", () => {
     const table: [string, number, number][] = [
       ["1.16.5", 8, 8],
       ["1.17.1", 16, 16],
@@ -103,30 +105,6 @@ describe("Java 版本门槛", () => {
   });
 });
 
-describe("加载器支持门槛", () => {
-  it("Fabric / Forge / NeoForge 支持", () => {
-    expect(loaderSupported("fabric")).toBe(true);
-    expect(loaderSupported("forge")).toBe(true);
-    // ⚠ 是 "neo-forge"（kebab-case），不是 "neoforge"
-    expect(loaderSupported("neo-forge")).toBe(true);
-  });
-
-  it("Quilt 不支持（文档已确定阻断）", () => {
-    expect(loaderSupported("quilt")).toBe(false);
-  });
-
-  it("unknown 不支持", () => {
-    expect(loaderSupported("unknown")).toBe(false);
-  });
-
-  it("neo-forge 与 neoforge 是两回事：后者不被识别", () => {
-    // 这一条钉的是 memory.md 9.2 那个白屏事故的同源错误：
-    // 后端 serde 序列化出的是 kebab-case。若哪天有人把前端类型改回
-    // "neoforge"，这条会失败，从而在编译/测试期暴露，而不是等到用户白屏。
-    expect(loaderSupported("neoforge" as Loader)).toBe(false);
-  });
-});
-
 describe("两个门槛的组合", () => {
   /** 组件里 canBuild 的等价判定（不含 UI 态如 building / IN_TAURI） */
   function canBuild(
@@ -135,15 +113,21 @@ describe("两个门槛的组合", () => {
     javaRiskAccepted: boolean,
   ): boolean {
     if (!inst) return false;
-    if (!loaderSupported(inst.loader)) return false;
+    if (inst.loader_capabilities.auto_install !== "supported") return false;
     const meets = javaMeetsRequirement(inst.required_java, selected);
     return meets || javaRiskAccepted;
   }
 
   it("Quilt 实例即使 Java 完全匹配也不能开始搭建", () => {
-    expect(canBuild(instance("1.20.1", "quilt", 17), javaRuntime(17), false)).toBe(false);
+    expect(canBuild(instance("1.20.1", "quilt", 17, "unsupported-quilt"), javaRuntime(17), false)).toBe(false);
     // 逃生舱不该绕过加载器门槛——那只对 Java 版本有效
-    expect(canBuild(instance("1.20.1", "quilt", 17), javaRuntime(17), true)).toBe(false);
+    expect(canBuild(instance("1.20.1", "quilt", 17, "unsupported-quilt"), javaRuntime(17), true)).toBe(false);
+  });
+
+  it("未知加载器仍可分类，但无自动安装能力", () => {
+    const unknown = instance("1.20.1", "unknown", 17, "unknown-loader");
+    expect(unknown.loader_capabilities.can_classify).toBe(true);
+    expect(canBuild(unknown, javaRuntime(17), false)).toBe(false);
   });
 
   it("Java 偏低默认不能搭建", () => {

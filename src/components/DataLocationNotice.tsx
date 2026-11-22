@@ -142,7 +142,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
             type="button"
             onClick={dismiss}
             aria-label={t("common.close")}
-            className="flex size-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-surface-hover hover:text-ink"
+            className="flex size-7 items-center justify-center rounded-[var(--radius-control)] text-ink-faint transition-colors hover:bg-surface-hover hover:text-ink"
           >
             <X size={14} />
           </button>
@@ -153,7 +153,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
           <p className="text-meta text-ink-muted">{t("dataLoc.intro")}</p>
 
           {/* 数据目录路径 */}
-          <div className="space-y-1 rounded-md bg-sunken px-3 py-2">
+          <div className="space-y-1 rounded-[var(--radius-control)] bg-sunken px-3 py-2">
             <div className="text-micro text-ink-faint">{t("dataLoc.dataDir")}</div>
             <div className="selectable break-all font-mono text-micro leading-relaxed">
               {report.dataDir}
@@ -185,7 +185,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                 {report.known.map((e) => (
                   <span
                     key={e.name}
-                    className="rounded bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
+                    className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
                   >
                     {e.name}
                     {!e.isDir && e.size > 0 ? ` · ${formatSize(e.size)}` : ""}
@@ -204,7 +204,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                 {report.unknown.map((e) => (
                   <span
                     key={e.name}
-                    className="rounded bg-faint px-1.5 py-0.5 font-mono text-micro"
+                    className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro"
                   >
                     {e.name}
                   </span>
@@ -226,7 +226,7 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                 {report.sibling.map((e) => (
                   <span
                     key={e.name}
-                    className="rounded bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
+                    className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
                     title={e.isDir ? t("dataLoc.isDir") : formatSize(e.size)}
                   >
                     {e.name}

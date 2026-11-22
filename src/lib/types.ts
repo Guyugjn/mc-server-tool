@@ -26,11 +26,11 @@ import { t } from "../i18n";
  */
 export type Loader = "fabric" | "quilt" | "forge" | "neo-forge" | "unknown";
 
-/** 服务端必要性。三类而不是两类，把「不确定」显式建模 */
-export type SideRequirement = "both-sides" | "display-only" | "unresolved";
+/** 服务端必要性。区分「服务端可选」与「证据不足」 */
+export type SideRequirement = "both-sides" | "display-only" | "server-optional" | "unresolved";
 
 /** 证据可信度 */
-export type Confidence = "hint" | "probable" | "certain";
+export type Confidence = "hint" | "probable" | "curated" | "verified" | "certain";
 
 /** 界面主题 */
 export type Theme = "dark" | "light";
@@ -39,16 +39,18 @@ export type Theme = "dark" | "light";
 export type Density = "comfortable" | "compact";
 
 /** 分类结果落地方式 */
-export type OutputMode = "subdir" | "sibling";
 
 /* ───────────────────────── 判定模型 ───────────────────────── */
 
 /** 一条证据 */
 export interface Evidence {
   provider: string;
+  /** 旧档案可缺省；仅有结构化状态时才显示来源失败一类的原因。 */
+  kind?: "data" | "not-found" | "network-error" | "rate-limited" | "captcha" | "local-error";
   provider_label: string;
   supports: SideRequirement | null;
   confidence: Confidence;
+  scope?: "archive";
   rationale: string;
   reference?: string;
   elapsed_ms: number;
@@ -94,6 +96,10 @@ export interface ModProfile {
   verdict: Verdict;
   /** 是否被手动改判覆盖过 */
   overridden: boolean;
+  /** 完整内容摘要，用于精确文件作用域；旧快照可缺省。 */
+  file_sha256?: string | null;
+  dependency_details?: unknown[];
+  bundled_mods?: { mod_id: string; version: string }[];
 }
 
 /** 扫描汇总 */
@@ -101,6 +107,8 @@ export interface ScanSummary {
   total: number;
   both_sides: number;
   display_only: number;
+  /** 旧扫描结果未记录时视为 0。 */
+  server_optional?: number;
   unresolved: number;
   contested: number;
   damaged: number;
@@ -131,6 +139,10 @@ export type TaskStatus =
  * 每个字段都对应界面上的一个可见元素，缺一项就会退化成
  * 「点了没反应 / 不知道失败了没 / 不知道能不能重试」。
  */
+export type StageEstimate =
+  | { state: "sampling"; expiresAt: number }
+  | { state: "estimated"; remainingMs: number; expiresAt: number };
+
 export interface TaskState {
   status: TaskStatus;
   /** 当前阶段的人话描述 */
@@ -169,6 +181,7 @@ export function idleTask(): TaskState {
 
 /** 扫描阶段 */
 export type ScanStage =
+  | { kind: "preparing" }
   | { kind: "enumerating"; found: number }
   | { kind: "reading-metadata"; done: number; total: number; current: string }
   | { kind: "local-verdict"; done: number; total: number }
@@ -178,9 +191,11 @@ export type ScanStage =
       done: number;
       total: number;
     }
+  | { kind: "online-progress"; done: number; total: number }
   | { kind: "retrying"; attempt: number; max: number; current: string }
   | { kind: "rechecking"; done: number; total: number }
-  | { kind: "finished"; total: number };
+  | { kind: "finished"; total: number }
+  | { kind: "finalizing"; total: number };
 
 /** 进度事件 */
 export interface ProgressPayload {
@@ -213,8 +228,13 @@ export interface ScanResult {
   directory: string;
   /** 本次实际是否只扫描子集；历史结果可缺省。 */
   partial?: boolean;
+  /** 本次实际读取的文件数；局部重扫不计入从旧快照保留的档案。 */
+  processed?: number;
   /** 扫描已完成但结果保存等后续步骤失败；旧结果文件可缺省此字段。 */
   warnings?: string[];
+  output_directory?: string;
+  output_report?: OutputReport;
+  output_error?: string;
 }
 
 /* ───────────────────────── 缓存 ───────────────────────── */
@@ -229,6 +249,7 @@ export interface CacheClearReport {
   memory_entries: number;
   disk_files: number;
   disk_bytes: number;
+  disk_entries: number;
 }
 
 export interface CacheInfo {
@@ -236,7 +257,7 @@ export interface CacheInfo {
   dir: string;
   /** 磁盘占用字节数 */
   bytes: number;
-  /** 条目数（cache 目录下的文件数） */
+  /** 磁盘上的已知缓存文件数 */
   entries: number;
   /** 当前进程内存中的缓存条目数。 */
   memory_entries?: number;
@@ -246,53 +267,16 @@ export interface CacheInfo {
 
 /* ───────────────────────── 配置 ───────────────────────── */
 
-/**
- * 皮肤：一整套语义配色。
- *
- * 按「工作场景的气质」命名，而不是按颜色描述——这个工具是长时间
- * 盯表格干活的，用户选的其实是工作状态。前五套深色、后五套浅色；
- * 选它时会顺手把 `theme` 同步过去。标识与 Rust `Skin` 的序列化值、
- * CSS 的 `data-skin` 属性逐字一致。
- */
-export type Skin =
-  | "graphite"
-  | "harbor"
-  | "moss"
-  | "clay"
-  | "carbon"
-  | "paper"
-  | "frost"
-  | "blush"
-  | "cream"
-  | "lavender";
+import type { Skin } from "./skins";
+export type { Skin } from "./skins";
 
-/** 玻璃材质：毛玻璃 / 液态玻璃两档。只管质感，不管透明度。 */
+/** 旧配置材质标识；运行与保存统一为毛玻璃。 */
 export type Material = "frosted" | "liquid";
 
 /** 背景图的铺排方式 */
 export type BackgroundFit = "cover" | "contain" | "tile" | "stretch";
 
-/**
- * 自定义背景。
- *
- * ── 五个显示参数各管什么，别混 ──
- *
- * | 字段 | 作用对象 | 调大之后 |
- * |---|---|---|
- * | `opacity` | **图片自身**的不透明度 | 图更实；调小则透出画布底色 |
- * | `dim` | 背景图上的**压暗遮罩** | 图更暗，文字更清楚 |
- * | `backdrop_blur` | **背景图本身**的高斯模糊 | 图更虚，只当氛围层 |
- * | `card_opacity` | **卡片/侧栏**底色的不透明度 | 卡片更实；调小则背景从卡片里透出来 |
- * | `blur` | 背景层额外磨砂 | 增加少量背景模糊 |
- *
- * `blur` 对应 0–20px 玻璃模糊；`backdrop_blur` 对应 0–40px 背景模糊。
- *
- * ⚠ `opacity` 与 `card_opacity` 是**两个不同的旋钮**，别合并：
- * - `opacity` 决定「壁纸本身多醒目」——调到 0 等于关掉背景；
- * - `card_opacity` 决定「卡片多实」——调到 1 卡片完全不透明，背景只剩缝里可见。
- * 两者相乘才是最终观感。合并成一个滑杆会让「想看清文字」和「想看壁纸」
- * 这两个相反的诉求绑死，用户永远调不到中间态。
- */
+/** 自定义壁纸；卡片材质参数仅保留旧配置兼容。 */
 export interface BackgroundConfig {
   /** 是否启用。关掉时文件仍保留，方便再打开 */
   enabled: boolean;
@@ -301,13 +285,13 @@ export interface BackgroundConfig {
   fit: BackgroundFit;
   /** 0–1，背景图上的主题色遮罩。默认 0.10 */
   dim: number;
-  /** 0–1，玻璃模糊强度。默认 0.12，上限 20px */
+  /** 旧配置兼容字段，固定为 0.12。 */
   blur: number;
   /** 0–1，图片自身的不透明度。默认 1；0 是合法值（等于关掉背景） */
   opacity: number;
   /** 0–1，背景图自身的高斯模糊。默认 0（不模糊） */
   backdrop_blur: number;
-  /** 0–1，卡片与侧栏底色的不透明度。默认 0.62；下限 0.12（见 Rust 侧注释） */
+  /** 旧配置兼容字段，固定为 0.62。 */
   card_opacity: number;
 }
 
@@ -323,7 +307,7 @@ export interface BackgroundConfig {
  *
  * ⚠ 字段名与 Rust 侧 `PaletteTokens` 的 `#[serde(rename_all = "camelCase")]`
  * 逐字对应。两边不一致不会报错，只会让某个令牌**静默不生效**
- * ——这正是 memory.md 7.2 记过的那类问题，改字段名时两边一起改。
+ * 因此修改字段名时必须同步两端契约。
  */
 export interface PaletteTokens {
   /** 品牌色：图标、边框、选中态、焦点环 */
@@ -354,16 +338,11 @@ export interface UiConfig {
   compact_layout?: boolean;
   /** 皮肤：一整套语义配色。 */
   skin: Skin;
-  /** 玻璃材质：毛玻璃 / 液态玻璃。 */
+  /** 旧配置兼容字段，固定为 frosted。 */
   material: Material;
-  /**
-   * 是否启用玻璃。
-   *
-   * 关掉之后界面是不透明纯色：壁纸被完全遮住、不做背景模糊、
-   * 也不参与壁纸文字采样。**材质会保留**，下次打开就回来。
-   */
+  /** 旧配置兼容字段，固定为 true。 */
   glass: boolean;
-  /** 轻量模式只关闭昂贵视觉效果，不改壁纸、玻璃或材质选择。 */
+  /** 旧配置兼容字段，固定为 false。 */
   lightweight: boolean;
   background: BackgroundConfig;
   /** 首次引导是否已完成 */
@@ -381,15 +360,6 @@ export interface UiConfig {
 export interface PathConfig {
   /** 上次扫描的 mods 目录 */
   last_mods_dir: string | null;
-  output_mode: OutputMode;
-  /** 三个落地目录。为 null 时由 output_mode 推导默认值 */
-  server_out_dir: string | null;
-  client_out_dir: string | null;
-  pending_out_dir: string | null;
-  /** 上次导出报告的目标目录 */
-  last_export_dir: string | null;
-  /** 上次生成服务端的输出目录 */
-  last_build_dir: string | null;
   /** 上次选择的客户端实例目录 */
   last_client_root: string | null;
 }
@@ -469,6 +439,16 @@ export interface RuleSetView {
   client_entrypoint_hints: string[];
 }
 
+export type OverrideScope = "file" | "version-loader" | "all";
+
+export interface OverrideContext {
+  scope: OverrideScope;
+  mod_version?: string | null;
+  loader?: Loader | null;
+  file_sha256?: string | null;
+  profile_id?: string;
+}
+
 /** 一条手动改判记录 */
 export interface OverrideEntry {
   /** 模组 ID，如 jei。空字符串表示该 jar 没有可用的模组 ID */
@@ -480,6 +460,11 @@ export interface OverrideEntry {
   created_at: string;
   /** 最近一次被扫描命中的时刻，ISO 8601。从未命中时为 null */
   last_used_at: string | null;
+  /** 旧记录未含作用域时按全部版本解释。 */
+  scope?: OverrideScope;
+  mod_version?: string | null;
+  loader?: Loader | null;
+  file_sha256?: string | null;
 }
 
 /* ───────────────────────── 通知 ───────────────────────── */
@@ -521,6 +506,8 @@ export interface ServerPropertiesDefaults {
 
 /** 生成服务端配置 */
 export interface ServerBuildConfig {
+  /** 优先镜像下载有官方摘要的服务端资源，失败回官方；缺省开启。 */
+  installer_mirror?: boolean;
   jvm: JvmConfig;
   properties: ServerPropertiesDefaults;
   /** 默认勾选复制哪些目录 */
@@ -533,6 +520,7 @@ export interface ServerBuildConfig {
 
 /** 应用的全部配置 */
 export interface Config {
+  scan_mode?: "fast" | "full";
   version: number;
   sources: SourceConfig[];
   recheck: RecheckConfig;
@@ -546,7 +534,7 @@ export interface Config {
   scan: ScanConfig;
   server: ServerBuildConfig;
   overrides: OverrideEntry[];
-  /** 内置客户端名单的开关 */
+  /** 兼容旧配置；实际开关以 sources 中的本地名单来源为准。 */
   client_list: ClientListConfig;
 }
 
@@ -561,7 +549,13 @@ export interface SourceView {
   label: string;
   enabled: boolean;
   order: number;
-  prerequisite: string | null;
+  note: string;
+  default_enabled: boolean;
+  local: boolean;
+  /** 具备有效证据时可达到的最高裁决档位。 */
+  verdict_priority: "hint" | "curated" | "verified";
+  proxy_may_be_needed: boolean;
+  may_require_verification: boolean;
   concurrency: number;
 }
 
@@ -588,17 +582,10 @@ export interface UpdateCheck {
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
-/** 落地计划 */
-export interface OutputPlan {
+/** 分类复制仅提交来源和覆盖授权，目标由后端决定。 */
+export interface OutputRequest {
   mods_dir: string;
-  mode: OutputMode;
-  server_dir: string;
-  client_dir: string;
-  pending_dir: string;
-  /** 目标已存在同名文件时是否覆盖 */
   overwrite: boolean;
-  /** 只预览不实际复制 */
-  dry_run: boolean;
 }
 
 /** 单个待复制项 */
@@ -617,7 +604,7 @@ export interface OutputPreview {
   /** 目标已存在同名文件的数量 */
   conflicts: number;
   /** 目标目录路径，供界面展示 */
-  targets: { server: string; client: string; pending: string };
+  targets: { root: string; server: string; client: string; optional: string; pending: string };
 }
 
 /** 落地结果 */
@@ -653,6 +640,7 @@ export interface CopyableDir {
   bytes: number;
   /** 是否默认勾选 */
   recommended: boolean;
+  loader_managed: boolean;
 }
 
 /** 客户端实例探测结果 */
@@ -666,11 +654,18 @@ export interface ClientInstance {
   /** 需要 Java 主版本 */
   required_java: number | null;
   dirs: CopyableDir[];
+  loader_capabilities: {
+    recognized: boolean;
+    can_classify: boolean;
+    auto_install: "supported" | "unsupported-quilt" | "unknown-loader";
+  };
+  warnings: string[];
 }
 
 /** 构建阶段 */
 export type BuildStage =
   | { kind: "precheck"; message: string }
+  | { kind: "advisory"; message: string }
   | { kind: "resolve-loader"; loader: Loader }
   | { kind: "download-installer"; url: string; done: number; total: number }
   | { kind: "install-server"; message: string }
@@ -681,7 +676,7 @@ export type BuildStage =
   | { kind: "verify-launch"; message: string }
   | { kind: "packaging"; message: string }
   | { kind: "done"; out_dir: string; zip: string | null }
-  | { kind: "failed"; stage_label: string; error: string; retryable: boolean };
+  | { kind: "failed"; stage_label: string; error: string; retryable: boolean; cancelled: boolean };
 
 /** 构建进度事件 */
 export interface BuildProgressPayload {
@@ -694,7 +689,6 @@ export interface BuildRequest {
   client_root: string;
   /** 选择复制的客户端存档名称；不选择时为 null。 */
   world_name: string | null;
-  out_dir: string;
   loader: Loader;
   loader_version: string | null;
   game_version: string | null;
@@ -728,12 +722,38 @@ export interface BuildRequest {
   accept_java_risk: boolean;
   /** 明确确认保留待确认项；后端仍校验完整扫描标识。 */
   include_unresolved?: boolean;
+  include_optional?: boolean;
   classification_run_id?: number;
   classification_finished_at?: string;
-  /** 要装进服务端的模组文件名，含已确认保留的待确认项。 */
+  /** 本次选择的初始名单；后端按完整扫描和依赖决定最终复制项。 */
   server_mods: string[];
   /** 已根据完整分类确定名单；此时空数组明确表示不复制任何模组。 */
   server_mods_resolved: boolean;
+  dependency_preflight_token?: string;
+}
+
+export interface MixinCandidate {
+  file_name: string;
+  config_path: string;
+  match_kind: string;
+  matched: string;
+  rationale: string;
+}
+
+export interface LaunchAttempt {
+  attempt_id: string;
+  phase: "configuration" | "verification";
+  duration_ms: number;
+  exit_code: number | null;
+  termination_reason: "ready" | "configuration-generated" | "exited-before-ready" | "abnormal-exit" | "timed-out" | "forced-stop" | "cancelled" | "infrastructure-error";
+  log_truncated: boolean;
+  observation_path: string;
+  reached_done: boolean;
+  eula_generated: boolean;
+  properties_generated: boolean;
+  forced_stop: boolean;
+  log_path: string;
+  failure: string | null;
 }
 
 /** 开服检测失败的结构化诊断 */
@@ -754,6 +774,8 @@ export interface LaunchDiagnosis {
   log_text: string;
   /** 日志文件在磁盘上的路径 */
   log_path: string;
+  mixin_candidates?: MixinCandidate[];
+  warnings?: string[];
 }
 
 /** 内置客户端名单的展示状态 */
@@ -766,6 +788,8 @@ export interface ClientListStatus {
   excepted: number;
   /** 名单文件路径 */
   path: string;
+  source: "custom" | "builtin";
+  warning: string | null;
 }
 
 /** 一条复制规格：把「复制哪些目录」升级成「按规格装配」 */
@@ -787,7 +811,10 @@ export interface BuildResult {
   run_id: number;
   out_dir: string;
   zip_path: string | null;
+  install_log?: string | null;
   copied_mods: number;
+  /** 初始生成时按本轮确认带入的待确认文件数，旧回执可能缺失。 */
+  included_unresolved?: number;
   copied_configs: number;
   warnings: string[];
   /** 是否真的启动验证过并等到就绪标志 */
@@ -798,7 +825,87 @@ export interface BuildResult {
   launch_failed: boolean;
   /** 失败诊断，只有 launch_failed 为 true 时才有值 */
   diagnosis: LaunchDiagnosis | null;
+  launch_attempts?: LaunchAttempt[];
+  /** 仅本次保留输出目录且后端已绑定修复会话时为真。 */
+  repair_available?: boolean;
 }
+
+export interface LaunchRepairChange {
+  kind: "move-aside" | "restore" | "script-aside";
+  file_name: string;
+  sha256: string;
+  reason: string;
+  from: string;
+  to: string;
+}
+
+/** 路径、证据、动作仅用于展示；确认和撤销只回传不透明标识。 */
+export interface LaunchRepairView {
+  run_id: number;
+  attempt_id: string;
+  round: number;
+  max_rounds: number;
+  action: (LaunchRepairChange & { plan_id: string }) | null;
+  stop_reason: string | null;
+  undo_plan_id: string | null;
+  history: Array<LaunchRepairChange & { round: number; attempt_id: string; undone: boolean }>;
+  attempts: LaunchAttempt[];
+  log_path: string | null;
+}
+
+export interface DependencyPreflightFinding {
+  kind: string;
+  severity: "error" | "warning" | "unknown";
+  mod_id: string;
+  file_name: string;
+  dependency_id: string;
+  required_version: string | null;
+  actual_version: string | null;
+  message: string;
+}
+
+export interface DependencyPreflightReport {
+  required_optional_files?: string[];
+  token: string;
+  checked_mods: number;
+  findings: DependencyPreflightFinding[];
+}
+
+export interface PackImportProgress {
+  run_id: number;
+  phase: "preparing" | "extracting" | "resolving" | "downloading" | "verifying" | "finished";
+  current: string | null;
+  completed: number;
+  total: number;
+  reused: number;
+  workspace: string | null;
+}
+
+export interface PackImportFailure {
+  message: string;
+  retryable: boolean;
+  cancelled: boolean;
+  workspace: string | null;
+  completed: number;
+  total: number;
+  reused: number;
+}
+
+export interface PackImportResult {
+  run_id: number;
+  workspace: string;
+  instance_root: string;
+  format: "mrpack" | "curseforge";
+  name: string;
+  game_version: string;
+  loader: Loader;
+  loader_version: string;
+  files: number;
+  reused: number;
+  warnings: string[];
+}
+
+export interface CredentialStatus { configured: boolean; scan_allowed: boolean }
 
 /* ───────────────────────── 环境自检 ───────────────────────── */
 
@@ -819,7 +926,7 @@ export interface SelfCheckReport {
 /* ───────────────────────── 展示用元数据 ───────────────────────── */
 
 /**
- * 三分类的展示配置。
+ * 分类的展示配置。
  *
  * `label` 与 `advice` 做成函数而不是字符串：它们要经过 `t()` 取文案，
  * 而 `t()` 必须在运行时调用（将来切语言时才拿得到当前语言包的值）。
@@ -829,21 +936,31 @@ export interface SelfCheckReport {
  */
 export const SIDE_META: Record<
   SideRequirement,
-  { label: () => string; advice: () => string; tone: string; dot: string }
+  { label: () => string; advice: () => string; tone: string; dot: string; badge: "keep" | "drop" | "neutral" | "unsure" }
 > = {
   "both-sides": {
     label: () => t("side.both"),
     advice: () => t("side.bothAdvice"),
+    badge: "keep",
     tone: "text-keep",
     dot: "bg-keep",
   },
   "display-only": {
     label: () => t("side.client"),
     advice: () => t("side.clientAdvice"),
+    badge: "drop",
     tone: "text-drop",
     dot: "bg-drop",
   },
+  "server-optional": {
+    label: () => t("side.optional"),
+    advice: () => t("side.optionalAdvice"),
+    badge: "neutral",
+    tone: "text-ink-muted",
+    dot: "bg-ink-faint",
+  },
   unresolved: {
+    badge: "unsure",
     label: () => t("side.unresolved"),
     advice: () => t("side.unresolvedAdvice"),
     tone: "text-unsure",
@@ -856,6 +973,8 @@ export const CONFIDENCE_META: Record<
   { label: () => string; tone: string }
 > = {
   certain: { label: () => t("conf.certain"), tone: "text-keep" },
+  verified: { label: () => t("conf.verified"), tone: "text-keep" },
+  curated: { label: () => t("conf.curated"), tone: "text-unsure" },
   probable: { label: () => t("conf.probable"), tone: "text-unsure" },
   hint: { label: () => t("conf.hint"), tone: "text-ink-faint" },
 };
@@ -899,6 +1018,10 @@ export function primaryEvidence(p: ModProfile): Evidence | null {
   return sorted[0] ?? null;
 }
 
+const CONFIDENCE_RANK: Record<Confidence, number> = {
+  hint: 0, probable: 1, curated: 2, verified: 3, certain: 4,
+};
+
 function confidenceRank(c: Confidence): number {
-  return c === "certain" ? 2 : c === "probable" ? 1 : 0;
+  return CONFIDENCE_RANK[c] ?? 0;
 }

@@ -16,6 +16,23 @@ describe("前端结构回归", () => {
     }
   });
 
+  it("基础UI不反向依赖业务store或桌面bridge", () => {
+    const source = readFileSync("src/components/ui.tsx", "utf8");
+    expect(source).not.toMatch(/from\s+["'][^"']*(?:store\/app|lib\/bridge)["']/);
+  });
+
+  it("JVM生成与完整展示引用同一份策略声明", () => {
+    const frontend = readFileSync("src/pages/settings/Server.tsx", "utf8");
+    const backend = readFileSync("crates/triage-config/src/lib.rs", "utf8");
+    const policy = JSON.parse(readFileSync("src/lib/jvm-policy.json", "utf8"));
+    expect(policy).toEqual({ g1gc_args: ["-XX:+UseG1GC"] });
+    expect(frontend).toContain('import jvmPolicy from "../../lib/jvm-policy.json"');
+    expect(frontend).toContain("jvmPolicy.g1gc_args.map(");
+    expect(frontend).not.toMatch(/g1gc_args\.(?:slice|filter)|PRESET_PREVIEW|previewTail/);
+    expect(backend).toContain('include_str!("../../../src/lib/jvm-policy.json")');
+    expect(backend).toContain("out.extend(JVM_POLICY.g1gc_args.iter().cloned())");
+  });
+
   it("字节展示仅使用统一大小格式化，覆盖四档单位", () => {
     const 源码 = readFileSync("src/components/DataLocationNotice.tsx", "utf8");
     expect(源码).not.toContain("formatBytes");

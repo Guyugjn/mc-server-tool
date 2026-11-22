@@ -191,6 +191,7 @@ describe("summaryStats", () => {
     const s = summaryStats(summary);
     expect(s).toMatchObject({
       total: 128,
+      serverOptional: 0,
       bothSides: 72,
       displayOnly: 44,
       unresolved: 12,

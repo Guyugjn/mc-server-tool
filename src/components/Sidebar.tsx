@@ -24,8 +24,7 @@
  * 1. 宽度走 `--sidebar-w` 变量（默认 200，窄窗口 176 由 CSS 断点改）；
  * 2. 导航项带 `aria-current="page"`；
  * 3. 选中项的**图标与文字同时变主色**，左侧竖线保留；
- * 4. 待确认数量改成**带文字的徽章**——只有一个数字时，
- *    用户不知道它在数什么；
+ * 4. 待确认数量用数字徽标，完整说明保留在悬停提示和无障碍描述中；
  * 5. 底部摘要改成明确的状态区（「上次扫描 / 128 个模组 · 12 个待确认」）；
  * 6. **品牌区搬到标题栏**。窗口改成无边框之后，标题栏是应用自己的，
  *    品牌（图标 + 名称 + 版本）放那里最自然；侧栏再放一遍会让同一屏
@@ -107,7 +106,6 @@ export function Sidebar() {
   const config = useApp((s) => s.config);
   const reduce = useReducedMotion();
 
-  const total = result?.summary.total ?? 0;
   const unresolved = result?.summary.unresolved ?? 0;
   const overrideCount = config?.overrides.length ?? 0;
 
@@ -181,13 +179,14 @@ export function Sidebar() {
           overrideCount={overrideCount}
         />
       ) : (
-        <nav ref={导航} className="relative flex flex-col gap-0.5 px-2 pt-3">
+        <nav ref={导航} className="relative flex flex-col gap-0.5 px-2 pt-2" aria-label={t("launcher.navigation")}>
           {指示器 && (
             <motion.span
               aria-hidden
-              className="pointer-events-none absolute left-2 w-[3px] rounded-r-full bg-brand"
+              className="nav-position-marker pointer-events-none absolute left-2 w-[3px] rounded-r-full bg-brand"
               initial={false}
-              animate={{ top: 指示器.top, height: 指示器.height }}
+              style={{ height: 指示器.height }}
+              animate={{ y: 指示器.top }}
               transition={
                 reduce
                   ? { duration: 0 }
@@ -198,12 +197,16 @@ export function Sidebar() {
           <div className="app-module-nav button-group-surface">
               {NAV_ITEMS.map(({ id, label, icon: Icon, hint }) => {
                 const active = module === id;
+                const pendingDescription = id === "classify" && unresolved > 0
+                  ? t("results.check.partUnresolved", { count: unresolved })
+                  : undefined;
                 return (
                   <button
                     key={id}
                     type="button"
                     onClick={() => setModule(id)}
                     title={hint}
+                    aria-description={pendingDescription}
                     /*
                      * `aria-current="page"` 让屏幕阅读器也能说出「当前在这一页」。
                      * 只靠底色与竖线，视觉用户能看出选中，非视觉用户完全无从得知。
@@ -246,19 +249,15 @@ export function Sidebar() {
                         active ? "shrink-0 text-brand" : "shrink-0 text-current"
                       }
                     />
-                    <span className="flex-1 text-left">{label}</span>
+                    <span className="min-w-0 flex-1 truncate text-left">{label}</span>
 
-                    {/*
-                      待确认数量：**带文字**的胶囊徽章。
-                      原先只有一个数字，用户不知道在数什么（是模组数？错误数？）；
-                      而且数字用 monospace 小号灰字，读起来像次要信息。
-                    */}
-                    {id === "classify" && unresolved > 0 && (
+                    {pendingDescription && (
                       <span
-                        className="shrink-0 rounded-full bg-unsure/15 px-1.5 py-px text-micro font-medium whitespace-nowrap text-unsure"
-                        title={t("results.stat.unresolved")}
+                        aria-hidden="true"
+                        className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-unsure/15 px-1 text-micro leading-none font-semibold whitespace-nowrap text-unsure tabular-nums"
+                        title={pendingDescription}
                       >
-                        {t("results.check.partUnresolved", { count: unresolved })}
+                        {unresolved}
                       </span>
                     )}
                   </button>
@@ -273,12 +272,9 @@ export function Sidebar() {
 
       {!inSettings && (
         <div className="px-3 pb-2">
-          <p className="mb-1 px-0.5 text-micro font-medium text-ink-faint">
-            {t("settings.group.ui")}
-          </p>
           <IconButton
             className="appearance-shortcut"
-            icon={<Palette size={14} />}
+            icon={<><Palette size={14} /><span className="launcher-appearance-label">{t("settings.tab.appearance")}</span></>}
             label={t("sidebar.openAppearance")}
             size="sm"
             onClick={() => {
@@ -289,36 +285,6 @@ export function Sidebar() {
         </div>
       )}
 
-      {/*
-        ⚠ 设置模式下**不渲染**这块状态区。
-        理由：设置页里「上次扫描 / 待确认」与当前正在做的事无关，
-        而它固定占掉约 60px（`py-3` + 两行 micro 文字）——
-        为设置分区留出更多空间。
-        退出设置后它会回来，信息一点没丢。
-      */}
-      {!inSettings && (
-        <div className="px-3.5 py-3">
-          {result ? (
-            <>
-              <p
-                className="truncate text-micro text-ink-faint"
-                title={t("sidebar.status.scanned", { count: total })}
-              >
-                {t("sidebar.status.scanned", { count: total })}
-              </p>
-              {unresolved > 0 && (
-                <p className="mt-0.5 truncate text-micro font-medium text-unsure">
-                  {t("results.check.partUnresolved", { count: unresolved })}
-                </p>
-              )}
-            </>
-          ) : (
-            <p className="truncate text-micro text-ink-faint">
-              {t("sidebar.status.never")}
-            </p>
-          )}
-        </div>
-      )}
     </aside>
   );
 }
@@ -422,9 +388,10 @@ function SettingsNav({
         {指示器 && (
           <motion.span
             aria-hidden
-            className="pointer-events-none absolute left-2 w-[3px] rounded-r-full bg-brand"
+            className="nav-position-marker pointer-events-none absolute left-2 w-[3px] rounded-r-full bg-brand"
             initial={false}
-            animate={{ top: 指示器.top, height: 指示器.height }}
+            style={{ height: 指示器.height }}
+            animate={{ y: 指示器.top }}
             transition={
               reduce
                 ? { duration: 0 }

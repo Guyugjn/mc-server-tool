@@ -1,13 +1,21 @@
 //! 有界的内存与磁盘两级缓存；克隆共享数据、清除代次及磁盘操作顺序。
 
-use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{
+    Arc, RwLock, RwLockReadGuard,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex;
 use triage_core::fingerprint::fingerprint;
+
+mod database;
+mod files;
+
+/// 查询响应专用数据库文件；不能按文件名删除。
+pub const QUERY_DATABASE_FILE: &str = "query-cache.redb";
 
 /// 来源、规范化查询及模组版本共同决定缓存身份。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,13 +42,18 @@ impl CacheKey {
         }
     }
 
+    #[cfg(test)]
     fn file_stem(&self) -> String {
+        format!("v2-fnv1a64-{:016x}", self.digest())
+    }
+
+    fn digest(&self) -> u64 {
         let mut bytes = Vec::new();
         for field in [&self.provider, &self.query, &self.version] {
             bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
             bytes.extend_from_slice(field.as_bytes());
         }
-        format!("v2-fnv1a64-{:016x}", fingerprint(&bytes))
+        fingerprint(&bytes)
     }
 }
 
@@ -92,77 +105,70 @@ impl CacheState {
 
 #[derive(Default)]
 struct DiskState {
-    files: HashMap<PathBuf, (SystemTime, u64)>,
-    oldest: BTreeSet<(SystemTime, PathBuf)>,
-    bytes: u64,
+    prepared: bool,
+    store: Option<database::Store>,
 }
 
-impl DiskState {
-    fn forget(&mut self, path: &Path) {
-        if let Some((modified, bytes)) = self.files.remove(path) {
-            self.oldest.remove(&(modified, path.to_path_buf()));
-            self.bytes -= bytes;
+struct DiskLocation {
+    path: PathBuf,
+    unavailable: AtomicBool,
+}
+
+impl DiskLocation {
+    fn prepare(&self, disk: &mut DiskState, ttl: Duration) -> bool {
+        if disk.prepared {
+            return true;
         }
-    }
-
-    fn record(&mut self, path: PathBuf, modified: SystemTime, bytes: u64) {
-        self.forget(&path);
-        self.oldest.insert((modified, path.clone()));
-        self.files.insert(path, (modified, bytes));
-        self.bytes += bytes;
-    }
-
-    fn remove_oldest(&mut self) -> bool {
-        let Some((_, path)) = self.oldest.first().cloned() else {
-            return false;
-        };
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        match database::Store::prepare(&self.path, ttl) {
+            Ok(store) => {
+                disk.store = store;
+                disk.prepared = true;
+                self.unavailable.store(false, Ordering::Release);
+                true
+            }
             Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "缓存维护删除失败");
-                return false;
-            }
-        }
-        self.forget(&path);
-        true
-    }
-
-    fn prune(&mut self, ttl: Duration, max_entries: usize, max_bytes: u64) {
-        while let Some((modified, _)) = self.oldest.first() {
-            let expired = modified.elapsed().map_or(true, |age| age > ttl);
-            if !expired && self.files.len() <= max_entries && self.bytes <= max_bytes {
-                break;
-            }
-            if !self.remove_oldest() {
-                break;
+                self.note_failure(&error);
+                false
             }
         }
     }
 
-    fn make_room(&mut self, path: &Path, bytes: u64) -> bool {
-        loop {
-            let previous = self.files.get(path).map(|(_, size)| *size);
-            let count = self.files.len() + usize::from(previous.is_none());
-            let size = self.bytes - previous.unwrap_or(0) + bytes;
-            if count <= MAX_DISK_ENTRIES && size <= MAX_DISK_BYTES {
-                return true;
+    fn store<'a>(
+        &self,
+        disk: &'a mut DiskState,
+        ttl: Duration,
+        create: bool,
+    ) -> Option<&'a mut database::Store> {
+        if !self.prepare(disk, ttl) {
+            return None;
+        }
+        if disk.store.is_none() {
+            match database::Store::open(&self.path, create) {
+                Ok(store) => {
+                    disk.store = store;
+                    self.unavailable.store(false, Ordering::Release);
+                }
+                Err(error) => self.note_failure(&error),
             }
-            if !self.remove_oldest() {
-                return false;
-            }
+        }
+        disk.store.as_mut()
+    }
+
+    fn note_failure(&self, error: &database::Error) {
+        if !self.unavailable.swap(true, Ordering::AcqRel) {
+            tracing::warn!(dir = %self.path.display(), %error, "查询缓存磁盘暂不可用，暂用内存缓存");
         }
     }
 }
 
 /// 内存与磁盘锁独立；磁盘任务持有拥有型锁，取消不会提前解除清除屏障。
-/// 同一目录由本实例及克隆管理；进程外修改会在下次启动重新建立索引。
+/// 克隆共用内存清除代次，独立实例通过数据库事务访问同一磁盘缓存。
 #[derive(Clone)]
 pub struct Cache {
     state: Arc<Mutex<CacheState>>,
     disk: Arc<Mutex<DiskState>>,
     ttl: Arc<RwLock<Duration>>,
-    disk_dir: Option<Arc<PathBuf>>,
+    disk_dir: Option<Arc<DiskLocation>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -178,6 +184,10 @@ pub struct CacheClearReport {
     pub disk_files: u64,
     pub disk_bytes: u64,
     pub failed_files: u64,
+    /// 数据库事务已清空的逻辑条目数，不计入物理文件数。
+    pub disk_entries: u64,
+    /// 已清空数据库条目的正文总字节数，不计入实际释放空间。
+    pub disk_logical_bytes: u64,
 }
 
 impl Cache {
@@ -205,19 +215,29 @@ impl Cache {
         Self::new(Duration::from_hours(3 * 24))
     }
 
-    /// 创建失败退化为内存；启动时清理过期、旧格式及超出容量的缓存文件。
+    /// 只配置磁盘位置，不执行 I/O；首次磁盘操作在阻塞池中初始化。
     pub fn with_disk(ttl: Duration, dir: impl Into<PathBuf>) -> Self {
-        let dir = dir.into();
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(dir = %dir.display(), %error, "缓存目录创建失败，退化为纯内存缓存");
-            return Self::new(ttl);
-        }
-        let disk = maintain_disk(&dir, ttl, MAX_DISK_ENTRIES, MAX_DISK_BYTES);
         Self {
-            disk: Arc::new(Mutex::new(disk)),
-            disk_dir: Some(Arc::new(dir)),
+            disk_dir: Some(Arc::new(DiskLocation {
+                path: dir.into(),
+                unavailable: AtomicBool::new(false),
+            })),
             ..Self::new(ttl)
         }
+    }
+
+    /// 在阻塞池准备磁盘并迁移有效旧缓存；没有有效旧缓存和现有库时不创建空库。
+    pub async fn prepare_disk(&self) {
+        let Some(dir) = self.disk_dir.clone() else {
+            return;
+        };
+        let mut disk = self.disk.clone().lock_owned().await;
+        let policy = Arc::clone(&self.ttl);
+        let _ = tokio::task::spawn_blocking(move || {
+            let ttl = read_ttl(&policy);
+            dir.prepare(&mut disk, *ttl);
+        })
+        .await;
     }
 
     /// 在请求开始前捕获代次，供网络完成后条件写入。
@@ -240,15 +260,19 @@ impl Cache {
         };
         let entry = if let Some(dir) = &self.disk_dir {
             let mut disk = self.disk.clone().lock_owned().await;
-            let path = dir.join(format!("{}.json", key.file_stem()));
+            let digest = key.digest();
+            let dir = Arc::clone(dir);
             let policy = Arc::clone(&self.ttl);
             tokio::task::spawn_blocking(move || {
                 let ttl = read_ttl(&policy);
-                let entry = read_disk_entry(&path, *ttl);
-                if entry.is_none() && !path.exists() {
-                    disk.forget(&path);
+                let store = dir.store(&mut disk, *ttl, false)?;
+                match store.get(digest, *ttl) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        tracing::debug!(%error, "查询缓存读取失败");
+                        None
+                    }
                 }
-                entry
             })
             .await
             .ok()
@@ -305,23 +329,16 @@ impl Cache {
         let Some(dir) = &self.disk_dir else {
             return;
         };
-        let path = dir.join(format!("{}.json", key.file_stem()));
+        let digest = key.digest();
+        let dir = Arc::clone(dir);
         let expected = expected.to_owned();
         let policy = Arc::clone(&self.ttl);
         let _ = tokio::task::spawn_blocking(move || {
             let ttl = read_ttl(&policy);
-            if read_disk_entry(&path, *ttl).is_some_and(|entry| entry.value == expected) {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => disk.forget(&path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        disk.forget(&path);
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "坏缓存条目删除失败");
-                    }
-                }
-            } else if !path.exists() {
-                disk.forget(&path);
+            if let Some(store) = dir.store(&mut disk, *ttl, false)
+                && let Err(error) = store.invalidate(digest, &expected, *ttl)
+            {
+                tracing::warn!(%error, "坏查询缓存条目移除失败");
             }
         })
         .await;
@@ -356,14 +373,16 @@ impl Cache {
         let Some(dir) = &self.disk_dir else {
             return;
         };
-        let path = dir.join(format!("{}.json", key.file_stem()));
+        let digest = key.digest();
+        let dir = Arc::clone(dir);
         let policy = Arc::clone(&self.ttl);
-        // 拥有型磁盘锁随任务移动；内存锁不跨磁盘IO。
+        // 拥有型磁盘锁随任务移动；内存锁不跨磁盘 IO。
         let _ = tokio::task::spawn_blocking(move || {
             let ttl = read_ttl(&policy);
-            disk.prune(*ttl, MAX_DISK_ENTRIES, MAX_DISK_BYTES);
-            if disk.make_room(&path, value.len() as u64) && write_disk_entry(&path, &value) {
-                disk.record(path, SystemTime::now(), value.len() as u64);
+            if let Some(store) = dir.store(&mut disk, *ttl, true)
+                && let Err(error) = store.put(digest, &value, *ttl, SystemTime::now())
+            {
+                tracing::debug!(%error, "查询缓存写入失败");
             }
         })
         .await;
@@ -388,25 +407,33 @@ impl Cache {
             state.stats = CacheStats::default();
             report
         };
-        let Some(dir) = &self.disk_dir else {
+        let Some(dir) = self.disk_dir.clone() else {
             return report;
         };
-        let dir = Arc::clone(dir);
         tokio::task::spawn_blocking(move || {
-            let report = clear_disk(&dir, report);
-            disk.files.retain(|path, _| path.exists());
-            disk.oldest = disk
-                .files
-                .iter()
-                .map(|(path, (modified, _))| (*modified, path.clone()))
-                .collect();
-            disk.bytes = disk.files.values().map(|(_, bytes)| bytes).sum();
+            let mut report = report;
+            database::clear(&dir.path, disk.store.as_mut(), &mut report);
+            disk.prepared = report.failed_files == 0 || disk.store.is_some();
             report
         })
         .await
         .unwrap_or(CacheClearReport {
             failed_files: 1,
             ..report
+        })
+    }
+
+    /// 没有活动缓存句柄时，只清除指定目录的查询缓存，不创建或移除数据库文件。
+    pub async fn clear_configured_disk(dir: PathBuf) -> CacheClearReport {
+        tokio::task::spawn_blocking(move || {
+            let mut report = CacheClearReport::default();
+            database::clear(&dir, None, &mut report);
+            report
+        })
+        .await
+        .unwrap_or(CacheClearReport {
+            failed_files: 1,
+            ..CacheClearReport::default()
         })
     }
 
@@ -423,8 +450,12 @@ impl Cache {
         self.len().await == 0
     }
 
+    /// 返回已配置且尚未降级的路径，本方法不执行磁盘探测。
     pub fn disk_dir(&self) -> Option<&Path> {
-        self.disk_dir.as_deref().map(PathBuf::as_path)
+        self.disk_dir
+            .as_deref()
+            .filter(|dir| !dir.unavailable.load(Ordering::Acquire))
+            .map(|dir| dir.path.as_path())
     }
 }
 
@@ -435,125 +466,25 @@ fn read_ttl(policy: &RwLock<Duration>) -> RwLockReadGuard<'_, Duration> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn cache_file(path: &Path) -> bool {
+/// 仅检查旧缓存文件名；不证明路径存在、类型、归属或可删除。
+pub fn is_legacy_cache_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let stem = name
         .strip_suffix(".json.tmp")
         .or_else(|| name.strip_suffix(".json"));
-    let Some(stem) = stem else {
-        return false;
-    };
+    let Some(stem) = stem else { return false };
     let digest = stem.strip_prefix("v2-fnv1a64-").unwrap_or(stem);
     digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn clear_disk(dir: &Path, mut report: CacheClearReport) -> CacheClearReport {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::warn!(dir = %dir.display(), %error, "缓存目录清除失败");
-            report.failed_files += 1;
-            return report;
-        }
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            report.failed_files += 1;
-            continue;
-        };
-        let path = entry.path();
-        if !cache_file(&path) {
-            continue;
-        }
-        match entry.file_type() {
-            Ok(kind) if kind.is_file() || kind.is_symlink() => {}
-            Ok(_) => continue,
-            Err(_) => {
-                report.failed_files += 1;
-                continue;
-            }
-        }
-        let bytes = entry.metadata().map_or(0, |meta| meta.len());
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                report.disk_files += 1;
-                report.disk_bytes += bytes;
-            }
-            Err(error) => {
-                report.failed_files += 1;
-                tracing::warn!(path = %path.display(), %error, "缓存文件清除失败");
-            }
-        }
-    }
-    report
-}
-
-fn maintain_disk(dir: &Path, ttl: Duration, max_entries: usize, max_bytes: u64) -> DiskState {
-    let mut disk = DiskState::default();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return disk;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !cache_file(&path) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let current_format = path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-            && path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("v2-fnv1a64-"));
-        let modified = if current_format && meta.len() <= MAX_ENTRY_BYTES as u64 {
-            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
-        } else {
-            SystemTime::UNIX_EPOCH
-        };
-        disk.record(path, modified, meta.len());
-    }
-    disk.prune(ttl, max_entries, max_bytes);
-    disk
-}
-
-fn read_disk_entry(path: &Path, ttl: Duration) -> Option<Entry> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let age = metadata.modified().ok()?.elapsed().ok()?;
-    if age > ttl || metadata.len() > MAX_ENTRY_BYTES as u64 {
-        let _ = std::fs::remove_file(path);
-        return None;
-    }
-    let mut value = String::new();
-    let result = std::fs::File::open(path).and_then(|file| {
-        file.take(MAX_ENTRY_BYTES as u64 + 1)
-            .read_to_string(&mut value)
-    });
-    if result.is_err() || value.len() > MAX_ENTRY_BYTES {
-        let _ = std::fs::remove_file(path);
-        return None;
-    }
-    Some(Entry {
-        value,
-        inserted: Instant::now().checked_sub(age)?,
-    })
-}
-
-fn write_disk_entry(path: &Path, value: &str) -> bool {
-    let tmp = path.with_extension("json.tmp");
-    if let Err(error) = std::fs::write(&tmp, value).and_then(|()| std::fs::rename(&tmp, path)) {
-        tracing::debug!(path = %path.display(), %error, "缓存写入失败");
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
+fn legacy_digest(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let digest = name.strip_prefix("v2-fnv1a64-")?.strip_suffix(".json")?;
+    (digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(digest, 16).ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -579,7 +510,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let cache = Cache::with_default_ttl();
-            let client = crate::HttpClient::new(
+            let client = crate::HttpClient::new_loopback_fixture(
                 crate::SiteLimiter::new(crate::ThrottleConfig::api()),
                 cache.clone(),
             )
@@ -618,6 +549,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 响应收完后等待写缓存不占网络许可() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (network_started, started) = tokio::sync::oneshot::channel();
+        let (send_body, body_allowed) = tokio::sync::oneshot::channel();
+        let serve = async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut input = [0; 4096];
+            assert!(stream.read(&mut input).await.unwrap() > 0);
+            network_started.send(()).unwrap();
+            body_allowed.await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut input).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let cache = Cache::with_default_ttl();
+        let client = crate::HttpClient::new_loopback_fixture(
+            crate::SiteLimiter::new(crate::ThrottleConfig {
+                concurrency: 1,
+                min_interval: Duration::ZERO,
+            }),
+            cache.clone(),
+        )
+        .unwrap();
+        let request = client.get_text("测试", "测试", &base);
+        let observe = async {
+            started.await.unwrap();
+            let locked = cache.disk.lock().await;
+            send_body.send(()).unwrap();
+            let (ok, detail) = client.check_endpoint("测试", &base).await;
+            assert!(ok, "同站后续请求须在缓存解锁前能发送：{detail}");
+            assert_eq!(
+                client.inflight().available_permits(),
+                client.inflight().capacity()
+            );
+            drop(locked);
+        };
+        let ((), outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(serve, request, observe)
+        })
+        .await
+        .expect("磁盘缓存未解锁时，已收完正文的请求不应占用网络许可");
+        assert!(matches!(outcome.unwrap(), crate::FetchOutcome::Ok(body) if body == "ok"));
+    }
+
+    #[tokio::test]
     async fn 坏条目失效同步逐出磁盘而不改代次和其他条目() {
         let dir = temp_dir("invalidate");
         let cache = Cache::with_disk(Duration::from_hours(1), &dir);
@@ -634,10 +619,9 @@ mod tests {
         let fresh = Cache::with_disk(Duration::from_hours(1), &dir);
         assert!(fresh.get(&key).await.is_none(), "逐出的坏值不可从磁盘复活");
         assert_eq!(fresh.get(&other).await.as_deref(), Some("保留"));
-        let disk = cache.disk.lock().await;
-        assert_eq!(disk.files.len(), 1);
-        assert_eq!(disk.bytes, "保留".len() as u64);
-        drop(disk);
+        assert_eq!(fresh.clear().await.disk_entries, 1);
+        drop(fresh);
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -661,6 +645,7 @@ mod tests {
                 .as_deref(),
             Some("旧值")
         );
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -734,8 +719,10 @@ mod tests {
         std::fs::write(dir.join("保留.txt"), "不是缓存").unwrap();
         let report = cache.clear().await;
         assert_eq!(report.memory_entries, 1);
-        assert_eq!(report.disk_files, 1);
-        assert_eq!(report.disk_bytes, "数据".len() as u64);
+        assert_eq!(report.disk_files, 0);
+        assert_eq!(report.disk_entries, 1);
+        assert_eq!(report.disk_logical_bytes, "数据".len() as u64);
+        assert!(dir.join(QUERY_DATABASE_FILE).is_file());
         assert_eq!(report.failed_files, 0);
         assert!(cache.is_empty().await);
         assert_eq!(cache.stats().await.hits, 0);
@@ -746,6 +733,76 @@ mod tests {
                 .await
                 .is_none()
         );
+        drop(fresh);
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 构造不枚举且准备仅迁移仍有效的旧条目() {
+        let dir = temp_dir("lazy_full");
+        let expired = SystemTime::now() - Duration::from_hours(2);
+        for index in 0..16 {
+            let key = CacheKey::new("p", index.to_string());
+            let file =
+                std::fs::File::create(dir.join(format!("{}.json", key.file_stem()))).unwrap();
+            if index % 2 == 0 {
+                file.set_times(std::fs::FileTimes::new().set_modified(expired))
+                    .unwrap();
+            }
+        }
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        assert!(!cache.disk.lock().await.prepared);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 16);
+        assert_eq!(cache.len().await, 0, "仅读取内存条数不能触发磁盘维护");
+        cache.prepare_disk().await;
+        assert!(cache.disk.lock().await.prepared);
+        assert_eq!(
+            cache.get(&CacheKey::new("p", "1")).await.as_deref(),
+            Some("")
+        );
+        assert!(cache.get(&CacheKey::new("p", "0")).await.is_none());
+        assert!(
+            dir.join(format!("{}.json", CacheKey::new("p", "0").file_stem()))
+                .exists()
+        );
+        #[cfg(windows)]
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
+        let report = cache.clear().await;
+        assert_eq!(report.disk_entries, 8);
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 首次清除使用共享屏障且不先做过期淘汰() {
+        let dir = temp_dir("lazy_clear");
+        let key = CacheKey::new("p", "磁盘旧值");
+        let path = dir.join(format!("{}.json", key.file_stem()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"old").unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(2)),
+        )
+        .unwrap();
+        drop(file);
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        let clone = cache.clone();
+        let previous = clone.generation().await;
+        assert!(path.is_file(), "缓存构造不能先淘汰磁盘内容");
+        let report = cache.clear().await;
+        assert_eq!(report.disk_files, 1);
+        assert_eq!(report.disk_bytes, 3);
+        assert_eq!(report.failed_files, 0);
+        clone
+            .put_if_current(key.clone(), "旧代请求".into(), previous)
+            .await;
+        assert!(clone.get(&key).await.is_none());
+        clone.put(key.clone(), "新代请求".into()).await;
+        assert_eq!(cache.get(&key).await.as_deref(), Some("新代请求"));
+        drop(clone);
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -764,9 +821,11 @@ mod tests {
         cache.put(key.clone(), "新请求".into()).await;
         assert_eq!(cache.get(&key).await.as_deref(), Some("新请求"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn 取消磁盘任务不提前释放清除屏障() {
         let dir = temp_dir("cancel");
@@ -779,7 +838,7 @@ mod tests {
             let _guard = guard;
             started.send(()).unwrap();
             release_rx.recv().unwrap();
-            write_disk_entry(&path, "在途写入");
+            std::fs::write(&path, "在途写入").unwrap();
         });
         started_rx.await.unwrap();
         task.abort();
@@ -794,6 +853,7 @@ mod tests {
         assert_eq!(report.disk_files, 1);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         task.await.unwrap();
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -845,7 +905,9 @@ mod tests {
             .put_if_current(key.clone(), "旧请求".into(), generation)
             .await;
         assert!(updated.get(&key).await.is_none());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(updated);
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -857,37 +919,6 @@ mod tests {
         let _disk = cache.disk.lock().await;
         let hit = tokio::time::timeout(Duration::from_millis(100), cache.get(&key)).await;
         assert_eq!(hit.unwrap().as_deref(), Some("值"));
-    }
-
-    #[test]
-    fn 增量磁盘索引同时限制条数和字节且覆盖不重复计数() {
-        let dir = temp_dir("index");
-        let mut disk = DiskState::default();
-        for i in 0..MAX_DISK_ENTRIES {
-            disk.record(
-                dir.join(format!("不存在的缓存-{i}")),
-                SystemTime::UNIX_EPOCH,
-                1,
-            );
-        }
-        let path = dir.join("新缓存");
-        assert!(disk.make_room(&path, 1));
-        disk.record(path.clone(), SystemTime::now(), 1);
-        assert_eq!(disk.files.len(), MAX_DISK_ENTRIES);
-        disk.record(path.clone(), SystemTime::now(), 2);
-        assert_eq!(disk.files.len(), MAX_DISK_ENTRIES);
-        assert_eq!(disk.bytes, MAX_DISK_ENTRIES as u64 + 1);
-        let mut disk = DiskState::default();
-        disk.record(
-            dir.join("不存在的大缓存"),
-            SystemTime::UNIX_EPOCH,
-            MAX_DISK_BYTES,
-        );
-        assert!(disk.make_room(&path, 1));
-        disk.record(path, SystemTime::now(), 1);
-        assert_eq!(disk.bytes, 1);
-        assert_eq!(disk.files.len(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -907,6 +938,7 @@ mod tests {
             );
         }
         assert_eq!(cache.len().await, MAX_MEMORY_ENTRIES);
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -953,71 +985,55 @@ mod tests {
                 .elapsed()
                 >= age
         );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(100)),
-            )
-            .unwrap();
-        maintain_disk(
-            &dir,
-            Duration::from_mins(1),
-            MAX_DISK_ENTRIES,
-            MAX_DISK_BYTES,
-        );
+        #[cfg(windows)]
         assert!(!path.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn 磁盘维护按条数及字节淘汰且清理旧版和临时文件() {
-        let dir = temp_dir("limits");
-        for i in 0..5 {
-            std::fs::write(dir.join(format!("v2-fnv1a64-{i:016x}.json")), "1234").unwrap();
-        }
-        std::fs::write(dir.join("0123456789abcdef.json"), "旧格式").unwrap();
-        std::fs::write(dir.join("v2-fnv1a64-0123456789abcdef.json.tmp"), "临时").unwrap();
-        maintain_disk(&dir, Duration::from_hours(1), 3, 8);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-        assert!(!dir.join("0123456789abcdef.json").exists());
-        assert!(!dir.join("v2-fnv1a64-0123456789abcdef.json.tmp").exists());
+        drop(cache);
+        let reopened = Cache::with_disk(Duration::from_secs(1), &dir);
+        assert!(reopened.get(&key).await.is_none());
+        assert_eq!(reopened.clear().await.disk_entries, 0);
+        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
-    async fn 损坏及超长磁盘条目不回填() {
+    async fn 损坏与超长旧条目不回填且后台不删除原文件() {
         let dir = temp_dir("invalid");
-        let cache = Cache::with_default_ttl();
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
         let key = CacheKey::new("p", "q");
         cache
             .put(key.clone(), "x".repeat(MAX_ENTRY_BYTES + 1))
             .await;
         assert!(cache.is_empty().await);
-        let path = dir.join("invalid.json");
-        std::fs::write(&path, [0xff]).unwrap();
-        assert!(read_disk_entry(&path, Duration::from_hours(1)).is_none());
-        assert!(!path.exists());
-        std::fs::write(&path, "x".repeat(MAX_ENTRY_BYTES + 1)).unwrap();
-        assert!(read_disk_entry(&path, Duration::from_hours(1)).is_none());
-        assert!(!path.exists());
+        let invalid = dir.join(format!("{}.json", key.file_stem()));
+        std::fs::write(&invalid, [0xff]).unwrap();
+        let oversized_key = CacheKey::new("p", "oversized");
+        let oversized = dir.join(format!("{}.json", oversized_key.file_stem()));
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_ENTRY_BYTES as u64 + 1)
+            .unwrap();
+        assert!(cache.get(&key).await.is_none());
+        assert!(cache.get(&oversized_key).await.is_none());
+        assert_eq!(std::fs::read(&invalid).unwrap(), [0xff]);
+        assert!(oversized.exists());
+        assert!(!dir.join(QUERY_DATABASE_FILE).exists());
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn 清除失败显式返回且不递归删除目录() {
+    #[tokio::test]
+    async fn 清除不存在目录不创建空库且不递归删除目录() {
         let dir = temp_dir("error");
-        std::fs::create_dir(dir.join("0123456789abcdef.json")).unwrap();
-        let report = clear_disk(&dir, CacheClearReport::default());
+        let child = dir.join("without-cache");
+        let report = Cache::clear_configured_disk(child.clone()).await;
+        assert_eq!(report.failed_files, 0);
+        assert!(!child.exists());
+        let child = dir.join("0123456789abcdef.json");
+        std::fs::create_dir(&child).unwrap();
+        let report = Cache::clear_configured_disk(dir.clone()).await;
         assert_eq!(report.disk_files, 0);
-        assert!(dir.join("0123456789abcdef.json").is_dir());
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(
-            clear_disk(&dir, CacheClearReport::default()).failed_files,
-            1
-        );
+        assert!(child.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1032,7 +1048,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    async fn 预置旧条目(cache: &Cache, key: &CacheKey, age: Duration) -> PathBuf {
+    async fn 预置旧条目(cache: &Cache, key: &CacheKey, age: Duration) {
         cache.put(key.clone(), "原结果".into()).await;
         cache
             .state
@@ -1042,23 +1058,20 @@ mod tests {
             .get_mut(key)
             .unwrap()
             .inserted = Instant::now().checked_sub(age).unwrap();
-        let path = cache
-            .disk_dir()
-            .unwrap()
-            .join(format!("{}.json", key.file_stem()));
-        let modified = SystemTime::now() - age;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(modified))
-            .unwrap();
         cache
             .disk
             .lock()
             .await
-            .record(path.clone(), modified, "原结果".len() as u64);
-        path
+            .store
+            .as_mut()
+            .unwrap()
+            .put(
+                key.digest(),
+                "原结果",
+                Duration::from_hours(1),
+                SystemTime::now() - age,
+            )
+            .unwrap();
     }
 
     async fn 确认等待<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
@@ -1074,14 +1087,13 @@ mod tests {
         let dir = temp_dir("shared_ttl_extend");
         let original = Cache::with_disk(Duration::from_mins(1), &dir);
         let key = CacheKey::new("p", "需要保留");
-        let path = 预置旧条目(&original, &key, Duration::from_mins(2)).await;
+        预置旧条目(&original, &key, Duration::from_mins(2)).await;
         let generation = original.generation().await;
         let updated = original.with_ttl(Duration::from_mins(10));
         original
             .put_if_current(CacheKey::new("p", "另一请求"), "新结果".into(), generation)
             .await;
         assert_eq!(updated.get(&key).await.as_deref(), Some("原结果"));
-        assert!(path.exists());
         assert!(
             original
                 .state
@@ -1095,6 +1107,8 @@ mod tests {
                 >= Duration::from_mins(2),
             "更新策略不能重置条目的原始年龄"
         );
+        drop(updated);
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1103,13 +1117,15 @@ mod tests {
         let dir = temp_dir("shared_ttl_shorten");
         let original = Cache::with_disk(Duration::from_mins(10), &dir);
         let key = CacheKey::new("p", "应当过期");
-        let path = 预置旧条目(&original, &key, Duration::from_mins(2)).await;
+        预置旧条目(&original, &key, Duration::from_mins(2)).await;
         let old_clone = original.clone();
         let updated = original.with_ttl(Duration::from_mins(1));
         assert!(old_clone.get(&key).await.is_none());
-        assert!(!path.exists());
         assert!(updated.get(&key).await.is_none());
         assert_eq!(original.len().await, 0);
+        drop(old_clone);
+        drop(updated);
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1118,16 +1134,18 @@ mod tests {
         let dir = temp_dir("shared_ttl_disk_wait");
         let original = Cache::with_disk(Duration::from_mins(1), &dir);
         let key = CacheKey::new("p", "等待期间延长");
-        let path = 预置旧条目(&original, &key, Duration::from_mins(2)).await;
-        let disk = original.disk.lock().await;
-        let writing = original.put(CacheKey::new("p", "另一项"), "新结果".into());
-        let mut writing = std::pin::pin!(writing);
-        确认等待(writing.as_mut()).await;
-        let updated = original.with_ttl(Duration::from_mins(10));
-        drop(disk);
-        writing.await;
-        assert!(path.exists());
-        assert_eq!(updated.get(&key).await.as_deref(), Some("原结果"));
+        预置旧条目(&original, &key, Duration::from_mins(2)).await;
+        {
+            let disk = original.disk.lock().await;
+            let writing = original.put(CacheKey::new("p", "另一项"), "新结果".into());
+            let mut writing = std::pin::pin!(writing);
+            确认等待(writing.as_mut()).await;
+            let updated = original.with_ttl(Duration::from_mins(10));
+            drop(disk);
+            writing.await;
+            assert_eq!(updated.get(&key).await.as_deref(), Some("原结果"));
+        }
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1154,19 +1172,22 @@ mod tests {
         let key = CacheKey::new("p", "回填等待");
         预置旧条目(&original, &key, Duration::from_mins(2)).await;
         original.state.lock().await.entries.clear();
-        let disk = original.disk.lock().await;
-        let reading = original.get(&key);
-        let mut reading = std::pin::pin!(reading);
-        确认等待(reading.as_mut()).await;
-        let state = original.state.lock().await;
-        drop(disk);
-        确认等待(reading.as_mut()).await;
-        // 磁盘任务已经结束，读取协程尚未拿到内存锁。
-        drop(original.disk.lock().await);
-        let _updated = original.with_ttl(Duration::from_mins(1));
-        drop(state);
-        assert!(reading.await.is_none());
-        assert!(original.is_empty().await);
+        {
+            let disk = original.disk.lock().await;
+            let reading = original.get(&key);
+            let mut reading = std::pin::pin!(reading);
+            确认等待(reading.as_mut()).await;
+            let state = original.state.lock().await;
+            drop(disk);
+            确认等待(reading.as_mut()).await;
+            // 磁盘任务已经结束，读取协程尚未拿到内存锁。
+            drop(original.disk.lock().await);
+            let _updated = original.with_ttl(Duration::from_mins(1));
+            drop(state);
+            assert!(reading.await.is_none());
+            assert!(original.is_empty().await);
+        }
+        drop(original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1181,7 +1202,7 @@ mod tests {
             let dir = temp_dir("shared_ttl_blocking_queue");
             let original = Cache::with_disk(Duration::from_mins(1), &dir);
             let key = CacheKey::new("p", "阻塞池等待");
-            let path = 预置旧条目(&original, &key, Duration::from_mins(2)).await;
+            预置旧条目(&original, &key, Duration::from_mins(2)).await;
             original.state.lock().await.entries.clear();
             let (started, started_rx) = tokio::sync::oneshot::channel();
             let (release, release_rx) = std::sync::mpsc::channel();
@@ -1190,15 +1211,17 @@ mod tests {
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             });
             started_rx.await.unwrap();
-            let reading = original.get(&key);
-            let mut reading = std::pin::pin!(reading);
-            确认等待(reading.as_mut()).await;
-            let updated = original.with_ttl(Duration::from_mins(10));
-            release.send(()).unwrap();
-            assert_eq!(reading.await.as_deref(), Some("原结果"));
-            assert_eq!(updated.get(&key).await.as_deref(), Some("原结果"));
-            assert!(path.exists());
+            {
+                let reading = original.get(&key);
+                let mut reading = std::pin::pin!(reading);
+                确认等待(reading.as_mut()).await;
+                let updated = original.with_ttl(Duration::from_mins(10));
+                release.send(()).unwrap();
+                assert_eq!(reading.await.as_deref(), Some("原结果"));
+                assert_eq!(updated.get(&key).await.as_deref(), Some("原结果"));
+            }
             blocker.await.unwrap();
+            drop(original);
             std::fs::remove_dir_all(dir).unwrap();
         });
     }

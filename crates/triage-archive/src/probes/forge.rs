@@ -74,6 +74,17 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
     {
         if mods.len() > 1 {
             meta.flags.push("multipleMods".into());
+            meta.bundled_mods = mods
+                .iter()
+                .skip(1)
+                .filter_map(|entry| {
+                    let mod_id = pick_str(entry, &["modId", "modid", "id"]);
+                    (!mod_id.is_empty()).then(|| triage_core::dependency::BundledMod {
+                        mod_id,
+                        version: pick_str(entry, &["version"]),
+                    })
+                })
+                .collect();
         }
         // 键名在 Forge 各版本间不统一，按可能性依次尝试
         meta.mod_id = pick_str(first, &["modId", "modid", "id"]);
@@ -102,7 +113,7 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
     // 所有依赖（包括平台）的 side 都只描述被依赖方，不表示自身侧别。
     // 平台侧别子集仍保留用于展示，但不送入裁决。
     if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_table()) {
-        for (_, blocks) in deps {
+        for (owner, blocks) in deps {
             let Some(list) = blocks.as_array() else {
                 continue;
             };
@@ -141,13 +152,46 @@ pub fn from_value(doc: &toml::Value, loader: Loader) -> RawMetadata {
                         .get("mandatory")
                         .and_then(toml::Value::as_bool)
                         .unwrap_or(true);
-                    let dep = crate::Dependency {
-                        mod_id: dep_mod_id,
-                        mandatory,
-                        side: side.clone(),
+                    use triage_core::dependency::{
+                        DependencyDetail, DependencyRelation, VersionDialect, VersionRequirement,
                     };
-                    if !meta.dependencies.contains(&dep) {
-                        meta.dependencies.push(dep);
+                    // NeoForge 的 type 优先，不能把 incompatible 当作必需前置。
+                    let relation = match block.get("type") {
+                        Some(value) => match value.as_str().map(str::trim) {
+                            Some(t) if t.eq_ignore_ascii_case("required") => {
+                                DependencyRelation::Required
+                            }
+                            Some(t) if t.eq_ignore_ascii_case("optional") => {
+                                DependencyRelation::Suggested
+                            }
+                            Some(t) if t.eq_ignore_ascii_case("discouraged") => {
+                                DependencyRelation::Conflicts
+                            }
+                            Some(t) if t.eq_ignore_ascii_case("incompatible") => {
+                                DependencyRelation::Breaks
+                            }
+                            _ => DependencyRelation::Unknown,
+                        },
+                        None if mandatory => DependencyRelation::Required,
+                        None => DependencyRelation::Suggested,
+                    };
+                    let requirement = match block.get("versionRange") {
+                        None => VersionRequirement::Any,
+                        Some(toml::Value::String(raw)) => {
+                            VersionRequirement::All(vec![raw.clone()])
+                        }
+                        Some(raw) => VersionRequirement::Unknown(raw.to_string()),
+                    };
+                    let dep = DependencyDetail {
+                        mod_id: dep_mod_id,
+                        owner_mod_id: Some(owner.clone()),
+                        relation,
+                        requirement,
+                        dialect: VersionDialect::Maven,
+                        side,
+                    };
+                    if !meta.dependency_details.contains(&dep) {
+                        meta.dependency_details.push(dep);
                     }
                 }
             }
@@ -202,6 +246,64 @@ description = "查看配方"
     mandatory = true
     side = "SERVER"
 "#;
+
+    #[test]
+    fn 原生区间及neoforge关系保留且多模组版本独立() {
+        use triage_core::dependency::{DependencyRelation, VersionRequirement};
+        let raw = r#"
+            [[mods]]
+            modId="host"
+            version="1"
+            [[mods]]
+            modId="bundled"
+            version="3"
+            [[dependencies.host]]
+            modId="lib"
+            type="required"
+            versionRange="[2,3)"
+            side="SERVER"
+            [[dependencies.host]]
+            modId="bad"
+            type="incompatible"
+            versionRange="[1,2]"
+        "#;
+        let meta = ForgeProbe::neoforge().parse(raw).unwrap();
+        assert_eq!(meta.bundled_mods[0].mod_id, "bundled");
+        assert_eq!(meta.bundled_mods[0].version, "3");
+        assert_eq!(
+            triage_core::dependency::rescue_dependency_ids(&meta.dependency_details)
+                .collect::<Vec<_>>(),
+            ["lib"]
+        );
+        assert_eq!(
+            meta.dependency_details[0].requirement,
+            VersionRequirement::All(vec!["[2,3)".into()])
+        );
+        assert_eq!(
+            meta.dependency_details[1].relation,
+            DependencyRelation::Breaks
+        );
+        assert_eq!(
+            meta.dependency_details[0].owner_mod_id.as_deref(),
+            Some("host")
+        );
+    }
+
+    #[test]
+    fn 类型值不区分大小写且未知值不回退必需() {
+        use triage_core::dependency::DependencyRelation as R;
+        for (value, relation) in [
+            ("'REQUIRED'", R::Required),
+            ("'oPtIoNaL'", R::Suggested),
+            ("'DISCOURAGED'", R::Conflicts),
+            ("'INCOMPATIBLE'", R::Breaks),
+            ("'other'", R::Unknown),
+            ("42", R::Unknown),
+        ] {
+            let meta = ForgeProbe::neoforge().parse(&format!("[[dependencies.host]]\nmodId='target'\ntype={value}\nmandatory=false\nside='BOTH'" )).unwrap();
+            assert_eq!(meta.dependency_details[0].relation, relation);
+        }
+    }
 
     #[test]
     fn 解析主模组字段() {
@@ -366,17 +468,23 @@ modId = "x"
 "#;
         let m = ForgeProbe::forge().parse(raw).unwrap();
         let create = m
-            .dependencies
+            .dependency_details
             .iter()
             .find(|d| d.mod_id == "create")
             .expect("应记录 create 依赖");
-        assert!(create.mandatory);
+        assert_eq!(
+            create.relation,
+            triage_core::dependency::DependencyRelation::Required
+        );
         let jei = m
-            .dependencies
+            .dependency_details
             .iter()
             .find(|d| d.mod_id == "jei")
             .expect("应记录 jei 依赖");
-        assert!(!jei.mandatory);
+        assert_eq!(
+            jei.relation,
+            triage_core::dependency::DependencyRelation::Suggested
+        );
     }
 
     #[test]
@@ -384,7 +492,14 @@ modId = "x"
         // 宁可多救一个，不可漏装
         let raw = "[[mods]]\nmodId=\"x\"\n[[dependencies.x]]\nmodId=\"lib\"\n";
         let m = ForgeProbe::forge().parse(raw).unwrap();
-        let dep = m.dependencies.iter().find(|d| d.mod_id == "lib").unwrap();
-        assert!(dep.mandatory);
+        let dep = m
+            .dependency_details
+            .iter()
+            .find(|d| d.mod_id == "lib")
+            .unwrap();
+        assert_eq!(
+            dep.relation,
+            triage_core::dependency::DependencyRelation::Required
+        );
     }
 }

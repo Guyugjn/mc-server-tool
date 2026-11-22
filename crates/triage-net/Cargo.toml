@@ -9,16 +9,31 @@ license.workspace = true
 # 详见 crates/triage-core/Cargo.toml 的说明。
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 triage-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 reqwest = { workspace = true }
 encoding_rs = "0.8"
 mime = "0.3"
+redb = "=5.0.0"
+tempfile = "3.27"
+
+[target.'cfg(windows)'.dependencies]
+fs_at = { version = "0.2.1", default-features = false }
+winapi-util = "0.1.11"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。

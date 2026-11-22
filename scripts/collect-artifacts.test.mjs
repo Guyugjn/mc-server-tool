@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { linkSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -121,6 +122,19 @@ test("相同内容跳过复制且返回一致哈希", (t) => {
   const second = collectArtifacts({ projectRoot: root, log: silent });
   assert.equal(second.copied, false);
   assert.equal(first.sha256, second.sha256);
+});
+
+test("跨多个缓冲区的尾部差异会替换且完整摘要与标准值相同", (t) => {
+  const { root, source, destination } = fixture(t, { release: true });
+  const bytes = Buffer.alloc(2 * 256 * 1024 + 3, 17);
+  writeFileSync(destination, bytes);
+  bytes[bytes.length - 1] = 83;
+  writeFileSync(source, bytes);
+  const actual = collectArtifacts({ projectRoot: root, log: silent });
+  assert.equal(actual.copied, true);
+  assert.equal(actual.sha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.deepEqual(readFileSync(destination), bytes);
+  assert.equal(collectArtifacts({ projectRoot: root, log: silent }).copied, false);
 });
 
 test("拒绝含目录的产物名且不写 release", (t) => {

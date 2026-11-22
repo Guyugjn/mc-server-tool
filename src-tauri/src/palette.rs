@@ -42,7 +42,7 @@ use serde::Serialize;
 /// 字段名用 `snake_case`：`#[tauri::command]` 默认对**参数**做 camelCase 转换，
 /// 但**返回值**是按 serde 的结构体定义序列化的。这里显式写 `rename_all`
 /// 让前端拿到的键是 camelCase，与 `src/lib/types.ts` 的接口逐字对齐——
-/// 前后端枚举/字段名不一致曾导致过整页白屏（见 memory.md 7.2）。
+/// 返回字段与前端接口不一致会使令牌无法正确应用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaletteTokens {
@@ -740,7 +740,7 @@ pub fn tokens_from_accent(accent: Rgb) -> PaletteTokens {
 
     // 悬停态：比实心色再深一档，并**同样**过一遍白字对比度。
     // 不重复检查的话，品牌色恰好停在下限附近时，悬停一档就掉到 4.4:1
-    // ——那正是「悬停反而更难读」，memory.md 里记过同样的问题。
+    // 因此悬停色也必须独立满足相同阈值。
     let hover_seed = Hsl {
         h: brand_solid.h,
         s: brand_solid.s,
@@ -761,7 +761,7 @@ pub fn tokens_from_accent(accent: Rgb) -> PaletteTokens {
     // 等价于把饱和度乘 0.05 左右），明度落到固定的深色档。
     //
     // ⚠ 三档的**相对顺序**不能变：canvas < surface < raised。
-    // 反了的话卡片会「陷进」画布，层次就没了（memory.md 11.6 二记过）。
+    // 明度顺序反转会破坏画布、表面与浮层的层级关系。
     let canvas = Hsl {
         h: base.h,
         s: (base.s * 0.10).clamp(0.03, 0.10),
@@ -1348,11 +1348,9 @@ mod tests {
         );
     }
 
-    /* ── 浅色主题（第二十四轮新增） ── */
+    /* ── 浅色主题 ── */
 
-    /// ⚠⚠ **本轮的核心回归测试：浅色主题也必须自动适配。** ⚠⚠
-    ///
-    /// 用户原话：**「浅色版本也看不清，他们也要跟随背景自动变化」**。
+    /// 浅色主题同样按背景与表面合成色选择可读文字。
     ///
     /// 真因是两处叠加：
     /// 1. 明色主题的遮罩是 `rgb(244 246 250)`（**提亮**），不是近黑（压暗）；

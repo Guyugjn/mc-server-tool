@@ -11,7 +11,7 @@
  *    表现为「在搜索框里按上下键，选中的行乱跳、光标却不动」。
  */
 
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ResultsTable } from "./ResultsTable";
 import { useApp } from "../store/app";
@@ -54,6 +54,13 @@ function makeProfile(i: number): ModProfile {
     },
     overridden: false,
   };
+}
+
+function focusResults(): HTMLElement {
+  const panel = screen.getByRole("tabpanel");
+  panel.focus();
+  expect(document.activeElement).toBe(panel);
+  return panel;
 }
 
 function makeResult(count: number): ScanResult {
@@ -127,24 +134,25 @@ describe("结果表：键盘导航", () => {
     fireEvent.keyDown(document, { key: "f", ctrlKey: true });
     expect(document.activeElement).toBe(inputs[1]);
     inputs[1]!.blur();
-    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     expect(useApp.getState().inspectingId).toBe("id-0");
-    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     expect(useApp.getState().inspectingId).toBe("id-1");
   });
 
   it("隐藏宿主内的详情不阻断活动结果表快捷键", () => {
     render(<><div hidden><div role="dialog" aria-modal="true" /></div><ResultsTable /></>);
-    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     expect(useApp.getState().inspectingId).toBe("id-0");
   });
 
   it("路径确认 alertdialog 打开时不拦截 Ctrl+F 与方向键", () => {
     render(<><ResultsTable /><div role="alertdialog" aria-modal="true"><input aria-label="确认路径" /></div></>);
+    const panel = focusResults();
     const input = screen.getByRole("textbox", { name: "确认路径" });
     input.focus();
     fireEvent.keyDown(input, { key: "f", ctrlKey: true });
-    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(panel, { key: "ArrowDown" });
     expect(document.activeElement).toBe(input);
     expect(useApp.getState().inspectingId).toBeNull();
   });
@@ -195,7 +203,8 @@ describe("结果表：键盘导航", () => {
     expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
     const 大结果 = makeResult(121);
     act(() => { useApp.setState({ result: 大结果, live: 大结果.profiles, search: "" }); });
-    await screen.findByText("模组120");
+    await screen.findByText("模组0");
+    expect(container.querySelectorAll("tbody tr[data-index]").length).toBeLessThanOrEqual(60);
     expect(container.querySelectorAll("tbody tr.anim-row")).toHaveLength(0);
   }, 30000);
 
@@ -206,7 +215,7 @@ describe("结果表：键盘导航", () => {
     expect(useApp.getState().inspectingId).toBeNull();
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "ArrowDown" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     });
 
     expect(useApp.getState().inspectingId).toBe("id-0");
@@ -217,15 +226,53 @@ describe("结果表：键盘导航", () => {
     await screen.findAllByRole("button", { name: /展开详情/ });
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "ArrowDown" });
-      fireEvent.keyDown(document, { key: "ArrowDown" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     });
     expect(useApp.getState().inspectingId).toBe("id-1");
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "ArrowUp" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowUp" });
     });
     expect(useApp.getState().inspectingId).toBe("id-0");
+  });
+
+  it("筛选标签独占左右键和首尾键，只有活动标签可按 Tab 到达", () => {
+    render(<ResultsTable />);
+    const tabs = screen.getAllByRole("tab");
+    const panel = screen.getByRole("tabpanel");
+    const [first, second, third, optional, last] = tabs as HTMLButtonElement[];
+    expect(first?.tabIndex).toBe(0);
+    expect(last?.tabIndex).toBe(-1);
+    first?.focus();
+    for (const [key, next] of [["End", last], ["ArrowRight", first], ["ArrowRight", second], ["ArrowLeft", first], ["ArrowLeft", last], ["Home", first]] as const) {
+      fireEvent.keyDown(document.activeElement!, { key });
+      expect(document.activeElement).toBe(next);
+      expect(next?.getAttribute("aria-selected")).toBe("true");
+      expect(next?.getAttribute("aria-controls")).toBe(panel.id);
+      expect(panel.getAttribute("aria-labelledby")).toBe(next?.id);
+      expect(tabs.filter((tab) => tab.tabIndex === 0)).toEqual([next]);
+      expect(useApp.getState().inspectingId).toBeNull();
+    }
+    fireEvent.keyDown(first!, { key: "ArrowDown" });
+    expect(useApp.getState().inspectingId).toBeNull();
+    fireEvent.click(optional!);
+    expect(useApp.getState().filter).toBe("server-optional");
+    fireEvent.click(third!);
+    expect(useApp.getState().filter).toBe("display-only");
+  });
+
+  it("外部按钮和文档上的首尾键不触发行导航，行内按钮仍可导航", () => {
+    render(<><button type="button">外部操作</button><ResultsTable /></>);
+    const outside = screen.getByRole("button", { name: "外部操作" });
+    outside.focus();
+    fireEvent.keyDown(outside, { key: "Home" });
+    fireEvent.keyDown(document, { key: "End" });
+    expect(useApp.getState().inspectingId).toBeNull();
+    const trigger = screen.getAllByRole("button", { name: /展开详情/ })[0]!;
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "End" });
+    expect(useApp.getState().inspectingId).toBe("id-4");
   });
 
   it("End 跳最后一条，Home 跳第一条", async () => {
@@ -233,12 +280,12 @@ describe("结果表：键盘导航", () => {
     await screen.findAllByRole("button", { name: /展开详情/ });
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "End" });
+      fireEvent.keyDown(focusResults(), { key: "End" });
     });
     expect(useApp.getState().inspectingId).toBe("id-4");
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "Home" });
+      fireEvent.keyDown(focusResults(), { key: "Home" });
     });
     expect(useApp.getState().inspectingId).toBe("id-0");
   });
@@ -248,11 +295,58 @@ describe("结果表：键盘导航", () => {
     await screen.findAllByRole("button", { name: /展开详情/ });
 
     await act(async () => {
-      for (let i = 0; i < 20; i++) fireEvent.keyDown(document, { key: "ArrowDown" });
+      for (let i = 0; i < 20; i++) fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     });
 
     // 5 条数据，最多停在第 5 条
     expect(useApp.getState().inspectingId).toBe("id-4");
+  });
+
+  it("1500 行连续搜索、分类筛选和只看问题不会重复进行中文排序", () => {
+    const collate = vi.spyOn(Intl.Collator.prototype, "compare", "get");
+    const result = makeResult(1500);
+    const profiles = result.profiles.map((profile, index) => ({ ...profile, display_name: `世界生成 ${1500 - index}` }));
+    act(() => useApp.setState({ result: { ...result, profiles } }));
+    try {
+      const { rerender } = render(<ResultsTable />);
+      expect(collate.mock.calls.length).toBeGreaterThan(0);
+      const first = screen.getAllByRole("button", { name: /展开详情/ })[0]!.dataset.expandFor;
+      collate.mockClear();
+      const input = screen.getByRole("textbox", { name: /搜索/ });
+      for (const value of ["世", "世界", "世界生", "世界生成"]) {
+        fireEvent.change(input, { target: { value } });
+        expect(screen.getAllByRole("button", { name: /展开详情/ })[0]!.dataset.expandFor).toBe(first);
+      }
+      fireEvent.click(screen.getByRole("tab", { name: /两端都需要/ }));
+      rerender(<ResultsTable attentionOnly />);
+      expect(collate).not.toHaveBeenCalled();
+    } finally {
+      collate.mockRestore();
+    }
+  }, 30000);
+
+  it("扫描保留输入顺序，完成与改判后重排并保留同名顺序", () => {
+    const [a, b, c, d, e] = makeResult(5).profiles as [ModProfile, ModProfile, ModProfile, ModProfile, ModProfile];
+    const profiles = [
+      { ...a, display_name: "", file_name: "乙.jar" },
+      { ...b, display_name: "甲" },
+      { ...c, display_name: "甲" },
+      { ...d, verdict: { ...d.verdict, requirement: "display-only" as const } },
+      { ...e, verdict: { ...e.verdict, requirement: "unresolved" as const } },
+    ];
+    const result = { ...makeResult(5), profiles };
+    act(() => useApp.setState({ scanning: true, live: profiles, result }));
+    render(<ResultsTable />);
+    const visible = () => screen.getAllByRole("button", { name: /展开详情/ }).map((button) => button.dataset.expandFor);
+    expect(visible()).toEqual([a.id, b.id, c.id, d.id, e.id]);
+    act(() => useApp.setState({ scanning: false }));
+    expect(visible()).toEqual([e.id, b.id, c.id, a.id, d.id]);
+    act(() => useApp.setState({
+      result: { ...result, profiles: profiles.map((row) => row.id === b.id
+        ? { ...row, verdict: { ...row.verdict, requirement: "display-only" } }
+        : row) },
+    }));
+    expect(visible()).toEqual([e.id, c.id, a.id, b.id, d.id]);
   });
 
   it("焦点在搜索框里时 ↑↓ 不抢（文本编辑语义优先）", async () => {
@@ -287,7 +381,7 @@ describe("结果表：键盘导航", () => {
 
     // 先选中第一条，模拟「打开详情面板」
     await act(async () => {
-      fireEvent.keyDown(document, { key: "ArrowDown" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     });
     expect(useApp.getState().inspectingId).toBe("id-0");
 
@@ -299,9 +393,9 @@ describe("结果表：键盘导航", () => {
 
     try {
       await act(async () => {
-        fireEvent.keyDown(document, { key: "ArrowDown" });
-        fireEvent.keyDown(document, { key: "ArrowUp" });
-        fireEvent.keyDown(document, { key: "End" });
+        fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
+        fireEvent.keyDown(focusResults(), { key: "ArrowUp" });
+        fireEvent.keyDown(focusResults(), { key: "End" });
       });
 
       // 三条都没生效：选中项仍是第一条
@@ -322,7 +416,7 @@ describe("结果表：键盘导航", () => {
     modal.remove();
 
     await act(async () => {
-      fireEvent.keyDown(document, { key: "ArrowDown" });
+      fireEvent.keyDown(focusResults(), { key: "ArrowDown" });
     });
 
     expect(useApp.getState().inspectingId).toBe("id-0");

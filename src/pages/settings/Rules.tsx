@@ -14,15 +14,8 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, ListOrdered, Info } from "lucide-react";
 import { Badge, Callout, Section } from "../../components/ui";
 import { defaultRules, IN_TAURI, formatUserError } from "../../lib/bridge";
-import type { RuleSetView, SideRequirement } from "../../lib/types";
+import { SIDE_META, type RuleSetView } from "../../lib/types";
 import { t } from "../../i18n";
-
-/** 结论 → 徽章色调。与结果页的三分类配色保持一致，不另起一套 */
-const TONE: Record<SideRequirement, "keep" | "drop" | "unsure" | "neutral"> = {
-  "both-sides": "keep",
-  "display-only": "drop",
-  unresolved: "unsure",
-};
 
 export function RulesSettings() {
   const [view, setView] = useState<RuleSetView | null>(null);
@@ -79,7 +72,7 @@ export function RulesSettings() {
 
   if (loading || !view) {
     return (
-      <div className="card-module px-4 py-2.5 text-meta text-muted-foreground">
+      <div className="card-module px-4 py-2.5 text-meta text-ink-muted">
         {t("common.loading")}
       </div>
     );
@@ -146,7 +139,7 @@ export function RulesSettings() {
                     {row.condition}
                   </td>
                   <td className="px-3 py-2">
-                    <Badge tone={TONE[row.requirement] ?? "neutral"} dot>
+                    <Badge tone={SIDE_META[row.requirement]?.badge ?? "neutral"} dot>
                       {row.verdict}
                     </Badge>
                   </td>
@@ -166,7 +159,7 @@ export function RulesSettings() {
       <div className="card-module divide-y divide-hairline">
         <div className="space-y-0.5 px-4 py-2.5">
           <p className="text-meta font-medium text-ink">{t("rules.why.main")}</p>
-          <p className="text-micro leading-relaxed text-muted-foreground">
+          <p className="text-micro leading-relaxed text-ink-muted">
             {t("rules.why.mainBody")}
           </p>
         </div>
@@ -175,7 +168,7 @@ export function RulesSettings() {
           <p className="text-meta font-medium text-ink">
             {t("rules.why.fallback")}
           </p>
-          <p className="text-micro leading-relaxed text-muted-foreground">
+          <p className="text-micro leading-relaxed text-ink-muted">
             {t("rules.why.fallbackBody")}
           </p>
         </div>
@@ -185,7 +178,7 @@ export function RulesSettings() {
             <ListOrdered size={12} className="text-ink-faint" />
             {t("rules.hints.title")}
           </p>
-          <p className="text-micro leading-relaxed text-muted-foreground">
+          <p className="text-micro leading-relaxed text-ink-muted">
             {t("rules.hints.body")}
           </p>
           {view.client_entrypoint_hints.length > 0 ? (

@@ -345,6 +345,15 @@ pub fn is_too_generic(value: &str) -> bool {
     GENERIC.contains(&folded.as_str())
 }
 
+/// 识别解码替代字符或仅由问号和空格组成的损坏文本。
+pub fn has_damaged_text(value: &str) -> bool {
+    value.contains('\u{fffd}')
+        || (value.chars().filter(|&ch| matches!(ch, '?' | '？')).count() >= 3
+            && value
+                .chars()
+                .all(|ch| ch.is_whitespace() || matches!(ch, '?' | '？')))
+}
+
 /// 综合判断一个候选查询词是否值得发出去。
 pub fn is_searchable(value: &str) -> bool {
     let folded = fold(value);
@@ -353,7 +362,7 @@ pub fn is_searchable(value: &str) -> bool {
     if chars.len() < 2 {
         return false;
     }
-    if is_placeholder(value) {
+    if is_placeholder(value) || has_damaged_text(value) {
         return false;
     }
     // 纯数字、纯标点没有查询价值

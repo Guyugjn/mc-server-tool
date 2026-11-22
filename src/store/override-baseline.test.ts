@@ -8,7 +8,7 @@ vi.mock("../lib/bridge", () => ({
   IN_TAURI: false,
   onScanProgress: vi.fn(async () => vi.fn()), onScanRow: vi.fn(async () => vi.fn()),
   onClassifyLog: vi.fn(async () => vi.fn()), readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0, total: 0 })),
-  startScan: vi.fn(), clearOverride: vi.fn(async () => {}), clearAllOverrides: vi.fn(async () => {}),
+  startScan: vi.fn(), clearOverride: vi.fn(), clearAllOverrides: vi.fn(),
   getAppInfo: vi.fn(async () => ({})), loadConfig: vi.fn(), loadLastResult: vi.fn(), formatUserError: String,
 }));
 
@@ -41,6 +41,7 @@ const config = {
   ui: { theme: "dark", density: "compact", skin: "graphite", material: "frosted", glass: false, first_run_done: true, background: { enabled: false } },
 } as unknown as Config;
 const originalNotify = useApp.getState().notify;
+const rescanWarning = "可信的自动判定基线不可用，请重新扫描。";
 beforeEach(() => {
   vi.clearAllMocks();
   const manual = profile("a", "display-only", true);
@@ -58,88 +59,93 @@ function expectNoManualVerdict(p: ModProfile | undefined) {
   expect([...(p?.verdict.supporting ?? []), ...(p?.verdict.dissenting ?? []), ...(p?.verdict.inconclusive ?? [])].some((entry) => entry.provider === "manual")).toBe(false);
 }
 
-describe("REG-02：自动基线与撤销改判", () => {
-  it("待确认重扫退为全量后保留同目录同档案的可用自动基线", async () => {
-    vi.mocked(api.startScan).mockResolvedValueOnce(result([profile("a", "display-only", true), profile("b", "both-sides")], { partial: false }));
+describe("REG-02：接收后端重算结论与基线提示", () => {
+  it("待确认重扫退为全量后，撤销采用后端可信自动判定", async () => {
+    const kept = profile("b", "both-sides");
+    const fresh = result([profile("a", "display-only", true), kept], { run_id: 3, partial: false });
+    vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
     await useApp.getState().recheckPending();
+    const automatic = profile("a", "both-sides");
+    const cleared = result([automatic, kept], { run_id: fresh.run_id });
+    vi.mocked(api.clearOverride).mockResolvedValueOnce(cleared);
     await useApp.getState().clearOverride("a");
-    expect(useApp.getState().live[0]?.verdict.requirement).toBe("both-sides");
+    expect(useApp.getState().live).toBe(cleared.profiles);
     expect(useApp.getState().live[0]?.verdict.supporting[0]?.provider).toBe("metadata");
     expectNoManualVerdict(useApp.getState().live[0]);
-    expect(useApp.getState().baselineProfiles.every((p) => !p.overridden)).toBe(true);
     expect(useApp.getState().notify.warning).not.toHaveBeenCalled();
-  });
-
-  it("全量回退替换目录后不复用旧目录同标识的自动基线或旧行", async () => {
-    vi.mocked(api.startScan).mockResolvedValueOnce(result([profile("a", "display-only", true)], { partial: false, directory: "E:/另一实例/mods" }));
-    await useApp.getState().recheckPending();
-    expect(useApp.getState().live).toHaveLength(1);
-    await useApp.getState().clearOverride("a");
-    expect(useApp.getState().live[0]?.verdict.requirement).toBe("unresolved");
-    expectNoManualVerdict(useApp.getState().live[0]);
-    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(t("notice.overrideAutoUnavailable", { count: 1 }));
   });
 
   it.each([
     { version: "2.0.0" }, { file_size: 2048 }, { loader: "forge" as const }, { file_path: "D:/实例/mods/替换.jar" },
-  ])("全量回退中实体属性变化不能沿用旧自动判断：%o", async (change) => {
+  ])("全量回退的档案已变化时显示后端待确认及重扫提示：%o", async (change) => {
     const changed = { ...profile("a", "display-only", true), ...change };
-    vi.mocked(api.startScan).mockResolvedValueOnce(result([changed], { partial: false }));
+    const fresh = result([changed], { run_id: 3, partial: false });
+    vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
     await useApp.getState().recheckPending();
+    const unknown = { ...profile("a", "unresolved"), ...change };
+    const cleared = result([unknown], { run_id: fresh.run_id, warnings: [rescanWarning] });
+    vi.mocked(api.clearOverride).mockResolvedValueOnce(cleared);
     await useApp.getState().clearOverride("a");
-    expect(useApp.getState().live[0]?.verdict.requirement).toBe("unresolved");
+    expect(useApp.getState().live).toBe(cleared.profiles);
+    expect(useApp.getState().live[0]).toBe(unknown);
     expectNoManualVerdict(useApp.getState().live[0]);
+    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(rescanWarning);
   });
 
-  it("局部重扫得到的新自动结论更新对应基线，不丢掉未重扫模组基线", async () => {
-    vi.mocked(api.startScan).mockResolvedValueOnce(result([profile("b", "both-sides")], { partial: true }));
+  it("局部重扫直接采用完整快照，未重扫档案的失效救援也被替换", async () => {
+    const manual = profile("a", "display-only", true);
+    const refreshed = profile("b", "display-only");
+    const rescued = profile("c", "both-sides");
+    const stillPending = profile("b", "unresolved");
+    const old = result([manual, stillPending, rescued]);
+    useApp.setState({ result: old, live: old.profiles });
+    const removedRescue = profile("c", "display-only");
+    const fresh = result([manual, refreshed, removedRescue], { run_id: 3, partial: true });
+    vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
     await useApp.getState().recheckPending();
-    expect(useApp.getState().baselineProfiles.find((p) => p.id === "a")?.verdict.requirement).toBe("both-sides");
-    expect(useApp.getState().baselineProfiles.find((p) => p.id === "b")?.verdict.requirement).toBe("both-sides");
+    expect(api.startScan).toHaveBeenCalledWith({ directory: "D:/实例/mods", only_unresolved: true, recheck: false });
+    expect(useApp.getState().result).toBe(fresh);
+    expect(useApp.getState().live).toBe(fresh.profiles);
+    expect(useApp.getState().live.map((p) => p.verdict.requirement)).toEqual(["display-only", "display-only", "display-only"]);
   });
 
-  it("完整扫描返回人工结论时不把它当自动基线，撤销后转待确认并明确警告", async () => {
-    vi.mocked(api.startScan).mockResolvedValueOnce(result([profile("a", "display-only", true)], { partial: false }));
+  it("全量扫描没有可信自动结论时，撤销接收后端的待确认档案并明确警告", async () => {
+    const fresh = result([profile("a", "display-only", true)], { run_id: 3, partial: false });
+    vi.mocked(api.startScan).mockResolvedValueOnce(fresh);
     await useApp.getState().runScan();
     expect(useApp.getState().baselineProfiles).toEqual([]);
-    vi.mocked(useApp.getState().notify.success).mockClear();
+    const automatic = profile("a", "unresolved");
+    vi.mocked(api.clearOverride).mockResolvedValueOnce(result([automatic], {
+      run_id: fresh.run_id, warnings: [rescanWarning], summary: { ...fresh.summary, unresolved: 1 },
+    }));
     await useApp.getState().clearOverride("a");
-    expect(useApp.getState().live[0]?.verdict.requirement).toBe("unresolved");
+    expect(useApp.getState().live[0]).toBe(automatic);
     expectNoManualVerdict(useApp.getState().live[0]);
     expect(useApp.getState().result?.summary.unresolved).toBe(1);
-    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(t("notice.overrideAutoUnavailable", { count: 1 }));
-    expect(useApp.getState().notify.success).not.toHaveBeenCalled();
+    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(rescanWarning);
     expect(useApp.getState().config?.overrides).toEqual([]);
   });
 
-  it("读取历史人工结论后清空全部改判，保留可信自动项并将缺基线项转待确认", async () => {
+  it("读取历史人工结论后批量撤销，权威响应保留可信自动项并将缺基线项转待确认", async () => {
     useApp.setState({ config: null, selectedDir: "", result: null, live: [], baselineProfiles: [] });
     vi.mocked(api.loadConfig).mockResolvedValueOnce({ config: structuredClone(config), sources: [] });
-    vi.mocked(api.loadLastResult).mockResolvedValueOnce(result([profile("a", "display-only", true), profile("b", "both-sides")]));
+    const kept = profile("b", "both-sides");
+    vi.mocked(api.loadLastResult).mockResolvedValueOnce(result([profile("a", "display-only", true), kept]));
     await useApp.getState().init();
     expect(useApp.getState().baselineProfiles.map((p) => p.id)).toEqual(["b"]);
-    vi.mocked(useApp.getState().notify.success).mockClear();
+    const cleared = result([profile("a", "unresolved"), kept], { warnings: [rescanWarning] });
+    vi.mocked(api.clearAllOverrides).mockResolvedValueOnce(cleared);
     await useApp.getState().clearAllOverrides();
-    expect(useApp.getState().live.map((p) => p.verdict.requirement)).toEqual(["unresolved", "both-sides"]);
+    expect(useApp.getState().live).toBe(cleared.profiles);
     expectNoManualVerdict(useApp.getState().live[0]);
-    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(t("notice.overrideAutoUnavailable", { count: 1 }));
-    expect(useApp.getState().notify.success).not.toHaveBeenCalled();
+    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(rescanWarning);
   });
 
-  it("历史快照的人工结论已不在当前改判表时，初始化不会复活失效裁决", async () => {
-    useApp.setState({ config: null, selectedDir: "", result: null, live: [], baselineProfiles: [] });
-    vi.mocked(api.loadConfig).mockResolvedValueOnce({ config: { ...structuredClone(config), overrides: [] }, sources: [] });
-    vi.mocked(api.loadLastResult).mockResolvedValueOnce(result([profile("a", "display-only", true)]));
-    await useApp.getState().init();
-    expect(useApp.getState().live[0]?.verdict.requirement).toBe("unresolved");
-    expectNoManualVerdict(useApp.getState().live[0]);
-    expect(useApp.getState().baselineProfiles).toEqual([]);
-    expect(useApp.getState().notify.warning).toHaveBeenCalledWith(t("notice.overrideAutoUnavailable", { count: 1 }));
-  });
-
-  it("正常自动档案不会因为配置中的过期改判记录而被转待确认或计入警告", async () => {
+  it("正常自动档案不会因为清理过期改判而被前端重分类或追加警告", async () => {
     const automatic = profile("a", "both-sides");
-    useApp.setState({ live: [automatic], result: result([automatic]), baselineProfiles: [] });
+    const saved = result([automatic]);
+    useApp.setState({ live: [automatic], result: saved, baselineProfiles: [] });
+    vi.mocked(api.clearAllOverrides).mockResolvedValueOnce(saved);
     await useApp.getState().clearAllOverrides();
     expect(useApp.getState().live[0]).toBe(automatic);
     expect(useApp.getState().notify.warning).not.toHaveBeenCalled();

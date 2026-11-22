@@ -1,0 +1,347 @@
+/* 启动器视觉层：色彩来自皮肤，真实壁纸仍由原有背景与采样链管理。 */
+html {
+  --surface-line: color-mix(in srgb, var(--global-text-ink) 14%, transparent);
+  --surface-inset: color-mix(in srgb, var(--global-text-ink) 4%, transparent);
+  --surface-hover: color-mix(in srgb, var(--global-text-ink) 7%, transparent);
+  --surface-selected: color-mix(in srgb, var(--global-text-ink) 11%, transparent);
+  --ui-motion-fast: 120ms;
+  --ui-motion-base: 220ms;
+  --ui-motion-ease: cubic-bezier(.2, 0, .38, .9);
+  --ui-motion-enter: cubic-bezier(0, 0, .3, 1);
+}
+
+/* 全窗裁切包含挂在 body 的弹层遮罩，避免外壳圆角被矩形蒙层填平。 */
+body { clip-path: inset(0 round var(--window-radius)); }
+html.is-maximized body { clip-path: none; }
+
+/* 不叠加整窗色膜或弥散光；无壁纸时保持骨架与画布同色。 */
+html.panel-glass:not(.has-bg) .app-shell { background: var(--bg-solid); }
+
+.app-shell .app-navigation {
+  padding-block: 6px 4px;
+}
+.app-navigation .launcher-nav-caption {
+  padding: 0 12px 8px;
+  font-size: var(--text-micro);
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: .08em;
+}
+.app-navigation .app-module-nav.button-group-surface {
+  gap: 4px;
+  padding: 0 4px;
+  background: transparent;
+  border-radius: var(--radius-panel);
+}
+html .app-navigation .app-module-nav > button {
+  min-height: 38px;
+  height: auto;
+  padding-inline: 10px;
+  border-radius: var(--radius-control);
+  font-weight: 400;
+  background: transparent;
+}
+html[data-compact-layout="true"] .app-navigation .app-module-nav > button {
+  min-height: 34px;
+}
+.app-navigation .app-module-nav > button > svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.75;
+}
+.app-navigation .appearance-shortcut {
+  width: 100%;
+  justify-content: flex-start;
+  padding-inline: 8px;
+  gap: 8px;
+  border-radius: var(--radius-panel);
+}
+.launcher-appearance-label { font-size: var(--text-meta); font-weight: 400; }
+/* 平面操作按钮：主操作实色，次操作细线，轻量操作保持透明。 */
+.ui-button { background-color: transparent; }
+.ui-button[data-variant="primary"] {
+  border-color: var(--control-edge);
+  background-color: var(--control-primary);
+  font-weight: 600;
+}
+.ui-button[data-variant="secondary"] { border-color: var(--control-edge); }
+html.has-bg .ui-button[data-variant="secondary"]::after {
+  position: absolute;
+  inset: 0 0 1px;
+  border: 1px solid var(--control-focus-back);
+  border-radius: inherit;
+  content: "";
+  pointer-events: none;
+}
+.ui-button[data-variant="soft"] { background-color: var(--control-hover); }
+.ui-button[data-variant="danger"] { border-color: var(--color-danger); border-style: dashed; }
+.ui-button[data-variant="primary"]:not(:disabled):hover { background-color: var(--control-primary-hover); }
+.ui-button[data-variant="primary"]:not(:disabled):active { background-color: var(--control-primary-active); }
+
+.app-page-header .page-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  min-block-size: 40px;
+  padding-block: 8px;
+}
+.app-page-header .page-heading h1 {
+  flex: 0 0 auto;
+  line-height: 1.4;
+  font-weight: 650;
+}
+.app-page-header .page-heading > p {
+  flex: 1 1 16rem;
+  min-inline-size: 0;
+}
+.app-shell .app-navigation {
+  border-inline-end: 1px solid var(--surface-line);
+  background-color: var(--surface-inset);
+}
+
+/* 每组只绘制一条轻边界，内嵌区域以轻底色区分。 */
+.app-shell .ui-section { scroll-margin-top: 16px; }
+.app-shell .ui-section-head { min-inline-size: 0; flex-wrap: wrap; }
+.app-shell .ui-section-head h2 { font-weight: 600; }
+.app-shell .ui-section-head p { line-height: 1.6; }
+.app-shell .ui-section > .card-module {
+  border-radius: var(--radius-panel);
+  box-shadow: inset 0 0 0 1px var(--surface-line);
+}
+.app-shell .ui-section .card-inset {
+  border-radius: var(--radius-control);
+  background-color: var(--surface-inset);
+  box-shadow: none;
+}
+.app-shell .results-table.card-module,
+.app-shell .results-frame {
+  border-radius: var(--radius-panel);
+  box-shadow: none;
+}
+.app-shell .results-frame::after { border: 0; }
+.app-shell .results-table .toolbar-row { padding-block: 10px; }
+.app-shell .results-table .toolbar-row .button-group-surface {
+  background: transparent;
+  padding: 3px;
+  border-radius: 8px;
+}
+.app-shell .results-table .toolbar-row .button-group-surface > button {
+  padding-block: 5px;
+  border-radius: 5px;
+  font-weight: 400;
+}
+.app-shell .results-table .toolbar-row .button-group-surface > button[aria-selected="true"] {
+  font-weight: 600;
+  background: var(--control-active);
+}
+.app-shell .table-flat th { font-weight: 500; }
+.app-shell .table-flat tbody tr { border-color: var(--color-hairline); }
+.app-shell .table-flat tbody tr[aria-current="true"] > td:first-child {
+  box-shadow: inset 2px 0 var(--control-focus-edge), inset 3px 0 var(--control-focus-back);
+}
+
+.launcher-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 280px;
+  padding: 16px 32px 32px;
+  text-align: center;
+}
+.launcher-empty-state .launcher-scene { width: 220px; height: 142px; flex: 0 0 auto; }
+.launcher-empty-copy { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 46ch; }
+.launcher-empty-copy > p:last-child { line-height: 22px; }
+.launcher-eyebrow { font-size: var(--text-micro); line-height: 18px; font-weight: 500; letter-spacing: .1em; }
+.launcher-scene .terrain-shadow { fill: var(--color-faint); }
+.launcher-scene .terrain-top { fill: var(--color-surface-raised); }
+.launcher-scene .terrain-side { fill: var(--color-surface-hover); }
+.launcher-scene .terrain-front { fill: var(--color-surface-active); }
+.launcher-scene .terrain-grass,
+.launcher-scene .terrain-leaf-top { fill: var(--color-brand); }
+.launcher-scene .terrain-grass-side,
+.launcher-scene .terrain-leaf-side { fill: var(--color-brand-solid); }
+.launcher-scene .terrain-grass-front,
+.launcher-scene .terrain-leaf-front { fill: var(--color-brand-dim); }
+.launcher-scene .terrain-trunk { fill: var(--color-brand-dim); }
+.launcher-scene .terrain-detail { fill: var(--color-brand); }
+
+/* 分区不重复叠加背景采样，正文始终清晰。 */
+html.panel-glass .ui-section > .card-module { backdrop-filter: none; }
+
+/* 悬停与按压不移动控件，选中底线与键盘焦点是不同的标记。 */
+:where(button:not(:disabled, [aria-disabled="true"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"])):hover {
+  background-color: var(--control-hover);
+}
+button:disabled,
+button[aria-disabled="true"] { cursor: not-allowed; }
+.ui-icon-button,
+.ui-segmented > button,
+.app-navigation nav .button-group-surface > button {
+  border: 1px solid transparent;
+  background-color: transparent;
+}
+html .app-navigation nav .button-group-surface > button[aria-current="page"] {
+  background-color: var(--surface-selected);
+  border-block-end-color: transparent;
+  font-weight: 600;
+}
+html .app-navigation nav .button-group-surface > button[aria-current="page"]:not(:disabled):hover {
+  background-color: var(--control-active);
+}
+html .app-navigation nav .button-group-surface > button[aria-current="page"]:not(:disabled):active {
+  background-color: var(--control-selected-hover);
+}
+.app-navigation nav > .nav-position-marker {
+  inset-block-start: 0;
+  z-index: 1;
+}
+.ui-icon-button:not(:disabled):hover,
+.ui-button:not([data-variant="primary"], :disabled, [aria-disabled="true"]):hover,
+.ui-segmented > button:not(:disabled):hover,
+.app-navigation nav .button-group-surface > button:not(:disabled):hover {
+  background-color: var(--control-hover);
+}
+.ui-button[data-variant="soft"]:not(:disabled):hover,
+.ui-icon-button:not(:disabled):active,
+.ui-button:not([data-variant="primary"], :disabled, [aria-disabled="true"]):active,
+.ui-segmented > button:not(:disabled):active,
+.app-navigation nav .button-group-surface > button:not(:disabled):active {
+  background-color: var(--control-active);
+}
+.ui-icon-button[aria-pressed="true"],
+.ui-button:not([data-variant="primary"])[aria-pressed="true"],
+.ui-segmented > button[aria-pressed="true"] {
+  background-color: var(--control-active);
+  border-block-end-color: var(--control-focus-edge);
+  font-weight: 600;
+}
+:is(.ui-icon-button, .ui-button:not([data-variant="primary"]), .ui-segmented > button)[aria-pressed="true"]:not(:disabled):hover {
+  background-color: var(--control-selected-hover);
+}
+:is(.ui-icon-button, .ui-button:not([data-variant="primary"]), .ui-segmented > button)[aria-pressed="true"]:not(:disabled):active {
+  background-color: var(--control-selected-press);
+}
+.app-navigation nav > span[aria-hidden="true"] { background-color: var(--control-edge); }
+.ui-setting-toggle { background: transparent; border-radius: 4px; }
+.ui-setting-toggle:not(:disabled):hover {
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+button:is([role="switch"], [role="checkbox"]):not(:disabled, :focus-visible):hover {
+  outline: 1px solid var(--control-focus-edge);
+  outline-offset: 2px;
+}
+summary:not([aria-disabled="true"]):hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* 普通输入有完整边界；筛选框保留单底线。 */
+:is(input:where(:not([type="hidden"], [type="radio"], [type="checkbox"], [type="range"], [type="file"])), textarea, select):where(:not(.sr-only)) {
+  --field-edge: inset 0 0 0 1px var(--control-edge);
+  box-shadow: var(--field-edge), var(--control-focus-shadow, 0 0 transparent);
+}
+:is(input, textarea, select)[aria-invalid="true"]:not(.sr-only) {
+  --field-edge: inset 0 0 0 2px var(--control-edge);
+}
+:is(input, textarea, select)[aria-invalid="true"]:not(.sr-only, :focus-visible) {
+  outline: 1px dashed var(--control-edge);
+  outline-offset: 1px;
+}
+.search-field input {
+  --field-edge: inset 0 -1px var(--control-edge);
+  border-block-end-color: transparent;
+}
+html.has-bg :is(input:where(:not([type="hidden"], [type="radio"], [type="checkbox"], [type="range"], [type="file"])), textarea, select):where(:not(.sr-only)) {
+  --field-edge: inset 0 0 0 1px var(--control-edge), inset 0 0 0 2px var(--control-focus-back);
+}
+html.has-bg :is(input, textarea, select)[aria-invalid="true"]:not(.sr-only) {
+  --field-edge: inset 0 0 0 2px var(--control-edge), inset 0 0 0 3px var(--control-focus-back);
+}
+html.has-bg .search-field input {
+  --field-edge: inset 0 -1px var(--control-edge), inset 0 -2px var(--control-focus-back);
+}
+select,
+select option {
+  background-color: var(--control-primary);
+}
+
+/* 键盘焦点优先于选中和悬停。相邻深浅轮廓不依赖壁纸取色。 */
+:is(button, a, summary, input, select, textarea, [tabindex="0"]):focus-visible,
+:is(input:not([type="radio"], [type="checkbox"], [type="file"], [type="hidden"]), textarea, select):not(.sr-only):focus,
+.ui-button[aria-pressed]:focus-visible,
+.ui-icon-button[aria-pressed]:focus-visible,
+html .appearance-settings .appearance-choice-buttons > .ui-button[aria-pressed]:focus-visible,
+input[type="radio"].sr-only:focus-visible + span {
+  --control-focus-shadow: 0 0 0 2px var(--control-focus-back);
+  outline: 2px solid var(--control-focus-edge);
+  outline-offset: 2px;
+  box-shadow: var(--field-edge, 0 0 transparent), var(--control-focus-shadow);
+}
+html .window-btn:focus-visible {
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 2px var(--control-focus-back);
+}
+
+@media (max-width: 1099px) {
+  .app-navigation .launcher-nav-caption { padding-inline: 10px; }
+  html .app-navigation .app-module-nav > button { padding-inline: 10px; }
+  .launcher-empty-state { min-height: 230px; padding: 12px 24px 24px; }
+  .launcher-empty-state .launcher-scene { width: 180px; height: 116px; }
+}
+/* 行内提示、任务区和浮动通知使用不同表面。 */
+.ui-callout { border-radius: var(--radius-control); }
+.ui-task-strip {
+  border-radius: var(--radius-control);
+  background-color: var(--surface-inset);
+}
+.ui-task-strip[data-task-state="failed"] {
+  background-color: color-mix(in srgb, var(--color-danger) 9%, transparent);
+  border-inline-start: 2px solid var(--color-danger);
+}
+.ui-toast {
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 0 0 1px var(--surface-line), 0 4px 14px rgb(0 0 0 / .13);
+}
+
+.ui-progress-track { position: relative; }
+.ui-progress-fill { display: none; }
+.ui-progress-value {
+  display: block;
+  inline-size: 100%;
+  transition: translate var(--ui-motion-base) var(--ui-motion-enter);
+}
+.ui-progress-indeterminate {
+  display: block;
+  inline-size: 32%;
+  animation: progress-sweep 1.25s var(--ui-motion-ease) infinite;
+}
+@keyframes progress-sweep {
+  from { translate: -100% 0; }
+  to { translate: 312.5% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-button,
+  .ui-icon-button,
+  .ui-progress-value,
+  .ui-segmented > button { transition: none; }
+  .ui-progress-indeterminate { animation: none; }
+}
+@media (forced-colors: active) {
+  .ui-button[data-variant="primary"] { border-color: ButtonText; }
+  .ui-progress-track {
+    forced-color-adjust: none;
+    background: Canvas;
+    outline: 1px solid CanvasText;
+  }
+  .ui-progress-fill { background: Highlight; }
+  .button-group-surface button:is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]),
+  :is(.ui-button, .ui-icon-button)[aria-pressed="true"],
+  .ui-segmented > button[aria-pressed="true"] {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .launcher-scene { display: none; }
+}

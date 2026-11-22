@@ -1,0 +1,3 @@
+{
+  "g1gc_args": ["-XX:+UseG1GC"]
+}

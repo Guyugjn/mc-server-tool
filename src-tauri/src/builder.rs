@@ -4,7 +4,10 @@
 //! 探测是只读的，不改动任何文件。用户选错目录时最坏情况是看到一份
 //! 「不像 Minecraft 目录」的提示，而不是文件被改坏。
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use triage_core::Loader;
@@ -222,7 +225,47 @@ pub fn copy_world(source: &Path, target: &Path, cancel: &dyn Fn() -> bool) -> Re
     Ok(())
 }
 
-/// 客户端实例里可复制的目录。
+/// 自动安装能力及相应的用户提示类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoInstallCapability {
+    Supported,
+    UnsupportedQuilt,
+    UnknownLoader,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct LoaderCapabilities {
+    pub recognized: bool,
+    pub can_classify: bool,
+    pub auto_install: AutoInstallCapability,
+}
+
+impl LoaderCapabilities {
+    pub(crate) fn for_loader(loader: Loader) -> Self {
+        Self {
+            recognized: loader != Loader::Unknown,
+            can_classify: true,
+            auto_install: match loader {
+                Loader::Fabric | Loader::Forge | Loader::NeoForge => {
+                    AutoInstallCapability::Supported
+                }
+                Loader::Quilt => AutoInstallCapability::UnsupportedQuilt,
+                Loader::Unknown => AutoInstallCapability::UnknownLoader,
+            },
+        }
+    }
+}
+
+pub(crate) const LOADER_RUNTIME_DIRS: &[&str] = &[".fabric", "libraries", "versions", "cache"];
+
+fn is_loader_runtime_dir(name: &str) -> bool {
+    LOADER_RUNTIME_DIRS
+        .iter()
+        .any(|dir| dir.eq_ignore_ascii_case(name))
+}
+
+/// 客户端实例里的目录与复制能力。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopyableDir {
     pub name: String,
@@ -231,6 +274,7 @@ pub struct CopyableDir {
     pub bytes: u64,
     /// 是否默认勾选。整合包的核心配置目录默认勾上，纯客户端资源不勾
     pub recommended: bool,
+    pub loader_managed: bool,
 }
 
 /// 客户端实例探测结果。
@@ -238,8 +282,10 @@ pub struct CopyableDir {
 pub struct ClientInstance {
     pub root: String,
     pub loader: Loader,
+    pub loader_capabilities: LoaderCapabilities,
     pub loader_version: Option<String>,
     pub game_version: Option<String>,
+    pub warnings: Vec<String>,
     pub mods_count: usize,
     /// 该实例需要的主 Java 版本
     pub required_java: Option<u32>,
@@ -261,21 +307,20 @@ const CANDIDATE_DIRS: &[(&str, bool)] = &[
 
 #[derive(Deserialize)]
 struct JavaRequirements {
-    version_major: u32,
     default_java: u32,
     rules: Vec<JavaRequirement>,
 }
 
 #[derive(Deserialize)]
 struct JavaRequirement {
-    from: [u32; 2],
+    from: [u32; 3],
     major: u32,
 }
 
 /// 按游戏版本推断需要的 Java 主版本，解析失败时不猜。
 ///
 /// 与前端推断及中文对照表共用编译时内嵌规则；运行时不读取磁盘或网络。
-/// 规则按次版本、补丁版本阈值从新到旧排列，其他主版本使用共享默认要求。
+/// 在同一游戏主版本内匹配阈值；未登记的主版本沿用默认要求。
 pub fn required_java_for(game_version: &str) -> Option<u32> {
     static REQUIREMENTS: std::sync::LazyLock<JavaRequirements> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../src/lib/java-requirements.rules.json"))
@@ -290,15 +335,11 @@ pub fn required_java_for(game_version: &str) -> Option<u32> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(0);
 
-    if major != REQUIREMENTS.version_major {
-        return Some(REQUIREMENTS.default_java);
-    }
-
     Some(
         REQUIREMENTS
             .rules
             .iter()
-            .find(|rule| [minor, patch] >= rule.from)
+            .find(|rule| major == rule.from[0] && [major, minor, patch] >= rule.from)
             .map_or(REQUIREMENTS.default_java, |rule| rule.major),
     )
 }
@@ -463,12 +504,8 @@ fn parse_version_json(v: &serde_json::Value) -> VersionInfo {
 
 /// 读一个 json 文件并判断它是不是版本清单。
 fn read_version_json(path: &Path) -> Option<VersionInfo> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let bytes = read_manifest_bytes(path).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     Some(parse_version_json(&v))
 }
 
@@ -478,16 +515,10 @@ fn read_version_json(path: &Path) -> Option<VersionInfo> {
 /// 实例目录里还散落着 `usercache.json`、`patchouli_data.json`、
 /// `TrashSlotSaveState.json` 这类文件，把它们的字段当版本号会一路错到底。
 fn is_version_manifest(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(bytes) = read_manifest_bytes(path) else {
         return false;
     };
-    if meta.len() > MAX_MANIFEST_BYTES {
-        return false;
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
     v.get("libraries").is_some_and(serde_json::Value::is_array)
@@ -600,10 +631,55 @@ fn parse_pcl_config_text(text: &str) -> VersionInfo {
     }
 }
 
-fn read_pcl_config(root: &Path) -> VersionInfo {
+fn read_manifest_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let not_regular = || Error::new(ErrorKind::InvalidData, "不是普通文件");
+    let too_large = || Error::new(ErrorKind::InvalidData, "超过 4 MiB 读取上限");
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || world_is_link(&metadata) {
+        return Err(not_regular());
+    }
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(too_large());
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || world_is_link(&metadata) {
+        return Err(not_regular());
+    }
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(too_large());
+    }
+    read_manifest_up_to(file).and_then(|(bytes, too_long)| {
+        if too_long {
+            Err(too_large())
+        } else {
+            Ok(bytes)
+        }
+    })
+}
+
+fn read_manifest_up_to(reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let too_long = bytes.len() as u64 > MAX_MANIFEST_BYTES;
+    Ok((bytes, too_long))
+}
+
+fn read_pcl_config(root: &Path) -> Result<VersionInfo, String> {
     let path = root.join("PCL").join("config.v1.yml");
-    std::fs::read_to_string(path)
-        .map_or_else(|_| VersionInfo::default(), |t| parse_pcl_config_text(&t))
+    let bytes = match read_manifest_bytes(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VersionInfo::default());
+        }
+        Err(error) => return Err(format!("已跳过 PCL/config.v1.yml：{error}。")),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "已跳过 PCL/config.v1.yml：文件不是有效的 UTF-8 文本。".to_owned())?;
+    Ok(parse_pcl_config_text(text))
 }
 
 /// 汇总一个实例目录的版本信息：版本清单优先，PCL 配置补空。
@@ -611,11 +687,17 @@ fn read_pcl_config(root: &Path) -> VersionInfo {
 /// 补齐规则是**逐字段**的，不是整份覆盖：版本清单能给出游戏版本但
 /// 给不出 NeoForge 版本号（libraries 里只有 FML 的版本），这时应该
 /// 用 PCL 配置补上加载器版本，而不是因为「清单里没有」就把整个结论丢掉。
-fn read_version_info(root: &Path) -> VersionInfo {
+fn read_version_info(root: &Path, warnings: &mut Vec<String>) -> VersionInfo {
     let mut info = find_version_json(root)
         .and_then(|p| read_version_json(&p))
         .unwrap_or_default();
-    let pcl = read_pcl_config(root);
+    let pcl = match read_pcl_config(root) {
+        Ok(info) => info,
+        Err(warning) => {
+            warnings.push(warning);
+            VersionInfo::default()
+        }
+    };
 
     if info.game_version.is_none() {
         info.game_version = pcl.game_version;
@@ -900,6 +982,79 @@ pub fn probe(root: &Path) -> Result<ClientInstance, String> {
     probe_with_confirmation(root, false)
 }
 
+/// 实例探测只读取描述契约，不依赖导入下载模块。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ImportedInstanceDescriptor {
+    schema_version: u32,
+    complete: bool,
+    game_version: String,
+    loader: Loader,
+    loader_version: String,
+    source_archive_sha256: String,
+}
+
+/// 读取本程序完整导入后的实例描述；不完整或异常描述不能降级成猜测。
+fn imported_version_info(root: &Path) -> Result<Option<VersionInfo>, String> {
+    use std::io::Read;
+    let path = root.join(".mcservertool-instance.json");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = root.parent();
+            let has_progress = parent.is_some_and(|path| path.join("progress.json").exists());
+            let workspace_shape = root.file_name().is_some_and(|name| name == "instance")
+                && parent.is_some_and(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|hash| {
+                            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                        && path
+                            .parent()
+                            .and_then(Path::file_name)
+                            .is_some_and(|name| name == "import-workspaces")
+                });
+            if has_progress || workspace_shape {
+                return Err(
+                    "该导入工作区尚未完整导入，请返回整合包导入并重试，不能直接生成服务端。".into(),
+                );
+            }
+            return Ok(None);
+        }
+        Err(_) => return Err("无法读取导入实例描述，请重试导入。".into()),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 {
+        return Err("导入实例描述不是有效普通文件，请重试导入。".into());
+    }
+    let file = std::fs::File::open(&path).map_err(|_| "无法打开导入实例描述。".to_string())?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取导入实例描述。".to_string())?;
+    let descriptor: ImportedInstanceDescriptor =
+        serde_json::from_slice(&bytes).map_err(|_| "导入实例描述损坏，请重试导入。".to_string())?;
+    if bytes.len() > 64 * 1024
+        || descriptor.schema_version != 1
+        || !descriptor.complete
+        || !looks_like_version_number(&descriptor.game_version)
+        || descriptor.loader == Loader::Unknown
+        || descriptor.loader_version.trim().is_empty()
+        || descriptor.loader_version.len() > 128
+        || descriptor.source_archive_sha256.len() != 64
+        || !descriptor
+            .source_archive_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("导入实例描述不完整或格式不受支持，请重新导入。".into());
+    }
+    Ok(Some(VersionInfo {
+        game_version: Some(descriptor.game_version),
+        loader: Some(descriptor.loader),
+        loader_version: Some(descriptor.loader_version),
+    }))
+}
+
 /// 仅在用户明确确认后允许探测不符合常见结构的实例目录。
 pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientInstance, String> {
     if !root.is_dir() {
@@ -945,7 +1100,9 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
     //
     // 前两路合成一次读取（`read_version_info`），逐字段互补；
     // 只有它给不出加载器时，才落到第三路。
-    let info = read_version_info(root);
+    let mut warnings = Vec::new();
+    let info =
+        imported_version_info(root)?.unwrap_or_else(|| read_version_info(root, &mut warnings));
     let game_version = info.game_version;
 
     let (loader, loader_version) = match info.loader {
@@ -987,6 +1144,7 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
             .iter()
             .find(|(candidate, _)| candidate.eq_ignore_ascii_case(&name))
             .is_some_and(|(_, recommended)| *recommended);
+        let loader_managed = is_loader_runtime_dir(&name);
         let (file_count, bytes) = dir_stats(&path, 5000);
         dirs.push(CopyableDir {
             name,
@@ -994,6 +1152,7 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
             file_count,
             bytes,
             recommended,
+            loader_managed,
         });
     }
     dirs.sort_by(|a, b| {
@@ -1011,6 +1170,8 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
     Ok(ClientInstance {
         root: root.display().to_string(),
         loader,
+        loader_capabilities: LoaderCapabilities::for_loader(loader),
+        warnings,
         loader_version,
         game_version,
         mods_count,
@@ -1335,6 +1496,73 @@ mod tests {
         dir
     }
 
+    fn 导入描述样本() -> ImportedInstanceDescriptor {
+        ImportedInstanceDescriptor {
+            schema_version: 1,
+            complete: true,
+            game_version: "1.20.1".into(),
+            loader: Loader::Fabric,
+            loader_version: "0.16.0".into(),
+            source_archive_sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn 导入实例描述读取完整类型化版本信息() {
+        let root = temp_dir("imported_descriptor_valid");
+        let descriptor = 导入描述样本();
+        std::fs::write(
+            root.join(".mcservertool-instance.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+        let result = imported_version_info(&root).unwrap().unwrap();
+        assert_eq!(result.game_version.as_deref(), Some("1.20.1"));
+        assert_eq!(result.loader, Some(Loader::Fabric));
+        assert_eq!(result.loader_version.as_deref(), Some("0.16.0"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 导入实例描述拒绝未知版本与未完成状态() {
+        let root = temp_dir("imported_descriptor_invalid");
+        let mut descriptor = 导入描述样本();
+        descriptor.schema_version = 2;
+        std::fs::write(
+            root.join(".mcservertool-instance.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+        assert!(imported_version_info(&root).is_err());
+        descriptor.schema_version = 1;
+        descriptor.complete = false;
+        std::fs::write(
+            root.join(".mcservertool-instance.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+        assert!(imported_version_info(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 导入实例描述缺失时拒绝失败工作区而不影响普通实例() {
+        let root = temp_dir("imported_descriptor_missing");
+        let ordinary = root.join("普通实例");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        assert!(imported_version_info(&ordinary).unwrap().is_none());
+        let workspace = root.join("import-workspaces").join("a".repeat(64));
+        let instance = workspace.join("instance");
+        std::fs::create_dir_all(instance.join("mods")).unwrap();
+        assert!(imported_version_info(&instance).is_err());
+        let moved = root.join("改名工作区");
+        let moved_instance = moved.join("客户端");
+        std::fs::create_dir_all(&moved_instance).unwrap();
+        std::fs::write(moved.join("progress.json"), br#"{"status":"failed"}"#).unwrap();
+        assert!(imported_version_info(&moved_instance).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn 识别中文存档并复制而不覆盖() {
         let root = temp_dir("world_copy");
@@ -1497,28 +1725,27 @@ mod tests {
     fn java_生产规则有序且展示样本与推断一致() {
         #[derive(serde::Deserialize)]
         struct DisplayRule {
-            from: [u32; 2],
+            from: [u32; 3],
             major: u32,
             range: String,
             samples: Vec<String>,
         }
         #[derive(serde::Deserialize)]
         struct DisplayRules {
-            version_major: u32,
             rules: Vec<DisplayRule>,
         }
         let data: DisplayRules =
             serde_json::from_str(include_str!("../../src/lib/java-requirements.rules.json"))
                 .unwrap();
         assert!(!data.rules.is_empty(), "生产规则不能为空");
-        assert_eq!(data.rules.last().unwrap().from, [0, 0]);
+        assert_eq!(data.rules.last().unwrap().from, [1, 0, 0]);
         for pair in data.rules.windows(2) {
             assert!(pair[0].from > pair[1].from, "阈值必须严格降序");
         }
         for rule in data.rules {
             assert!(!rule.range.is_empty(), "中文展示区间不能为空");
             assert!(!rule.samples.is_empty(), "展示样本不能为空");
-            let boundary = format!("{}.{}.{}", data.version_major, rule.from[0], rule.from[1]);
+            let boundary = format!("{}.{}.{}", rule.from[0], rule.from[1], rule.from[2]);
             assert_eq!(required_java_for(&boundary), Some(rule.major), "{boundary}");
             for sample in rule.samples {
                 assert_eq!(required_java_for(&sample), Some(rule.major), "{sample}");
@@ -2021,6 +2248,48 @@ mod tests {
         let info = parse_pcl_config_text(text);
         assert_eq!(info.loader, Some(Loader::NeoForge));
         assert_eq!(info.loader_version.as_deref(), Some("21.1.241"));
+    }
+
+    #[test]
+    fn pcl_实际读取量不超过清单上限加一字节() {
+        let mut reader = std::io::repeat(b' ');
+        let (bytes, too_long) = read_manifest_up_to(&mut reader).unwrap();
+        assert!(too_long);
+        assert_eq!(bytes.len() as u64, MAX_MANIFEST_BYTES + 1);
+
+        let (bytes, too_long) = read_manifest_up_to(reader.take(MAX_MANIFEST_BYTES)).unwrap();
+        assert!(!too_long);
+        assert_eq!(bytes.len() as u64, MAX_MANIFEST_BYTES);
+    }
+
+    #[test]
+    fn pcl_过大有提示但保留有效版本清单和中文配置兼容() {
+        let dir = temp_dir("pcl_bounded");
+        let pcl = dir.join("PCL/config.v1.yml");
+        std::fs::create_dir_all(pcl.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        assert_eq!(probe(&dir).unwrap().warnings, Vec::<String>::new());
+        std::fs::write(
+            &pcl,
+            "实例名称: 中文整合包\nVersionVanillaName: 1.21.1\nVersionFabric: 0.16.0\n",
+        )
+        .unwrap();
+        assert_eq!(probe(&dir).unwrap().loader, Loader::Fabric);
+        std::fs::write(
+            dir.join("minecraftinstance.json"),
+            r#"{"clientVersion":"1.20.1","libraries":[{"name":"net.minecraftforge:forge:1.20.1-47.2.0"}]}"#,
+        ).unwrap();
+        std::fs::File::create(&pcl)
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES + 1)
+            .unwrap();
+        let instance = probe(&dir).unwrap();
+        assert_eq!(instance.warnings.len(), 1);
+        assert!(instance.warnings[0].contains("4 MiB"));
+        assert_eq!(instance.loader, Loader::Forge);
+        assert_eq!(instance.game_version.as_deref(), Some("1.20.1"));
+        assert_eq!(instance.loader_version.as_deref(), Some("47.2.0"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /* ── 端到端：一个 PCL 形态的实例目录 ── */

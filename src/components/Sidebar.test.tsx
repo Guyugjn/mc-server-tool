@@ -88,6 +88,33 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("侧栏：待确认计数", () => {
+  it.each([0, 2, 128])("待确认数量为 %i 时只在分类导航显示完整数字", (count) => {
+    useApp.setState({
+      result: {
+        run_id: 1, profiles: [], cancelled: false,
+        finished_at: "2026-11-20T00:00:00Z", directory: "D:/示例/mods",
+        summary: { total: count, unresolved: count, both_sides: 0, display_only: 0, contested: 0, damaged: 0, elapsed_ms: 0 },
+      },
+    });
+    render(<Sidebar />);
+
+    const nav = screen.getByRole("navigation");
+    const classify = within(nav).getByRole("button", { name: "分类模组" });
+    if (count > 0) {
+      const description = `${count} 个待确认`;
+      const badge = within(classify).getByTitle(description);
+      expect(badge.textContent).toBe(String(count));
+      expect(badge.getAttribute("aria-hidden")).toBe("true");
+      expect(classify.getAttribute("aria-description")).toBe(description);
+      expect(within(nav).getAllByTitle(description)).toHaveLength(1);
+    } else {
+      expect(within(classify).queryByText("0")).toBeNull();
+      expect(classify.hasAttribute("aria-description")).toBe(false);
+    }
+  });
+});
+
 describe("侧栏：选中态语义", () => {
   it("不再显示手动明暗切换，仍可进入外观设置", () => {
     render(<Sidebar />);
@@ -159,7 +186,8 @@ it.each(["classify", "settings"] as const)("%s导航竖线使用外层内容坐�
     const active = root.querySelector('[data-nav-active="true"]')!;
     expect(measure).toHaveBeenCalledWith(root, active);
     const line = root.querySelector('span.absolute[aria-hidden]') as HTMLElement;
-    expect(line.style.top).toBe("58.25px");
+    expect(line.style.transform).toBe("translateY(58.25px)");
+    expect(line.style.top).toBe("");
     expect(line.style.height).toBe("16px");
   } finally { measure.mockRestore(); }
 });

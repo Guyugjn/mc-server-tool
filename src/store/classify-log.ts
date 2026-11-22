@@ -43,7 +43,32 @@ export class ClassifyLogBuffer {
       this.remoteDropped = dropped;
       if (dropped > this.highestDiscarded) this.droppedAtLeast = false;
     }
+    if (dropped > this.floor) {
+      this.floor = dropped;
+      while (this.heap.length > 0 && this.heap[0]! < this.floor) {
+        const seq = this.pop();
+        this.entries.delete(seq);
+        this.pending.delete(seq);
+      }
+      this.published = this.published.filter((entry) => entry.seq >= this.floor);
+    }
     for (const entry of entries) this.add(entry);
+  }
+
+  missingRanges(first: number, next: number, limit = 8): [number, number][] | null {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(next) || first < 0 || next < first || next - first > this.limit) return null;
+    const gaps: [number, number][] = [];
+    for (let seq = first; seq < next;) {
+      if (this.entries.has(seq)) {
+        seq++;
+      } else {
+        const start = seq++;
+        while (seq < next && !this.entries.has(seq)) seq++;
+        gaps.push([start, seq]);
+        if (gaps.length > limit) return null;
+      }
+    }
+    return gaps;
   }
 
   snapshot(): { classifyLog: ClassifyLogEntry[]; classifyLogDropped: number; classifyLogDroppedAtLeast: boolean } {

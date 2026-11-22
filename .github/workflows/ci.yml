@@ -103,8 +103,7 @@ jobs:
       # ⚠ 这一项与 [workspace.lints] 的叠加关系必须说清：
       #   工作区把 clippy 的 all 与 pedantic 都设成了 warn，而 clippy 命令行上的
       #   `-D warnings` 会把这些 warn 一并升成 error —— 两者是叠加的，不是覆盖。
-      #   也就是说这一步的实际严格度是「all + pedantic 全清」，
-      #   比项目 memory.md 记录的「0 错误 0 dead_code 警告」严格得多。
+      #   也就是说这一步要求 all 与 pedantic 两组检查均无未处理警告。
       #
       #   为什么仍然这样写：门禁的价值就在于把标准写死。若为了好过而放宽成
       #   `-D clippy::all`，pedantic 的 warn 就永远不会被看到。
@@ -253,20 +252,45 @@ jobs:
       - name: 前端依赖审计（npm audit，仅生产依赖）
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
 
-  # ===========================================================================
-  # 可选：端到端冒烟（占位）
-  # ===========================================================================
-  # 说明：Tauri 的 E2E 需要真实 webview 环境（tauri-driver + WebDriver），
-  # Windows 上还要装对应的驱动，单次跑十几分钟。
-  # 当前没有 E2E 用例，所以整段先注释掉，不做成 `if: false` 的空 job ——
-  # 空 job 会让状态页多出一个永远绿色的勾，产生"有这个门禁"的错觉。
-  #
-  # e2e:
-  #   name: 端到端冒烟
-  #   runs-on: windows-latest
-  #   needs: [rust, web]
-  #   steps:
-  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
-  #     - run: npm ci --registry=https://registry.npmjs.org
-  #     - run: npm run app:build
-  #     - run: npm run e2e   # 待补：tauri-driver + 用例
+  windows-smoke:
+    name: Windows 发行形态首屏与只读 IPC
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7；已核验上游标签
+
+      - name: 安装 Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7；已核验上游标签
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable；已核验上游分支
+        with:
+          toolchain: "1.99.0"
+
+      - name: 缓存冒烟构建产物
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2；已核验上游标签
+        with:
+          workspaces: . -> target/smoke-windows
+          key: windows-smoke
+
+      - name: 安装依赖（npm ci）
+        run: npm ci --registry=https://registry.npmjs.org
+
+      - name: 构建隔离发行形态并启动真实 WebView2
+        id: native-smoke
+        shell: powershell
+        run: .\scripts\smoke-windows.ps1 -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'mcservertool-smoke-evidence')
+
+      - name: 归档冒烟失败证据
+        if: ${{ failure() && steps.native-smoke.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2；已核验上游标签
+        with:
+          name: windows-smoke-failure
+          path: ${{ runner.temp }}/mcservertool-smoke-evidence
+          if-no-files-found: error
+          retention-days: 7

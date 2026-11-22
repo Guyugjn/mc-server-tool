@@ -47,34 +47,9 @@ pub async fn reset_all_data(
         .ok_or("构建仍在进行，结束后再恢复出厂设置。")?;
     let _apply = crate::ApplyRunningGuard::try_acquire(state.apply_running())
         .ok_or("复制仍在进行，结束后再恢复出厂设置。")?;
-    clear_cache_state(&state).await?;
-    let dir = state.data_dir().to_path_buf();
-
-    // 1) 数据目录里的配置文件与结果
-    for name in reset_data_files() {
-        let p = dir.join(name);
-        if p.is_file() {
-            std::fs::remove_file(&p).map_err(|e| {
-                format!(
-                    "删除 {} 失败：{e}。下一步：关闭程序后手动删掉这个文件。",
-                    p.display()
-                )
-            })?;
-        }
-    }
-
-    // 2) 背景图副本；查询缓存已清空，保留根目录供同一进程后续写入。
-    for name in reset_data_dirs() {
-        let p = dir.join(name);
-        if p.is_dir() {
-            std::fs::remove_dir_all(&p).map_err(|e| {
-                format!(
-                    "清空 {} 失败：{e}。下一步：关闭程序后手动删掉这个目录。",
-                    p.display()
-                )
-            })?;
-        }
-    }
+    let _import = crate::BuildRunningGuard::try_acquire(state.import_running())
+        .ok_or("整合包仍在导入，结束后再恢复出厂设置。")?;
+    reset_data_state(&state).await?;
 
     // 3) 窗口状态：在插件的 app_config_dir 下，与数据目录不是同一个地方。
     //
@@ -95,29 +70,84 @@ pub async fn reset_all_data(
         }
     }
 
-    // 3) 内存里的配置复位成默认值。
-    //    用 mutate_config 走同一套落盘路径：它会重新写一份默认 config.json，
-    //    于是「删了文件但内存还是旧的」这种不一致不会发生。
-    state.try_mutate_config(|c| {
-        *c = triage_config::Config::default();
-    })?;
-
-    // 4) 清掉上次结果的内存副本
-    if let Ok(mut guard) = state.palette_cache().lock() {
-        *guard = None;
-    }
-
     tracing::info!("已恢复出厂设置：用户数据已清空");
 
     Ok(())
 }
 
-/// 出厂重置的用户文件范围；日志单独保留。
-pub(super) fn reset_data_files() -> [&'static str; 3] {
+/// 先备份原配置，保留原件直到其余清理完成且默认配置安全落盘。
+async fn reset_data_state(state: &AppState) -> Result<(), String> {
+    state
+        .config
+        .backup_before_reset()
+        .map_err(|error| format!("配置原件备份失败，未执行重置：{error}"))?;
+    clear_cache_state(state).await?;
+    remove_reset_data(state.data_dir())?;
+    let (_, _, result) = crate::persist_config_change(
+        &state.config_cache,
+        |config| *config = triage_config::Config::default(),
+        |config| state.config.commit_reset_after_backup(config),
+        true,
+    );
+    result.map_err(|error| {
+        format!("其余数据已清理，但默认配置保存失败：{error}。原配置与备份仍保留，请排除占用或权限问题后重试。")
+    })?;
+    restore_http_after_reset(state);
+    if let Ok(mut guard) = state.palette_cache().lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+/// 配置重置已提交；网络恢复失败仍保留新配置及初始化重试入口。
+fn restore_http_after_reset(state: &AppState) {
+    if let Err(error) = state.retry_http_init() {
+        tracing::warn!(%error, "配置已恢复默认，但网络客户端仍未就绪");
+        state.set_init_failure("初始化网络客户端", &error);
+    }
+}
+
+fn remove_reset_data(dir: &std::path::Path) -> Result<(), String> {
+    for name in reset_data_files()
+        .into_iter()
+        .filter(|name| *name != "config.json")
+    {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "部分数据可能已清理，删除 {} 失败：{error}。原配置与备份仍保留，请排除占用或权限问题后重试。",
+                    path.display()
+                ));
+            }
+        }
+    }
+    // 缓存根目录由共享缓存清除屏障保留；日志、导入工作区与配置备份不在删除范围。
+    for name in reset_data_dirs() {
+        let path = dir.join(name);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "部分数据可能已清理，清空 {} 失败：{error}。原配置与备份仍保留，请排除占用或权限问题后重试。",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 出厂重置的用户文件范围；配置最后替换，日志单独保留。
+pub(super) fn reset_data_files() -> [&'static str; 4] {
     [
         "config.json",
         "last-result.json",
         crate::clientlist::LIST_FILE_NAME,
+        crate::credentials::FILE_NAME,
     ]
 }
 
@@ -253,7 +283,7 @@ pub fn init_status(state: State<'_, AppState>) -> InitStatus {
     }
 }
 
-/// 重试初始化（目前只覆盖网络客户端）。
+/// 重试初始化：先重读故障配置，再初始化网络客户端。
 ///
 /// 返回 `true` 表示这次成功了。前端据此清掉错误提示。
 ///
@@ -261,6 +291,10 @@ pub fn init_status(state: State<'_, AppState>) -> InitStatus {
 /// 重试同样是失败，只会让用户反复点。真要修必须先改权限。
 #[tauri::command]
 pub fn retry_init(state: State<'_, AppState>) -> bool {
+    if let Err(error) = state.retry_config_load() {
+        state.set_init_failure("读取配置", &error);
+        return false;
+    }
     match state.retry_http_init() {
         Ok(()) => {
             tracing::info!("手动重试初始化：网络客户端已就绪");
@@ -289,57 +323,47 @@ pub struct SourceView {
     pub enabled: bool,
     pub order: u32,
     pub concurrency: usize,
-    pub prerequisite: Option<String>,
+    pub note: String,
+    pub default_enabled: bool,
+    pub proxy_may_be_needed: bool,
+    pub may_require_verification: bool,
+    pub local: bool,
+    pub verdict_priority: triage_core::Confidence,
 }
 
-/// 所有已知来源的静态描述。
-pub(super) fn source_catalog() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
-    vec![
-        (
-            "minekuai",
-            "麦块",
-            Some("公开接口，自带中文标题与描述，国内模组识别率较好"),
-        ),
-        ("modrinth", "Modrinth", None),
-        (
-            "mcmod",
-            "MC百科",
-            Some("该站点有反爬保护，可能需要人工完成一次验证"),
-        ),
-        (
-            "curseforge",
-            "CurseForge",
-            Some("该站点在国内通常需要代理，且响应较慢"),
-        ),
-    ]
-}
-
-/// 全部已知来源 id。`source_catalog` 与校验共用同一份事实。
-///
-/// 从 `source_catalog()` 现算而不是再写一遍字面量：两处各写一份，
-/// 新增来源时必然漏一处，而漏掉的表现是「设置页里有这个开关，
-/// 但扫描永远忽略它」——静默的。
 pub(super) fn known_source_ids() -> Vec<&'static str> {
-    source_catalog().into_iter().map(|(id, _, _)| id).collect()
+    crate::source_catalog::SOURCES
+        .iter()
+        .map(|source| source.id)
+        .collect()
 }
 
 #[tauri::command]
 pub fn load_config(state: State<'_, AppState>) -> ConfigView {
-    let config = state.config();
-    let sources = source_catalog()
-        .into_iter()
-        .map(|(id, label, prereq)| {
+    let mut config = state.config();
+    config.normalize_client_list_source();
+    let defaults = triage_config::Config::default();
+    let sources = crate::source_catalog::SOURCES
+        .iter()
+        .map(|source| {
+            let id = source.id;
             let entry = config.sources.iter().find(|s| s.id == id);
+            let default = defaults.sources.iter().find(|s| s.id == id);
             SourceView {
                 id: id.to_string(),
-                label: label.to_string(),
+                label: source.label.to_owned(),
                 enabled: entry.is_some_and(|s| s.enabled),
                 order: entry.map_or(99, |s| s.order),
                 concurrency: entry.map_or_else(
                     || triage_config::default_source_concurrency(id),
                     triage_config::SourceConfig::effective_concurrency,
                 ),
-                prerequisite: prereq.map(std::string::ToString::to_string),
+                note: source.note.to_owned(),
+                default_enabled: default.is_some_and(|s| s.enabled),
+                proxy_may_be_needed: source.proxy_may_be_needed,
+                may_require_verification: source.may_require_verification,
+                local: source.is_local(),
+                verdict_priority: source.verdict_priority,
             }
         })
         .collect();
@@ -361,11 +385,18 @@ pub fn load_config(state: State<'_, AppState>) -> ConfigView {
 /// 这里**只夹会直接影响渲染与安全的数值**，不碰判定策略相关的字段——
 /// 后者是用户的判断，不该被程序悄悄改写。
 ///
-/// 返回值保持 `()`：这是既有契约，前端 `saveConfig` 声明的是 `Promise<void>`。
-/// 改成 `Result` 会破坏 `ipc_contract` 里已登记的调用形状。
+/// 写盘失败必须拒绝 IPC，不能把未保存的设置发布到内存。
 #[tauri::command]
-pub fn save_config(state: State<'_, AppState>, config: triage_config::Config) {
+pub fn save_config(
+    state: State<'_, AppState>,
+    config: triage_config::Config,
+) -> Result<(), String> {
+    save_config_state(&state, config)
+}
+
+fn save_config_state(state: &AppState, config: triage_config::Config) -> Result<(), String> {
     let mut config = config;
+    config.normalize_client_list_source();
 
     // 背景显示参数：四个都是 0–1 的浮点，越界会直接坏在 CSS 上。
     let bg = &mut config.ui.background;
@@ -382,7 +413,8 @@ pub fn save_config(state: State<'_, AppState>, config: triage_config::Config) {
     // 并发：0 会让扫描一个模组都查不动，上限与 `effective_concurrency` 保持一致。
     config.scan.concurrency = config.scan.concurrency.clamp(1, 32);
 
-    state.mutate_config(|current| replace_settings(current, config));
+    state.try_mutate_config(|current| replace_settings(current, config))?;
+    Ok(())
 }
 
 fn replace_settings(current: &mut triage_config::Config, mut incoming: triage_config::Config) {
@@ -397,6 +429,298 @@ mod tests {
     use triage_config::{Config, ConfigStore, OverrideEntry};
     use triage_core::SideRequirement;
 
+    fn 回归目录(name: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("桌面 crate 位于工作区根目录下")
+            .join(".tmp-test/logi-fixes-20261118/backend")
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn 普通保存写盘失败必须返回错误且保留内存与原件() {
+        let root = 回归目录("普通保存失败");
+        let state = crate::config_test_state(&root);
+        let original = state.config();
+        state.config.save(&original).unwrap();
+        let bytes = std::fs::read(state.config.path()).unwrap();
+        std::fs::create_dir(state.config.path().with_extension("json.tmp")).unwrap();
+        let mut incoming = original.clone();
+        incoming.ui.background.opacity = 0.17;
+        assert!(save_config_state(&state, incoming.clone()).is_err());
+        assert_eq!(
+            state.config().ui.background.opacity,
+            original.ui.background.opacity
+        );
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), bytes);
+        std::fs::remove_dir(state.config.path().with_extension("json.tmp")).unwrap();
+        save_config_state(&state, incoming).unwrap();
+        assert_eq!(state.config().ui.background.opacity, 0.17);
+        assert_eq!(state.config.try_load().unwrap().ui.background.opacity, 0.17);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 故障初始化可见且所有更新不得覆盖原件_重试只载入修复内容() {
+        let root = 回归目录("故障初始化");
+        let path = root.join("config.json");
+        std::fs::write(&path, b"{broken").unwrap();
+        let state = crate::config_test_state(&root);
+        assert_eq!(state.init_failure().unwrap().stage, "读取配置");
+        assert_eq!(state.config().enabled_sources().len(), 0);
+        assert!(save_config_state(&state, Config::default()).is_err());
+        state.mutate_config(|config| *config = Config::default());
+        state.update_config(Config::default());
+        assert_eq!(state.config().enabled_sources().len(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        assert!(state.retry_config_load().is_err());
+        let mut restored = Config::default();
+        restored.scan.concurrency = 7;
+        restored
+            .sources
+            .iter_mut()
+            .for_each(|source| source.enabled = false);
+        std::fs::write(&path, serde_json::to_vec(&restored).unwrap()).unwrap();
+        state.retry_config_load().unwrap();
+        assert!(state.config.load_failure().is_none());
+        assert_eq!(state.config().scan.concurrency, 7);
+        assert_eq!(state.config().enabled_sources().len(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 重置删除失败保留原配置并可同进程重试() {
+        let root = 回归目录("重置可重试");
+        let state = crate::config_test_state(&root);
+        state
+            .try_mutate_config(|config| config.scan.concurrency = 7)
+            .unwrap();
+        let original = std::fs::read(state.config.path()).unwrap();
+        std::fs::create_dir(root.join("last-result.json")).unwrap();
+        std::fs::create_dir(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/保留.txt"), "日志").unwrap();
+        std::fs::create_dir(root.join("import-workspaces")).unwrap();
+        std::fs::write(root.join("import-workspaces/保留.txt"), "导入进度").unwrap();
+        let error = reset_data_state(&state).await.unwrap_err();
+        assert!(error.contains("重试"));
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), original);
+        assert_eq!(state.config().scan.concurrency, 7);
+        assert!(std::fs::read_dir(&root).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.json.backup-")
+                && std::fs::read(entry.path()).unwrap() == original
+        }));
+        std::fs::remove_dir(root.join("last-result.json")).unwrap();
+        reset_data_state(&state).await.unwrap();
+        assert_eq!(
+            state.config().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert_eq!(
+            state.config.try_load().unwrap().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("logs/保留.txt")).unwrap(),
+            "日志"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("import-workspaces/保留.txt")).unwrap(),
+            "导入进度"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 重置文件被占用释放后无需重启即可重试() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = 回归目录("重置文件占用");
+        let state = crate::config_test_state(&root);
+        state
+            .try_mutate_config(|config| config.scan.concurrency = 7)
+            .unwrap();
+        let original = std::fs::read(state.config.path()).unwrap();
+        std::fs::write(root.join("last-result.json"), "扫描结果").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("last-result.json"))
+            .unwrap();
+        assert!(reset_data_state(&state).await.is_err());
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), original);
+        assert_eq!(state.config().scan.concurrency, 7);
+        drop(lock);
+        reset_data_state(&state).await.unwrap();
+        assert!(!root.join("last-result.json").exists());
+        assert_eq!(
+            state.config().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert!(state.config.load_failure().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 默认配置替换被锁住时不得提前发布内存() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = 回归目录("重置提交替换占用");
+        let state = crate::config_test_state(&root);
+        state
+            .try_mutate_config(|config| config.scan.concurrency = 7)
+            .unwrap();
+        let original = std::fs::read(state.config.path()).unwrap();
+        // 允许备份读取，但不允许重命名替换。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(state.config.path())
+            .unwrap();
+        assert!(
+            reset_data_state(&state)
+                .await
+                .unwrap_err()
+                .contains("默认配置保存失败")
+        );
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), original);
+        assert_eq!(state.config().scan.concurrency, 7);
+        drop(lock);
+        reset_data_state(&state).await.unwrap();
+        assert_eq!(
+            state.config().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert_eq!(
+            state.config.try_load().unwrap().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 重置提交失败保留故障保护与原件且允许重试() {
+        let root = 回归目录("重置提交失败");
+        let path = root.join("config.json");
+        std::fs::write(&path, "{损坏配置").unwrap();
+        let state = crate::config_test_state(&root);
+        let original_failure = state.config.load_failure();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(
+            reset_data_state(&state)
+                .await
+                .unwrap_err()
+                .contains("默认配置保存失败")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{损坏配置");
+        assert_eq!(state.config.load_failure(), original_failure);
+        assert_eq!(state.config().enabled_sources().len(), 0);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        reset_data_state(&state).await.unwrap();
+        assert!(state.config.load_failure().is_none());
+        assert_eq!(
+            state.config().enabled_sources().len(),
+            Config::default().enabled_sources().len()
+        );
+        assert_eq!(
+            state.config.try_load().unwrap().enabled_sources().len(),
+            state.config().enabled_sources().len()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 重置前客户端缺失且有效期未变仍恢复网络再清故障() {
+        let root = 回归目录("重置恢复缺失网络");
+        let state = crate::config_test_state(&root);
+        state.config.save(&state.config()).unwrap();
+        state.set_init_failure("初始化网络客户端", "先前构建失败");
+        assert!(state.http().is_err());
+        assert_eq!(
+            state.config().cache_ttl_secs,
+            Config::default().cache_ttl_secs
+        );
+        reset_data_state(&state).await.unwrap();
+        assert!(state.http().is_ok());
+        assert!(state.init_failure().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 重置后网络恢复失败保留新配置与失败详情并可重试() {
+        let root = 回归目录("重置网络恢复失败");
+        let state = crate::config_test_state(&root);
+        state
+            .try_mutate_config(|config| config.scan.concurrency = 7)
+            .unwrap();
+        state.set_init_failure("初始化网络客户端", "先前构建失败");
+        std::thread::scope(|scope| {
+            let state_ref = &state;
+            let task = scope.spawn(move || {
+                let _guard = state_ref.http.lock().unwrap();
+                panic!("受控网络状态锁故障");
+            });
+            assert!(task.join().is_err());
+        });
+        reset_data_state(&state).await.unwrap();
+        assert_eq!(
+            state.config().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert_eq!(
+            state.config.try_load().unwrap().scan.concurrency,
+            Config::default().scan.concurrency
+        );
+        assert!(state.http().is_err());
+        let failure = state.init_failure().unwrap();
+        assert_eq!(failure.stage, "初始化网络客户端");
+        assert!(failure.detail.contains("网络客户端状态异常"));
+        assert_ne!(failure.detail, "先前构建失败");
+        state.http.clear_poison();
+        restore_http_after_reset(&state);
+        assert!(state.http().is_ok());
+        assert!(state.init_failure().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 重置备份失败不得清理任何数据() {
+        let root = 回归目录("重置备份失败");
+        let path = root.join("config.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(root.join("last-result.json"), "结果").unwrap();
+        std::fs::create_dir(root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/保留.json"), "缓存").unwrap();
+        let state = crate::config_test_state(&root);
+        assert!(
+            reset_data_state(&state)
+                .await
+                .unwrap_err()
+                .contains("备份失败")
+        );
+        assert!(path.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.join("last-result.json")).unwrap(),
+            "结果"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("cache/保留.json")).unwrap(),
+            "缓存"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn 改判(id: &str) -> OverrideEntry {
         OverrideEntry {
             mod_id: id.into(),
@@ -404,6 +728,10 @@ mod tests {
             note: "依据".into(),
             created_at: "原始时间".into(),
             last_used_at: Some("最近使用".into()),
+            scope: triage_config::OverrideScope::All,
+            mod_version: None,
+            loader: None,
+            file_sha256: None,
         }
     }
 

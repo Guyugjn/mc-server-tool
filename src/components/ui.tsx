@@ -4,14 +4,9 @@
  * 集中在这里而不是散落各处，是为了让视觉语言保持一致：
  * 圆角、间距、边框、hover 行为都只有一套定义。
  *
- * 所有组件都不直接写颜色值，只用语义名（ink / surface / keep / primary ...），
- * 因此深浅主题切换不需要改任何组件。
- *
- * ── 实现来源 ──
- * 交互型控件的内部换成 Radix 原语（Switch / Checkbox / Slider），
- * 键盘、焦点管理与屏幕阅读器语义交给原语；纯展示型组件用 cva 描述变体。
- *
- * **对外的导出名与 props 签名保持不变**，本文件之外的调用方无需改动。
+ * 颜色使用 ink / surface / keep / brand 等项目令牌，随皮肤统一切换。
+ * Switch、Checkbox 与 Slider 使用 Radix 管理键盘、焦点与无障碍状态；
+ * cva 组织控件的尺寸与视觉变体。
  */
 
 import { cva } from "class-variance-authority";
@@ -33,21 +28,20 @@ import {
   Slider as SliderPrimitive,
   Switch as SwitchPrimitive,
 } from "radix-ui";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId } from "react";
 import type {
   ReactNode,
+  Ref,
   ButtonHTMLAttributes,
   InputHTMLAttributes,
   TextareaHTMLAttributes,
 } from "react";
 import { cn } from "../lib/cn";
-import { 滑入提示 } from "../lib/motion";
+import { 淡入, 滑入提示, 选变体 } from "../lib/motion";
 import { 数字跳动 } from "./motion";
 import { t } from "../i18n";
 import { CONFIDENCE_META } from "../lib/types";
 import type { Confidence, Notice, TaskState } from "../lib/types";
-import { formatUserError } from "../lib/bridge";
-import { useApp } from "../store/app";
 
 /* ───────────────────────── 按钮 ───────────────────────── */
 
@@ -75,17 +69,17 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const buttonVariants = cva(
   [
     "inline-flex items-center justify-center rounded-[var(--radius-control)]",
-    "font-medium transition-[background-color,color,box-shadow,transform] duration-120 select-none whitespace-nowrap",
-    "disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100",
+    "font-medium transition-[background-color,border-color,color] duration-120 select-none whitespace-nowrap",
+    "disabled:cursor-not-allowed disabled:opacity-45",
   ],
   {
     variants: {
       variant: {
-        primary: "text-ink active:scale-[0.98]",
-        secondary: "text-ink active:scale-[0.98]",
-        soft: "text-ink active:scale-[0.98]",
-        ghost: "text-ink active:scale-[0.98]",
-        danger: "text-destructive active:scale-[0.98]",
+        primary: "text-ink",
+        secondary: "text-ink",
+        soft: "text-ink",
+        ghost: "text-ink",
+        danger: "text-danger",
       },
       size: {
         sm: "h-7 px-2.5 text-meta gap-1.5",
@@ -185,12 +179,14 @@ export function IconButton({
   label: string;
   active?: boolean;
   size?: "sm" | "md";
+  ref?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
       {...rest}
       aria-label={label}
       title={label}
+      aria-pressed={active === undefined ? undefined : active}
       /*
        * 两档热区统一 32×32；`size` 只作为语义标记保留（sm 用于工具栏、
        * md 用于面板头部），视觉图标的粗细大小由调用方传的 icon 决定。
@@ -198,7 +194,7 @@ export function IconButton({
        */
       data-size={size}
       className={cn(
-        "inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)]",
+        "ui-icon-button inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)]",
         "transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40",
         /*
          * ⚠ 悬停底色改用 `bg-faint` 而不是 `bg-surface-hover`。
@@ -208,7 +204,7 @@ export function IconButton({
          * 与图标按钮的轻量语义一致。
          */
         active
-          ? "bg-primary/15 text-primary"
+          ? "bg-brand-solid/15 text-brand-solid"
           : "text-ink-faint hover:bg-faint-strong hover:text-ink",
         className,
       )}
@@ -307,7 +303,7 @@ export function Input({
             ? // 幽灵：无底色、无圆角、只有底边线；聚焦时底边变主色
               cn(
                 "border-0 border-b border-hairline bg-transparent",
-                "hover:border-line-strong focus:border-primary",
+                "hover:border-line-strong focus:border-brand-solid",
                 "rounded-none",
               )
             : cn(
@@ -327,7 +323,7 @@ export function Input({
                 "rounded-[var(--radius-control)]",
                 "bg-faint shadow-[inset_0_0_0_1px_var(--color-line)]",
                 "hover:bg-faint-strong",
-                "focus:bg-faint-strong focus:shadow-[inset_0_0_0_1px_var(--color-primary)]",
+                "focus:bg-faint-strong focus:shadow-[inset_0_0_0_1px_var(--color-brand-solid)]",
               ),
           dense ? "h-7 text-meta" : "h-9 text-body",
           leading
@@ -368,7 +364,7 @@ export function Textarea({
         "shadow-[inset_0_0_0_1px_var(--color-line)]",
         "placeholder:text-ink-faint transition-colors duration-150",
         "hover:bg-faint-strong",
-        "focus:bg-faint-strong focus:shadow-[inset_0_0_0_1px_var(--color-primary)]",
+        "focus:bg-faint-strong focus:shadow-[inset_0_0_0_1px_var(--color-brand-solid)]",
         className,
       )}
     />
@@ -413,13 +409,12 @@ export function Switch({
         "relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors duration-200",
         "bg-faint-strong",
         "disabled:cursor-not-allowed disabled:opacity-45",
-        "data-[state=checked]:bg-primary",
+        "data-[state=checked]:bg-brand-solid",
       )}
     >
       <SwitchPrimitive.Thumb
         className={cn(
           "absolute top-1/2 left-[3px] size-[16px] -translate-y-1/2 rounded-full bg-white",
-          "shadow-[0_1px_2px_rgb(0_0_0/0.35)]",
           "transition-transform duration-200 ease-out",
           "data-[state=checked]:translate-x-[16px]",
         )}
@@ -472,9 +467,9 @@ export function Checkbox({
         className={cn(
           "mt-0.5 flex size-[15px] shrink-0 items-center justify-center rounded-[4px]",
           "border transition-all duration-150",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-solid/40 focus-visible:ring-offset-1",
           "disabled:cursor-not-allowed",
-          "data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground",
+          "data-[state=checked]:border-brand-solid data-[state=checked]:bg-brand-solid data-[state=checked]:text-brand-ink",
           // 未选中：极淡白底 + 描边。⚠ 不要用 `bg-surface-raised`——
           // 它在玻璃模式下与卡片同色，勾选框会「陷进」卡片里看不见。
           "data-[state=unchecked]:border-line-strong data-[state=unchecked]:bg-faint",
@@ -555,14 +550,14 @@ export function Radio({
         className={cn(
           "mt-[3px] flex size-[15px] shrink-0 items-center justify-center rounded-full",
           "border transition-all duration-150",
-          "peer-focus-visible:ring-2 peer-focus-visible:ring-primary/40 peer-focus-visible:ring-offset-1",
-          checked ? "border-primary" : "border-line-strong",
+          "peer-focus-visible:ring-2 peer-focus-visible:ring-brand-solid/40 peer-focus-visible:ring-offset-1",
+          checked ? "border-brand-solid" : "border-line-strong",
         )}
       >
         {/* 内圈用动画放大，点下去有反馈 */}
         <span
           className={cn(
-            "size-[7px] rounded-full bg-primary transition-transform duration-150",
+            "size-[7px] rounded-full bg-brand-solid transition-transform duration-150",
             checked ? "scale-100" : "scale-0",
           )}
         />
@@ -591,8 +586,7 @@ export function Radio({
  * - 投影只走 `--surface-shadow` 一档；
  * - 需要一圈发丝线时显式传 `hairline`。
  *
- * ⚠ 原来默认带 `border border-border`（white/10）。连续排五个卡片就是五条
- * 白线，视觉上像表格框。现在边框默认没有，由 `hairline` 显式开启。
+ * 边框由 `hairline` 显式开启，避免连续卡片形成多余网格。
  *
  * ⚠ **模块级容器不要用这个组件**，用 `<div className="card-module">`：
  * 它自带 16px 圆角 + 发丝线 + 更沉的投影，与这里的小卡片拉开一档层级。
@@ -695,7 +689,7 @@ export function Section({
 }) {
   return (
     <section className={cn("ui-section space-y-2.5", className)}>
-      <div className="flex items-start justify-between gap-3">
+      <div className="ui-section-head flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <h2 className="text-title font-semibold tracking-tight text-ink">
@@ -767,9 +761,9 @@ const badgeVariants = cva(
         keep: "text-keep",
         drop: "text-drop",
         unsure: "text-unsure",
-        danger: "text-destructive",
-        brand: "text-primary",
-        neutral: "text-muted-foreground",
+        danger: "text-danger",
+        brand: "text-brand-solid",
+        neutral: "text-ink-muted",
       },
       mono: {
         true: "font-mono",
@@ -785,8 +779,8 @@ const BADGE_DOT: Record<Tone, string> = {
   keep: "bg-keep",
   drop: "bg-drop",
   unsure: "bg-unsure",
-  danger: "bg-destructive",
-  brand: "bg-primary",
+  danger: "bg-danger",
+  brand: "bg-brand-solid",
   neutral: "bg-ink-faint",
 };
 
@@ -869,7 +863,7 @@ export function EmptyState({
       </div>
       <div className="space-y-1">
         <p className="text-title font-medium text-ink">{title}</p>
-        <p className="max-w-sm text-meta leading-relaxed text-muted-foreground">
+        <p className="max-w-sm text-meta leading-relaxed text-ink-muted">
           {description}
         </p>
         {nextStep && (
@@ -910,7 +904,7 @@ const calloutVariants = cva(
       tone: {
         info: "text-ink-muted",
         warning: "bg-unsure/8 text-unsure",
-        danger: "bg-destructive/8 text-destructive",
+        danger: "bg-danger/8 text-danger",
         success: "bg-keep/8 text-keep",
       },
     },
@@ -930,7 +924,7 @@ export function Callout({
   icon?: ReactNode;
 }) {
   return (
-    <div className={cn(calloutVariants({ tone }), className)}>
+    <div className={cn("ui-callout", calloutVariants({ tone }), className)}>
       {icon && <span className="mt-px shrink-0">{icon}</span>}
       <div className="min-w-0 flex-1">{children}</div>
     </div>
@@ -959,16 +953,20 @@ export function ProgressBar({
   active,
   tone = "brand",
   height = 4,
+  label,
+  describedBy,
 }: {
-  value: number;
-  /** 进行中：加流动条纹，明确表示还没停 */
+  value: number | null;
+  /** 进行中且没有可用数值时，显示不定进度。 */
   active?: boolean;
   tone?: "brand" | "keep" | "unsure";
   height?: number;
+  label?: string;
+  describedBy?: string;
 }) {
-  const clamped = Math.max(0, Math.min(100, value));
+  const clamped = value === null || !Number.isFinite(value) ? undefined : Math.max(0, Math.min(100, value));
   const barTone = {
-    brand: "bg-primary",
+    brand: "bg-progress-fill",
     keep: "bg-keep",
     unsure: "bg-unsure",
   }[tone];
@@ -976,36 +974,21 @@ export function ProgressBar({
   return (
     <div
       role="progressbar"
+      aria-label={label}
+      aria-describedby={describedBy}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={clamped}
-      aria-valuetext={`${Math.round(clamped)}%`}
-      className="w-full overflow-hidden rounded-full bg-surface-active"
+      aria-valuetext={clamped === undefined ? undefined : `${Math.round(clamped)}%`}
+      className="ui-progress-track w-full overflow-hidden rounded-full bg-surface-active"
       style={{ height }}
     >
-      {/*
-        ── 宽度过渡 ──
-        进度值是**一条条推上来的**（扫描时每个模组完成就推一次），
-        所以这个过渡的作用不是「好看」，而是把离散的跳变连成连续的增长。
-        没有它，进度条是「一格一格跳」，看起来像卡顿；
-        有了它，同一个数据读起来就是「在推进」。
-
-        ⚠ 时长 500ms 是刻意的，比全局基准（180ms）长。
-        进度条是唯一允许慢的动效：它的更新频率可能低于 2Hz，
-        用 180ms 会让每次跳变都来不及过渡完就跳到下一个位置，
-        反而显得抖。500ms 能把相邻两次更新平滑地串起来。
-
-        ⚠ `transition-[width]` 而不是 `transition-all`：
-        后者会连 `background-color` 一起过渡，导致「失败变红」时
-        颜色也在慢慢渐变——危险信号应该立刻可见。
-      */}
       <div
-        className={cn(
-          "h-full rounded-full transition-[width] duration-500 ease-out",
-          barTone,
-          active && "progress-active",
-        )}
-        style={{ width: `${clamped}%` }}
+        aria-hidden="true"
+        className={cn("ui-progress-fill h-full rounded-full", clamped === undefined
+          ? active && `ui-progress-indeterminate ${barTone}`
+          : `ui-progress-value ${barTone}`)}
+        style={clamped === undefined ? undefined : { translate: `${clamped - 100}% 0` }}
       />
     </div>
   );
@@ -1068,8 +1051,8 @@ export function Stat({
     keep: "text-keep/70",
     drop: "text-drop/70",
     unsure: "text-unsure/70",
-    danger: "text-destructive/70",
-    brand: "text-primary/70",
+    danger: "text-danger/70",
+    brand: "text-brand-solid/70",
     neutral: "text-ink-faint",
   }[toneKey];
 
@@ -1084,8 +1067,8 @@ export function Stat({
     keep: "bg-keep",
     drop: "bg-drop",
     unsure: "bg-unsure",
-    danger: "bg-destructive",
-    brand: "bg-primary",
+    danger: "bg-danger",
+    brand: "bg-brand-solid",
     neutral: "bg-ink-faint",
   }[toneKey];
 
@@ -1113,7 +1096,7 @@ export function Stat({
   const shared = cn(
     "group relative flex h-full w-full min-w-0 flex-col overflow-hidden rounded-[var(--radius-card)] px-2.5 py-1.5",
     "bg-faint transition-colors duration-150",
-    "shadow-[inset_0_0_0_1px_var(--color-hairline)]",
+    "border border-hairline",
     onClick && "hover:bg-faint-strong",
     active && "bg-faint-strong",
   );
@@ -1195,17 +1178,13 @@ export function Stat({
 
 /* ───────────────────────── 任务状态条 ───────────────────────── */
 
-/** 任务的展示口径：状态 → 颜色 / 点动画 / 文案来源 */
-const TASK_LOOK: Record<
-  TaskState["status"],
-  { dot: string; breathe: boolean; bar: "brand" | "keep" | "unsure" }
-> = {
-  idle: { dot: "bg-ink-faint", breathe: false, bar: "brand" },
-  running: { dot: "bg-primary", breathe: true, bar: "brand" },
-  cancelling: { dot: "bg-unsure", breathe: true, bar: "unsure" },
-  success: { dot: "bg-keep", breathe: false, bar: "keep" },
-  cancelled: { dot: "bg-ink-faint", breathe: false, bar: "unsure" },
-  failed: { dot: "bg-destructive", breathe: false, bar: "brand" },
+const TASK_LOOK: Record<TaskState["status"], { dot: string; bar: "brand" | "keep" | "unsure" }> = {
+  idle: { dot: "bg-ink-faint", bar: "brand" },
+  running: { dot: "bg-brand-solid", bar: "brand" },
+  cancelling: { dot: "bg-unsure", bar: "unsure" },
+  success: { dot: "bg-keep", bar: "keep" },
+  cancelled: { dot: "bg-ink-faint", bar: "unsure" },
+  failed: { dot: "bg-danger", bar: "brand" },
 };
 
 /**
@@ -1216,7 +1195,7 @@ const TASK_LOOK: Record<
  * **失败了怎么办**（重试 / 日志 / 目录）。
  *
  * 状态与颜色（第 9.7.4 节）：
- * - 运行中 `brand`，状态点缓慢呼吸；
+ * - 运行中 `brand`，进度由真实任务数值驱动；
  * - 取消中 `unsure`，且**按钮不可再点**——重复发取消指令会让后端收到多次，
  *   而用户看到的是「按了没反应，再按一下」，很容易连点；
  * - 成功 `keep`；已取消 `ink-faint`；失败 `danger`。
@@ -1232,10 +1211,12 @@ export function TaskBar({
   onViewLog,
   onOpenDir,
   className,
+  progressContent,
 }: {
   task: TaskState;
   /** 标题，如「扫描」 */
   title: string;
+  progressContent?: ReactNode;
   onCancel?: () => void;
   onRetry?: () => void;
   onViewLog?: () => void;
@@ -1249,7 +1230,8 @@ export function TaskBar({
   let headline: string;
   switch (status) {
     case "running":
-      headline = total > 0 ? t("task.scanning", { done, total }) : title;
+      headline = progressContent ? stage || title
+        : total > 0 ? t("task.completedCount", { title, done, total }) : title;
       break;
     case "cancelling":
       headline = t("task.cancelling");
@@ -1270,9 +1252,7 @@ export function TaskBar({
   /* 第二行：阶段 / 当前对象。运行中才显示，其余状态合并进主标题 */
   const subline = status === "running" ? current ?? stage : null;
 
-  /* 进度：null 表示当前阶段无法估算，此时只留一条静态轨道占位 */
   const showBar = status === "running" || status === "cancelling";
-  const barValue = percent ?? 0;
 
   /* 失败后的操作。顺序是「重试 → 日志 → 目录」，语义从轻到重 */
   const failed = status === "failed";
@@ -1286,14 +1266,8 @@ export function TaskBar({
       // 失败与取消是「需要用户知道并可能行动」的，礼貌播报会被后续朗读淹没
       aria-live={failed ? "assertive" : "polite"}
       aria-atomic="true"
-      className={cn(
-        "rounded-[var(--radius-card)] px-3.5 py-3",
-        "surface-card",
-        // 失败态不再用红色描边：用左侧色条 + 稍深的底色表达，
-        // 一圈红框在深色底上像报错标签，而不像一个状态区
-        failed ? "border-l-2 border-l-destructive bg-destructive/8" : "",
-        className,
-      )}
+      data-task-state={status}
+      className={cn("ui-task-strip px-3 py-2.5", className)}
     >
       {/* 第一行：状态点 + 主文案 + 右侧行内操作 */}
       <div className="flex items-center gap-2">
@@ -1302,13 +1276,12 @@ export function TaskBar({
           className={cn(
             "size-1.5 shrink-0 rounded-full",
             look.dot,
-            look.breathe && "anim-pulse",
           )}
         />
         <p
           className={cn(
             "min-w-0 flex-1 text-meta font-medium",
-            failed ? "whitespace-pre-wrap break-words text-destructive" : "truncate text-ink",
+            failed ? "whitespace-pre-wrap break-words text-danger" : "truncate text-ink",
           )}
           title={headline}
         >
@@ -1334,20 +1307,22 @@ export function TaskBar({
         )}
       </div>
 
-      {/* 第二行：阶段说明。固定高度，避免出现/消失时整条跳动 */}
-      <p className="mt-1 h-4 truncate text-micro leading-4 text-ink-muted">
-        {subline ?? "\u00A0"}
-      </p>
-
-      {showBar && (
-        <div className="mt-1.5 flex items-center gap-2.5">
-          <div className="min-w-0 flex-1">
-            <ProgressBar value={barValue} tone={look.bar} active={status === "running"} />
-          </div>
-          <span className="w-9 shrink-0 text-right font-mono text-micro text-ink-faint tabular-nums">
-            {percent === null ? t("common.dash") : t("task.percentValue", { percent: Math.round(percent) })}
-          </span>
-        </div>
+      {progressContent ?? (
+        <>
+          <p className="mt-1 h-4 truncate text-micro leading-4 text-ink-muted">
+            {subline ?? "\u00A0"}
+          </p>
+          {showBar && (
+            <div className="mt-1.5 flex items-center gap-2.5">
+              <div className="min-w-0 flex-1">
+                <ProgressBar value={percent} label={title} tone={look.bar} active={status === "running"} />
+              </div>
+              <span className="w-9 shrink-0 text-right font-mono text-micro text-ink-faint tabular-nums">
+                {percent === null ? t("common.dash") : t("task.percentValue", { percent: Math.round(percent) })}
+              </span>
+            </div>
+          )}
+        </>
       )}
 
       {/* 失败时的操作区：不允许出现「只有一句失败」 */}      {failed && (
@@ -1396,18 +1371,18 @@ const NOTICE_LOOK: Record<
 > = {
   success: {
     icon: <CheckCircle2 size={14} />,
-    wrap: "border-l-keep bg-keep/12",
+    wrap: "border-s-keep",
     text: "text-keep",
   },
   warning: {
     icon: <AlertTriangle size={14} />,
-    wrap: "border-l-unsure bg-unsure/12",
+    wrap: "border-s-unsure",
     text: "text-unsure",
   },
   error: {
     icon: <XCircle size={14} />,
-    wrap: "border-l-destructive bg-destructive/12",
-    text: "text-destructive",
+    wrap: "border-s-danger",
+    text: "text-danger",
   },
 };
 
@@ -1426,9 +1401,14 @@ const NOTICE_LOOK: Record<
  *   成功可以不打断用户，失败必须立刻被听见；
  * - 关闭按钮有 `aria-label`，热区 32×32（`IconButton` 已保证）。
  */
-export function NoticeStack({ className }: { className?: string }) {
-  const notices = useApp((s) => s.notices);
-  const dismissNotice = useApp((s) => s.dismissNotice);
+export function NoticeStack({ notices, dismissNotice, onActionError, className }: {
+  notices: Notice[];
+  dismissNotice: (id: number) => void;
+  onActionError: (error: unknown) => void;
+  className?: string;
+}) {
+  const reduce = useReducedMotion() === true;
+  const feedback = 选变体(reduce, 滑入提示, 淡入);
 
   /*
    * ⚠ 这里**不再提前 `return null`**。
@@ -1474,11 +1454,11 @@ export function NoticeStack({ className }: { className?: string }) {
           return (
             <motion.div
               key={n.id}
-              layout
-              initial={滑入提示.initial}
-              animate={滑入提示.animate}
-              exit={滑入提示.exit}
-              transition={滑入提示.transition}
+              layout={reduce ? false : "position"}
+              initial={feedback.initial}
+              animate={feedback.animate}
+              exit={feedback.exit}
+              transition={feedback.transition}
               /*
                * 每条通知一个 `role="status"`。
                * 错误用 assertive：失败原因必须立刻被听见；
@@ -1488,8 +1468,8 @@ export function NoticeStack({ className }: { className?: string }) {
               aria-live={n.level === "error" ? "assertive" : "polite"}
               aria-atomic="true"
               className={cn(
-                "pointer-events-auto flex items-start gap-2 rounded-[var(--radius-control)]",
-                "border-l-2 px-3 py-2.5 shadow-lg backdrop-blur-sm",
+                "ui-toast pointer-events-auto flex items-start gap-2",
+                "border-s-2 px-3 py-2.5",
                 "surface-card",
                 look.wrap,
               )}
@@ -1514,11 +1494,7 @@ export function NoticeStack({ className }: { className?: string }) {
                      * 会变成 unhandledrejection —— 所以先同步兜一层，
                      * 再用 Promise.resolve 接住异步那一层。
                      */
-                    const fail = (e: unknown) => {
-                      useApp.getState().notify.error(
-                        t("notice.openFailed", { detail: formatUserError(e) }),
-                      );
-                    };
+                    const fail = onActionError;
                     try {
                       const outcome: unknown = n.action?.run();
                       void Promise.resolve(outcome).catch(fail);
@@ -1556,34 +1532,24 @@ export function NoticeStack({ className }: { className?: string }) {
 /**
  * 置信度标签。
  *
- * `certain / probable / hint` 这三个词对用户不是自明的。表格和详情面板里
- * 都只放一个小标签，没有空间解释——所以把解释放进 `title`，
- * 悬停可读，且不占布局（第 20.4.3 节）。
- *
- * `label` 与 `tone` 取自 `CONFIDENCE_META`（那里是函数，必须调用），
- * 提示文案单独来自三个 `*Hint` 键，两者都走 i18n，不在这里写死中文。
+ * 表格和详情面板用标签显示置信档位，悬停可查看该档含义。
  */
 export function ConfidenceTag({ confidence }: { confidence: Confidence }) {
-  const meta = CONFIDENCE_META[confidence];
+  const meta = CONFIDENCE_META[confidence] ?? CONFIDENCE_META.hint;
   const hint = {
     certain: t("conf.certainHint"),
+    verified: t("conf.verifiedHint"),
+    curated: t("conf.curatedHint"),
     probable: t("conf.probableHint"),
     hint: t("conf.hintHint"),
-  }[confidence];
-
-  /*
-   * 底色与描边逐档写死，不用 `bg-current/8`。
-   * `current/8` 依赖浏览器把 currentColor 与透明度做 color-mix，
-   * 在 WebView 上表现不一致；而且它让「这个标签是什么颜色」
-   * 只能靠推断——写死三档一眼就能对上 CONFIDENCE_META 的 tone。
-   *
-   * ⚠ 这一版取消描边，改为胶囊 + 低透明底色，与 Badge 同一套语言。
-   */
+  }[confidence] ?? t("conf.hintHint");
   const skin = {
     certain: "bg-keep/15",
+    verified: "bg-keep/15",
+    curated: "bg-unsure/15",
     probable: "bg-unsure/15",
     hint: "bg-faint",
-  }[confidence];
+  }[confidence] ?? "bg-faint";
 
   return (
     <span
@@ -1605,13 +1571,7 @@ export function ConfidenceTag({ confidence }: { confidence: Confidence }) {
 /**
  * 分段控件。
  *
- * ── 这一版的形态：无外框 ──
- * 原来外面套一个 `border border-border bg-surface-raised` 的容器，
- * 里面再给选中项加实色块——两层底 + 一层框，是最典型的「大框套小框」。
- *
- * 现在：**没有外框、没有外底色**，选中项用一层极淡底色 + 主色文字，
- * 未选中项纯文字、悬浮才出现极淡底色。整组看起来是「几个并排的可选项」，
- * 而不是一个装着按钮的盒子。
+ * 无外框选项组；按钮用 aria-pressed 表达选择，视觉反馈由共享交互样式提供。
  */
 export function Segmented<T extends string>({
   value,
@@ -1624,69 +1584,8 @@ export function Segmented<T extends string>({
   onChange: (v: T) => void;
   size?: "sm" | "md";
 }) {
-  const reduce = useReducedMotion();
-  const 容器 = useRef<HTMLDivElement | null>(null);
-  /*
-   * 选中块的几何位置。
-   *
-   * ── 为什么要测量 ──
-   * 分段控件的各个选项宽度**不相等**（「玻璃」2 字 vs「精致」2 字，
-   * 但带图标的和纯文字的差一截；主题那三项是「深色 / 浅色 / 跟随系统」）。
-   * 用百分比推算只能得到等宽分格，选中块会与文字对不齐。
-   *
-   * ⚠ 与 TabRow 一样：只在 `value` / `options` 变化时量，不每帧量。
-   */
-  const [块, set块] = useState<{ left: number; width: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const 量 = () => {
-      const root = 容器.current;
-      if (!root) return;
-      const 活动 = root.querySelector<HTMLElement>('[data-seg-active="true"]');
-      if (!活动) {
-        set块(null);
-        return;
-      }
-      set块({ left: 活动.offsetLeft, width: 活动.offsetWidth });
-    };
-
-    量();
-
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(量);
-    if (容器.current) ro.observe(容器.current);
-    return () => ro.disconnect();
-  }, [value, options]);
-
   return (
-    <div
-      role="group"
-      ref={容器}
-      className="relative inline-flex items-center gap-0.5 rounded-[var(--radius-control)] bg-faint p-0.5"
-    >
-      {/*
-        选中背景块：**独立一层，在按钮之下**，整组只有一个。
-
-        ⚠ 它必须在按钮**之前**渲染（DOM 顺序 + `absolute` 定位），
-        否则会盖住按钮文字。这里不做 z-index 折腾：靠 DOM 顺序让按钮
-        自然压在它上面即可。
-        ⚠ 旧做法是每个按钮各自 `bg-faint-strong`——切换时上块瞬间消失、
-        下块瞬间出现，且因为宽度不等，看起来像「色块闪了一下」。
-      */}
-      {块 && (
-        <motion.span
-          aria-hidden
-          className="pointer-events-none absolute top-0.5 bottom-0.5 rounded-[6px] bg-faint-strong"
-          initial={false}
-          animate={{ left: 块.left, width: 块.width }}
-          transition={
-            reduce
-              ? { duration: 0 }
-              : { type: "spring", stiffness: 560, damping: 42, mass: 0.55 }
-          }
-        />
-      )}
-
+    <div role="group" className="ui-segmented inline-flex flex-wrap items-center gap-1">
       {options.map((o) => {
         const active = value === o.id;
         return (
@@ -1694,19 +1593,11 @@ export function Segmented<T extends string>({
             key={o.id}
             type="button"
             aria-pressed={active}
-            data-seg-active={active ? "true" : undefined}
             onClick={() => onChange(o.id)}
             className={cn(
-              "relative inline-flex items-center gap-1.5 rounded-[6px] font-medium",
-              "transition-colors duration-150",
-              size === "sm" ? "h-6 px-2 text-micro" : "h-7 px-2.5 text-meta",
-              /*
-               * ⚠ 选中态**不再给底色**——底色由上层的滑动块负责。
-               * 这里保留 `text-ink`，只改文字色。
-               * 若这里再加 `bg-faint-strong`，滑动块与按钮底色会叠成两层，
-               * 表现为「选中的那块比其它块更亮一档」，切换时明显闪。
-               */
-              active ? "text-ink" : "text-muted-foreground hover:text-ink",
+              "inline-flex items-center gap-1.5 rounded-[var(--radius-control)] font-medium text-ink",
+              "transition-colors duration-120",
+              size === "sm" ? "min-h-7 px-2 text-micro" : "min-h-8 px-2.5 text-meta",
             )}
           >
             {o.icon}
@@ -1786,7 +1677,7 @@ export function SliderField({
           />
         </div>
         {/* 数值：固定宽度 + 等宽数字，拖动时不左右抖动 */}
-        <span className="w-10 shrink-0 text-right font-mono text-micro text-muted-foreground tabular-nums">
+        <span className="w-10 shrink-0 text-right font-mono text-micro text-ink-muted tabular-nums">
           {format ? format(value) : value}
         </span>
       </div>
@@ -1838,7 +1729,7 @@ export function SwitchField({
   return (
     <div
       className={cn(
-        "grid grid-cols-[1fr_auto] items-center gap-4 py-3",
+        "ui-setting-row",
         !last && "border-b border-hairline",
         disabled && "opacity-60",
       )}
@@ -1847,7 +1738,8 @@ export function SwitchField({
         type="button"
         disabled={disabled}
         onClick={() => onChange(!checked)}
-        className="min-w-0 text-left disabled:cursor-not-allowed"
+        aria-pressed={checked}
+        className="ui-setting-toggle min-w-0 text-left disabled:cursor-not-allowed"
       >
         <p className="text-meta font-medium text-ink">{label}</p>
         {hint && (
@@ -1906,7 +1798,7 @@ export function SettingRow({
   return (
     <div
       className={cn(
-        "grid grid-cols-[1fr_auto] items-center gap-4 py-3",
+        "ui-setting-row",
         !last && "border-b border-hairline",
         disabled && "opacity-60",
       )}
@@ -1919,7 +1811,7 @@ export function SettingRow({
           </p>
         )}
       </div>
-      <div className={cn("shrink-0", controlWidth)}>{children}</div>
+      <div className={cn("ui-setting-control", controlWidth)}>{children}</div>
     </div>
   );
 }
@@ -2005,7 +1897,7 @@ export function Slider({
         鼠标要瞄一下才知道往哪拖；加粗之后轨道本身就是一个明确的可操作区。
       */}
       <SliderPrimitive.Track className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-faint-strong">
-        <SliderPrimitive.Range className="absolute h-full rounded-full bg-primary" />
+        <SliderPrimitive.Range className="absolute h-full rounded-full bg-brand-solid" />
       </SliderPrimitive.Track>
       {/*
         Thumb：带白边的小圆点。
@@ -2015,10 +1907,9 @@ export function Slider({
       */}
       <SliderPrimitive.Thumb
         className={cn(
-          "block size-3.5 rounded-full border-2 border-primary bg-white",
-          "shadow-[0_1px_3px_rgb(0_0_0/0.4)]",
-          "transition-transform duration-150 hover:scale-110",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-1",
+          "block size-3.5 rounded-full border-2 border-brand-solid bg-white",
+          "transition-colors duration-120 hover:border-ink",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-solid/50 focus-visible:ring-offset-1",
           "disabled:pointer-events-none",
         )}
       />
@@ -2044,7 +1935,7 @@ export function KV({
       <span className="w-[72px] shrink-0 text-ink-faint">{label}</span>
       <span
         className={cn(
-          "selectable min-w-0 text-muted-foreground",
+          "selectable min-w-0 text-ink-muted",
           mono && "font-mono text-micro",
           wrap ? "break-all" : "truncate",
         )}
@@ -2092,7 +1983,7 @@ export function Collapse({
       <summary
         className={cn(
           "flex cursor-pointer list-none items-center gap-1.5 py-1.5",
-          "text-meta font-medium text-muted-foreground transition-colors hover:text-ink",
+          "text-meta font-medium text-ink-muted transition-colors hover:text-ink",
         )}
       >
         <ChevronRight
