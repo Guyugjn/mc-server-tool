@@ -5,6 +5,24 @@ fn legacy_path(dir: &Path, digest: u64) -> std::path::PathBuf {
 }
 
 #[test]
+fn 共享占用冲突只在windows上按可重试处理() {
+    let 共享冲突 = std::io::Error::from_raw_os_error(32);
+    let 锁定冲突 = std::io::Error::from_raw_os_error(33);
+    assert_eq!(transient_sharing(&共享冲突), cfg!(windows));
+    assert_eq!(transient_sharing(&锁定冲突), cfg!(windows));
+    assert!(!transient_sharing(&std::io::Error::from(
+        std::io::ErrorKind::NotFound
+    )));
+    assert!(transient_attach_conflict(&Error::Io(共享冲突)));
+    assert!(transient_attach_conflict(&Error::Database(
+        redb::Error::Io(std::io::Error::from_raw_os_error(33))
+    )));
+    assert!(!transient_attach_conflict(&Error::Io(
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    )));
+}
+
+#[test]
 fn 未知或外部格式同名库不覆盖且旧查询文件保留() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join(QUERY_DATABASE_FILE);
