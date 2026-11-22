@@ -138,6 +138,28 @@ function Save-SmokeScreenshot([string]$FileName = 'failure.png') {
     Write-SmokeLog "已保存自有窗口截图：$FileName"
 }
 
+# 删除本次运行创建的隔离临时目录，返回是否真的删掉。
+#
+# WebView2 的浏览器子进程可能比主进程晚一步释放 user-data 目录里的日志句柄，
+# 主进程刚退出时立刻删除会撞上「文件正被另一个进程使用」。这里做有限次重试；
+# 路径校验不通过仍然直接抛错，那是真的异常。
+function Remove-SmokeRunDirectory {
+    $resolved = (Resolve-Path -LiteralPath $runPath).ProviderPath
+    if ($resolved -ine $runPath -or ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '隔离临时路径校验不通过，未删除。'
+    }
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+            return $true
+        } catch {
+            if ($attempt -eq 20) { return $false }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    return $false
+}
+
 try {
     Write-SmokeLog "证据目录：$($evidence.FullName)"
     $run = New-Item -Path $runPath -ItemType Directory
@@ -519,14 +541,14 @@ public sealed class SmokeDesktop : IDisposable {
         if ($null -eq $failure) { $failure = $_ }
         Write-SmokeLog "日志归集失败：$($_.Exception.Message)"
     }
-    # 失败时保留隔离现场；成功时只删除当前运行创建的唯一临时目录。
+    # 失败时保留隔离现场；成功时删除本次运行创建的临时目录。
+    # 删不掉（WebView2 句柄未释放）只记录，不把临时目录残留算成冒烟结论失败：
+    # 日志与证据此时已经归集完，运行器也会清理自己的临时目录。
     if ($null -eq $failure) {
         try {
-            $resolved = (Resolve-Path -LiteralPath $runPath).ProviderPath
-            if ($resolved -ine $runPath -or ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw '隔离临时路径校验不通过，未删除。'
+            if (!(Remove-SmokeRunDirectory)) {
+                Write-SmokeLog "隔离临时目录未删除（WebView2 仍占用句柄，交由运行器清理）：$runPath"
             }
-            Remove-Item -LiteralPath $resolved -Recurse -Force
         } catch {
             $failure = $_
             Write-SmokeLog "临时目录收尾失败：$($_.Exception.Message)"
