@@ -7,14 +7,19 @@ import { t } from "../i18n";
 
 const ERROR_KEYS = { readFailed: "src.credential.readFailed", saveFailed: "src.credential.saveFailed", removeFailed: "src.credential.removeFailed", scanFailed: "src.credential.scanFailed" } as const;
 const MESSAGE_KEYS = { saved: "src.credential.saved", removed: "src.credential.removed" } as const;
+const MAX_KEY_BYTES = 2559;
+
+type LocalCredentialStatus = CredentialStatus & { legacy_present?: boolean; storage_supported?: boolean };
 
 function validCredential(value: string): boolean {
-  return value.length >= 16 && value.length <= 4096 && /^[\x21-\x7e]+$/.test(value);
+  return value.length >= 16 && value.length <= MAX_KEY_BYTES && !/[^\x21-\x7e]/.test(value);
 }
 
 export function CurseForgeCredentials() {
-  const [status, setStatus] = useState<CredentialStatus | null>(null);
+  const [status, setStatus] = useState<LocalCredentialStatus | null>(null);
   const configured = status?.configured ?? null;
+  const legacyPresent = status?.legacy_present === true;
+  const storageSupported = status?.storage_supported !== false;
   const [draft, setDraft] = useState("");
   const [reading, setReading] = useState(IN_TAURI);
   const [operation, setOperation] = useState<"save" | "remove" | "consent" | null>(null);
@@ -50,7 +55,7 @@ export function CurseForgeCredentials() {
   }, []);
 
   async function save() {
-    if (!IN_TAURI || busy.current) return;
+    if (!IN_TAURI || !storageSupported || legacyPresent || busy.current) return;
     if (!validCredential(draft)) { setInvalid(true); return; }
     busy.current = true;
     sequence.current += 1;
@@ -95,7 +100,7 @@ export function CurseForgeCredentials() {
   }
 
   async function changeConsent(allowed: boolean) {
-    if (!IN_TAURI || !configured || reading || busy.current) return;
+    if (!IN_TAURI || !configured || !storageSupported || legacyPresent || reading || busy.current) return;
     busy.current = true;
     sequence.current += 1;
     setOperation("consent");
@@ -118,8 +123,9 @@ export function CurseForgeCredentials() {
       <div className="space-y-3 px-4 py-2.5">
         <p className="text-micro leading-relaxed text-ink-faint">{t("src.credential.notice")}</p>
         <p role="status" aria-live="polite" className="text-meta text-ink-muted">
-          {!IN_TAURI ? t("src.credential.desktopOnly") : reading ? t("src.credential.reading") : configured === null ? t("src.credential.readFailed") : configured ? t("src.credential.configured") : t("src.credential.missing")}
+          {!IN_TAURI ? t("src.credential.desktopOnly") : reading ? t("src.credential.reading") : !storageSupported ? t("src.credential.unsupported") : configured === null ? t("src.credential.readFailed") : configured ? t("src.credential.configured") : t("src.credential.missing")}
         </p>
+        {legacyPresent && <Callout tone="warning">{t("src.credential.legacyNotice")}</Callout>}
         <div className="space-y-1.5">
           <label id={labelId} htmlFor={inputId} className="text-meta font-medium">{t("src.credential.label")}</label>
           <Input
@@ -132,24 +138,24 @@ export function CurseForgeCredentials() {
             aria-describedby={invalid ? errorId : undefined}
             aria-invalid={invalid}
             placeholder={t("src.credential.placeholder")}
-            maxLength={4096}
+            maxLength={MAX_KEY_BYTES}
             value={draft}
-            disabled={!IN_TAURI || busyOperation}
+            disabled={!IN_TAURI || !storageSupported || legacyPresent || busyOperation}
             onChange={(event) => { setDraft(event.target.value); setInvalid(false); setMessage(null); }}
             onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void save(); } }}
           />
           {invalid && <p id={errorId} role="alert" className="text-micro text-unsure">{t("src.credential.invalid")}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button disabled={!IN_TAURI || busyOperation || draft.length === 0} onClick={() => void save()}>{operation === "save" ? t("src.credential.saving") : t("src.credential.save")}</Button>
-          <Button variant="ghost" disabled={!IN_TAURI || busyOperation || (configured === false && error === null)} onClick={() => void remove()}>{operation === "remove" ? t("src.credential.removing") : t("src.credential.remove")}</Button>
+          <Button disabled={!IN_TAURI || !storageSupported || legacyPresent || busyOperation || draft.length === 0} onClick={() => void save()}>{operation === "save" ? t("src.credential.saving") : t("src.credential.save")}</Button>
+          <Button variant="ghost" disabled={!IN_TAURI || busyOperation || (!legacyPresent && configured === false && error === null)} onClick={() => void remove()}>{operation === "remove" ? t("src.credential.removing") : t("src.credential.remove")}</Button>
           {error === "readFailed" && <Button variant="ghost" disabled={busyOperation || reading} onClick={() => void readStatus()}>{t("src.credential.retry")}</Button>}
         </div>
         <Checkbox
           label={t("src.credential.scanLabel")}
           hint={t("src.credential.scanNotice")}
           checked={status?.scan_allowed === true}
-          disabled={!IN_TAURI || !configured || reading || busyOperation}
+          disabled={!IN_TAURI || !configured || !storageSupported || legacyPresent || reading || busyOperation}
           onChange={(allowed) => void changeConsent(allowed)}
         />
         {error && <Callout tone="warning">{t(ERROR_KEYS[error])}</Callout>}

@@ -111,7 +111,9 @@ pub async fn pick_java_for(game_version: String) -> Result<Option<JavaRuntime>, 
 }
 
 #[tauri::command]
-pub async fn list_client_worlds(client_root: String) -> Result<Vec<String>, String> {
+pub async fn list_client_worlds(
+    client_root: String,
+) -> Result<crate::builder::WorldListing, String> {
     tokio::task::spawn_blocking(move || {
         crate::builder::list_worlds(std::path::Path::new(&client_root))
     })

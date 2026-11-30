@@ -79,7 +79,7 @@ export function PackImportPanel() {
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
-            icon={<PackageOpen size={14} />}
+            icon={<PackageOpen size={14} aria-hidden />}
             loading={picking}
             disabled={!IN_TAURI || locked || picking}
             disabledReason={!IN_TAURI ? t("error.browserPreview") : t("packImport.locked")}
@@ -112,7 +112,7 @@ export function PackImportPanel() {
                   <p>{t("packImport.loadFailed")}</p>
                   <p className="whitespace-pre-wrap break-words">{loadFailed}</p>
                 </div>
-                <Button size="sm" icon={<RotateCcw size={12} />} disabled={!IN_TAURI || locked || picking}
+                <Button size="sm" icon={<RotateCcw size={12} aria-hidden />} disabled={!IN_TAURI || locked || picking}
                   onClick={() => { void retryImportedInstance().catch(reportError); }}>{t("packImport.retryLoad")}</Button>
               </>
             )}
@@ -133,8 +133,8 @@ export function PackImportPanel() {
         )}
         {(workspace || interrupted?.retryable) && (
           <div className="flex flex-wrap items-center gap-2">
-            {interrupted?.retryable && <Button size="sm" icon={<RotateCcw size={12} />} disabled={locked || picking || !archive} onClick={() => void retry()}>{t("packImport.retry")}</Button>}
-            {workspace && <Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} disabled={!IN_TAURI} onClick={() => { void openPathSafe(workspace).catch(reportError); }}>{t("packImport.openWorkspace")}</Button>}
+            {interrupted?.retryable && <Button size="sm" icon={<RotateCcw size={12} aria-hidden />} disabled={locked || picking || !archive} onClick={() => void retry()}>{t("packImport.retry")}</Button>}
+            {workspace && <Button size="sm" variant="ghost" icon={<FolderOpen size={12} aria-hidden />} disabled={!IN_TAURI} onClick={() => { void openPathSafe(workspace).catch(reportError); }}>{t("packImport.openWorkspace")}</Button>}
             {workspace && <span className="selectable min-w-0 break-all font-mono text-micro text-ink-muted">{workspace}</span>}
           </div>
         )}

@@ -107,10 +107,12 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
                 "已有背景副本与所选图片内容不同。下一步：检查背景目录中的同名文件。".into(),
             );
         }
+        ensure_thumbnail(&dest, &bytes);
         return Ok(dest.display().to_string());
     }
     // 旧版无前缀副本继续按内容复用，不生成升级后的重复文件，也不改动旧配置。
     if let Some(legacy) = find_legacy_copy(&dir, ext, &bytes) {
+        ensure_thumbnail(&legacy, &bytes);
         return Ok(legacy.display().to_string());
     }
 
@@ -122,7 +124,26 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
         format!("保存背景图失败：{e}")
     })?;
 
+    // 启动取色/标题栏只需要 256px 样本；提前落一份缩略图，
+    // 后续启动就不必为了小样本把整张 4K/8K 壁纸解码进内存。
+    ensure_thumbnail(&dest, &bytes);
     Ok(dest.display().to_string())
+}
+
+/// 生成或复用背景图的 256px 缩略图；失败不影响原图使用，只退回启动时完整解码。
+fn ensure_thumbnail(image_path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let thumb = image_path.with_extension("thumb.png");
+    if thumb.is_file() {
+        return Some(thumb);
+    }
+    let sample = crate::image_decode::decode_sample(bytes)?;
+    let image = image::RgbImage::from_raw(
+        u32::from(sample.width),
+        u32::from(sample.height),
+        sample.pixels,
+    )?;
+    image.save(&thumb).ok()?;
+    Some(thumb)
 }
 
 /// 兼容旧版十六进制文件名；这里只读取候选文件，绝不迁移、清理或删除副本。
@@ -156,6 +177,7 @@ pub fn discard(path: &str, data_dir: &Path) {
         return;
     }
     let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_file(p.with_extension("thumb.png"));
 }
 
 /// 读文件头判断是不是认识的图片格式，返回规范扩展名。
@@ -334,7 +356,7 @@ pub async fn get_adaptive_palette(
     // 取色本身是同步的重活，挪进 blocking 线程池。
     let task_path = path.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let image = crate::image_decode::wallpaper(&task_path)?;
+        let image = crate::image_decode::wallpaper_optimized(&task_path)?;
         crate::palette::palette_from_image(&image)
     })
     .await;
@@ -453,7 +475,7 @@ pub async fn get_titlebar_tone(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let image = crate::image_decode::wallpaper(&path)?;
+        let image = crate::image_decode::wallpaper_optimized(&path)?;
         Some(crate::palette::tone_from_image_with_context(&image, ctx))
     })
     .await;
@@ -510,8 +532,18 @@ pub fn serve_protocol(data_dir: &Path, request_path: &str) -> Result<(Vec<u8>, &
         return Err(());
     }
 
-    let path = background_dir(data_dir).join(name);
-    if !path.is_file() {
+    let dir = background_dir(data_dir);
+    // 背景目录本身与最终文件都不接受符号链接/重解析点，防止 data/background
+    // 被替换成指向用户目录的链接后读到目录外的图片。
+    crate::path_safety::reject_link_ancestors(&dir).map_err(|_| ())?;
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| ())?;
+    if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) {
+        return Err(());
+    }
+    let canonical = std::fs::canonicalize(&path).map_err(|_| ())?;
+    let canonical_dir = std::fs::canonicalize(&dir).map_err(|_| ())?;
+    if !canonical.starts_with(&canonical_dir) {
         return Err(());
     }
 
@@ -619,6 +651,10 @@ mod tests {
         assert!(Path::new(&dest).is_file());
         assert_eq!(Path::new(&dest).extension().unwrap(), "png");
         assert!(dest.contains("background"));
+        assert!(
+            Path::new(&dest).with_extension("thumb.png").is_file(),
+            "安装背景时应同时生成 256px 缩略图"
+        );
 
         // 原图必须还在
         assert!(src.is_file());
@@ -641,7 +677,8 @@ mod tests {
             .unwrap()
             .flatten()
             .count();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2, "原图与缩略图各一份，不应重复复制原图");
+        assert!(Path::new(&first).with_extension("thumb.png").is_file());
 
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -665,7 +702,8 @@ mod tests {
         std::fs::write(&legacy, &bytes).unwrap();
         let chosen = install(&source, &data).unwrap();
         assert_eq!(Path::new(&chosen), legacy);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(legacy.with_extension("thumb.png").is_file());
         assert_eq!(
             serve_protocol(&data, "/0123456789abcdef.png").unwrap().0,
             bytes

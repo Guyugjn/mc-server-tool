@@ -139,10 +139,24 @@ fn client() -> HttpClient {
 }
 fn source(mirror: &Server, official: &Server) -> ModrinthSource {
     ModrinthSource {
-        mirror: mirror.base.clone(),
-        official: official.base.clone(),
+        bases: [mirror.base.clone(), official.base.clone()],
     }
 }
+#[test]
+fn 生产查询与探活均按镜像再官方的顺序() {
+    let source = ModrinthSource::default();
+    assert_eq!(source.bases, [MIRROR_API, OFFICIAL_API]);
+    assert_eq!(
+        ModrinthSource::PROBE_ENDPOINTS
+            .each_ref()
+            .map(ProbeEndpoint::url),
+        [
+            "https://mod.mcimirror.top/modrinth/v2/search?query=jei&limit=1",
+            "https://api.modrinth.com/v2/search?query=jei&limit=1",
+        ],
+    );
+}
+
 fn project(server: SideTag, client: SideTag) -> Project {
     Project {
         slug: "jei".into(),
@@ -583,5 +597,5 @@ fn 查询词与中文截断不损坏文本() {
     assert_eq!(slugify("Just Enough Items"), "just-enough-items");
     assert_eq!(slugify("JEI"), "jei");
     assert!(!form_query("机械 动力").contains(' '));
-    assert_eq!(truncate("机械动力扩展", 3), "机械动…");
+    assert_eq!(text::truncate_chars("机械动力扩展", 3), "机械动…");
 }

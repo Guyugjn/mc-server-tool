@@ -28,36 +28,26 @@ import { copyToClipboard } from "../lib/bridge";
 import { t } from "../i18n";
 import type { LaunchDiagnosis } from "../lib/types";
 
-/** 生成一份可直接粘贴给他人的诊断报告文本。 */
-function buildReport(d: LaunchDiagnosis): string {
-  const lines: string[] = [
+/** 分享摘要仅输出固定文案与计数，不复制任何来自日志或归档的字符串。 */
+function buildShareReport(d: LaunchDiagnosis): string {
+  const kinds = new Map([
+    ["MissingDependency", "diag.shareMissingDependency"],
+    ["ClientClassOnServer", "diag.shareClientClass"],
+    ["ModConflict", "diag.shareConflict"],
+    ["ScriptIssue", "diag.shareScript"],
+    ["WrongJava", "diag.shareJava"],
+    ["OutOfMemory", "diag.shareMemory"],
+  ] as const);
+  const kind = [...kinds].find(([id]) => id === d.kind)?.[1] ?? "diag.shareUnknown";
+  return [
     t("diag.reportIntro"),
-    "",
-    `【${t("diag.kind")}】${d.title}`,
-    `【${t("diag.summary")}】${d.summary}`,
-  ];
-
-  if (d.mods.length > 0) {
-    lines.push(`【${t("diag.mods")}】${d.mods.join("、")}`);
-  }
-
-  lines.push(`【${t("diag.advice")}】${d.advice}`);
-
-  if (d.mixin_candidates?.length) {
-    lines.push("", `【${t("diag.mixinCandidates")}】`, t("diag.mixinHint"));
-    for (const candidate of d.mixin_candidates) {
-      lines.push(`${candidate.file_name} · ${candidate.config_path}`, `${matchLabel(candidate.match_kind)}: ${candidate.matched}`, candidate.rationale);
-    }
-  }
-  if (d.warnings?.length) lines.push("", `【${t("diag.warnings")}】`, ...d.warnings);
-
-  if (d.highlights.length > 0) {
-    lines.push("", `【${t("diag.highlights")}】`);
-    lines.push(...d.highlights);
-  }
-
-  lines.push("", `【${t("diag.fullLog")}】`, d.log_text);
-  return lines.join("\n");
+    `【${t("diag.kind")}】${t(kind)}`,
+    t("diag.shareCounts", {
+      mods: d.mods.length, candidates: d.mixin_candidates?.length ?? 0,
+      warnings: d.warnings?.length ?? 0, highlights: d.highlights.length,
+    }),
+    t("diag.shareExcluded"),
+  ].join("\n");
 }
 
 function matchLabel(kind: string): string {
@@ -79,15 +69,16 @@ export function LaunchDiagnosisPanel({
   const [copiedReport, setCopiedReport] = useState(false);
   const [copiedLog, setCopiedLog] = useState(false);
   const [showFullLog, setShowFullLog] = useState(false);
+  const [showSharePreview, setShowSharePreview] = useState(false);
+  const shareReport = showSharePreview ? buildShareReport(diagnosis) : null;
 
-  async function copyReport() {
+  async function copyReport(report: string) {
     try {
-      await copyToClipboard(buildReport(diagnosis));
+      await copyToClipboard(report);
       setCopiedReport(true);
       window.setTimeout(() => setCopiedReport(false), 2000);
     } catch {
-      // 复制失败时把全文展开，至少让用户能手选
-      setShowFullLog(true);
+      setShowSharePreview(true);
     }
   }
 
@@ -199,10 +190,13 @@ export function LaunchDiagnosisPanel({
             <div className="flex flex-wrap gap-1">
               <Button
                 size="sm"
-                icon={copiedReport ? <Check size={12} /> : <Copy size={12} />}
-                onClick={() => void copyReport()}
+                aria-expanded={showSharePreview}
+                onClick={() => {
+                  setCopiedReport(false);
+                  setShowSharePreview((visible) => !visible);
+                }}
               >
-                {copiedReport ? t("diag.copied") : t("diag.copyAll")}
+                {t("diag.previewShare")}
               </Button>
               <Button
                 size="sm"
@@ -226,6 +220,16 @@ export function LaunchDiagnosisPanel({
                 {t("diag.dismiss")}
               </Button>
             </div>
+            {shareReport && (
+              <div className="space-y-2">
+                <pre aria-label={t("diag.previewShare")} className="max-h-48 overflow-auto bg-sunken px-3 py-2 whitespace-pre-wrap break-all">
+                  {shareReport}
+                </pre>
+                <Button size="sm" icon={copiedReport ? <Check size={12} /> : <Copy size={12} />} onClick={() => void copyReport(shareReport)}>
+                  {copiedReport ? t("diag.copied") : t("diag.copyShare")}
+                </Button>
+              </div>
+            )}
             <p className="flex items-start gap-1.5 text-micro leading-relaxed text-ink-muted">
               <AlertTriangle size={12} className="mt-0.5 shrink-0" />
               <span>{t("diag.copyHint")}</span>

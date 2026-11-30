@@ -68,7 +68,7 @@ impl OutputCategory {
 
 /// 创建固定输出层级，拒绝文件和重解析点，不回退到其他位置。
 fn ensure_output_dir(path: &Path) -> Result<(), String> {
-    crate::builder::reject_world_link_ancestors(path)?;
+    crate::path_safety::reject_link_ancestors(path)?;
     match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -76,7 +76,7 @@ fn ensure_output_dir(path: &Path) -> Result<(), String> {
     }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|error| format!("无法检查输出目录 {}：{error}", path.display()))?;
-    if !meta.is_dir() || crate::builder::world_is_link(&meta) {
+    if !meta.is_dir() || crate::path_safety::is_link_or_reparse(&meta) {
         return Err(format!("输出位置不是普通目录：{}", path.display()));
     }
     Ok(())
@@ -174,18 +174,19 @@ pub fn prepare_data_dir() -> Result<PathBuf, DataDirError> {
         reason: e.to_string(),
     })?;
 
-    // 真写一个文件再删掉。`metadata().permissions()` 在 Windows 上
-    // 判断不可靠（只读属性与 ACL 是两套东西），只有真写一次才算数。
-    let probe = dir.join(".write-probe");
-    std::fs::write(&probe, b"probe").map_err(|e| DataDirError::NotWritable {
+    verify_writable(&dir).map_err(|e| DataDirError::NotWritable {
         dir: dir.clone(),
         reason: e.to_string(),
     })?;
-    // 删不掉不算失败：文件留着也无害（会被下一次探测覆盖），
-    // 而因为「删不掉」就不让程序启动是本末倒置。
-    let _ = std::fs::remove_file(&probe);
-
     Ok(dir)
+}
+
+/// 实写验证目录权限，只操作本次独占创建的临时句柄。
+pub(crate) fn verify_writable(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut probe = tempfile::tempfile_in(dir)?;
+    probe.write_all(b"probe")?;
+    probe.sync_all()
 }
 
 /* ───────────────────────── 目录环境探测 ───────────────────────── */
@@ -445,11 +446,15 @@ mod tests {
         let dir = root.join(DATA_DIR_NAME);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 直接验 prepare 的核心两步：建 + 写探针
-        let probe = dir.join(".write-probe");
-        std::fs::write(&probe, b"probe").expect("应当能写");
-        assert!(probe.exists(), "探针文件应当真的落在盘上");
-        std::fs::remove_file(&probe).unwrap();
+        let existing = [dir.join(".write-probe"), dir.join(".write-test")];
+        for file in &existing {
+            std::fs::write(file, "已有资料").unwrap();
+        }
+        verify_writable(&dir).unwrap();
+        for file in &existing {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "已有资料");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), existing.len());
 
         let _ = std::fs::remove_dir_all(&root);
     }

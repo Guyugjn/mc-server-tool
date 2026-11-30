@@ -1018,7 +1018,7 @@ fn read_one_with(
                 metadata_origin: meta.origin,
                 mod_id: meta.mod_id,
                 display_name: meta.display_name,
-                description: truncate(&meta.description, 300),
+                description: triage_core::text::truncate_chars(&meta.description, 300),
                 version: meta.version,
                 declared_environment: meta.environment,
                 entrypoints: meta.entrypoints,
@@ -1314,15 +1314,6 @@ pub(crate) fn jar_snapshot_with_context(
 pub fn id_for_path(path: &Path) -> String {
     let hash = triage_core::fingerprint::fingerprint(path.display().to_string().as_bytes());
     format!("{hash:016x}")
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else {
-        format!("{}…", chars[..max_chars].iter().collect::<String>())
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

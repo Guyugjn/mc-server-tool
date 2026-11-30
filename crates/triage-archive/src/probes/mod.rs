@@ -6,6 +6,7 @@
 
 pub mod fabric;
 pub mod forge;
+mod json_fields;
 pub mod legacy;
 pub mod quilt;
 
@@ -21,11 +22,8 @@ pub fn neoforge_probe() -> forge::ForgeProbe {
 
 /// 出厂探测器列表。
 ///
-/// 顺序即探测优先级，两个约束：
-/// - NeoForge 必须在 Forge 之前。NeoForge 环境里两个 toml 可能同时存在，
-///   先认新格式，否则会被旧文件抢先命中而误判加载器。
-/// - JSON 系（Fabric/Quilt）在 TOML 系之后。它们是更明确的现代格式，
-///   而 TOML 系覆盖的历史跨度更大、更容易出现名字相近的干扰文件。
+/// 信息量相同时按此顺序择优；现代 Forge 系的双描述符身份优先规则见
+/// [`crate::read_jar`]，不依赖探测顺序。
 pub fn default_probes() -> Vec<Box<dyn Probe>> {
     vec![
         Box::new(neoforge_probe()),
@@ -46,10 +44,7 @@ mod tests {
         let names: Vec<&str> = probes.iter().map(|p| p.name()).collect();
         let neo = names.iter().position(|n| *n == "neoforge").unwrap();
         let forge = names.iter().position(|n| *n == "forge").unwrap();
-        assert!(
-            neo < forge,
-            "NeoForge 必须排在 Forge 之前，否则会被旧文件抢先命中"
-        );
+        assert!(neo < forge, "默认探测顺序应保持 NeoForge 排在 Forge 之前");
     }
 
     #[test]

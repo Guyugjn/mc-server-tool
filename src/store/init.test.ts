@@ -54,6 +54,20 @@ it("PRF8C3CA：配置和历史结果并行读取，先释放静态皮肤首屏�
   expect(useApp.getState().restored).toBe(true);
 });
 
+it("慢历史不阻塞可操作首屏，迟到历史不覆盖用户新目录", async () => {
+  let finish!: (value: ScanResult) => void;
+  vi.mocked(api.loadLastResult).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  await useApp.getState().init();
+  expect(useApp.getState().loadingConfig).toBe(false);
+  expect(useApp.getState().result).toBeNull();
+  useApp.setState({ selectedDir: "D:/用户新目录" });
+  finish(历史结果);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(useApp.getState().selectedDir).toBe("D:/用户新目录");
+  expect(useApp.getState().result).toBeNull();
+});
+
 it("恢复后端投影的历史结果，不把人工档案当基线，也不以配置抹掉后端的重扫提示", async () => {
   const 自动档案 = { id: "自动", mod_id: "自动", readable: true, overridden: false,
     verdict: { requirement: "both-sides", supporting: [], dissenting: [], inconclusive: [] } } as unknown as ModProfile;

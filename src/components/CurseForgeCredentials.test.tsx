@@ -30,6 +30,31 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("CurseForge 本机凭据", () => {
+  it("停用旧明文，仅允许用户显式移除后重新设置", async () => {
+    const oldStatus = { configured: false, scan_allowed: false, legacy_present: true, storage_supported: true };
+    vi.mocked(api.getCurseForgeCredentialStatus).mockResolvedValue(oldStatus);
+    render(<CurseForgeCredentials />);
+    await screen.findByText("src.credential.legacyNotice");
+    expect(input().disabled).toBe(true);
+    expect((saveButton() as HTMLButtonElement).disabled).toBe(true);
+    expect((removeButton() as HTMLButtonElement).disabled).toBe(false);
+    expect(api.clearCurseForgeCredential).not.toHaveBeenCalled();
+    fireEvent.click(removeButton());
+    await screen.findByText("src.credential.removed");
+    expect(screen.queryByText("src.credential.legacyNotice")).toBeNull();
+    expect(input().disabled).toBe(false);
+  });
+
+  it("不支持安全存储的平台不允许提交密钥", async () => {
+    const unsupported = { configured: false, scan_allowed: false, storage_supported: false };
+    vi.mocked(api.getCurseForgeCredentialStatus).mockResolvedValue(unsupported);
+    render(<CurseForgeCredentials />);
+    await screen.findByText("src.credential.unsupported");
+    expect(input().disabled).toBe(true);
+    expect((saveButton() as HTMLButtonElement).disabled).toBe(true);
+    expect(api.setCurseForgeCredential).not.toHaveBeenCalled();
+  });
+
   it("只读状态不回显旧密钥，采用密码输入且禁止自动填充", async () => {
     render(<CurseForgeCredentials />);
     await screen.findByText("src.credential.configured");

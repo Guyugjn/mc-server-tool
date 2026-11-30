@@ -12,6 +12,18 @@ use triage_core::Loader;
 
 use crate::{Probe, RawMetadata};
 
+pub(crate) const FORGE_ENTRY_PATH: &str = "META-INF/mods.toml";
+pub(crate) const NEOFORGE_ENTRY_PATH: &str = "META-INF/neoforge.mods.toml";
+
+/// 检查 Forge 系描述符的主模组或内包提供者 ID。
+pub(crate) fn valid_mod_id(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
 pub struct ForgeProbe {
     neo: bool,
 }
@@ -41,9 +53,9 @@ impl Probe for ForgeProbe {
 
     fn entry_path(&self) -> &'static str {
         if self.neo {
-            "META-INF/neoforge.mods.toml"
+            NEOFORGE_ENTRY_PATH
         } else {
-            "META-INF/mods.toml"
+            FORGE_ENTRY_PATH
         }
     }
 

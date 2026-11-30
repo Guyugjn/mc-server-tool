@@ -29,6 +29,7 @@ import type {
   OutputRequest,
   OutputPreview,
   OutputReport,
+  RequestedProfile,
   OverrideEntry,
   ClientListStatus,
   PaletteTokens,
@@ -338,11 +339,11 @@ export function resetClientList(): Promise<void> {
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
-export function previewOutput(request: OutputRequest, profiles: ModProfile[]): Promise<OutputPreview> {
+export function previewOutput(request: OutputRequest, profiles: RequestedProfile[]): Promise<OutputPreview> {
   return call<OutputPreview>("preview_output", { request, profiles });
 }
 
-export function applyOutput(request: OutputRequest, profiles: ModProfile[]): Promise<OutputReport> {
+export function applyOutput(request: OutputRequest, profiles: RequestedProfile[]): Promise<OutputReport> {
   return call<OutputReport>("apply_output", { request, profiles });
 }
 
@@ -594,8 +595,13 @@ export function probeClientInstance(root: string, allowUnrecognized = false): Pr
 }
 
 /** 列出客户端实例中的可用存档。 */
-export function listClientWorlds(clientRoot: string): Promise<string[]> {
-  return call<string[]>("list_client_worlds", { clientRoot });
+export interface ClientWorldListing {
+  names: string[];
+  warnings: string[];
+}
+
+export function listClientWorlds(clientRoot: string): Promise<ClientWorldListing> {
+  return call<ClientWorldListing>("list_client_worlds", { clientRoot });
 }
 
 /**
@@ -700,11 +706,6 @@ export function clearQueryCache(): Promise<CacheClearReport> {
   return call<CacheClearReport>("clear_query_cache");
 }
 
-/** 改缓存保留天数。返回落盘后的实际秒数 */
-export function setCacheTtl(days: number): Promise<number> {
-  return call<number>("set_cache_ttl", { days });
-}
-
 /* ───────────────────────── 报告 ───────────────────────── */
 
 /**
@@ -772,6 +773,8 @@ export function describeStage(p: ProgressPayload["stage"]): string {
       return t("stage.finished");
     case "finalizing":
       return t("stage.finalizing");
+    case "copying-output":
+      return t("stage.copyingOutput");
     default: {
       const unknown = p as { kind?: string };
       return String(unknown.kind ?? "");

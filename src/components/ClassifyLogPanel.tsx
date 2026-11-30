@@ -1,7 +1,7 @@
 /** 分类日志默认显示所有级别，最新在上；列表检索仅覆盖最近 500 条。 */
 
 import { useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Download, FileText, FolderOpen, Info, Maximize2, Minimize2, Search } from "lucide-react";
+import { AlertTriangle, FileDown, FileText, FolderOpen, Info, Maximize2, Minimize2, Search } from "lucide-react";
 import { Badge, Button, Callout, Checkbox, IconButton, Input, Section } from "./ui";
 import { useApp } from "../store/app";
 import type { ClassifyLogEntry, ClassifyLogLevel, ExportMode, ExportResult } from "../lib/bridge";
@@ -165,7 +165,7 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
               leading={<Search size={12} aria-hidden />}
               wrapperClassName="search-field min-w-0 max-w-full basis-44"
             />
-            <Button size="sm" variant="ghost" icon={<Download size={12} aria-hidden />} loading={exporting}
+            <Button size="sm" variant="ghost" icon={<FileDown size={12} aria-hidden />} loading={exporting}
               onClick={() => void doExport()} disabled={log.length === 0 || !IN_TAURI} disabledReason={!IN_TAURI ? t("results.exportNeedDesktop") : undefined}>
               {t("log.export")}
             </Button>
@@ -209,7 +209,7 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
         {/* 说明与结果：丢弃条数必须如实告知，否则用户会以为日志是完整的 */}
         <div className="classify-log-footer">
           <p className="flex items-start gap-1.5 text-micro text-ink-faint">
-            <Info size={12} className="mt-0.5 shrink-0" />
+            <Info size={12} className="mt-0.5 shrink-0" aria-hidden />
             {droppedAtLeast
               ? t("log.droppedAtLeastHint", { count: dropped })
               : dropped > 0 ? t("log.droppedHint", { count: dropped }) : t("log.keepHint")}
@@ -222,7 +222,7 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
                   <li key={format} className="break-words">{t("export.failedFormat", { format: format === "text" ? "TXT" : "JSONL", reason })}</li>
                 ))}</ul>
               </div>}
-              {exported.directory && <Button size="sm" variant="secondary" icon={<FolderOpen size={12} />}
+              {exported.directory && <Button size="sm" variant="secondary" icon={<FolderOpen size={12} aria-hidden />}
                 onClick={() => { if (exported.directory) void openPathSafe(exported.directory); }}>{t("export.openFolder")}</Button>}
               {exported.files.length > 0 && <ul>{exported.files.map((path) => (
                 <li key={path} className="flex min-w-0 items-center gap-1">

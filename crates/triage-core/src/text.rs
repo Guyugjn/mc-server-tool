@@ -769,6 +769,25 @@ pub fn acronym_candidates(input: &str) -> Vec<String> {
     out
 }
 
+// ── 展示用截断 ──
+
+/// 按字符（而不是字节）截断，超出部分以省略号结尾。
+///
+/// 用于把项目描述、查询词这类来自站点的自由文本压到界面上放得下的长度。
+/// 按字符数而不是字节数计：一个汉字占 3 字节、一个 emoji 占 4 字节，
+/// 按字节切会切出半个字符，界面直接显示成乱码。
+///
+/// 恰好等于上限时原样返回，不补省略号——`机械动力`（4 个字）配 4 字上限
+/// 不该看起来像被截过。上限为 0 时非空文本只剩一个省略号。
+pub fn truncate_chars(input: &str, max_chars: usize) -> String {
+    // `char_indices().nth(n)` 给出第 n+1 个字符的字节位置；它存在就说明
+    // 输入比上限长。按字节位置切片不会切断任何字符。
+    match input.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &input[..cut]),
+        None => input.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1170,5 +1189,27 @@ mod tests {
         assert!(c.contains(&"ae2".to_string()));
         // 单词不产生缩写
         assert_eq!(acronym_candidates("Create"), [] as [String; 0]);
+    }
+
+    /// 截断的边界只有两条：恰好等长原样返回，超出才补省略号。
+    ///
+    /// 四个来源原先各写一份这个函数，其中两份的写法还不一样；这里把
+    /// 中文、全角、emoji 与「上限为 0」都钉住，任何一处实现漂移都会失败。
+    #[test]
+    fn 按字符截断并在超出时补省略号() {
+        // 恰好等长：原样返回，不补省略号
+        assert_eq!(truncate_chars("机械动力", 4), "机械动力");
+        assert_eq!(truncate_chars("", 4), "");
+        // 超出：保留前 N 个字符 + 一个省略号
+        assert_eq!(truncate_chars("机械动力扩展", 4), "机械动力…");
+        assert_eq!(truncate_chars("机械动力扩展", 3), "机械动…");
+        // 全角字符与 ASCII 都按「字符」计数，不按字节
+        assert_eq!(truncate_chars("ＪＥＩ　物品", 4), "ＪＥＩ　…");
+        assert_eq!(truncate_chars("sodium-extra", 6), "sodium…");
+        // 上限为 0：非空文本只剩省略号
+        assert_eq!(truncate_chars("机械", 0), "…");
+        assert_eq!(truncate_chars("", 0), "");
+        // 四字节字符不会被切出半个
+        assert_eq!(truncate_chars("🐛 模组", 2), "🐛 …");
     }
 }

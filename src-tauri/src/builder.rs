@@ -12,44 +12,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use triage_core::Loader;
 
-pub(crate) fn world_is_link(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn reject_world_link_ancestors(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) if world_is_link(&meta) => {
-                return Err(format!(
-                    "路径包含符号链接或重解析点：{}",
-                    ancestor.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("无法检查路径 {}：{e}", ancestor.display())),
-        }
-    }
-    Ok(())
-}
+use crate::path_safety::{is_link_or_reparse, reject_link_ancestors};
 
 fn world_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("无法读取存档路径 {}：{e}", path.display()))?;
-    if world_is_link(&meta) {
+    if is_link_or_reparse(&meta) {
         return Err(format!(
             "存档路径包含符号链接或重解析点：{}",
             path.display()
@@ -72,46 +40,72 @@ fn valid_world_name(name: &str) -> bool {
         )
 }
 
+/// 可读取的存档与明确的逐项读取故障。
+#[derive(Default, Serialize)]
+pub struct WorldListing {
+    pub names: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// 读取客户端实例下可识别的存档名称。
-pub fn list_worlds(client: &Path) -> Result<Vec<String>, String> {
-    reject_world_link_ancestors(client)?;
+pub fn list_worlds(client: &Path) -> Result<WorldListing, String> {
+    reject_link_ancestors(client)?;
     if !world_metadata(client)?.is_dir() {
         return Err("客户端路径不是目录".into());
     }
     let saves = client.join("saves");
     match std::fs::symlink_metadata(&saves) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WorldListing::default()),
         Err(e) => return Err(format!("无法读取存档目录：{e}")),
-        Ok(meta) if world_is_link(&meta) || !meta.is_dir() => {
+        Ok(meta) if is_link_or_reparse(&meta) || !meta.is_dir() => {
             return Err("saves 不是安全的普通目录".into());
         }
         Ok(_) => {}
     }
-    let mut names = Vec::new();
+    let mut listing = WorldListing::default();
     for entry in std::fs::read_dir(&saves).map_err(|e| format!("读取存档列表失败：{e}"))? {
-        let entry = entry.map_err(|e| format!("读取存档列表失败：{e}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                listing
+                    .warnings
+                    .push(format!("无法读取一项存档目录：{error}"));
+                continue;
+            }
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !valid_world_name(&name) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if world_is_link(&meta) || !meta.is_dir() {
-            continue;
-        }
-        let level = entry.path().join("level.dat");
-        let Ok(meta) = std::fs::symlink_metadata(&level) else {
-            continue;
-        };
-        if !world_is_link(&meta) && meta.is_file() && std::fs::File::open(&level).is_ok() {
-            names.push(name);
+        let result = (|| -> std::io::Result<bool> {
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Ok(false);
+            }
+            let level = entry.path().join("level.dat");
+            let meta = match std::fs::symlink_metadata(&level) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                other => other?,
+            };
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Ok(false);
+            }
+            std::fs::File::open(&level)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => listing.names.push(name),
+            Ok(false) => {}
+            Err(error) => listing
+                .warnings
+                .push(format!("无法读取存档「{name}」：{error}")),
         }
     }
-    names.sort();
-    Ok(names)
+    listing.names.sort();
+    listing.warnings.sort();
+    Ok(listing)
 }
 
 /// 校验存档并检查整棵目录树，不跟随符号链接或重解析点。
@@ -124,7 +118,7 @@ pub fn validate_world(
     if cancel() {
         return Err("存档预检查已取消".into());
     }
-    reject_world_link_ancestors(client)?;
+    reject_link_ancestors(client)?;
     if !valid_world_name(name) {
         return Err("存档名称必须是 saves 下的直接子目录名称".into());
     }
@@ -636,7 +630,7 @@ fn read_manifest_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     let not_regular = || Error::new(ErrorKind::InvalidData, "不是普通文件");
     let too_large = || Error::new(ErrorKind::InvalidData, "超过 4 MiB 读取上限");
     let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || world_is_link(&metadata) {
+    if !metadata.is_file() || is_link_or_reparse(&metadata) {
         return Err(not_regular());
     }
     if metadata.len() > MAX_MANIFEST_BYTES {
@@ -644,7 +638,7 @@ fn read_manifest_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || world_is_link(&metadata) {
+    if !metadata.is_file() || is_link_or_reparse(&metadata) {
         return Err(not_regular());
     }
     if metadata.len() > MAX_MANIFEST_BYTES {
@@ -1572,7 +1566,9 @@ mod tests {
         std::fs::write(world.join("level.dat"), b"level").unwrap();
         std::fs::write(world.join("region").join("r.0.0.mca"), b"region").unwrap();
         std::fs::write(world.join("session.lock"), b"lock").unwrap();
-        assert_eq!(list_worlds(&client).unwrap(), vec!["中文存档"]);
+        let listing = list_worlds(&client).unwrap();
+        assert_eq!(listing.names, ["中文存档"]);
+        assert_eq!(listing.warnings, [] as [String; 0]);
         assert!(validate_world(&client, "../中文存档", &|| false, true).is_err());
         assert!(validate_world(&client, "中文存档", &|| true, true).is_err());
         let checked = validate_world(&client, "中文存档", &|| false, true).unwrap();
@@ -1583,6 +1579,28 @@ mod tests {
         assert!(copy_world(&checked, &target, &|| false).is_err());
         assert_eq!(std::fs::read(world.join("session.lock")).unwrap(), b"lock");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 存档一项不可读不影响其他存档且保留警告() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("saves/正常");
+        let blocked = root.path().join("saves/占用");
+        for world in [&good, &blocked] {
+            std::fs::create_dir_all(world).unwrap();
+            std::fs::write(world.join("level.dat"), b"world").unwrap();
+        }
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(blocked.join("level.dat"))
+            .unwrap();
+        let listed = list_worlds(root.path()).unwrap();
+        assert_eq!(listed.names, ["正常"]);
+        assert_eq!(listed.warnings.len(), 1);
+        assert!(listed.warnings[0].contains("占用"));
     }
 
     #[cfg(unix)]

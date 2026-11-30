@@ -18,9 +18,12 @@ use serde::Deserialize;
 use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequirement, text};
 use triage_net::{FetchOutcome, HttpClient};
 
-use crate::{RemoteSource, inconclusive, inconclusive_kind};
+use crate::{
+    FetchFailure, ProbeEndpoint, RemoteSource, fetch_failure, inconclusive, inconclusive_kind,
+};
 
 const BASE: &str = "https://api.minekuai.cn";
+const SEARCH_PATH: &str = "/panel/public/mc-mods";
 const SITE: &str = "minekuai";
 
 /// 最多按顺序试几个查询词。
@@ -32,6 +35,16 @@ const SITE: &str = "minekuai";
 const QUERY_ATTEMPTS: usize = 6;
 
 pub struct MinekuaiSource;
+
+impl MinekuaiSource {
+    pub const PROBE_ENDPOINTS: &'static [ProbeEndpoint] = &[ProbeEndpoint {
+        site: SITE,
+        base: BASE,
+        path: SEARCH_PATH,
+        query: "?q=jei&limit=1",
+        label: "",
+    }];
+}
 
 /// 列表接口的响应。
 #[derive(Debug, Deserialize)]
@@ -98,10 +111,7 @@ impl RemoteSource for MinekuaiSource {
 
         for query in queries.iter().take(QUERY_ATTEMPTS) {
             tried.push(query);
-            let url = format!(
-                "{BASE}/panel/public/mc-mods?q={}&limit=5",
-                percent_query(query)
-            );
+            let url = format!("{BASE}{SEARCH_PATH}?q={}&limit=5", percent_query(query));
 
             let list = match http
                 .get_json_versioned::<ListResponse>(SITE, "minekuai", &url, &profile.version)
@@ -112,28 +122,22 @@ impl RemoteSource for MinekuaiSource {
                 // 但保持穷尽），接口返回空也一样——两种都只意味着「这个词没结果」，
                 // 换下一个查询词再试。
                 Ok(FetchOutcome::FromCache(_) | FetchOutcome::NotFound) => continue,
-                Ok(FetchOutcome::RateLimited { retry_after }) => {
+                other => {
+                    let Some(failure) = fetch_failure(&other) else {
+                        continue;
+                    };
+                    let reason = match &failure {
+                        // 站点明确说没有这条记录：换下一个查询词
+                        FetchFailure::NotFound => continue,
+                        FetchFailure::RateLimited { reason } => reason.clone(),
+                        FetchFailure::Failed { reason } => format!("查询失败：{reason}"),
+                        FetchFailure::Error { message } => format!("请求异常：{message}"),
+                    };
                     return vec![inconclusive_kind(
                         "minekuai",
                         "麦块",
-                        EvidenceKind::RateLimited,
-                        triage_net::rate_limit_reason(retry_after),
-                    )];
-                }
-                Ok(FetchOutcome::Failed(msg)) => {
-                    return vec![inconclusive_kind(
-                        "minekuai",
-                        "麦块",
-                        EvidenceKind::NetworkError,
-                        format!("查询失败：{msg}"),
-                    )];
-                }
-                Err(e) => {
-                    return vec![inconclusive_kind(
-                        "minekuai",
-                        "麦块",
-                        EvidenceKind::NetworkError,
-                        format!("请求异常：{e}"),
+                        failure.kind(),
+                        reason,
                     )];
                 }
             };

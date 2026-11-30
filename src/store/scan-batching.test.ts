@@ -3,6 +3,7 @@ import { useApp } from "./app";
 import * as api from "../lib/bridge";
 import type { Config, ModProfile, ScanResult } from "../lib/types";
 import { SCAN_ROW_BATCH_LIMIT, SCAN_ROW_BATCH_MS } from "../lib/scan-row-batch";
+import { SCAN_PROGRESS_BATCH_MS } from "../lib/scan-progress-batch";
 
 vi.mock("../lib/bridge", () => ({
   onScanProgress: vi.fn(async () => vi.fn()), onScanRow: vi.fn(async () => vi.fn()),
@@ -60,6 +61,42 @@ it.each(["runScan", "recheckPending"] as const)("%s 会等扫描模式真正保�
     await Promise.all([saving, scanning]);
   }
   expect(api.startScan).toHaveBeenCalledOnce();
+});
+
+it("清空回执未到时阻止重复清空、完整扫描和局部复筛，结束后可开启新扫描", async () => {
+  let resolve!: () => void;
+  vi.mocked(api.clearLastResult).mockImplementationOnce(() => new Promise((ok) => { resolve = ok; }));
+  const previous = useApp.getState().result;
+  const clearing = useApp.getState().clearResult();
+  try {
+    expect(useApp.getState().clearingResult).toBe(true);
+    await Promise.all([useApp.getState().clearResult(), useApp.getState().runScan(), useApp.getState().recheckPending()]);
+    expect(api.clearLastResult).toHaveBeenCalledOnce();
+    expect(api.startScan).not.toHaveBeenCalled();
+    expect(useApp.getState().result).toBe(previous);
+  } finally {
+    resolve();
+    await clearing;
+  }
+  expect(useApp.getState().clearingResult).toBe(false);
+  expect(useApp.getState().result).toBeNull();
+  const scan = await start();
+  expect(useApp.getState().scanning).toBe(true);
+  const fresh = result([profile("新批次")]);
+  scan.finish(fresh);
+  await scan.task;
+  expect(useApp.getState().result).toBe(fresh);
+});
+
+it("清空失败保留历史结果、解除互斥并通知错误", async () => {
+  vi.mocked(api.clearLastResult).mockRejectedValueOnce(new Error("清空测试失败"));
+  const previous = useApp.getState().result;
+  const clearing = useApp.getState().clearResult();
+  expect(useApp.getState().clearingResult).toBe(true);
+  await clearing;
+  expect(useApp.getState().clearingResult).toBe(false);
+  expect(useApp.getState().result).toBe(previous);
+  expect(useApp.getState().notify.error).toHaveBeenCalledWith(expect.stringContaining("清空测试失败"));
 });
 
 it("全扫乱序、同下标替换、先行后进度，最多50ms发布且不修改旧数组", async () => {
@@ -173,6 +210,32 @@ it("只有非取消的命令回执可以报满格，核心汇总和后置核验�
   expect(useApp.getState().progressPercent).toBeNull();
 });
 
+it.each([false, true])("副本阶段解除停止等待，拒绝迟到错误（成功先到=%s）", async (finishFirst) => {
+  const scan = await start();
+  scan.progress({ run_id: 8, stage: { kind: "finalizing", total: 2 } });
+  let rejectCancel!: (error: Error) => void;
+  vi.mocked(api.cancelScan).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  const stopping = useApp.getState().cancel();
+  expect(useApp.getState().scanTask.status).toBe("cancelling");
+  scan.progress({ run_id: 8, stage: { kind: "copying-output" } });
+  expect(useApp.getState().stage).toEqual({ kind: "copying-output" });
+  expect(useApp.getState().scanTask).toMatchObject({ status: "running", stage: "扫描中" });
+  expect(api.describeStage).toHaveBeenLastCalledWith({ kind: "copying-output" });
+  await useApp.getState().cancel();
+  expect(api.cancelScan).toHaveBeenCalledOnce();
+  if (finishFirst) {
+    scan.finish(result([profile("a")])); await scan.task;
+  }
+  rejectCancel(new Error("停止回执迟到"));
+  await stopping;
+  expect(useApp.getState().notify.warning).not.toHaveBeenCalled();
+  if (!finishFirst) {
+    scan.finish(result([profile("a")])); await scan.task;
+  }
+  expect(useApp.getState().taskWarnings.filter(({ key }) => key.startsWith("scan-late-"))).toHaveLength(1);
+  expect(useApp.getState().scanTask).toMatchObject({ status: "success", percent: 100 });
+});
+
 it("新轮订阅拒绝上一轮事件与其它轮次，取消请求不被迟到阶段覆盖", async () => {
   const old = await start();
   old.progress({ run_id: 8, stage: { kind: "preparing" } });
@@ -196,6 +259,7 @@ it("局部重扫只计本轮行，重复与改判事件不污染待确认数或�
   useApp.setState({ result: result(initial), live: initial });
   const scan = await start("recheckPending");
   scan.progress({ run_id: 8, stage: { kind: "reading-metadata", done: 1, total: 5, current: "样本.jar" } });
+  vi.advanceTimersByTime(SCAN_PROGRESS_BATCH_MS);
   const percent = useApp.getState().scanTask.percent;
   expect(useApp.getState().scanPending).toBeNull();
   scan.row({ run_id: 8, total: 5, index: 0, profile: profile("a") });

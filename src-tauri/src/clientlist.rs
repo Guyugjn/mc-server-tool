@@ -237,12 +237,19 @@ impl ClientModList {
             candidates.push(("display-name", display_name.trim().to_lowercase()));
         }
 
+        // 每个条目的小写键只算一次，避免在 4 个候选 × 名单长度的内层循环里
+        // 反复分配同一份字符串。
+        let entry_keys: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.key.trim().to_lowercase())
+            .collect();
         for (via, haystack) in candidates {
-            for entry in &self.entries {
+            for (entry, key) in self.entries.iter().zip(&entry_keys) {
                 if entry.excepted || entry.key.trim().is_empty() {
                     continue;
                 }
-                if !haystack.contains(&entry.key.trim().to_lowercase()) {
+                if !haystack.contains(key) {
                     continue;
                 }
                 return Some(Hit::new(entry, via, false));

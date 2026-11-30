@@ -32,7 +32,7 @@ import { setAppClosing } from "../lib/task-admission";
 vi.mock("../lib/bridge", async (original) => ({
   ...(await original<typeof import("../lib/bridge")>()),
   IN_TAURI: true,
-  listClientWorlds: vi.fn().mockResolvedValue([]),
+  listClientWorlds: vi.fn().mockResolvedValue({ names: [], warnings: [] }),
   preflightDependencies: vi.fn(async () => ({ token: "测试预检", findings: [], checked_mods: 1 })),
   onScanProgress: vi.fn(async () => () => {}),
   onScanRow: vi.fn(async () => () => {}),
@@ -111,7 +111,7 @@ function generateButton() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(listClientWorlds).mockReset().mockResolvedValue([]);
+  vi.mocked(listClientWorlds).mockReset().mockResolvedValue({ names: [], warnings: [] });
   vi.mocked(api.preflightDependencies).mockReset().mockResolvedValue({ token: "测试预检", findings: [], checked_mods: 1 });
   vi.mocked(checkPath).mockReset().mockResolvedValue(true);
   vi.mocked(wasPathWarningAccepted).mockReturnValue(false);
@@ -372,7 +372,7 @@ describe("结果页扫描完成语义", () => {
 describe("客户端存档选择", () => {
   it("按原样选择中文和特殊字符，切换步骤后继续保留并传给生成", async () => {
     const name = "我的世界 & #1 🌍";
-    vi.mocked(listClientWorlds).mockResolvedValueOnce([name]);
+    vi.mocked(listClientWorlds).mockResolvedValueOnce({ names: [name], warnings: [] });
     await renderBuild();
     await waitFor(() => expect(listClientWorlds).toHaveBeenCalledWith("D:/实例"));
     fireEvent.click(stageButton(t("build.section.options")));
@@ -390,15 +390,15 @@ describe("客户端存档选择", () => {
   });
 
   it("切换实例清空选择且丢弃旧请求，即使旧请求最后返回", async () => {
-    let finishOld!: (value: string[]) => void;
+    let finishOld!: (value: { names: string[]; warnings: string[] }) => void;
     vi.mocked(listClientWorlds).mockImplementation((clientRoot) => clientRoot === "D:/实例"
       ? new Promise((resolve) => { finishOld = resolve; })
-      : Promise.resolve(["新世界"]));
+      : Promise.resolve({ names: ["新世界"], warnings: [] }));
     await renderBuild();
     const original = useApp.getState().clientInstance!;
     await update({ clientInstance: { ...original, root: "D:/新实例" } });
     await waitFor(() => expect(listClientWorlds).toHaveBeenCalledWith("D:/新实例"));
-    await act(async () => { finishOld(["旧世界"]); });
+    await act(async () => { finishOld({ names: ["旧世界"], warnings: [] }); });
     await update({ clientInstance: { ...original, root: "D:/新实例" }, result: scan(0, { directory: "D:/新实例/mods" }), selectedDir: "D:/新实例/mods" });
     fireEvent.click(stageButton(t("build.section.options")));
     const select = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
@@ -408,7 +408,7 @@ describe("客户端存档选择", () => {
   });
 
   it("已选存档在实例切换后清空，即使新实例存在同名存档", async () => {
-    vi.mocked(listClientWorlds).mockResolvedValue(["共同存档"]);
+    vi.mocked(listClientWorlds).mockResolvedValue({ names: ["共同存档"], warnings: [] });
     await renderBuild();
     fireEvent.click(stageButton(t("build.section.options")));
     const select = screen.getByRole("combobox", { name: t("build.world.label") }) as HTMLSelectElement;
@@ -423,6 +423,20 @@ describe("客户端存档选择", () => {
     expect(newSelect.value).toBe("");
   });
 
+  it("显示单项读取故障并在重试后保留可用存档", async () => {
+    vi.mocked(listClientWorlds).mockResolvedValueOnce({ names: ["正常世界"], warnings: ["无法读取占用世界"] })
+      .mockResolvedValueOnce({ names: ["正常世界", "已解锁世界"], warnings: [] });
+    await renderBuild();
+    fireEvent.click(stageButton(t("build.section.options")));
+    expect(await screen.findByText("无法读取占用世界")).toBeTruthy();
+    expect(screen.queryByText(t("build.world.empty"))).toBeNull();
+    const select = screen.getByRole("combobox", { name: t("build.world.label") });
+    expect(within(select).getByRole("option", { name: "正常世界" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("build.world.retry") }));
+    expect(await within(select).findByRole("option", { name: "已解锁世界" })).toBeTruthy();
+    expect(screen.queryByText("无法读取占用世界")).toBeNull();
+  });
+
   it("查询失败允许不选存档继续生成", async () => {
     vi.mocked(listClientWorlds).mockRejectedValueOnce(new Error("读取失败"));
     await renderBuild();
@@ -434,7 +448,7 @@ describe("客户端存档选择", () => {
   });
 
   it("选择单个存档时排除 saves，取消选择恢复原目录选择", async () => {
-    vi.mocked(listClientWorlds).mockResolvedValueOnce(["生存"]);
+    vi.mocked(listClientWorlds).mockResolvedValueOnce({ names: ["生存"], warnings: [] });
     const instance = useApp.getState().clientInstance!;
     useApp.setState({ clientInstance: { ...instance, dirs: [{ name: "saves", path: "D:/实例/saves", file_count: 1, bytes: 1, recommended: true, loader_managed: false }] } });
     await renderBuild();

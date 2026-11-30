@@ -89,6 +89,8 @@ export interface ModProfile {
   declared_environment: string | null;
   entrypoints: string[];
   dependency_sides: string[];
+  /** 元数据声明的依赖模组 ID，旧快照可缺省。依赖救援据此判断缺了什么。 */
+  depends_on?: string[];
   /** jar 内 META-INF/jars/ 下的嵌套模组数量，只计数不展开 */
   nested_jars: number;
   readable: boolean;
@@ -100,6 +102,15 @@ export interface ModProfile {
   file_sha256?: string | null;
   dependency_details?: unknown[];
   bundled_mods?: { mod_id: string; version: string }[];
+  /**
+   * 本模组对外提供的别名。
+   *
+   * Fabric 生态里 `fabric-api` 声明 `provides: ["fabric"]`，别的模组写
+   * `depends: {"fabric": "*"}`。救援匹配看的是 `mod_id ∪ provides`，
+   * 只看 mod_id 会把 Fabric API 剔出服务端：包能装、起不来。
+   * 旧快照可缺省。
+   */
+  provides?: string[];
 }
 
 /** 扫描汇总 */
@@ -195,7 +206,8 @@ export type ScanStage =
   | { kind: "retrying"; attempt: number; max: number; current: string }
   | { kind: "rechecking"; done: number; total: number }
   | { kind: "finished"; total: number }
-  | { kind: "finalizing"; total: number };
+  | { kind: "finalizing"; total: number }
+  | { kind: "copying-output" };
 
 /** 进度事件 */
 export interface ProgressPayload {
@@ -261,6 +273,13 @@ export interface CacheInfo {
   entries: number;
   /** 当前进程内存中的缓存条目数。 */
   memory_entries?: number;
+  /**
+   * 内存缓存不可用的原因（HTTP 客户端没建起来时给出）。
+   *
+   * 存在这个字段时**不能**把 `memory_entries` 当成 0 展示：那不是「缓存空了」，
+   * 而是「读不到」。旧后端没有该字段，缺省表示内存缓存正常。
+   */
+  memory_error?: string | null;
   /** 当前 TTL，秒 */
   ttl_secs: number;
 }
@@ -512,6 +531,13 @@ export interface ServerBuildConfig {
   properties: ServerPropertiesDefaults;
   /** 默认勾选复制哪些目录 */
   copy_dirs: string[];
+  /**
+   * 完整复制规格（新）。非空时优先于 `copy_dirs`，为空时后端回退到 `copy_dirs`。
+   *
+   * ⚠ 按本类型重建 `server` 配置时必须原样带上这个字段：丢掉它不是「没变化」，
+   * 而是复制集合静默回落到 `copy_dirs`，界面看不出任何差异。
+   */
+  copy_specs: CopySpec[];
   /** 是否做两次启动验证。默认关闭 */
   verify_launch: boolean;
   /** 生成完后是否打包 zip */
@@ -586,6 +612,15 @@ export interface UpdateCheck {
 export interface OutputRequest {
   mods_dir: string;
   overwrite: boolean;
+}
+
+/** 预览/落地只传核对所需的档案投影，避免整份 ModProfile 经 IPC 重传。 */
+export interface RequestedProfile {
+  id: string;
+  file_name: string;
+  file_size: number;
+  file_sha256: string | null;
+  verdict: { requirement: SideRequirement };
 }
 
 /** 单个待复制项 */

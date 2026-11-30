@@ -164,6 +164,30 @@ it("常驻结果标签隐藏时不显示详情，返回后保留备注草稿和�
   expect(备注.value).toBe("待核对的备注");
 });
 
+it("隐藏结果时不遍历新扫描档案，再显示时读取最新状态且保留表格节点和筛选输入", () => {
+  let reads = 0;
+  const 新档案: ModProfile = {
+    ...模组,
+    id: "c", mod_id: "c", display_name: "甲模组新版",
+    get verdict() { reads++; return 模组.verdict; },
+  };
+  const { rerender } = render(<WorkspaceHost active><Results /></WorkspaceHost>);
+  const 搜索框 = screen.getByRole("textbox", { name: t("table.searchPlaceholder") }) as HTMLInputElement;
+  fireEvent.change(搜索框, { target: { value: "甲模组" } });
+  const 表格 = screen.getByRole("table");
+  rerender(<WorkspaceHost active={false}><Results /></WorkspaceHost>);
+  act(() => useApp.setState({ result: null, live: [新档案], scanning: true, scanRead: 3 }));
+  act(() => useApp.setState({ live: [新档案], scanRead: 4 }));
+  expect(reads).toBe(0);
+  rerender(<WorkspaceHost active><Results /></WorkspaceHost>);
+  expect(screen.getByRole("table")).toBe(表格);
+  expect(screen.getByRole("textbox", { name: t("table.searchPlaceholder") })).toBe(搜索框);
+  expect(搜索框.value).toBe("甲模组");
+  expect(screen.getByText("甲模组新版")).toBeTruthy();
+  expect(screen.getByText(t("results.status.scanning", { total: 4 }))).toBeTruthy();
+  expect(reads).toBeGreaterThan(0);
+});
+
 it("常驻结果标签被隐藏时收起导出浮层，不抢回隐藏控件焦点", () => {
   function 宿主() {
     const tab = useApp((state) => state.classifyTab);

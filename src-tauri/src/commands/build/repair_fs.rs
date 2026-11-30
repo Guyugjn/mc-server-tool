@@ -254,7 +254,9 @@ fn plain(f: &File, directory: bool) -> Result<()> {
     let m = f
         .metadata()
         .map_err(|e| format!("无法检查已打开的修复路径：{e}"))?;
-    if crate::builder::world_is_link(&m) || (if directory { !m.is_dir() } else { !m.is_file() }) {
+    if crate::path_safety::is_link_or_reparse(&m)
+        || (if directory { !m.is_dir() } else { !m.is_file() })
+    {
         return Err("修复路径不是普通文件或目录，或包含重解析点。".into());
     }
     Ok(())

@@ -1,6 +1,7 @@
 //! 有界的内存与磁盘两级缓存；克隆共享数据、清除代次及磁盘操作顺序。
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, RwLock, RwLockReadGuard,
@@ -15,7 +16,7 @@ mod database;
 mod files;
 
 /// 查询响应专用数据库文件；不能按文件名删除。
-pub const QUERY_DATABASE_FILE: &str = "query-cache.redb";
+const QUERY_DATABASE_FILE: &str = "query-cache.redb";
 
 /// 来源、规范化查询及模组版本共同决定缓存身份。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -115,22 +116,13 @@ struct DiskLocation {
 }
 
 impl DiskLocation {
-    fn prepare(&self, disk: &mut DiskState, ttl: Duration) -> bool {
-        if disk.prepared {
-            return true;
+    fn prepare(&self, disk: &mut DiskState, ttl: Duration) -> Result<(), database::Error> {
+        if !disk.prepared {
+            disk.store = database::Store::prepare(&self.path, ttl)?;
+            disk.prepared = true;
+            self.unavailable.store(false, Ordering::Release);
         }
-        match database::Store::prepare(&self.path, ttl) {
-            Ok(store) => {
-                disk.store = store;
-                disk.prepared = true;
-                self.unavailable.store(false, Ordering::Release);
-                true
-            }
-            Err(error) => {
-                self.note_failure(&error);
-                false
-            }
-        }
+        Ok(())
     }
 
     fn store<'a>(
@@ -139,7 +131,8 @@ impl DiskLocation {
         ttl: Duration,
         create: bool,
     ) -> Option<&'a mut database::Store> {
-        if !self.prepare(disk, ttl) {
+        if let Err(error) = self.prepare(disk, ttl) {
+            self.note_failure(&error);
             return None;
         }
         if disk.store.is_none() {
@@ -152,6 +145,34 @@ impl DiskLocation {
             }
         }
         disk.store.as_mut()
+    }
+
+    fn prepare_explicitly(
+        &self,
+        disk: &mut DiskState,
+        ttl: Duration,
+    ) -> Result<(), database::Error> {
+        // 没有句柄时重新核验现状：原来不存在的目录可能已经出现，也可能变得不可写。
+        let result = if let Some(store) = disk.store.as_mut() {
+            store.verify_writable()
+        } else {
+            (|| {
+                let store = database::Store::prepare_writable(&self.path, ttl)?;
+                if let Some(store) = store {
+                    store.verify_writable()?;
+                    disk.store = Some(store);
+                }
+                Ok(())
+            })()
+        };
+        match result {
+            Ok(()) => {
+                disk.prepared = true;
+                self.unavailable.store(false, Ordering::Release);
+            }
+            Err(ref error) => self.note_failure(error),
+        }
+        result
     }
 
     fn note_failure(&self, error: &database::Error) {
@@ -175,6 +196,32 @@ pub struct Cache {
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
+}
+
+/// 查询缓存的物理文件数和文件长度总和，不含判定记忆或内存条目。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryDiskSummary {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// 只读统计受管查询缓存文件，不加载库、不迁移、不创建缓存目录。
+/// 不存在的目录视为空；调用方可将失败与确实没有缓存区分展示。
+pub fn measure_query_disk(dir: &Path) -> io::Result<QueryDiskSummary> {
+    files::measure(dir)
+}
+
+/// 显式准备磁盘缓存未完成，内存缓存仍可使用。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CachePrepareError(#[from] CachePrepareFailure);
+
+#[derive(Debug, thiserror::Error)]
+enum CachePrepareFailure {
+    #[error("查询缓存磁盘准备失败：{0}")]
+    Disk(#[source] database::Error),
+    #[error("查询缓存磁盘准备任务异常：{0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 /// 清除的实际数量；`failed_files` 非零表示未完全清除，调用方不得报告成功。
@@ -226,18 +273,22 @@ impl Cache {
         }
     }
 
-    /// 在阻塞池准备磁盘并迁移有效旧缓存；没有有效旧缓存和现有库时不创建空库。
-    pub async fn prepare_disk(&self) {
+    /// 在阻塞池准备并验证磁盘缓存、迁移有效旧件；必要时建目录，但不创建空库。
+    /// 失败时仍可使用内存，同一实例可再次调用；仅使用内存时无操作并返回成功。
+    pub async fn prepare_disk(&self) -> Result<(), CachePrepareError> {
         let Some(dir) = self.disk_dir.clone() else {
-            return;
+            return Ok(());
         };
         let mut disk = self.disk.clone().lock_owned().await;
         let policy = Arc::clone(&self.ttl);
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let ttl = read_ttl(&policy);
-            dir.prepare(&mut disk, *ttl);
+            dir.prepare_explicitly(&mut disk, *ttl)
+                .map_err(CachePrepareFailure::Disk)
         })
-        .await;
+        .await
+        .map_err(CachePrepareFailure::from)??;
+        Ok(())
     }
 
     /// 在请求开始前捕获代次，供网络完成后条件写入。
@@ -467,7 +518,7 @@ fn read_ttl(policy: &RwLock<Duration>) -> RwLockReadGuard<'_, Duration> {
 }
 
 /// 仅检查旧缓存文件名；不证明路径存在、类型、归属或可删除。
-pub fn is_legacy_cache_file(path: &Path) -> bool {
+fn is_legacy_cache_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -739,6 +790,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 磁盘摘要不建目录不迁移且只统计独立查询文件() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("查询缓存");
+        assert_eq!(
+            measure_query_disk(&dir).unwrap(),
+            QueryDiskSummary::default()
+        );
+        assert!(!dir.exists());
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        cache
+            .put(CacheKey::new("测试", "库内"), "条目".into())
+            .await;
+        let database = dir.join(QUERY_DATABASE_FILE);
+        let legacy = dir.join("v2-fnv1a64-0123456789abcdef.json");
+        std::fs::write(&legacy, "旧件").unwrap();
+        std::fs::hard_link(&database, dir.join("未知库副本")).unwrap();
+        std::fs::write(dir.join("local-decisions-v1.json"), "不是查询").unwrap();
+        std::fs::create_dir(dir.join("0123456789abcde1.json")).unwrap();
+        assert_eq!(
+            measure_query_disk(&dir).unwrap(),
+            QueryDiskSummary {
+                files: 1,
+                bytes: "旧件".len() as u64
+            }
+        );
+        let duplicate = dir.join("未知库副本");
+        drop(cache);
+        std::fs::remove_file(duplicate).unwrap();
+        let before = std::fs::read(&database).unwrap();
+        assert_eq!(
+            measure_query_disk(&dir).unwrap(),
+            QueryDiskSummary {
+                files: 2,
+                bytes: (before.len() + "旧件".len()) as u64
+            }
+        );
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "旧件");
+    }
+
+    #[tokio::test]
+    async fn 显式准备返回真实失败且同一缓存修复后可重试() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("查询缓存");
+        std::fs::write(&dir, "暂非目录").unwrap();
+        let cache = Cache::with_disk(Duration::from_hours(1), &dir);
+        assert!(cache.prepare_disk().await.is_err());
+        assert!(cache.disk_dir().is_none());
+        let key = CacheKey::new("测试", "保留内存");
+        cache.put(key.clone(), "内存值".into()).await;
+        assert_eq!(cache.get(&key).await.as_deref(), Some("内存值"));
+        std::fs::remove_file(&dir).unwrap();
+        cache.prepare_disk().await.unwrap();
+        assert_eq!(cache.disk_dir(), Some(dir.as_path()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let database = dir.join(QUERY_DATABASE_FILE);
+        std::fs::write(&database, "既有未知文件").unwrap();
+        assert!(cache.prepare_disk().await.is_err());
+        assert_eq!(std::fs::read_to_string(&database).unwrap(), "既有未知文件");
+        std::fs::remove_file(database).unwrap();
+        cache.prepare_disk().await.unwrap();
+        cache.put(key.clone(), "磁盘值".into()).await;
+        let fresh = Cache::with_disk(Duration::from_hours(1), &dir);
+        fresh.prepare_disk().await.unwrap();
+        assert_eq!(fresh.get(&key).await.as_deref(), Some("磁盘值"));
+    }
+
+    #[tokio::test]
     async fn 构造不枚举且准备仅迁移仍有效的旧条目() {
         let dir = temp_dir("lazy_full");
         let expired = SystemTime::now() - Duration::from_hours(2);
@@ -755,7 +874,7 @@ mod tests {
         assert!(!cache.disk.lock().await.prepared);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 16);
         assert_eq!(cache.len().await, 0, "仅读取内存条数不能触发磁盘维护");
-        cache.prepare_disk().await;
+        cache.prepare_disk().await.unwrap();
         assert!(cache.disk.lock().await.prepared);
         assert_eq!(
             cache.get(&CacheKey::new("p", "1")).await.as_deref(),

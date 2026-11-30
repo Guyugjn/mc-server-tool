@@ -65,7 +65,7 @@ export function ServerSettings() {
       </SettingGroup>
 
       <SettingGroup title={t("srv.props.title")} description={t("srv.props.desc")} headingLevel={3}>
-        <NumField label={t("srv.props.port")} value={props.port}
+        <NumField label={t("srv.props.port")} value={props.port} min={1} max={65535}
           onChange={(v) => void patchConfig((c) => { c.server.properties.port = v; })} />
         <NumField label={t("srv.props.maxPlayers")} value={props.max_players}
           onChange={(v) => void patchConfig((c) => { c.server.properties.max_players = v; })} />
@@ -88,9 +88,90 @@ function FieldRow({ label, ...props }: { label: string } & ComponentProps<typeof
     controlClassName="settings-control-field" controls={<Input {...props} id={id} />} />;
 }
 
-function NumField({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) {
-  return <FieldRow label={label} type="number" value={value} className="font-mono"
-    onChange={(e) => onChange(Number(e.target.value) || 0)} />;
+/**
+ * 数字输入。
+ *
+ * ── 为什么不能写成 `onChange={(e) => onChange(Number(e.target.value) || 0)}` ──
+ *
+ * 清空输入框时 `e.target.value` 是空串，`Number("")` 得到 0，`|| 0` 仍是 0，
+ * 于是「清空准备重输」这个中间态会先把 0 写进配置。对端口来说这不是小事：
+ * 生成的 server.properties 会得到 `server-port=0`，Minecraft 绑到操作系统
+ * 分配的随机端口——启动验证照样通过，用户和朋友却永远连不上 25565。
+ *
+ * 所以这里分两步：
+ *
+ * 1. **输入过程**：草稿存在本地状态里，可以暂时是空的；只有能解析成数字时
+ *    才回写配置，空串与非数字一律保留原值（0 不会再被顺手写进去）。
+ * 2. **越界与定稿**：给了 `[min, max]` 的字段在回写前就夹进去（配置里不会
+ *    出现越界值）；失焦时再定稿一次——空值按 `min` 处理，没给区间的非法
+ *    草稿直接还原成当前值。
+ *
+ * ⚠ 草稿状态是必要的，受控输入直接把空串弹回原值会让「全选 + 删除」失效：
+ * 光标跳回末尾，接着输入的数字拼在原值后面（`25565` → `255652`）。
+ */
+function NumField({
+  label,
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  /** 失焦时把输入夹进这个区间；省略表示不做区间约束。 */
+  min?: number;
+  max?: number;
+  onChange: (v: number) => void;
+}) {
+  const [draft, setDraft] = useState(() => String(value));
+  const lastPushed = useRef(value);
+
+  // 外部值变化（恢复默认、重新读配置）时同步草稿。判据是「与我们上次推送的
+  // 值不同」：否则自己刚写下去的值会在下一帧被判定为外部变化，把草稿冲掉。
+  useEffect(() => {
+    if (value !== lastPushed.current) {
+      setDraft(String(value));
+      lastPushed.current = value;
+    }
+  }, [value]);
+
+  /** 把数值夹进取值区间；没给区间就原样返回。 */
+  function clampToRange(n: number): number {
+    if (min !== undefined && n < min) return min;
+    if (max !== undefined && n > max) return max;
+    return n;
+  }
+
+  /** 回写一次夹取后的值；与当前配置相同就不重复落盘。 */
+  function push(next: number) {
+    if (next === value) return;
+    lastPushed.current = next;
+    onChange(next);
+  }
+
+  return <FieldRow label={label} type="number" value={draft} className="font-mono"
+    onChange={(e) => {
+      const text = e.target.value;
+      setDraft(text);
+      const trimmed = text.trim();
+      // 空串与非数字是输入中间态：不落盘，配置保持原值。
+      if (trimmed === "") return;
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) push(clampToRange(parsed));
+    }}
+    onBlur={() => {
+      const trimmed = draft.trim();
+      const empty = trimmed === "";
+      const parsed = empty ? Number.NaN : Number(trimmed);
+      // 失焦时把输入定稿：非法草稿还原成当前值，空值按区间下界处理。
+      const next = Number.isFinite(parsed)
+        ? clampToRange(parsed)
+        : empty && min !== undefined
+          ? min
+          : value;
+      setDraft(String(next));
+      push(next);
+    }} />;
 }
 
 /**

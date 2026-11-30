@@ -223,33 +223,180 @@ version = "0.5.1"
 }
 
 #[test]
-fn neoforge_优先于_forge_被识别() {
+fn neoforge_身份有效时优先于信息更丰富的_forge_兼容描述符() {
     let dir = temp_dir("neoforge");
-    // 两个 toml 同时存在：这是 NeoForge 环境的真实情形
     let jar = make_jar(
         &dir,
         "neotest-1.21.jar",
         &[
             (
                 "META-INF/neoforge.mods.toml",
-                "[[mods]]\nmodId = \"neotest\"\ndisplayName = \"Neo 测试\"\n",
+                "[[mods]]\nmodId = 'neotest'\n",
             ),
             (
                 "META-INF/mods.toml",
-                "[[mods]]\nmodId = \"oldtest\"\ndisplayName = \"旧格式\"\n",
+                "clientSideOnly = true\n[[mods]]\nmodId = 'oldtest'\nversion = '2.0'\ndescription = 'Forge 兼容描述'\n",
             ),
         ],
     );
+    let before = std::fs::read(&jar).unwrap();
+    let mut probes = default_probes();
+    for _ in 0..2 {
+        let parsed = read_jar(&jar, &probes).expect("读取合成档案");
+        let meta = parsed.metadata;
+        assert_eq!(meta.loader, triage_core::Loader::NeoForge);
+        assert_eq!(meta.origin.as_deref(), Some("META-INF/neoforge.mods.toml"));
+        assert_eq!(meta.mod_id, "neotest");
+        assert!(meta.version.is_empty() && meta.description.is_empty() && meta.flags.is_empty());
+        assert_eq!(parsed.warnings, [] as [String; 0]);
+        probes.reverse();
+    }
+    assert_eq!(std::fs::read(&jar).unwrap(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
-    let (meta, _) = classify(&jar);
-    assert_eq!(
-        meta.loader,
-        triage_core::Loader::NeoForge,
-        "同时存在两个文件时必须先认 NeoForge，否则加载器会判错"
+#[test]
+fn neoforge_主身份不可用时回退_forge_且保留诊断() {
+    let dir = temp_dir("neoforge_fallback");
+    for (index, neo, warning) in [
+        (0, "[[mods]", Some("无法解析")),
+        (1, "license = 'MIT'", Some("残桩")),
+        (2, "[[mods]]\ndisplayName = '没有主 ID'", None),
+        (
+            3,
+            "[[mods]]\nmodId = 'Neo 假名'\nversion = '2.0'\ndescription = '信息更丰富'",
+            None,
+        ),
+    ] {
+        let jar = make_jar(
+            &dir,
+            &format!("neo-{index}.jar"),
+            &[
+                ("META-INF/neoforge.mods.toml", neo),
+                ("META-INF/mods.toml", "[[mods]]\nmodId = 'oldtest'"),
+            ],
+        );
+        let parsed = read_jar(&jar, &default_probes()).expect("读取合成档案");
+        assert_eq!(
+            parsed.metadata.loader,
+            triage_core::Loader::Forge,
+            "样本 {index}"
+        );
+        assert_eq!(
+            parsed.metadata.origin.as_deref(),
+            Some("META-INF/mods.toml")
+        );
+        assert_eq!(parsed.metadata.mod_id, "oldtest");
+        if let Some(expected_warning) = warning {
+            assert!(parsed.warnings.iter().any(|w| w.contains(expected_warning)));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn neoforge_优先不改变其他格式的评分择优() {
+    let dir = temp_dir("neoforge_other_formats");
+    let neo = (
+        "META-INF/neoforge.mods.toml",
+        "[[mods]]\nmodId = 'neo_test'\n",
     );
-    assert_eq!(meta.mod_id, "neotest");
+    let forge = (
+        "META-INF/mods.toml",
+        "[[mods]]\nmodId = 'forge_test'\nversion = '2.0'\ndescription = 'Forge 兼容描述'\n",
+    );
+    let fabric = (
+        "fabric.mod.json",
+        r#"{"id":"fabric_test","version":"1.0","environment":"server"}"#,
+    );
+    let quilt = (
+        "quilt.mod.json",
+        r#"{"quilt_loader":{"id":"quilt_test","version":"1.0","metadata":{"description":"Quilt 描述"}},"minecraft":{"environment":"client"}}"#,
+    );
+    let probes = default_probes();
+    for (index, entries, loader, origin) in [
+        (
+            0,
+            [neo, forge, fabric],
+            triage_core::Loader::NeoForge,
+            neo.0,
+        ),
+        (1, [neo, forge, quilt], triage_core::Loader::Quilt, quilt.0),
+    ] {
+        let jar = make_jar(&dir, &format!("mix-{index}.jar"), &entries);
+        let parsed = read_jar(&jar, &probes).expect("读取合成档案");
+        assert_eq!(parsed.metadata.loader, loader);
+        assert_eq!(parsed.metadata.origin.as_deref(), Some(origin));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn neoforge_展示字段损坏时保留有效主身份() {
+    let dir = temp_dir("neoforge_damaged_name");
+    let jar = make_jar(
+        &dir,
+        "neo-damaged.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId = 'neo_test'\ndisplayName = '？？？'\ndescription = '？？？'",
+            ),
+            (
+                "META-INF/mods.toml",
+                "[[mods]]\nmodId = 'forge_test'\nversion = '2.0'\n",
+            ),
+        ],
+    );
+    let parsed = read_jar(&jar, &default_probes()).expect("读取合成档案");
+    assert_eq!(parsed.metadata.loader, triage_core::Loader::NeoForge);
+    assert_eq!(parsed.metadata.mod_id, "neo_test");
+    assert_eq!(parsed.metadata.display_name, "neo_test");
+    assert_eq!(parsed.metadata.description, "");
+    assert!(parsed.warnings.iter().any(|w| w.contains("损坏字符")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn 共用_json_字段保持各探测器的回退与清洗规则() {
+    let dir = temp_dir("json_field_contract");
+    let probes = default_probes();
+    for (index, path, content, name, provides, environment) in [
+        (
+            0,
+            "fabric.mod.json",
+            r#"{"id":" sample_mod ","name":42,"provides":[" 备用 ",false," ","other"],"environment":" "}"#,
+            "sample_mod",
+            &["备用", "other"][..],
+            None,
+        ),
+        (
+            1,
+            "quilt.mod.json",
+            r#"{"quilt_loader":{"id":" sample_mod ","metadata":{"name":"  显示名  "},"provides":[" 备用 ",false," ","other"]},"minecraft":{"environment":" client "}}"#,
+            "显示名",
+            &["备用", "other"][..],
+            Some("client"),
+        ),
+        (
+            2,
+            "mcmod.info",
+            r#"[{"modid":42,"modId":" sample_mod ","name":" ","displayName":"  旧名字  "}]"#,
+            "旧名字",
+            &[][..],
+            None,
+        ),
+    ] {
+        let jar = make_jar(&dir, &format!("json-{index}.jar"), &[(path, content)]);
+        let parsed = read_jar(&jar, &probes).expect("读取合成档案");
+        assert_eq!(parsed.metadata.origin.as_deref(), Some(path));
+        assert_eq!(parsed.metadata.mod_id, "sample_mod");
+        assert_eq!(parsed.metadata.display_name, name);
+        assert_eq!(parsed.metadata.provides, provides);
+        assert_eq!(parsed.metadata.environment.as_deref(), environment);
+        assert_eq!(parsed.warnings, [] as [String; 0]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

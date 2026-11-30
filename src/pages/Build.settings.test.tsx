@@ -6,10 +6,10 @@ import { idleTask, type Config, type ModProfile, type ScanResult } from "../lib/
 import { t } from "../i18n";
 import { listClientWorlds } from "../lib/bridge";
 
-vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), IN_TAURI: true, listClientWorlds: vi.fn().mockResolvedValue([]) }));
+vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), IN_TAURI: true, listClientWorlds: vi.fn().mockResolvedValue({ names: [], warnings: [] }) }));
 vi.mock("../components/ResultsTable", () => ({ ResultsTable: () => null, DetailPanel: () => null }));
 
-beforeEach(() => vi.mocked(listClientWorlds).mockResolvedValue([]));
+beforeEach(() => vi.mocked(listClientWorlds).mockResolvedValue({ names: [], warnings: [] }));
 afterEach(cleanup);
 
 it("生成选项中的真实服务端配置可修改 JVM 内存", async () => {

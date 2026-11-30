@@ -37,13 +37,14 @@ describe("开服失败候选证据", () => {
     expect(screen.getByText(/不自动改判或删除模组/)).toBeTruthy();
     expect(screen.getByText("某个归档超限，定位结果可能不完整")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /删除|自动修复|改判/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "复制诊断报告" }));
-    await waitFor(() => expect(copyToClipboard).toHaveBeenCalledOnce());
-    const call = vi.mocked(copyToClipboard).mock.calls[0];
-    if (!call) throw new Error("必须调用复制接口");
-    const report = call[0];
-    for (const evidence of ["示例.jar", "client/example.mixins.json", "example.mixin.ScreenMixin", "仅供人工核对", "某个归档超限", "完整日志原文"]) {
-      expect(report).toContain(evidence);
+    fireEvent.click(screen.getByRole("button", { name: "预览分享摘要" }));
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    const preview = screen.getByLabelText("预览分享摘要").textContent;
+    fireEvent.click(screen.getByRole("button", { name: "复制分享摘要" }));
+    await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(preview));
+    expect(preview).toContain("候选 1 项、警告 1 条、关键日志 1 行");
+    for (const evidence of ["示例.jar", "client/example.mixins.json", "example.mixin.ScreenMixin", "某个归档超限", "完整日志原文", "D:/输出"]) {
+      expect(preview).not.toContain(evidence);
     }
   });
 
@@ -59,11 +60,14 @@ describe("开服失败候选证据", () => {
     expect(dismiss).toHaveBeenCalledOnce();
   });
 
-  it("未知候选类型不崩溃并按纯文本显示，复制失败展开可手选日志", async () => {
+  it("复制摘要失败时保留可手选摘要，不展开日志", async () => {
     vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error("复制失败"));
-    render(<LaunchDiagnosisPanel diagnosis={diagnosis({ mixin_candidates: [{ file_name: "<img>.jar", config_path: "x.json", match_kind: "future-kind", matched: "<script>不执行</script>", rationale: "候选说明" }] })} onOpenLog={vi.fn()} onDismiss={vi.fn()} />);
-    expect(screen.getByText("<script>不执行</script>")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "复制诊断报告" }));
-    await waitFor(() => expect(screen.getByText("完整日志原文")).toBeTruthy());
+    render(<LaunchDiagnosisPanel diagnosis={diagnosis({ kind: "OutOfMemory", summary: "本机资料不得自动分享" })} onOpenLog={vi.fn()} onDismiss={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "预览分享摘要" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制分享摘要" }));
+    await waitFor(() => expect(copyToClipboard).toHaveBeenCalledOnce());
+    expect(screen.getByLabelText("预览分享摘要").textContent).toContain("内存不足");
+    expect(screen.getByLabelText("预览分享摘要").textContent).not.toContain("本机资料不得自动分享");
+    expect(screen.queryByText("完整日志原文")).toBeNull();
   });
 });

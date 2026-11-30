@@ -99,6 +99,15 @@ describe("扫描进度显示", () => {
     expect(fill(scanBar()).classList.contains("ui-progress-indeterminate")).toBe(false);
   });
 
+  it("复制副本用独立的未知进度，不沿用扫描百分比", () => {
+    useApp.setState({ stage: { kind: "copying-output" }, scanTask: { ...idleTask(), status: "running", percent: 99 } });
+    render(<ScanProgress />);
+    const bar = screen.getByRole("progressbar", { name: t("task.scanCopyPhase") });
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    expect(screen.getByText(t("task.scanCopyingOutput"))).toBeTruthy();
+    expect(screen.queryByText("99%")).toBeNull();
+  });
+
   it.each([
     ["online-progress", t("task.scanAwaitOnline")],
     ["rechecking", t("task.scanAwaitRecheck")],

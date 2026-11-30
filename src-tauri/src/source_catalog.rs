@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use triage_config::BUILTIN_CLIENT_LIST_SOURCE_ID;
 use triage_core::Confidence;
-use triage_sources::{CurseForgeSource, McModSource, MinekuaiSource, ModrinthSource, RemoteSource};
+use triage_sources::{
+    CurseForgeSource, McModSource, MinekuaiSource, ModrinthSource, ProbeEndpoint, RemoteSource,
+};
 
 pub(crate) struct SourceDefinition {
     pub id: &'static str,
@@ -16,6 +18,10 @@ pub(crate) struct SourceDefinition {
 impl SourceDefinition {
     pub(crate) fn is_local(&self) -> bool {
         self.factory.is_none()
+    }
+
+    pub(crate) fn probe_endpoints(&self) -> &'static [ProbeEndpoint] {
+        triage_sources::probe_endpoints(self.id)
     }
 }
 
@@ -67,9 +73,12 @@ pub(crate) const SOURCES: &[SourceDefinition] = &[
     },
 ];
 
+pub(crate) fn source_definition(id: &str) -> Option<&'static SourceDefinition> {
+    SOURCES.iter().find(|source| source.id == id)
+}
+
 pub(crate) fn make_source(id: &str) -> Option<Arc<dyn RemoteSource>> {
-    let source = SOURCES.iter().find(|source| source.id == id)?;
-    source.factory.map(|factory| factory())
+    source_definition(id)?.factory.map(|factory| factory())
 }
 
 #[cfg(test)]
@@ -92,12 +101,13 @@ mod tests {
             if source.id == BUILTIN_CLIENT_LIST_SOURCE_ID {
                 assert!(source.is_local());
                 assert!(make_source(source.id).is_none());
+                assert!(source.probe_endpoints().is_empty());
             } else {
                 assert!(!source.is_local());
-                assert_eq!(
-                    make_source(source.id).expect("远程来源可构造").id(),
-                    source.id
-                );
+                let adapter = make_source(source.id).expect("远程来源可构造");
+                assert_eq!(adapter.id(), source.id);
+                assert_eq!(adapter.label(), source.label);
+                assert!(!source.probe_endpoints().is_empty());
             }
         }
         assert!(make_source("未登记").is_none());

@@ -70,7 +70,6 @@ vi.mock("../lib/bridge", () => {
     defaultRules: vi.fn(),
     cacheInfo: vi.fn(),
     clearQueryCache: vi.fn(),
-    setCacheTtl: vi.fn(),
     buildSummaryMarkdown: vi.fn(),
     describeStage: () => "",
     stagePercent: () => null,
@@ -177,6 +176,14 @@ describe("probeClient：切换实例时的状态清理", () => {
     vi.mocked(api.probeClientInstance).mockReset();
     vi.mocked(api.pickJavaFor).mockReset();
     vi.mocked(api.pickJavaFor).mockResolvedValue(null);
+  });
+
+  it("已确认的整合包根名为 mods 时选择其 mods 子目录", async () => {
+    const root = "D:/整合包/mods";
+    vi.mocked(api.probeClientInstance).mockResolvedValue(makeInstance(root, "1.20.1") as never);
+    await useApp.getState().probeClient(root);
+    expect(useApp.getState().clientInstance?.root).toBe(root);
+    expect(useApp.getState().selectedDir).toBe("D:/整合包/mods/mods");
   });
 
   it("换了实例：旧 Java 被清空", async () => {

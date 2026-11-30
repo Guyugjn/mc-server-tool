@@ -30,7 +30,7 @@ pub const INSTANCE_DESCRIPTOR: &str = ".mcservertool-instance.json";
 /// 导入入口。调用方应串行化同一数据目录的导入，并保持配置快照与取消票据独立。
 ///
 /// 数据源开关检查在任何网络操作之前；工作区由原包内容摘要确定，不接受前端路径。
-/// 取消或失败不会清空工作区，重试时仅复用内容摘要重新校验通过的文件。
+/// 取消或失败不会清空工作区；CurseForge 网络文件重试时重新下载并校验。
 pub async fn import_pack(
     request: ImportRequest,
     data_dir: PathBuf,
@@ -250,25 +250,14 @@ async fn run_downloads(
         resolved,
         pipeline::MAX_IN_FLIGHT,
         callbacks.cancel.clone(),
-        |(pending, file)| {
+        |(_, file)| {
             let client = client.clone();
             let instance = instance.to_path_buf();
             let staging = staging.clone();
             let callbacks = callbacks.clone();
-            let credentials = ImportCredentials {
-                curseforge_api_key: credentials.curseforge_api_key.clone(),
-            };
             async move {
-                let reused = download::obtain_with_fallback(
-                    &client,
-                    &instance,
-                    &staging,
-                    &pending,
-                    &file,
-                    &credentials,
-                    &callbacks,
-                )
-                .await?;
+                let reused =
+                    download::obtain(&client, &instance, &staging, &file, &callbacks).await?;
                 Ok((file, reused))
             }
         },

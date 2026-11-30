@@ -93,6 +93,29 @@ describe("配置保存队列", () => {
     expect(pendingSaveState().error).toBeNull();
   });
 
+  it("连续两批写入均失败时回到最后成功的缓存期限", async () => {
+    const firstDisk = deferred();
+    const secondDisk = deferred();
+    const origin = 3 * 86400;
+    useApp.setState((s) => ({ config: { ...s.config!, cache_ttl_secs: origin } }));
+    vi.mocked(api.saveConfig).mockReturnValueOnce(firstDisk.promise).mockReturnValueOnce(secondDisk.promise);
+    const first = useApp.getState().patchConfig((c) => { c.cache_ttl_secs = 7 * 86400; });
+    const flushed = useApp.getState().flushConfig();
+    const second = useApp.getState().patchConfig((c) => { c.cache_ttl_secs = 30 * 86400; });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      firstDisk.reject(new Error("首批写入失败"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useApp.getState().config?.cache_ttl_secs).toBe(30 * 86400);
+    } finally {
+      firstDisk.reject(new Error("首批写入失败"));
+      secondDisk.reject(new Error("后批写入失败"));
+      await Promise.all([first, second, flushed]);
+    }
+    expect(useApp.getState().config?.cache_ttl_secs).toBe(origin);
+    expect(useApp.getState().configError).toBe("后批写入失败");
+  });
+
   it("失败后明确重试会重新提交原修改，成功前不清除错误", async () => {
     vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("磁盘不可写"));
     const patch = patchTheme("dark");

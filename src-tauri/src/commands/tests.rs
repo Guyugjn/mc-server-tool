@@ -54,7 +54,7 @@ fn 受控安装器(request: crate::installer::InstallRequest<'_>) -> InstallFutu
             std::fs::write(request.out_dir.join("eula.txt"), "# 保留注释\neula=true\n").unwrap();
             std::fs::write(
                 request.out_dir.join("server.properties"),
-                "spawn-protection=31\ncustom-setting=keep\nserver-port=1\n",
+                "spawn-protection=31\ncustom-setting=keep\nserver-port=1\nserver-ip=192.0.2.10\nenable-query=true\nenable-rcon=true\n",
             )
             .unwrap();
             std::fs::write(request.out_dir.join("user_jvm_args.txt"), "-Xmx1234M\n").unwrap();
@@ -181,8 +181,12 @@ async fn 生产编排_预建配置保留且首次默认补齐后仍做二次验�
                 "两次启动都必须优雅stop"
             );
         }
+        for n in [1, 2] {
+            let probe = std::fs::read_to_string(out.join(format!("properties-{n}"))).unwrap();
+            确认验证监听(&probe);
+        }
+        确认正式监听(&out);
         let second = std::fs::read_to_string(out.join("properties-2")).unwrap();
-        assert!(second.contains("server-port=25577"));
         assert!(second.contains(if mode == "healthy" {
             "spawn-protection=16"
         } else {
@@ -205,6 +209,10 @@ async fn 生产编排_预建配置保留且首次默认补齐后仍做二次验�
         }
         if mode == "preexisting" {
             assert!(second.contains("custom-setting=keep"));
+            let formal = std::fs::read_to_string(out.join("server.properties")).unwrap();
+            assert!(formal.contains("server-ip=192.0.2.10\n"));
+            assert!(formal.contains("enable-query=true\n"));
+            assert!(formal.contains("enable-rcon=true\n"));
             assert_eq!(
                 std::fs::read_to_string(out.join("eula.txt")).unwrap(),
                 "# 保留注释\neula=true\n"
@@ -221,6 +229,31 @@ async fn 生产编排_预建配置保留且首次默认补齐后仍做二次验�
         assert_eq!(stages.last().map(String::as_str), Some("done"));
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn 确认验证监听(text: &str) {
+    for setting in [
+        "server-ip=127.0.0.1",
+        "server-port=0",
+        "enable-query=false",
+        "enable-rcon=false",
+        "enable-jmx-monitoring=false",
+        "management-server-enabled=false",
+    ] {
+        assert!(
+            text.lines().any(|line| line == setting),
+            "缺少{setting}：{text}"
+        );
+    }
+    assert!(!text.contains("server-port=25577"));
+}
+
+fn 确认正式监听(out: &std::path::Path) {
+    let formal = std::fs::read_to_string(out.join("server.properties")).unwrap();
+    assert!(formal.contains("server-port=25577\n"), "{formal}");
+    assert!(!formal.contains("server-ip=127.0.0.1"));
+    assert!(!formal.contains("server-port=0\n"));
+    assert!(!out.join(crate::launch::RECOVERY_NAME).exists());
 }
 
 #[tokio::test]
@@ -250,6 +283,7 @@ async fn 生产编排_首轮次轮失败和超时均返回诊断而非完成() {
         }
         assert!(stages.iter().any(|s| s == "failed"));
         assert!(!stages.iter().any(|s| s == "done"));
+        确认正式监听(&root.join("out"));
         assert_eq!(
             std::fs::read_to_string(root.join("out/runs")).unwrap(),
             if mode == "fail_second" { "2" } else { "1" }
@@ -308,6 +342,7 @@ async fn 生产编排_日志基础设施失败与启动取消仍返回错误() {
         );
         assert!(!stages.iter().any(|stage| stage == "done"));
         assert_eq!(stages.last().map(String::as_str), Some("failed"));
+        确认正式监听(&root.join("out"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -601,7 +636,9 @@ fn 构建启动事件在哈希前发送且不是完成事件() {
     let body = &source[start..end];
     let reset = body.find("state.build_cancel().store(false").unwrap();
     let event = body.find("emit(BuildStage::Precheck {").unwrap();
-    let hash = body.find("validate_snapshot(&mods_dir").unwrap();
+    let hash = body
+        .find("build_snapshot::validate_current(&mods_dir")
+        .unwrap();
     assert!(reset < event && event < hash);
     assert!(!body[event..hash].contains("BuildStage::Done"));
 }
@@ -982,6 +1019,31 @@ fn 显式服务端属性覆盖冒号和空格语法但保留未管理字段() {
     assert!(text.contains("custom-key : 保留\n"));
     assert!(text.contains("# 保留注释\n"));
     assert!(!text.contains("旧说明"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn 属性按逻辑记录合并并逐字保留未管理续行() {
+    let root = 临时目录("properties_continuation");
+    let path = root.join("server.properties");
+    let unmanaged = "# 中文注释\\\r\ncustom=保留\\\r\n\t motd=原文\\\\\r\ncustom\\:key=另一个值\r";
+    let managed = "mo\\\r\n  t\\u0064 : 旧标语\\\r\n \t仍属旧标语\r\n";
+    std::fs::write(&path, format!("{unmanaged}{managed}tail=保留\\\r")).unwrap();
+    let settings = triage_config::ServerPropertiesDefaults {
+        motd: "新标语".into(),
+        ..Default::default()
+    };
+    merge_properties(&path, &settings, false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.starts_with(unmanaged),
+        "未管理逻辑记录必须逐字保留：{text:?}"
+    );
+    assert!(text.contains("\rmotd=新标语\r\n"));
+    assert!(!text.contains("旧标语"));
+    assert!(text.contains("tail=保留\\\r\rserver-port="));
+    merge_properties(&path, &settings, false).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2029,30 +2091,30 @@ fn 极大天数不溢出() {
 #[test]
 fn 空缓存目录统计为零() {
     let dir = 临时目录("cacheempty");
-    assert_eq!(measure_dir(&dir), (0, 0));
+    assert_eq!(measure_dir(&dir).unwrap(), (0, 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn 不存在的缓存目录统计为零而不是报错() {
     let dir = std::env::temp_dir().join("modtriage_不存在的缓存目录_xyz");
-    assert_eq!(measure_dir(&dir), (0, 0), "还没扫过就没有缓存，不是错误");
+    assert_eq!(
+        measure_dir(&dir).unwrap(),
+        (0, 0),
+        "还没扫过就没有缓存，不是错误"
+    );
 }
 
 #[test]
 fn 缓存统计数与字节() {
     let dir = 临时目录("cachebytes");
-    std::fs::write(
-        dir.join(triage_net::cache::QUERY_DATABASE_FILE),
-        vec![b'x'; 100],
-    )
-    .unwrap();
+    std::fs::write(dir.join("query-cache.redb"), vec![b'x'; 100]).unwrap();
     std::fs::write(dir.join("v2-fnv1a64-0123456789abcdef.json"), vec![b'y'; 50]).unwrap();
     std::fs::write(dir.join("用户文件.json"), "不会计入").unwrap();
     // 不把未知文件和子目录算作应用缓存。
     std::fs::create_dir_all(dir.join("sub")).unwrap();
 
-    let (bytes, count) = measure_dir(&dir);
+    let (bytes, count) = measure_dir(&dir).unwrap();
     assert_eq!(count, 2, "只数文件，不数子目录");
     assert_eq!(bytes, 150);
 

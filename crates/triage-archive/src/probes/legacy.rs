@@ -1,4 +1,4 @@
-//! 旧版 Forge 格式：`mcmod.info`，以及探测器注册表。
+//! 旧版 Forge 格式：`mcmod.info`。
 //!
 //! `mcmod.info` 是 1.12 及更早的格式，内容是一个 JSON 数组（偶尔是单个对象）。
 //! 字段名以 `modid` / `name` / `description` 为主，格式本身已废弃，
@@ -6,11 +6,8 @@
 
 use triage_core::Loader;
 
-use crate::{
-    Probe, RawMetadata,
-    probes::fabric::{first_non_empty, str_field},
-    sanitize,
-};
+use super::json_fields::{first_non_empty, str_field};
+use crate::{Probe, RawMetadata, sanitize};
 
 pub struct LegacyForgeProbe;
 

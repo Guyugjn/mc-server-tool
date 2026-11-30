@@ -79,17 +79,24 @@ function SourceConcurrency({ source }: { source: SourceView }) {
 export function SourcesSettings() {
   const sources = useApp((s) => s.sources);
   const toggleSource = useApp((s) => s.toggleSource);
+  const desiredSources = useApp((s) => s.config?.sources);
   const loading = useApp((s) => s.loadingConfig);
   const error = useApp((s) => s.configError);
 
   const enabled = sources.filter((s) => s.enabled);
+  const saving = new Set(sources.filter((source) => {
+    const desired = desiredSources?.find((item) => item.id === source.id);
+    return desired && desired.enabled !== source.enabled;
+  }).map((source) => source.id));
 
   return (
     <div className="settings-sections">
       {error && (
-        <Callout tone="warning" icon={<AlertCircle size={12} />}>
-          {error}
-        </Callout>
+        <div role="alert">
+          <Callout tone="warning" icon={<AlertCircle size={12} />}>
+            {error}
+          </Callout>
+        </div>
       )}
 
       <SettingGroup title={t("src.title")} description={t("src.desc")}>
@@ -108,6 +115,7 @@ export function SourcesSettings() {
             <button
               type="button"
               onClick={() => void toggleSource(s.id, !s.enabled)}
+              disabled={saving.has(s.id)}
               className="settings-copy text-start"
             >
               <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -160,8 +168,10 @@ export function SourcesSettings() {
               <Switch
                 checked={s.enabled}
                 onChange={(v) => void toggleSource(s.id, v)}
+                disabled={saving.has(s.id)}
                 label={t("src.enableLabel", { name: s.label })}
               />
+              {saving.has(s.id) && <span className="text-micro text-ink-muted" role="status">{t("close.saving")}</span>}
             </div>
           </div>
         ))}

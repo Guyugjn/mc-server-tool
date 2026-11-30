@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useApp } from "../../store/app";
+import { clearConfigSaveError, useApp } from "../../store/app";
 import { SourcesSettings } from "./Sources";
 import * as api from "../../lib/bridge";
 
@@ -13,6 +13,7 @@ vi.mock("../../lib/bridge", () => ({
 
 const patch = vi.fn();
 const realPatch = useApp.getState().patchConfig;
+const realToggle = useApp.getState().toggleSource;
 const sources = [
   { id: "minekuai", label: "麦块", enabled: true, order: 1, concurrency: 3, note: "公开中文来源", default_enabled: true, local: false, verdict_priority: "curated" as const, proxy_may_be_needed: false, may_require_verification: false },
   { id: "modrinth", label: "Modrinth", enabled: true, order: 2, concurrency: 4, note: "文件身份来源", default_enabled: true, local: false, verdict_priority: "verified" as const, proxy_may_be_needed: false, may_require_verification: false },
@@ -20,6 +21,7 @@ const sources = [
 
 beforeEach(() => {
   patch.mockReset();
+  clearConfigSaveError();
   useApp.setState({
     sources,
     config: { ui: { material: "frosted", glass: true, lightweight: false, background: { blur: 0.12, card_opacity: 0.62 } }, sources: [
@@ -42,6 +44,38 @@ it("实际开关和出厂标记分别读取后端数据，不按站点标识推�
   expect(screen.getByText("可能需要代理")).toBeTruthy();
   expect(screen.getByText("可能遇到验证码")).toBeTruthy();
   expect(screen.getByText("公开中文来源")).toBeTruthy();
+});
+
+it.each([true, false])("来源开关等待权威保存结果，是否成功：%s", async (succeeds) => {
+  let release!: () => void;
+  let reject!: (error: Error) => void;
+  vi.mocked(api.saveConfig).mockReset().mockImplementationOnce(() => new Promise((done, fail) => {
+    release = done;
+    reject = fail;
+  }));
+  useApp.setState({ patchConfig: realPatch, toggleSource: realToggle });
+  render(<SourcesSettings />);
+  const toggle = screen.getByRole("switch", { name: "启用 麦块" });
+  fireEvent.click(toggle);
+  let flushing!: Promise<void>;
+  await act(async () => { flushing = useApp.getState().flushConfig(); });
+  try {
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toBe("正在保存设置…");
+    expect(api.saveConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sources: expect.arrayContaining([
+      expect.objectContaining({ id: "minekuai", enabled: false }),
+    ]) }));
+  } finally {
+    await act(async () => {
+      if (succeeds) release(); else reject(new Error("来源配置测试失败"));
+      await flushing;
+    });
+  }
+  expect(toggle.getAttribute("aria-checked")).toBe(String(!succeeds));
+  expect((toggle as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole("status")).toBeNull();
+  if (!succeeds) expect(screen.getByText(/来源配置测试失败/)).toBeTruthy();
 });
 
 it("CurseForge 只显示身份核对，未配置密钥也能开启来源", async () => {

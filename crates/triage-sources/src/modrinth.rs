@@ -12,24 +12,44 @@ use serde::Deserialize;
 use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequirement, text};
 use triage_net::{HttpClient, throttle::InflightTicket};
 
-use crate::{RemoteSource, inconclusive, inconclusive_kind};
+use crate::{ProbeEndpoint, RemoteSource, inconclusive, inconclusive_kind};
 
-pub const MIRROR_API: &str = "https://mod.mcimirror.top/modrinth/v2";
-pub const OFFICIAL_API: &str = "https://api.modrinth.com/v2";
+const MIRROR_API: &str = "https://mod.mcimirror.top/modrinth/v2";
+const OFFICIAL_API: &str = "https://api.modrinth.com/v2";
+const SEARCH_PATH: &str = "/search";
 const SITE: &str = "modrinth";
 const SEARCH_ATTEMPTS: usize = 4;
 
 /// 同一逻辑来源的两个传输端点，不分别参与裁决。
 pub struct ModrinthSource {
-    mirror: String,
-    official: String,
+    bases: [String; 2],
+}
+
+impl ModrinthSource {
+    pub const PROBE_ENDPOINTS: &'static [ProbeEndpoint; 2] = &[
+        ProbeEndpoint {
+            site: SITE,
+            base: MIRROR_API,
+            path: SEARCH_PATH,
+            query: "?query=jei&limit=1",
+            label: "MCIM 镜像",
+        },
+        ProbeEndpoint {
+            site: SITE,
+            base: OFFICIAL_API,
+            path: SEARCH_PATH,
+            query: "?query=jei&limit=1",
+            label: "官方备用",
+        },
+    ];
 }
 
 impl Default for ModrinthSource {
     fn default() -> Self {
         Self {
-            mirror: MIRROR_API.into(),
-            official: OFFICIAL_API.into(),
+            bases: Self::PROBE_ENDPOINTS
+                .each_ref()
+                .map(|endpoint| endpoint.base.into()),
         }
     }
 }
@@ -352,7 +372,7 @@ impl ModrinthSource {
         profile: &ModProfile,
         ticket: &InflightTicket,
     ) -> SearchAttempt {
-        let path = format!("/search?query={}&limit=5", form_query(query));
+        let path = format!("{SEARCH_PATH}?query={}&limit=5", form_query(query));
         let response = match self
             .fetch::<SearchResponse, _>(http, &path, &profile.version, ticket, |_| true)
             .await
@@ -582,7 +602,7 @@ fn from_project(project: &Project, matched_query: &str) -> Evidence {
     if !project.description.is_empty() {
         evidence.rationale.push_str(&format!(
             "；项目描述：{}",
-            truncate(&project.description, 80)
+            text::truncate_chars(&project.description, 80)
         ));
     }
     evidence
@@ -649,11 +669,3 @@ fn slugify(input: &str) -> String {
 }
 
 use crate::url_encoding::{form_query, modrinth_path_segment};
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max_chars).collect::<String>())
-    }
-}

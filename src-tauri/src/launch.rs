@@ -13,15 +13,16 @@
 //!    轮询，写日志走 tokio 的文件句柄。不起 std 线程，也不做阻塞读。
 //! 3. **日志有上限。** 服务端进入报错循环能在几秒里刷出几十 MB。到上限就停止
 //!    追加，但**仍然继续读**——不写盘不等于不再观察，判定还要靠后面的行。
-//! 4. **只读文件、只写日志。** `eula.txt`、`server.properties` 由上层负责。
-//!    验证阶段偷偷改配置，会让「它凭什么能起来」变得无法解释，
-//!    也会覆盖掉用户自己调过的值。
+//! 4. **验证与正式监听分离。** 启动前临时换入本机验证属性；确认进程已回收后恢复正式属性。
+//!    这里只限制 Minecraft 自带监听，不限制模组的网络访问。
 //!
 //! 判定原则是**宁可报失败，不可假报成功**：没看到完成标志就不算起来；进程
 //! 提前退出时把退出码和日志路径一起交出去，而不是猜。
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -248,29 +249,45 @@ pub(crate) async fn run_once_with_budget(
         wait_for_done,
         "开始启动验证"
     );
-    progress(&format!("正在启动 {loader_label} 服务端…"));
+    progress(&format!(
+        "正在启动 {loader_label} 服务端…本轮仅将 Minecraft 自带监听限制在本机，不隔离模组的网络访问。"
+    ));
+    let mut validation = match ValidationProperties::install(&paths.properties) {
+        Ok(validation) => validation,
+        Err(error) => {
+            let message = format!("无法准备本机启动验证属性：{error}");
+            return Err(persist_early_failure(&paths, phase, started, &message).await?);
+        }
+    };
 
     let mut child = match cmd.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            validation.safe_to_restore = false;
+            child
+        }
         Err(error) => {
-            let message = format!(
+            let mut message = format!(
                 "无法启动 Java（{}）：{error}。下一步：确认这个路径指向可用的 java.exe，且是 64 位版本。",
                 java.display()
             );
+            if let Err(restore) = validation.restore(false) {
+                message.push_str(&format!("；恢复正式属性失败：{restore}"));
+            }
             return Err(persist_early_failure(&paths, phase, started, &message).await?);
         }
     };
 
     let mut stdin = child.stdin.take();
-    let Some(stdout) = child.stdout.take() else {
-        kill_and_reap(&mut child).await?;
-        let message = "没能接管服务端的标准输出，无法判断是否启动成功。";
-        return Err(persist_early_failure(&paths, phase, started, message).await?);
-    };
-    let Some(stderr) = child.stderr.take() else {
-        kill_and_reap(&mut child).await?;
-        let message = "没能接管服务端的错误输出，无法判断是否启动成功。";
-        return Err(persist_early_failure(&paths, phase, started, message).await?);
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let mut message = "没能接管服务端的输出，无法判断是否启动成功。".to_owned();
+        match kill_and_reap(&mut child).await {
+            Ok(()) => validation.safe_to_restore = true,
+            Err(error) => message.push_str(&format!("；{error}")),
+        }
+        if let Err(error) = validation.restore(false) {
+            message.push_str(&format!("；恢复正式属性失败：{error}"));
+        }
+        return Err(persist_early_failure(&paths, phase, started, &message).await?);
     };
 
     // 读流与判定拆成两件事：写盘要等磁盘，不能让它拖慢对完成标志的观察
@@ -337,11 +354,26 @@ pub(crate) async fn run_once_with_budget(
     if let Err(error) = native_args.cleanup() {
         result = Err(LaunchError::Failed(error));
     }
-    let exit_code = child
-        .try_wait()
-        .ok()
-        .flatten()
-        .and_then(|status| status.code());
+    let exit = child.try_wait().ok().flatten();
+    validation.safe_to_restore = exit.is_some();
+    let keep_defaults = !wait_for_done
+        && result
+            .as_ref()
+            .is_ok_and(|outcome| outcome.failure.is_none());
+    if let Err(restore) = validation.restore(keep_defaults) {
+        let cancelled = result.as_ref().is_err_and(LaunchError::is_cancelled);
+        let previous = result
+            .as_ref()
+            .err()
+            .map_or_else(String::new, |e| format!("{e}；"));
+        let detail = format!("{previous}无法恢复正式服务端属性：{restore}");
+        result = Err(if cancelled {
+            LaunchError::Cancelled(detail)
+        } else {
+            LaunchError::Failed(detail)
+        });
+    }
+    let exit_code = exit.and_then(|status| status.code());
     let mut observation = match &result {
         Ok(outcome) => outcome.clone(),
         Err(message) => {
@@ -430,6 +462,404 @@ pub fn is_eula_hint_line(line: &str) -> bool {
         return false;
     }
     lower.contains("you need to agree to the eula") || lower.contains("eula.txt")
+}
+
+/* ───────────────────────── 服务端属性 ───────────────────────── */
+
+const PROPERTIES_LIMIT: u64 = 2 * 1024 * 1024;
+pub(crate) const RECOVERY_NAME: &str = "启动验证未完成-正式属性恢复";
+const VERIFY_PROPERTIES: [(&str, &str); 6] = [
+    ("server-ip", "127.0.0.1"),
+    ("server-port", "0"),
+    ("enable-query", "false"),
+    ("enable-rcon", "false"),
+    ("enable-jmx-monitoring", "false"),
+    ("management-server-enabled", "false"),
+];
+
+fn plain_path(path: &Path) -> io::Result<()> {
+    crate::path_safety::reject_link_ancestors(path).map_err(io::Error::other)
+}
+
+pub(crate) fn read_properties(path: &Path) -> io::Result<Option<String>> {
+    plain_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) => {
+            return Err(io::Error::other("server.properties 不是普通文件"));
+        }
+        Ok(_) => {}
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("server.properties 不是普通文件"));
+    }
+    let mut text = String::new();
+    file.take(PROPERTIES_LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROPERTIES_LIMIT {
+        return Err(io::Error::other("server.properties 超出大小限制"));
+    }
+    Ok(Some(text))
+}
+
+pub(crate) fn write_properties(path: &Path, text: &str, replace: bool) -> io::Result<()> {
+    plain_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("属性文件缺少父目录"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    plain_path(path)?;
+    if replace {
+        temporary.persist(path)?;
+    } else {
+        temporary.persist_noclobber(path)?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn property_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{c}')
+}
+
+fn slash_continues(line: &str) -> bool {
+    line.bytes().rev().take_while(|&c| c == b'\\').count() % 2 != 0
+}
+
+fn physical_line(text: &str) -> (&str, &str, &str) {
+    let Some(index) = text.find(['\r', '\n']) else {
+        return (text, "", "");
+    };
+    let (line, rest) = text.split_at(index);
+    let length = if rest.starts_with("\r\n") { 2 } else { 1 };
+    let (ending, rest) = rest.split_at(length);
+    (line, ending, rest)
+}
+
+struct PropertyRecord<'a> {
+    raw: &'a str,
+    ending: &'a str,
+    bom: bool,
+    key: Option<String>,
+    continues_at_end: bool,
+}
+
+fn property_records(mut text: &str) -> impl Iterator<Item = io::Result<PropertyRecord<'_>>> {
+    let original_len = text.len();
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let start = text;
+        let (line, mut ending, rest) = physical_line(text);
+        text = rest;
+        let bom = start.len() == original_len && line.starts_with('\u{feff}');
+        let mut line = if bom {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        }
+        .trim_start_matches(property_whitespace);
+        let is_property = !line.is_empty() && !line.starts_with(['#', '!']);
+        let mut logical = String::new();
+        let mut continues = is_property && slash_continues(line);
+        if is_property {
+            while continues && !text.is_empty() {
+                if let Some(part) = line.strip_suffix('\\') {
+                    logical.push_str(part);
+                }
+                let (next, end, rest) = physical_line(text);
+                line = next.trim_start_matches(property_whitespace);
+                if logical.is_empty() && (line.is_empty() || line.starts_with(['#', '!'])) {
+                    return Some(Ok(PropertyRecord {
+                        raw: &start[..start.len() - text.len()],
+                        ending,
+                        bom,
+                        key: None,
+                        continues_at_end: false,
+                    }));
+                }
+                text = rest;
+                ending = end;
+                continues = slash_continues(line);
+            }
+            logical.push_str(line);
+        }
+        Some((|| {
+            Ok(PropertyRecord {
+                raw: &start[..start.len() - text.len()],
+                ending,
+                bom,
+                key: is_property.then(|| property_key(&logical)).transpose()?,
+                continues_at_end: continues && text.is_empty(),
+            })
+        })())
+    })
+}
+
+fn property_key(logical: &str) -> io::Result<String> {
+    let mut key = String::new();
+    let mut reading_key = true;
+    let mut chars = logical.chars();
+    while let Some(c) = chars.next() {
+        let decoded = match c {
+            '\\' => match chars.next() {
+                // Java 解码整个逻辑属性；无效 Unicode 不可当成有效的监听设置。
+                Some('u') => {
+                    let mut value = 0;
+                    for _ in 0..4 {
+                        let digit = chars.next().and_then(|c| c.to_digit(16)).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "属性包含无效的 Unicode 转义",
+                            )
+                        })?;
+                        value = value * 16 + digit;
+                    }
+                    char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('n') => '\n',
+                Some('f') => '\u{c}',
+                Some(other) => other,
+                None => break,
+            },
+            ':' | '=' if reading_key => {
+                reading_key = false;
+                continue;
+            }
+            c if reading_key && property_whitespace(c) => {
+                reading_key = false;
+                continue;
+            }
+            other => other,
+        };
+        if reading_key {
+            key.push(decoded);
+        }
+    }
+    Ok(key)
+}
+
+fn end_before_append(text: &mut String, continues: bool) {
+    if !text.is_empty() && !text.ends_with(['\r', '\n']) {
+        text.push('\n');
+    }
+    if continues {
+        // 末尾裸续行在 EOF 结束；追加独立记录时用物理空行维持该逻辑值。
+        text.push(if text.ends_with('\r') { '\r' } else { '\n' });
+    }
+}
+
+pub(crate) fn merge_property_records(
+    existing: &str,
+    desired: &[(&str, &str)],
+) -> io::Result<String> {
+    let mut result = String::with_capacity(existing.len());
+    let mut seen = vec![false; desired.len()];
+    let mut continues = false;
+    for record in property_records(existing) {
+        let record = record?;
+        if let Some((i, (key, value))) = desired
+            .iter()
+            .enumerate()
+            .find(|(_, (key, _))| record.key.as_deref() == Some(*key))
+        {
+            if record.bom {
+                result.push('\u{feff}');
+            }
+            result.push_str(key);
+            result.push('=');
+            result.push_str(value);
+            result.push_str(record.ending);
+            // Java 的部分读取路径会把 BOM 解释为键的一部分，还需保留普通键。
+            seen[i] |= !record.bom;
+            continues = false;
+        } else {
+            result.push_str(record.raw);
+            continues = record.continues_at_end;
+        }
+    }
+    for ((key, value), seen) in desired.iter().zip(seen) {
+        if !seen {
+            end_before_append(&mut result, continues);
+            continues = false;
+            writeln!(&mut result, "{key}={value}").map_err(io::Error::other)?;
+        }
+    }
+    Ok(result)
+}
+
+fn with_generated_defaults(mut original: String, generated: &str) -> io::Result<String> {
+    let mut original_keys = std::collections::HashSet::new();
+    let mut continues = false;
+    for record in property_records(&original) {
+        let record = record?;
+        if let Some(key) = record.key {
+            original_keys.insert(key);
+        }
+        continues = record.continues_at_end;
+    }
+    for record in property_records(generated) {
+        let record = record?;
+        if let Some(key) = record.key.as_deref()
+            && !original_keys.contains(key)
+            && !VERIFY_PROPERTIES.iter().any(|(managed, _)| key == *managed)
+        {
+            end_before_append(&mut original, continues);
+            original.push_str(record.raw);
+            continues = record.continues_at_end;
+        }
+    }
+    Ok(original)
+}
+
+pub(crate) fn ensure_properties_recovered(dir: &Path) -> Result<(), String> {
+    let recovery = dir.join(RECOVERY_NAME);
+    match std::fs::symlink_metadata(&recovery) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法核对启动验证恢复状态：{error}")),
+        Ok(_) => Err(format!(
+            "启动验证属性尚未恢复，不能启动、打包或交付。确认验证用 Java 已退出后，请按 {} 内的说明恢复配置。",
+            recovery.display()
+        )),
+    }
+}
+
+struct ValidationProperties {
+    path: PathBuf,
+    recovery: PathBuf,
+    original: Option<String>,
+    safe_to_restore: bool,
+    active: bool,
+}
+
+impl ValidationProperties {
+    fn install(path: &Path) -> io::Result<Self> {
+        let original = read_properties(path)?;
+        let isolated =
+            merge_property_records(original.as_deref().unwrap_or(""), &VERIFY_PROPERTIES)?;
+        let recovery = path.with_file_name(RECOVERY_NAME);
+        std::fs::create_dir(&recovery).map_err(|e| {
+            io::Error::other(format!("无法独占创建 {}：{e}。如留有上次验证恢复资料，请确认 Java 已停止后处理原配置，勿直接启动或交付。", recovery.display()))
+        })?;
+        let prepared = (|| {
+            if let Some(original) = &original {
+                write_properties(&recovery.join("server.properties"), original, false)?;
+            }
+            write_properties(
+                &recovery.join("请先阅读.txt"),
+                if original.is_some() {
+                    "启动验证未完成，此目录不能作为正式服务端交付。确认验证用 Java 已退出后，将本恢复目录内的 server.properties 复制回上一级，再移走恢复目录。\n"
+                } else {
+                    "启动验证未完成，此目录不能作为正式服务端交付。原先没有 server.properties。确认验证用 Java 已退出后，移走上一级的临时 server.properties，再移走恢复目录。\n"
+                },
+                false,
+            )?;
+            #[cfg(unix)]
+            std::fs::File::open(
+                path.parent()
+                    .ok_or_else(|| io::Error::other("属性文件缺少父目录"))?,
+            )?
+            .sync_all()?;
+            if read_properties(path)? != original {
+                return Err(io::Error::other("server.properties 在准备验证时已变化"));
+            }
+            write_properties(path, &isolated, original.is_some())
+        })();
+        // 准备失败时先确认正式属性是否仍等于原值：没改动就把本次创建的恢复目录
+        // 清掉，避免一次磁盘/权限抖动永久阻断后续生成；已改动才保留恢复资料。
+        if let Err(error) = prepared {
+            let unchanged = read_properties(path).ok() == Some(original.clone());
+            if unchanged {
+                let _ = std::fs::remove_dir_all(&recovery);
+                return Err(io::Error::other(format!("{error}")));
+            }
+            return Err(io::Error::other(format!(
+                "{error}；配置恢复目录：{}",
+                recovery.display()
+            )));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            recovery,
+            original,
+            safe_to_restore: true,
+            active: true,
+        })
+    }
+
+    fn restore(&mut self, keep_defaults: bool) -> io::Result<()> {
+        let result = (|| {
+            if !self.safe_to_restore {
+                return Err(io::Error::other("未确认验证进程退出，不能恢复正式属性"));
+            }
+            let mut generated_error = None;
+            let formal = if keep_defaults {
+                let defaults = read_properties(&self.path).and_then(|text| {
+                    with_generated_defaults(
+                        self.original.clone().unwrap_or_default(),
+                        &text.unwrap_or_default(),
+                    )
+                });
+                match defaults {
+                    Ok(defaults) => Some(defaults),
+                    Err(error) => {
+                        generated_error = Some(error);
+                        self.original.take()
+                    }
+                }
+            } else {
+                self.original.take()
+            };
+            if let Some(text) = &formal {
+                write_properties(&self.path, text, true)?;
+            } else {
+                plain_path(&self.path)?;
+                match std::fs::remove_file(&self.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            plain_path(&self.recovery)?;
+            std::fs::remove_file(self.recovery.join("请先阅读.txt"))?;
+            if self.recovery.join("server.properties").try_exists()? {
+                std::fs::remove_file(self.recovery.join("server.properties"))?;
+            }
+            std::fs::remove_dir(&self.recovery)?;
+            if let Some(error) = generated_error {
+                return Err(io::Error::other(format!(
+                    "读取本轮默认属性失败，已恢复正式配置：{error}"
+                )));
+            }
+            Ok(())
+        })();
+        self.active = false;
+        result.map_err(|e| {
+            io::Error::other(format!(
+                "{e}；若需要手动恢复，检查 {}",
+                self.recovery.display()
+            ))
+        })
+    }
+}
+
+impl Drop for ValidationProperties {
+    fn drop(&mut self) {
+        if self.active && self.safe_to_restore {
+            if let Err(error) = self.restore(false) {
+                tracing::error!(%error, "未能自动恢复正式服务端属性");
+            }
+        } else if self.active {
+            tracing::warn!(path = %self.recovery.display(), "验证中断，保留正式服务端属性恢复资料");
+        }
+    }
 }
 
 /* ───────────────────────── 启动参数 ───────────────────────── */
@@ -1178,6 +1608,9 @@ fn main() {
     let mode = fs::read_to_string("mode").unwrap_or_default();
     let count = fs::read_to_string("runs").unwrap_or_default().parse::<usize>().unwrap_or(0) + 1;
     fs::write("runs", count.to_string()).unwrap();
+    if let Ok(observed) = fs::read_to_string("server.properties") {
+        fs::write(format!("启动前监听配置-{count}.txt"), observed).unwrap();
+    }
     if (mode.trim() == "zero_first" && count == 1) || (mode.trim() == "zero_second" && count == 2) {
         println!("[Server thread/INFO]: startup ended before readiness");
         return;
@@ -1269,6 +1702,54 @@ mod tests {
         std::fs::write(path, "由安装器生成\n".as_bytes()).unwrap();
     }
 
+    #[test]
+    fn 带文件头与转义监听仍写入独立本机值() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.properties");
+        let original = "\u{feff}server-ip=192.0.2.10\r\nserver-\\\r\n ip=192.0.2.11\r\nserver-p\\u006frt: 25577\r\n";
+        std::fs::write(&path, original).unwrap();
+        let mut validation = ValidationProperties::install(&path).unwrap();
+        let pending = std::fs::read_to_string(&path).unwrap();
+        assert!(pending.starts_with("\u{feff}server-ip=127.0.0.1\r\n"));
+        assert!(pending.contains("\r\nserver-ip=127.0.0.1\r\n"));
+        assert!(pending.contains("\r\nserver-port=0\r\n"));
+        assert!(!pending.contains("192.0.2."));
+        validation.restore(false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn 未确认退出保留恢复资料并拒绝再次交换或交付() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.properties");
+        let formal = "# 正式配置\r\nserver-port=25577\r\nserver-ip=192.0.2.10\n";
+        std::fs::write(&path, formal).unwrap();
+        let mut validation = ValidationProperties::install(&path).unwrap();
+        validation.safe_to_restore = false;
+        let error = validation.restore(false).unwrap_err();
+        assert!(error.to_string().contains("未确认验证进程退出"));
+        drop(validation);
+        let backup = dir.path().join(RECOVERY_NAME).join("server.properties");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), formal);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("server-ip=127.0.0.1")
+        );
+        assert!(
+            ValidationProperties::install(&path)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("恢复资料")
+        );
+        assert!(
+            ensure_properties_recovered(dir.path())
+                .unwrap_err()
+                .contains("不能启动、打包或交付")
+        );
+    }
+
     #[tokio::test]
     async fn 受控进程_预写配置首启必须就绪并优雅关闭() {
         let dir = 临时目录("controlled_preexisting");
@@ -1295,6 +1776,7 @@ mod tests {
             std::fs::read_to_string(dir.join("server.properties")).unwrap(),
             "spawn-protection=31\n"
         );
+        assert!(!dir.join(RECOVERY_NAME).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1453,6 +1935,8 @@ mod tests {
         .unwrap_err();
         assert!(!error.is_cancelled());
         assert!(error.to_string().contains("无法启动 Java"));
+        assert!(!dir.join("server.properties").exists());
+        assert!(!dir.join(RECOVERY_NAME).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

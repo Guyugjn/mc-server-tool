@@ -35,9 +35,7 @@ fn failure(message: impl Into<String>) -> pack_import::ImportFailure {
 fn load_import_credentials(data_dir: &std::path::Path) -> pack_import::ImportCredentials {
     let credential =
         crate::credentials::load_curseforge_credential(data_dir).unwrap_or_else(|_| {
-            tracing::warn!(
-                "本机备用凭据不可用，导入仍优先使用无需凭据的来源；如需官方备用请重新设置凭据"
-            );
+            tracing::warn!("本机凭据不可用，无法核实 CurseForge 官方工件；其他来源的导入不受影响");
             None
         });
     pack_import::ImportCredentials {
@@ -51,25 +49,41 @@ pub async fn import_pack(
     state: State<'_, AppState>,
     archive_path: String,
 ) -> Result<ImportResultPayload, pack_import::ImportFailure> {
-    let _import = crate::BuildRunningGuard::try_acquire(state.import_running())
-        .ok_or_else(|| failure("上一次导入尚未结束，请等待完成或停止后重试。"))?;
-    let _build = crate::BuildRunningGuard::try_acquire(state.build_running())
-        .ok_or_else(|| failure("正在生成服务端，请等待结束后再导入。"))?;
-    let _scan = crate::ScanRunningGuard::try_acquire(state.scan_running())
-        .ok_or_else(|| failure("正在分类模组，请等待结束后再导入。"))?;
-    let _apply = crate::ApplyRunningGuard::try_acquire(state.apply_running())
-        .ok_or_else(|| failure("正在复制分类结果，请等待结束后再导入。"))?;
+    let _resources = crate::acquire_operation([
+        (
+            state.import_running(),
+            "上一次导入尚未结束，请等待完成或停止后重试。",
+        ),
+        (
+            state.build_running(),
+            "正在生成服务端，请等待结束后再导入。",
+        ),
+        (state.scan_running(), "正在分类模组，请等待结束后再导入。"),
+        (
+            state.apply_running(),
+            "正在复制分类结果，请等待结束后再导入。",
+        ),
+    ])
+    .map_err(failure)?;
     let run_id = super::RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     state.import_cancel().store(false, Ordering::SeqCst);
     let config = state.config();
     let data_dir = state.data_dir().to_path_buf();
     let credential_dir = data_dir.clone();
-    let credentials = tokio::task::spawn_blocking(move || load_import_credentials(&credential_dir))
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!("读取本机备用凭据任务未完成，导入仍优先使用无需凭据的来源");
-            pack_import::ImportCredentials::default()
-        });
+    let credentials = if config
+        .sources
+        .iter()
+        .any(|source| source.id == "curseforge" && source.enabled)
+    {
+        tokio::task::spawn_blocking(move || load_import_credentials(&credential_dir))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("读取本机凭据任务未完成，无法核实 CurseForge 官方工件");
+                pack_import::ImportCredentials::default()
+            })
+    } else {
+        pack_import::ImportCredentials::default()
+    };
     let cancel_flag = Arc::clone(state.import_cancel());
     let callbacks = pack_import::ImportCallbacks {
         cancel: Arc::new(move || cancel_flag.load(Ordering::SeqCst)),

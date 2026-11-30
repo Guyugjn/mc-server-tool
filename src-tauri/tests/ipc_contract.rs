@@ -154,16 +154,17 @@ fn frontend_events(source: &str) -> BTreeSet<String> {
 /// 已知的「后端有、前端故意不用」的命令。
 ///
 /// 每加一个都必须写清理由——这个名单会让对应命令**跳过**下面的检查，
-/// 所以它是例外通道，不是垃圾桶。目前只剩一条：
+/// 所以它只登记有明确兼容理由的接口：
 ///
 /// - `default_rules`：与 `rule_set_view` 完全等价的兼容别名，前端只用后者。
+/// - `set_cache_ttl`：保留旧调用方的入口；当前前端通过统一配置队列保存，避免双写。
 ///
 /// ⚠ `report_frontend_ready` / `init_status` / `retry_init` 曾在这份名单里，
 /// 理由是「Lead 在前端统一接线，包装稍后补上」。现在 `bridge.ts` 已经接上
 /// （`reportFrontendReady` / `initStatus` / `retryInit`），所以把它们移出——
 /// **留在名单里就等于放弃校验这三个命令的双向一致**，而它们正是启动链路
 /// 与初始化重试的唯一通路。
-const BACKEND_ONLY_INTENTIONAL: &[&str] = &["default_rules"];
+const BACKEND_ONLY_INTENTIONAL: &[&str] = &["default_rules", "set_cache_ttl"];
 
 #[test]
 fn 前端调用的每个命令后端都注册了() {
@@ -769,4 +770,239 @@ fn 界面配置的序列化键名与前端一致() {
     let back: triage_config::UiConfig =
         serde_json::from_value(json).expect("自己序列化的结果必须能读回");
     assert!(back.allow_drag_drop);
+}
+
+/* ───────────────────── 共享数据模型的字段契约 ───────────────────── */
+
+/// 读前端共享类型声明 `src/lib/types.ts`。
+fn types_ts() -> String {
+    let root = project_root().expect("找不到项目根，无法校验前端类型");
+    read(&root.join("src/lib/types.ts")).expect("读不到 src/lib/types.ts")
+}
+
+/// 抽出 TypeScript 接口里声明的字段名。
+///
+/// 只处理本项目实际使用的写法：`export interface X {` 之后一行一个字段，
+/// 字段前可以有 JSDoc 或行注释。这里刻意不引入 TS 解析器——只需要字段名，
+/// 而多一个依赖会让「契约测试」本身也需要维护。
+fn ts_interface_fields(source: &str, name: &str) -> BTreeSet<String> {
+    let needle = format!("export interface {name}");
+    let Some(start) = source.find(&needle) else {
+        panic!("src/lib/types.ts 里找不到 `{needle}`");
+    };
+    let rest = &source[start..];
+    let Some(open) = rest.find('{') else {
+        panic!("interface {name} 没有字段块");
+    };
+
+    let mut fields = BTreeSet::new();
+    let mut in_comment = false;
+    for line in rest[open + 1..].lines() {
+        let line = line.trim();
+        if in_comment {
+            if line.contains("*/") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if line.starts_with("/*") {
+            in_comment = !line.contains("*/");
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        let field: String = line
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        assert!(
+            !field.is_empty(),
+            "无法从这一行解析出字段名：{line:?}（interface {name}）"
+        );
+        fields.insert(field);
+    }
+    assert!(!fields.is_empty(), "interface {name} 没解析出任何字段");
+    fields
+}
+
+/// 序列化结果里的对象键名集合。
+fn serialized_keys<T: serde::Serialize>(value: &T) -> BTreeSet<String> {
+    let json = serde_json::to_value(value).expect("序列化失败");
+    json.as_object()
+        .expect("序列化结果应当是对象")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// 断言两边的字段集合完全一致，并把差异指明到具体字段。
+fn assert_same_fields(actual: BTreeSet<String>, expected: BTreeSet<String>, label: &str) {
+    let 前端独有: Vec<&String> = expected.difference(&actual).collect();
+    let 后端独有: Vec<&String> = actual.difference(&expected).collect();
+    assert!(
+        前端独有.is_empty() && 后端独有.is_empty(),
+        "{label} 的前后端字段不一致：\n\
+         · 前端声明了但后端从不序列化（界面永远读不到）：{前端独有:?}\n\
+         · 后端序列化了但前端没声明（按前端类型重建时会被静默丢掉）：{后端独有:?}\n\
+         修法：让 src/lib/types.ts 与对应的 Rust 结构体逐字段对齐。"
+    );
+}
+
+/// 一个字段全部有值的示例档案，用来固定 serde 的真实输出键名。
+fn 示例档案() -> triage_core::ModProfile {
+    triage_core::ModProfile {
+        id: "示例".into(),
+        file_name: "示例.jar".into(),
+        file_path: "D:/mods/示例.jar".into(),
+        file_size: 1024,
+        file_sha256: Some("0".repeat(64)),
+        loader: triage_core::Loader::Fabric,
+        metadata_origin: Some("fabric.mod.json".into()),
+        descriptor_read: true,
+        warnings: Vec::new(),
+        mod_id: "example".into(),
+        display_name: "示例模组".into(),
+        description: String::new(),
+        version: "1.0.0".into(),
+        declared_environment: None,
+        entrypoints: Vec::new(),
+        dependency_sides: Vec::new(),
+        depends_on: vec!["fabric-api".into()],
+        dependency_details: Vec::new(),
+        bundled_mods: Vec::new(),
+        provides: vec!["fabric".into()],
+        nested_jars: 0,
+        readable: true,
+        read_error: None,
+        overridden: false,
+        verdict: triage_core::Verdict {
+            requirement: triage_core::SideRequirement::Unresolved,
+            supporting: Vec::new(),
+            dissenting: Vec::new(),
+            inconclusive: Vec::new(),
+        },
+    }
+}
+
+/// 模组档案的序列化键名必须与前端 `types.ts` 的 `ModProfile` 逐字一致。
+///
+/// ## 为什么需要这条
+///
+/// 同一份数据结构被手写了两遍：Rust 侧 `crates/triage-core/src/model.rs`，
+/// 前端 `src/lib/types.ts`。后端加了字段而前端没加，界面读不到；
+/// 前端按自己的类型重建对象再写回，后端收不到的字段会被静默丢掉。
+/// `depends_on` 与 `provides` 就这样漏过一次：它们参与依赖救援
+/// （`mod_id ∪ provides` 才是完整匹配面），前端却从未声明。
+///
+/// 这里**不维护第三份字段清单**，而是直接读 `types.ts` 抽字段名，
+/// 与 serde 的真实输出逐键比对：任何一边增删字段，这条测试立刻红。
+#[test]
+fn 模组档案的序列化键名与前端类型一致() {
+    let actual = serialized_keys(&示例档案());
+    let expected = ts_interface_fields(&types_ts(), "ModProfile");
+    assert_same_fields(actual, expected, "ModProfile");
+}
+
+/// 服务端构建配置的序列化键名必须与前端 `types.ts` 的 `ServerBuildConfig` 一致。
+///
+/// ## 为什么需要这条
+///
+/// `copy_specs` 曾经只存在于 Rust 侧：前端接口只声明了 6 个字段。
+/// 读配置时它靠 `structuredClone` 侥幸保住，但**只要有人按前端类型重建
+/// `server` 配置**（恢复默认、迁移、组装请求），`copy_specs` 就会变成空数组，
+/// 后端 `effective_specs()` 随之回落到 `copy_dirs`——复制集合静默改变，
+/// 界面上看不出任何差异。这是同一类缺口第二次出现。
+#[test]
+fn 服务端构建配置的序列化键名与前端类型一致() {
+    let config = triage_config::ServerBuildConfig::default();
+    let json = serde_json::to_value(&config).expect("序列化失败");
+
+    assert_same_fields(
+        serialized_keys(&config),
+        ts_interface_fields(&types_ts(), "ServerBuildConfig"),
+        "ServerBuildConfig",
+    );
+
+    // 字段存在还不够：`copy_specs` 必须真的出现在序列化结果里并参与生效规格，
+    // 否则前端「看得见、写了没用」。
+    assert!(
+        json.get("copy_specs")
+            .is_some_and(serde_json::Value::is_array),
+        "服务端构建配置必须序列化 copy_specs 数组，实际：{json}"
+    );
+
+    let back: triage_config::ServerBuildConfig =
+        serde_json::from_value(json).expect("自己序列化的结果必须能读回");
+    assert_eq!(back.copy_specs, config.copy_specs);
+
+    // 规格本身的字段名同样要和前端 `CopySpec` 对齐。
+    let spec = triage_config::CopySpec::from_dir_name("config");
+    assert_same_fields(
+        serialized_keys(&spec),
+        ts_interface_fields(&types_ts(), "CopySpec"),
+        "CopySpec",
+    );
+}
+
+/// JVM 预设必须来自前端共享的 `src/lib/jvm-policy.json` 并完整展开。
+///
+/// 原来这条检查写在前端测试里，靠匹配 `include_str!` 与 `out.extend(...)` 的
+/// 源码字符串证明「前后端共用同一份策略」——改个换行或提取变量就会误红，
+/// 而它其实一行行为都没验证。这里换成真正的契约断言：
+///
+/// 1. 后端 `expand()` 展开出的 G1GC 参数必须**逐项等于**仓库里的 JSON
+///    （后端用 `include_str!` 内嵌同一份文件，所以这同时守住「别再抄一份常量」）；
+/// 2. 关掉预设时不带任何 G1GC 参数，用户追加参数始终排在最后。
+#[test]
+fn jvm_预设来自前端共享策略声明且完整展开() {
+    let root = project_root().expect("找不到项目根");
+    let text = read(&root.join("src/lib/jvm-policy.json")).expect("读不到 src/lib/jvm-policy.json");
+    let policy: serde_json::Value =
+        serde_json::from_str(&text).expect("jvm-policy.json 不是合法 JSON");
+    let declared: Vec<String> = policy["g1gc_args"]
+        .as_array()
+        .expect("jvm-policy.json 缺少 g1gc_args 数组")
+        .iter()
+        .map(|value| value.as_str().expect("g1gc_args 必须是字符串").to_string())
+        .collect();
+    assert!(!declared.is_empty(), "共享的 G1GC 参数不该是空表");
+
+    let jvm = triage_config::JvmConfig {
+        xms: "2G".into(),
+        xmx: "4G".into(),
+        use_preset: true,
+        extra_args: vec!["-D测试=中文".into()],
+    };
+    let args = jvm.expand();
+    assert_eq!(args[0], "-Xms2G");
+    assert_eq!(args[1], "-Xmx4G");
+    assert_eq!(
+        &args[2..2 + declared.len()],
+        declared.as_slice(),
+        "后端展开的 G1GC 参数与 src/lib/jvm-policy.json 不一致"
+    );
+    assert_eq!(
+        args.len(),
+        2 + declared.len() + 1,
+        "展开顺序：堆 → 预设 → 用户追加"
+    );
+    assert_eq!(args.last().map(String::as_str), Some("-D测试=中文"));
+
+    let without_preset = triage_config::JvmConfig {
+        use_preset: false,
+        ..jvm
+    };
+    assert_eq!(
+        without_preset.expand(),
+        vec![
+            "-Xms2G".to_string(),
+            "-Xmx4G".to_string(),
+            "-D测试=中文".to_string()
+        ],
+        "关掉预设时不该带任何 G1GC 参数"
+    );
 }

@@ -136,3 +136,41 @@ describe("JVM收集器选择与完整参数展示", () => {
     expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
   });
 });
+
+describe("COR-9B579：端口输入的边界", () => {
+  const 端口 = () => screen.getByRole("spinbutton", { name: t("srv.props.port") }) as HTMLInputElement;
+
+  it("清空端口只清输入框，不会把 0 写进配置", async () => {
+    render(<ServerSettings />);
+    await act(async () => { fireEvent.change(端口(), { target: { value: "" } }); });
+    expect(端口().value).toBe("");
+    expect(useApp.getState().config?.server.properties.port).toBe(25565);
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+  });
+
+  it("越界端口在输入时就被夹到 65535，失焦后的显示与配置一致", async () => {
+    render(<ServerSettings />);
+    await act(async () => { fireEvent.change(端口(), { target: { value: "70000" } }); });
+    expect(useApp.getState().config?.server.properties.port).toBe(65535);
+    await act(async () => { fireEvent.blur(端口()); });
+    expect(端口().value).toBe("65535");
+    expect(useApp.getState().config?.server.properties.port).toBe(65535);
+  });
+
+  it("空端口失焦后按区间下界落成 1，而不是 0", async () => {
+    render(<ServerSettings />);
+    await act(async () => { fireEvent.change(端口(), { target: { value: "" } }); });
+    await act(async () => { fireEvent.blur(端口()); });
+    expect(端口().value).toBe("1");
+    expect(useApp.getState().config?.server.properties.port).toBe(1);
+  });
+
+  it("合法端口照常落盘，其他数字字段清空也不再写 0", async () => {
+    render(<ServerSettings />);
+    await act(async () => { fireEvent.change(端口(), { target: { value: "25577" } }); });
+    expect(useApp.getState().config?.server.properties.port).toBe(25577);
+    const 上限人数 = screen.getByRole("spinbutton", { name: t("srv.props.maxPlayers") }) as HTMLInputElement;
+    await act(async () => { fireEvent.change(上限人数, { target: { value: "" } }); });
+    expect(useApp.getState().config?.server.properties.max_players).toBe(20);
+  });
+});

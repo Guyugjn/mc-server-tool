@@ -260,7 +260,12 @@ mod transaction_tests {
         let history = std::fs::read(state.store().result_path()).unwrap();
         let config_path = root.join("config.json");
         let config = std::fs::read(&config_path).unwrap();
-        std::fs::create_dir(root.join("config.json.tmp")).unwrap();
+        let occupied = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("config.json.write-lock"))
+            .unwrap();
+        occupied.try_lock().unwrap();
         assert!(
             revoke_overrides(&state, |next| {
                 next.remove("样本");
@@ -285,6 +290,7 @@ mod transaction_tests {
                 .unwrap()
                 .is_some()
         );
+        drop(occupied);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

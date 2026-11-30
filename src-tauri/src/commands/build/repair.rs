@@ -39,7 +39,7 @@ pub(super) struct LaunchInputs {
     _roots: repair_fs::Roots,
 }
 fn digest(path: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
-    crate::builder::reject_world_link_ancestors(path)?;
+    crate::path_safety::reject_link_ancestors(path)?;
     let meta =
         fs::symlink_metadata(path).map_err(|e| format!("无法检查 {}：{e}", path.display()))?;
     if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
@@ -227,6 +227,7 @@ impl Session {
         )
     }
     fn launch_guard(&self, cancel: &dyn Fn() -> bool) -> Result<(), String> {
+        crate::launch::ensure_properties_recovered(&self.seed.root)?;
         self.verify_output(cancel)?;
         self.seed.inputs.verify(cancel)?;
         self.seed
@@ -469,7 +470,7 @@ fn bound_log(root: &Path, outcome: &LaunchOutcome) -> Result<String, String> {
     if path.parent() != Some(root) {
         return Err("日志路径不属于本轮输出。".into());
     }
-    crate::builder::reject_world_link_ancestors(path)?;
+    crate::path_safety::reject_link_ancestors(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| format!("无法核验本轮日志：{e}"))?;
     const MAX: u64 = 8 * 1024 * 1024;
     if !meta.is_file() || meta.len() > MAX {
@@ -513,12 +514,11 @@ async fn dispatch(
     req: Request,
 ) -> Result<RepairView, String> {
     state.ensure_config_ready()?;
-    let _build = crate::BuildRunningGuard::try_acquire(state.build_running())
-        .ok_or("其他构建或修复尚未结束。")?;
-    let _apply =
-        crate::ApplyRunningGuard::try_acquire(state.apply_running()).ok_or("分类复制尚未结束。")?;
-    let _scan =
-        crate::ScanRunningGuard::try_acquire(state.scan_running()).ok_or("分类尚未结束。")?;
+    let _resources = crate::acquire_operation([
+        (state.build_running(), "其他构建或修复尚未结束。"),
+        (state.apply_running(), "分类复制尚未结束。"),
+        (state.scan_running(), "分类尚未结束。"),
+    ])?;
     if state.import_running().load(Ordering::SeqCst) {
         return Err("整合包导入尚未结束。".into());
     }

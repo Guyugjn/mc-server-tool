@@ -11,16 +11,31 @@ use async_trait::async_trait;
 use triage_core::{Evidence, EvidenceKind, ModProfile, text};
 use triage_net::{FetchOutcome, HttpClient, client::FetchError};
 
-use crate::{RemoteSource, inconclusive, inconclusive_kind};
+use crate::{
+    FetchFailure, ProbeEndpoint, RemoteSource, fetch_failure, inconclusive, inconclusive_kind,
+};
 
 const SITE: &str = "curseforge";
-const SEARCH_BASE: &str = "https://www.curseforge.com/minecraft/search?search=";
 const PAGE_ORIGIN: &str = "https://www.curseforge.com";
+const SEARCH_PATH: &str = "/minecraft/search?search=";
 const WEB_PAUSED: &str = "本轮已暂停 CurseForge 网页查询；请按站点要求在浏览器中手动核查。";
+/// 站点直接拒绝搜索请求时的说明。
+const SEARCH_DENIED: &str =
+    "搜索请求被站点拒绝（HTTP 403），本轮已暂停网页查询；请按站点要求在浏览器中手动核查。";
 const API_DENIED: &str =
     "官方接口拒绝本轮指纹查询，请在设置中检查本机凭据和访问权限；网页核查不需要密钥。";
 
 pub struct CurseForgeSource;
+
+impl CurseForgeSource {
+    pub const PROBE_ENDPOINTS: &'static [ProbeEndpoint] = &[ProbeEndpoint {
+        site: SITE,
+        base: PAGE_ORIGIN,
+        path: "/",
+        query: "",
+        label: "",
+    }];
+}
 
 /// 最多按顺序试几个查询词。
 ///
@@ -39,10 +54,6 @@ impl RemoteSource for CurseForgeSource {
         "CurseForge"
     }
 
-    fn prerequisite(&self) -> Option<&'static str> {
-        Some("该站点在国内通常需要代理，且响应较慢")
-    }
-
     async fn probe_batch_with_context(
         &self,
         profiles: &[ModProfile],
@@ -58,12 +69,14 @@ impl RemoteSource for CurseForgeSource {
         http: &HttpClient,
         context: &crate::ProbeContext,
     ) -> Vec<Evidence> {
-        self.probe_with_search_base(profile, http, context, SEARCH_BASE)
+        let search_base = format!("{PAGE_ORIGIN}{SEARCH_PATH}");
+        self.probe_with_search_base(profile, http, context, &search_base)
             .await
     }
 
     async fn probe(&self, profile: &ModProfile, http: &HttpClient) -> Vec<Evidence> {
-        self.probe_web(profile, http, None, SEARCH_BASE).await
+        let search_base = format!("{PAGE_ORIGIN}{SEARCH_PATH}");
+        self.probe_web(profile, http, None, &search_base).await
     }
 }
 
@@ -146,36 +159,19 @@ impl CurseForgeSource {
                 .await
             {
                 Ok(FetchOutcome::Ok(h) | FetchOutcome::FromCache(h)) => h,
-                Ok(FetchOutcome::RateLimited { retry_after }) => {
-                    return vec![inconclusive_kind(
-                        "curseforge",
-                        "CurseForge",
-                        EvidenceKind::RateLimited,
-                        triage_net::rate_limit_reason(retry_after),
-                    )];
-                }
-                Ok(FetchOutcome::NotFound) => {
-                    return vec![inconclusive(
-                        SITE,
-                        "CurseForge",
-                        "搜索入口不可用（HTTP 404），无法确认是否收录",
-                    )];
-                }
-                Ok(FetchOutcome::Failed(msg)) => {
-                    return vec![inconclusive_kind(
-                        "curseforge",
-                        "CurseForge",
-                        EvidenceKind::NetworkError,
-                        format!("搜索失败：{msg}"),
-                    )];
-                }
-                Err(e @ FetchError::Status { status: 403 }) => {
+                // 403 是站点拒绝访问，不是网络故障：先暂停本轮网页查询，
+                // 再把它记成无结论证据——既不可重试，也不代表来源不可用。
+                Err(FetchError::Status { status: 403 }) => {
                     if let Some(context) = context {
                         context.deny_curseforge_web();
                     }
-                    return vec![search_error_evidence(&e)];
+                    return vec![web_access_denied(SEARCH_DENIED)];
                 }
-                Err(e) => return vec![search_error_evidence(&e)],
+                other => {
+                    return vec![search_failure(
+                        &fetch_failure(&other).expect("成功分支已在上方返回"),
+                    )];
+                }
             };
 
             let project_path = match classify_search_page(&html, query) {
@@ -253,17 +249,22 @@ fn web_access_denied(message: &str) -> Evidence {
     inconclusive(SITE, "CurseForge", message)
 }
 
-fn search_error_evidence(error: &FetchError) -> Evidence {
-    if matches!(error, FetchError::Status { status: 403 }) {
-        return web_access_denied(
-            "搜索请求被站点拒绝（HTTP 403），本轮已暂停网页查询；请按站点要求在浏览器中手动核查。",
-        );
-    }
+/// 搜索失败的证据：公共归类 + CurseForge 自己的文案。
+fn search_failure(failure: &FetchFailure) -> Evidence {
+    let reason = match failure {
+        // 搜索入口 404 只说明入口不可用，不能据此判成「未收录」
+        FetchFailure::NotFound => "搜索入口不可用（HTTP 404），无法确认是否收录".to_string(),
+        FetchFailure::RateLimited { reason } => reason.clone(),
+        FetchFailure::Failed { reason } => format!("搜索失败：{reason}"),
+        FetchFailure::Error { message } => {
+            format!("搜索请求异常：{message}（请检查网络访问条件）")
+        }
+    };
     inconclusive_kind(
         SITE,
         "CurseForge",
-        EvidenceKind::NetworkError,
-        format!("搜索请求异常：{error}（请检查网络访问条件）"),
+        failure.kind_or(EvidenceKind::Data),
+        reason,
     )
 }
 
@@ -332,22 +333,13 @@ pub fn extract_side_evidence(_html: &str, url: &str, query: &str) -> Evidence {
         "CurseForge",
         format!(
             "网页搜索命中可核查的项目（{}），未验证当前文件身份或侧别。",
-            truncate(query, 20)
+            text::truncate_chars(query, 20)
         ),
     )
     .with_reference(url.to_string())
 }
 
 use crate::url_encoding::form_query;
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else {
-        format!("{}…", chars[..max_chars].iter().collect::<String>())
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -555,15 +547,31 @@ mod tests {
 
     #[test]
     fn 站点拒绝访问与普通错误分别提示() {
-        let denied = search_error_evidence(&FetchError::Status { status: 403 });
+        // 403 走「站点拒绝」文案：不判成可重试，也不算来源阻断
+        let denied = web_access_denied(SEARCH_DENIED);
         assert!(!denied.kind.is_retryable());
         assert!(!denied.kind.is_source_blocking());
         assert!(denied.rationale.contains("HTTP 403"));
         assert!(denied.supports.is_none());
 
-        let failure = search_error_evidence(&FetchError::Status { status: 500 });
+        // 其余错误只记网络故障
+        let failure = search_failure(&FetchFailure::Error {
+            message: FetchError::Status { status: 500 }.to_string(),
+        });
+        assert_eq!(failure.kind, EvidenceKind::NetworkError);
         assert!(failure.rationale.contains("500"));
         assert!(!failure.rationale.contains("HTTP 403"));
+    }
+
+    /// 搜索入口 404 只说明入口不可用，不能判成「站点未收录」。
+    ///
+    /// 判成未收录会被当成站点的明确答案缓存下来，于是「没查成」变成
+    /// 「查过了，确实没有」——这正是旧的错误分类留下的坑。
+    #[test]
+    fn 搜索入口不可用不判成未收录() {
+        let evidence = search_failure(&FetchFailure::NotFound);
+        assert_eq!(evidence.kind, EvidenceKind::Data);
+        assert!(evidence.rationale.contains("HTTP 404"));
     }
 
     #[test]

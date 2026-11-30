@@ -9,14 +9,13 @@ use triage_net::{HttpClient, throttle::InflightTicket};
 #[derive(Clone)]
 pub struct ProbeContext {
     pub(crate) ticket: InflightTicket,
-    curseforge_key: Option<Arc<String>>,
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) hashes: Arc<Mutex<HashMap<String, crate::file_identity::FileDigest>>>,
     snapshot_hashes: Arc<Mutex<HashMap<String, crate::file_identity::FileDigest>>>,
-    modrinth_batch_missing: Arc<Mutex<HashSet<String>>>,
-    curseforge_missing: Arc<Mutex<HashSet<String>>>,
-    curseforge_web_denied: Arc<AtomicBool>,
-    curseforge_api_denied: Arc<AtomicBool>,
+    /// CurseForge 来源自己的本轮状态，通用上下文不再平铺站点字段。
+    curseforge: CurseForgeProbeState,
+    /// Modrinth 来源自己的本轮状态。
+    modrinth: ModrinthProbeState,
     #[cfg(windows)]
     snapshot_directories: Arc<Mutex<HashMap<std::path::PathBuf, std::fs::File>>>,
     #[cfg(test)]
@@ -25,19 +24,29 @@ pub struct ProbeContext {
     pub(crate) sha512_jobs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[derive(Clone, Default)]
+struct CurseForgeProbeState {
+    key: Option<Arc<String>>,
+    missing: Arc<Mutex<HashSet<String>>>,
+    web_denied: Arc<AtomicBool>,
+    api_denied: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+struct ModrinthProbeState {
+    batch_missing: Arc<Mutex<HashSet<String>>>,
+}
+
 impl ProbeContext {
     /// 上下文仅用于当前扫描；取消代次固定，不借用下一轮的网络票据。
     pub fn new(http: &HttpClient, cancelled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self {
             ticket: http.inflight().ticket(),
-            curseforge_key: None,
             cancelled,
             hashes: Arc::default(),
             snapshot_hashes: Arc::default(),
-            modrinth_batch_missing: Arc::default(),
-            curseforge_missing: Arc::default(),
-            curseforge_web_denied: Arc::default(),
-            curseforge_api_denied: Arc::default(),
+            curseforge: CurseForgeProbeState::default(),
+            modrinth: ModrinthProbeState::default(),
             #[cfg(windows)]
             snapshot_directories: Arc::default(),
             #[cfg(test)]
@@ -50,12 +59,12 @@ impl ProbeContext {
     /// 仅传入已独立取得扫描授权的凭据；不会写入缓存或序列化。
     #[must_use]
     pub fn with_curseforge_key(mut self, key: String) -> Self {
-        self.curseforge_key = (!key.is_empty()).then(|| Arc::new(key));
+        self.curseforge.key = (!key.is_empty()).then(|| Arc::new(key));
         self
     }
 
     pub(crate) fn curseforge_key(&self) -> Option<&str> {
-        self.curseforge_key.as_deref().map(String::as_str)
+        self.curseforge.key.as_deref().map(String::as_str)
     }
 
     /// 为有界文件块建立独立摘要表，仍固定在原取消代次。
@@ -63,14 +72,18 @@ impl ProbeContext {
     pub fn for_batch(&self) -> Self {
         Self {
             ticket: self.ticket.clone(),
-            curseforge_key: self.curseforge_key.clone(),
             cancelled: Arc::clone(&self.cancelled),
             hashes: Arc::default(),
             snapshot_hashes: Arc::clone(&self.snapshot_hashes),
-            modrinth_batch_missing: Arc::default(),
-            curseforge_missing: Arc::default(),
-            curseforge_web_denied: Arc::clone(&self.curseforge_web_denied),
-            curseforge_api_denied: Arc::clone(&self.curseforge_api_denied),
+            curseforge: CurseForgeProbeState {
+                key: self.curseforge.key.clone(),
+                missing: Arc::default(),
+                web_denied: Arc::clone(&self.curseforge.web_denied),
+                api_denied: Arc::clone(&self.curseforge.api_denied),
+            },
+            modrinth: ModrinthProbeState {
+                batch_missing: Arc::default(),
+            },
             #[cfg(windows)]
             snapshot_directories: Arc::clone(&self.snapshot_directories),
             #[cfg(test)]
@@ -164,30 +177,30 @@ impl ProbeContext {
 
     /// 缺项仅在当前分块副本及其克隆间复用，不写入磁盘；锁故障时沿用单查。
     pub(crate) fn record_modrinth_missing(&self, hash: &str) {
-        if let Ok(mut missing) = self.modrinth_batch_missing.lock() {
+        if let Ok(mut missing) = self.modrinth.batch_missing.lock() {
             missing.insert(hash.to_owned());
         }
     }
 
     pub(crate) fn curseforge_web_denied(&self) -> bool {
-        self.curseforge_web_denied.load(Ordering::Relaxed)
+        self.curseforge.web_denied.load(Ordering::Relaxed)
     }
 
     pub(crate) fn deny_curseforge_web(&self) {
-        self.curseforge_web_denied.store(true, Ordering::Relaxed);
+        self.curseforge.web_denied.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn curseforge_api_denied(&self) -> bool {
-        self.curseforge_api_denied.load(Ordering::Relaxed)
+        self.curseforge.api_denied.load(Ordering::Relaxed)
     }
 
     pub(crate) fn deny_curseforge_api(&self) {
-        self.curseforge_api_denied.store(true, Ordering::Relaxed);
+        self.curseforge.api_denied.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn record_curseforge_miss(&self, profile: &ModProfile) {
         if let Some(hash) = &profile.file_sha256
-            && let Ok(mut set) = self.curseforge_missing.lock()
+            && let Ok(mut set) = self.curseforge.missing.lock()
         {
             set.insert(hash.clone());
         }
@@ -195,14 +208,16 @@ impl ProbeContext {
 
     pub(crate) fn curseforge_missed(&self, profile: &ModProfile) -> bool {
         profile.file_sha256.as_ref().is_some_and(|hash| {
-            self.curseforge_missing
+            self.curseforge
+                .missing
                 .lock()
                 .is_ok_and(|set| set.contains(hash))
         })
     }
 
     pub(crate) fn modrinth_missing(&self, hash: &str) -> bool {
-        self.modrinth_batch_missing
+        self.modrinth
+            .batch_missing
             .lock()
             .is_ok_and(|set| set.contains(hash))
     }

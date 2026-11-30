@@ -1,15 +1,12 @@
 //! Quilt 格式：`quilt.mod.json`。
 //!
 //! 加载器字段嵌在 `quilt_loader` 下；环境声明位于顶层
-//! `minecraft.environment`。字符串提取复用 Fabric 的取值工具。
+//! `minecraft.environment`。
 
 use triage_core::Loader;
 
-use crate::{
-    Probe, RawMetadata,
-    probes::fabric::{first_non_empty, non_empty, str_array, str_field},
-    sanitize,
-};
+use super::json_fields::{first_non_empty, non_empty, str_array, str_field};
+use crate::{Probe, RawMetadata, sanitize};
 
 pub struct QuiltProbe;
 

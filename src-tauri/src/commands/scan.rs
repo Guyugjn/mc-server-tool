@@ -50,7 +50,7 @@ static LAST_STARTED_SCAN: AtomicU64 = AtomicU64::new(0);
 pub(super) fn current_scan_run_id() -> u64 {
     LAST_STARTED_SCAN.load(Ordering::SeqCst)
 }
-use tauri::{Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use triage_core::{ScanStage, ScanSummary, SideRequirement};
 
 /* ───────────────────────── 扫描 ───────────────────────── */
@@ -648,6 +648,7 @@ pub async fn start_scan(
 
     if let (Some(snapshot), Some(output_at)) = (automatic_snapshot, output_at) {
         let data = state.data_dir().to_path_buf();
+        progress(ScanStage::CopyingOutput);
         let output = tokio::task::spawn_blocking(move || {
             let _scan_running = scan_running;
             crate::output::copy_automatically(&data, &snapshot, current_scan_run_id(), output_at)
@@ -852,13 +853,14 @@ pub fn cancel_scan(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn load_last_result(
-    state: State<'_, AppState>,
-) -> Result<Option<EffectiveSavedResult>, String> {
-    state
-        .store()
-        .load_effective_view(&state.config().overrides)
-        .map_err(|error| format!("无法读取上次分类：{error}。可重新完整分类。"))
+pub async fn load_last_result(app: AppHandle) -> Result<Option<EffectiveSavedResult>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.store().load_effective_view(&state.config().overrides)
+    })
+    .await
+    .map_err(|error| format!("恢复历史任务未完成：{error}。可重新完整分类。"))?
+    .map_err(|error| format!("无法读取上次分类：{error}。可重新完整分类。"))
 }
 
 #[tauri::command]
@@ -1115,6 +1117,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(payload).unwrap(),
             serde_json::json!({ "run_id": 42, "stage": { "kind": "preparing" } })
+        );
+    }
+
+    #[test]
+    fn 自动复制事件与收尾区分且仅携带阶段标识() {
+        let payload = ProgressPayload {
+            run_id: 42,
+            stage: ScanStage::CopyingOutput,
+        };
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::json!({ "run_id": 42, "stage": { "kind": "copying-output" } })
         );
     }
 

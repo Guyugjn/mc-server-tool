@@ -2,12 +2,11 @@
 
 use crate::{
     AppState,
-    output::{OutputPlan, OutputPreview, OutputReport, PreparedCopy},
+    output::{OutputPlan, OutputPreview, OutputReport, PreparedCopy, RequestedProfile},
 };
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
-use triage_core::ModProfile;
 
 #[derive(Deserialize)]
 pub struct OutputRequest {
@@ -22,7 +21,7 @@ static PREVIEW_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 fn prepare_batch(
     state: &AppState,
     request: OutputRequest,
-    requested: &[ModProfile],
+    requested: &[RequestedProfile],
     dry_run: bool,
 ) -> Result<(OutputPlan, Vec<PreparedCopy>), String> {
     crate::validate::openable_path(&request.mods_dir)
@@ -39,8 +38,12 @@ fn prepare_batch(
         request.overwrite,
         dry_run,
     )?;
-    let batch =
-        crate::output::prepare(&plan, &saved, requested, super::scan::current_scan_run_id())?;
+    let batch = crate::output::prepare_requested(
+        &plan,
+        &saved,
+        requested,
+        super::scan::current_scan_run_id(),
+    )?;
     Ok((plan, batch))
 }
 
@@ -48,7 +51,7 @@ fn prepare_batch(
 pub async fn preview_output(
     app: tauri::AppHandle,
     request: OutputRequest,
-    profiles: Vec<ModProfile>,
+    profiles: Vec<RequestedProfile>,
 ) -> Result<OutputPreview, String> {
     let slot = PREVIEW_SLOT
         .try_acquire()
@@ -72,17 +75,23 @@ pub async fn apply_output(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     request: OutputRequest,
-    profiles: Vec<ModProfile>,
+    profiles: Vec<RequestedProfile>,
 ) -> Result<OutputReport, String> {
-    let apply_guard = crate::ApplyRunningGuard::try_acquire(state.apply_running())
-        .ok_or("上一次复制还没结束，请等它完成或先点「停止」。")?;
-    let scan_guard = crate::ScanRunningGuard::try_acquire(state.scan_running())
-        .ok_or("正在分类或执行其他任务，请稍后重新预览并复制。")?;
+    let resources = crate::acquire_operation([
+        (
+            state.apply_running(),
+            "上一次复制还没结束，请等它完成或先点「停止」。",
+        ),
+        (
+            state.scan_running(),
+            "正在分类或执行其他任务，请稍后重新预览并复制。",
+        ),
+    ])?;
     state.apply_cancel().store(false, Ordering::SeqCst);
     let cancel = std::sync::Arc::clone(state.apply_cancel());
 
     tokio::task::spawn_blocking(move || {
-        let (_apply_guard, _scan_guard) = (apply_guard, scan_guard);
+        let _resources = resources;
         let state = app.state::<AppState>();
         let (plan, batch) = prepare_batch(&state, request, &profiles, false)?;
         let report = crate::output::apply(

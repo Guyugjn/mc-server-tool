@@ -57,6 +57,7 @@ mod manifest;
 mod output;
 pub(crate) mod pack_import;
 mod path_probe;
+mod path_safety;
 // 公开出去供 examples/验证取色.rs 复核推导结果，通过 cargo run --example 验证取色 运行。
 // 应用内部仍然通过 `crate::palette` 使用它，不构成额外 API 承诺。
 pub mod palette;
@@ -112,6 +113,7 @@ pub struct AppState {
     data_dir: PathBuf,
     /// 日志系统不可写时的用户可见说明。
     logging_warning: Option<String>,
+    runtime_log_warning: logging::RuntimeLogWarning,
     /// 扫描结果与缓存的存储
     store: store::Store,
     /// 分类取消与自动复制提交边界。
@@ -163,6 +165,8 @@ pub struct AppState {
     /// 而日志只有开发者会去看。存进状态里，前端有一个查询命令可以拿到它，
     /// 从而给出「重试」入口。
     init_error: Mutex<Option<InitFailure>>,
+    cache_init_error: Mutex<Option<InitFailure>>,
+    cache_init_lock: tokio::sync::Mutex<()>,
 
     /// 自适应配色的缓存：`(缓存键, 推导结果)`。
     ///
@@ -468,6 +472,26 @@ impl AppState {
         Ok(())
     }
 
+    async fn prepare_query_cache(&self) -> Result<(), String> {
+        let _serial = self.cache_init_lock.lock().await;
+        let http = self.http()?;
+        let result = http
+            .cache()
+            .prepare_disk()
+            .await
+            .map_err(|error| error.to_string());
+        let mut failure = self
+            .cache_init_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *failure = result.as_ref().err().map(|detail| InitFailure {
+            stage: "准备缓存目录".into(),
+            detail: detail.clone(),
+            at: triage_config::now_iso8601(),
+        });
+        result
+    }
+
     /// 记一条初始化失败，供前端查询。
     fn record_init_failure(&self, stage: &str, detail: &str) {
         let failure = InitFailure {
@@ -499,7 +523,11 @@ impl AppState {
                 at: triage_config::now_iso8601(),
             });
         }
-        self.init_error.lock().ok().and_then(|g| g.clone())
+        self.init_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.cache_init_error.lock().ok().and_then(|g| g.clone()))
     }
 
     /// 清掉失败记录（重试成功后调用）。
@@ -519,16 +547,10 @@ impl AppState {
     }
 }
 
-/// 扫描进行中的标志守卫。
-///
-/// 用 RAII 而不是手写「开头 set true、结尾 set false」：扫描有多条提前返回
-/// 的路径（目录不存在、HTTP 客户端构造失败、取消），
-/// 任何一个提前返回漏了复位，缓存管理就会永久拒绝清理，而用户看不到原因。
-/// Drop 会在**任何**退出路径上复位，包括 panic unwind。
-pub struct ScanRunningGuard(Arc<AtomicBool>);
+/// 从任务开始到实际收尾保留独占权；提前返回也会自动释放。
+pub struct OperationGuard(Arc<AtomicBool>);
 
-impl ScanRunningGuard {
-    /// 进入「扫描进行中」状态。
+impl OperationGuard {
     pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
@@ -536,50 +558,24 @@ impl ScanRunningGuard {
     }
 }
 
-impl Drop for ScanRunningGuard {
+impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
-/// 「构建进行中」的 RAII 守卫。
-///
-/// 与 `ScanRunningGuard` 同一套理由（多条提前返回路径，任何一条漏了复位
-/// 都会让后续构建被永久拒绝）。区别是这里用 `compare_exchange` **抢占**：
-/// 抢不到说明已经有一次构建在跑，调用方据此返回可读错误，
-/// 而不是让两个 `build_server` 并发写同一个目录。
-pub struct BuildRunningGuard(Arc<AtomicBool>);
+pub type ScanRunningGuard = OperationGuard;
+pub type BuildRunningGuard = OperationGuard;
+pub type ApplyRunningGuard = OperationGuard;
 
-impl BuildRunningGuard {
-    /// 尝试进入「构建进行中」。已被占用时返回 `None`。
-    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| Self(Arc::clone(flag)))
-    }
-}
-
-impl Drop for BuildRunningGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-/// 「落地复制进行中」的 RAII 守卫。语义与 `BuildRunningGuard` 相同。
-pub struct ApplyRunningGuard(Arc<AtomicBool>);
-
-impl ApplyRunningGuard {
-    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| Self(Arc::clone(flag)))
-    }
-}
-
-impl Drop for ApplyRunningGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
+/// 将一条操作所需的资源作为一个组合尝试获取。占用失败时已获取的前缀立即释放。
+fn acquire_operation<const N: usize>(
+    resources: [(&Arc<AtomicBool>, &'static str); N],
+) -> Result<Vec<OperationGuard>, &'static str> {
+    resources
+        .into_iter()
+        .map(|(resource, message)| OperationGuard::try_acquire(resource).ok_or(message))
+        .collect()
 }
 
 /* ───────────────────────── 数据目录 ───────────────────────── */
@@ -847,6 +843,7 @@ pub fn run() {
                 background_lock: Mutex::new(()),
                 data_dir: data_dir.clone(),
                 logging_warning: log.failure_message.clone(),
+                runtime_log_warning: log.runtime_warning.clone(),
                 store: store::Store::new(&data_dir),
                 scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
                 scan_running: Arc::new(AtomicBool::new(false)),
@@ -859,6 +856,8 @@ pub fn run() {
                 classify_log: classify_log::ClassifyLog::new(),
                 http: Mutex::new(http),
                 init_error: Mutex::new(None),
+                cache_init_error: Mutex::new(None),
+                cache_init_lock: tokio::sync::Mutex::new(()),
                 palette_cache: Mutex::new(None),
             };
 
@@ -883,35 +882,13 @@ pub fn run() {
                 let started = Instant::now();
 
                 let state = app_for_init.state::<AppState>();
-                let cache_dir = state.cache_dir();
-                let result = tokio::task::spawn_blocking(move || {
-                    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())
-                })
-                .await;
-
-                match result {
-                    Ok(Ok(())) => {
-                        tracing::info!(
-                            ms_since_start = startup_ms(),
-                            cost_ms = started.elapsed().as_millis() as u64,
-                            "后台初始化：缓存目录已就绪"
-                        );
-                        if let Ok(http) = state.http() {
-                            http.cache().prepare_disk().await;
-                        }
-                    }
-                    Ok(Err(detail)) => {
-                        tracing::error!(%detail, "后台初始化失败：缓存目录");
-                        app_for_init
-                            .state::<AppState>()
-                            .record_init_failure("准备缓存目录", &detail);
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "后台初始化失败：缓存目录任务异常");
-                        app_for_init
-                            .state::<AppState>()
-                            .record_init_failure("准备缓存目录", &format!("任务异常：{e}"));
-                    }
+                match state.prepare_query_cache().await {
+                    Ok(()) => tracing::info!(
+                        ms_since_start = startup_ms(),
+                        cost_ms = started.elapsed().as_millis() as u64,
+                        "后台初始化：缓存目录已就绪"
+                    ),
+                    Err(detail) => tracing::warn!(%detail, "后台初始化：磁盘查询缓存未就绪"),
                 }
             });
 
@@ -1133,6 +1110,7 @@ pub(crate) fn config_test_state(root: &Path) -> AppState {
         background_lock: Mutex::new(()),
         data_dir: root.to_path_buf(),
         logging_warning: None,
+        runtime_log_warning: logging::RuntimeLogWarning::default(),
         store: store::Store::new(root),
         scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
         scan_running: Arc::new(AtomicBool::new(false)),
@@ -1145,6 +1123,8 @@ pub(crate) fn config_test_state(root: &Path) -> AppState {
         classify_log: classify_log::ClassifyLog::new(),
         http: Mutex::new(None),
         init_error: Mutex::new(None),
+        cache_init_error: Mutex::new(None),
+        cache_init_lock: tokio::sync::Mutex::new(()),
         palette_cache: Mutex::new(None),
     }
 }
@@ -1152,6 +1132,34 @@ pub(crate) fn config_test_state(root: &Path) -> AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 组合任务占用失败时释放之前的资源() {
+        let first = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            acquire_operation([(&first, "第一项"), (&busy, "第二项")]),
+            Err("第二项")
+        ));
+        assert!(!first.load(Ordering::SeqCst));
+        assert!(busy.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn 磁盘缓存未恢复时网络重试不隐藏故障() {
+        let root = tempfile::tempdir().unwrap();
+        let state = config_test_state(root.path());
+        let cache = state.cache_dir();
+        std::fs::write(&cache, b"existing").unwrap();
+        state.retry_http_init().unwrap();
+        assert!(state.prepare_query_cache().await.is_err());
+        assert_eq!(state.init_failure().unwrap().stage, "准备缓存目录");
+        state.retry_http_init().unwrap();
+        assert!(state.init_failure().is_some());
+        std::fs::remove_file(&cache).unwrap();
+        state.prepare_query_cache().await.unwrap();
+        assert!(state.init_failure().is_none());
+    }
 
     #[tokio::test]
     async fn 延迟发布旧有效期不能覆盖新配置并影响旧客户端() {
@@ -1170,6 +1178,7 @@ mod tests {
             background_lock: Mutex::new(()),
             data_dir: root.clone(),
             logging_warning: None,
+            runtime_log_warning: logging::RuntimeLogWarning::default(),
             store: store::Store::new(&root),
             scan_cancel: Arc::new(commands::scan::ScanCancellation::default()),
             scan_running: Arc::new(AtomicBool::new(false)),
@@ -1182,6 +1191,8 @@ mod tests {
             classify_log: classify_log::ClassifyLog::new(),
             http: Mutex::new(Some(Arc::new(client))),
             init_error: Mutex::new(None),
+            cache_init_error: Mutex::new(None),
+            cache_init_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(None),
         };
         let old = state.http().unwrap();

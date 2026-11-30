@@ -19,6 +19,7 @@
 //!    文件路径对排障必要（要能对上是哪个 jar），因此保留。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,21 @@ use serde::{Deserialize, Serialize};
 /// 取 20000：几百个模组 × 每模组约 10 条（读取、各来源查询、裁决）在
 /// 一万条上下，留一倍余量；按每条约 200 字节估算，峰值内存约 4 MB。
 pub const MAX_ENTRIES: usize = 20_000;
+
+/// 锁中毒只告警一次，避免每个模组都刷一条运行日志。
+static LOG_POISON_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn recover_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !LOG_POISON_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("分类日志锁曾中毒，已恢复数据；本轮日志可能缺少崩溃瞬间的一条");
+            }
+            poisoned.into_inner()
+        }
+    }
+}
 
 /// 单个字段的最大字符数。日志是为了读，不是为了完整转储。
 const MAX_FIELD_CHARS: usize = 500;
@@ -139,7 +155,7 @@ impl ClassifyLog {
         source: &str,
         message: impl Into<String>,
     ) -> Option<ClassifyLogEntry> {
-        let mut state = self.inner.lock().ok()?;
+        let mut state = recover_lock(&self.inner);
         if state.run_id != Some(run_id) {
             return None;
         }
@@ -179,9 +195,7 @@ impl ClassifyLog {
         to_seq: Option<u64>,
         metadata_only: bool,
     ) -> LogSnapshot {
-        let Ok(state) = self.inner.lock() else {
-            return LogSnapshot::default();
-        };
+        let state = recover_lock(&self.inner);
         let total = state.entries.len() as u64;
         let next_seq = state.next_seq;
         let first_seq = next_seq - total;
@@ -610,5 +624,31 @@ mod tests {
         assert_eq!(lines[0]["type"], "metadata");
         assert_eq!(lines[0]["total"], 1);
         assert_eq!(lines[1]["message"], "命中");
+    }
+
+    #[test]
+    fn 锁中毒后恢复记录而不是静默清空() {
+        let log = ClassifyLog::new();
+        log.reset(1);
+        let poisoned = log.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.inner.lock().expect("首次加锁应成功");
+            panic!("模拟持锁线程崩溃");
+        })
+        .join();
+
+        let entry = log.push(
+            1,
+            LogLevel::Info,
+            LogCategory::Scan,
+            "",
+            "",
+            "",
+            "中毒后仍应写入",
+        );
+        assert!(entry.is_some(), "锁中毒恢复后应继续记录");
+        let snapshot = log.snapshot();
+        assert_eq!(snapshot.run_id, Some(1));
+        assert_eq!(snapshot.total, 1);
     }
 }

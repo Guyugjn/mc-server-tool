@@ -13,6 +13,7 @@ pub mod sanitize;
 
 pub use limited::{PreparedReader, open_limited_archive};
 
+use std::cmp::Reverse;
 use std::io::{Read, Seek};
 use std::path::Path;
 
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use triage_core::Loader;
 
 pub use probes::default_probes;
+use probes::forge::{FORGE_ENTRY_PATH, NEOFORGE_ENTRY_PATH, valid_mod_id};
 
 /// 读取 jar 时可能出的问题。
 #[derive(Debug, thiserror::Error)]
@@ -268,6 +270,19 @@ enum EntryError {
     TooLarge(u64),
 }
 
+struct MetadataCandidate {
+    score: u32,
+    probe_index: usize,
+    metadata: RawMetadata,
+    actual_name: String,
+}
+
+impl MetadataCandidate {
+    fn rank(&self) -> (u32, Reverse<usize>) {
+        (self.score, Reverse(self.probe_index))
+    }
+}
+
 /// 打开一个 jar 并读取元数据。
 ///
 /// ## 为什么不是「第一个解析成功就返回」
@@ -285,16 +300,19 @@ enum EntryError {
 ///
 /// 所以现在：**收集全部成功的结果，按信息量择优**。信息量用
 /// [`metadata_score`] 打分（有 ID 比没 ID 强，有展示名再加分）。
-/// 这样既修掉遮蔽，也不依赖各探测器的自检是否严格。
+/// 如果领先结果来自现代 Forge 系的两份描述符之一，优先采用身份有效的
+/// NeoForge 主模组；其身份无效时仍可回退到身份有效的 Forge。其他格式的
+/// 比较不受此规则影响。
 pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, ArchiveError> {
     let file = std::fs::File::open(path)?;
     let mut archive = open_limited_archive(file)?;
 
     let mut warnings = Vec::new();
-    // (信息量, 元数据, 命中的条目路径)
-    let mut best: Option<(u32, RawMetadata, String)> = None;
+    let mut neoforge: Option<MetadataCandidate> = None;
+    let mut forge = None;
+    let mut other = None;
 
-    for probe in probes {
+    for (probe_index, probe) in probes.iter().enumerate() {
         // zip 里的路径可能带前缀（有些打包工具会把内容套一层目录），
         // 所以按后缀匹配而不是精确相等
         let Some(actual_name) = find_entry(&mut archive, probe.entry_path()) else {
@@ -369,14 +387,43 @@ pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, Arc
             continue;
         }
 
-        // 严格大于才替换：同分时保留**先命中**的那个，与探测器的顺序一致
-        // （顺序本身表达优先级：neoforge.mods.toml 先于 mods.toml）。
-        if best.as_ref().is_none_or(|(cur, _, _)| score > *cur) {
-            best = Some((score, meta, actual_name));
+        let candidate = MetadataCandidate {
+            score,
+            probe_index,
+            metadata: meta,
+            actual_name,
+        };
+        let best = match (probe.entry_path(), candidate.metadata.loader) {
+            (NEOFORGE_ENTRY_PATH, Loader::NeoForge) => &mut neoforge,
+            (FORGE_ENTRY_PATH, Loader::Forge) => &mut forge,
+            _ => &mut other,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|current| candidate.rank() > current.rank())
+        {
+            *best = Some(candidate);
         }
     }
 
-    if let Some((_, mut meta, actual_name)) = best {
+    // 先维持跨格式的原始评分，再消解两份现代 Forge 系描述符的优先级。
+    let forge_family_rank = neoforge
+        .iter()
+        .chain(forge.iter())
+        .map(MetadataCandidate::rank)
+        .max();
+    let other_rank = other.as_ref().map(MetadataCandidate::rank);
+    let best = if forge_family_rank > other_rank {
+        pick_forge_descriptor(neoforge, forge)
+    } else {
+        other
+    };
+    if let Some(MetadataCandidate {
+        metadata: mut meta,
+        actual_name,
+        ..
+    }) = best
+    {
         // 探测器不负责填 origin，由这里统一补上实际命中的路径
         meta.origin = Some(actual_name);
         // 嵌套模组只数不展开：它们随宿主 jar 一起走，不需要单独判定，
@@ -417,6 +464,25 @@ pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, Arc
         metadata: meta,
         warnings,
     })
+}
+
+fn pick_forge_descriptor(
+    neoforge: Option<MetadataCandidate>,
+    forge: Option<MetadataCandidate>,
+) -> Option<MetadataCandidate> {
+    match (neoforge, forge) {
+        (Some(neo), Some(forge)) => {
+            // 优先级只依据主 ID；名称、描述等字段仍可按原规则降级恢复。
+            if valid_mod_id(&neo.metadata.mod_id)
+                || (!valid_mod_id(&forge.metadata.mod_id) && neo.rank() > forge.rank())
+            {
+                Some(neo)
+            } else {
+                Some(forge)
+            }
+        }
+        (neo, forge) => neo.or(forge),
+    }
 }
 
 /// 给一份元数据打「信息量」分，用于在多个探测器的结果里择优。

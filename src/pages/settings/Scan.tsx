@@ -37,6 +37,7 @@ function toDays(id: TtlId): number {
 
 export function ScanSettings() {
   const config = useApp((s) => s.config);
+  const configError = useApp((s) => s.configError);
   const setRecheck = useApp((s) => s.setRecheck);
   const patchConfig = useApp((s) => s.patchConfig);
   const notify = useApp((s) => s.notify);
@@ -123,21 +124,6 @@ export function ScanSettings() {
     ttlOptions.push({ id: "custom", label: t("scan.cache.custom", { seconds: config.cache_ttl_secs }) });
   }
 
-  async function changeTtl(id: TtlId) {
-    const days = toDays(id);
-    try {
-      const secs = await api.setCacheTtl(days);
-      // 后端返回落盘后的真实秒数。同步进前端 config：
-      // 配置是整份覆盖写盘的，不同步的话下一次 patchConfig 会把它改回旧值。
-      await patchConfig((c) => {
-        c.cache_ttl_secs = secs;
-      });
-      notify.success(t("notice.configSaved"));
-    } catch (e) {
-      notify.error(t("error.saveFailed", { detail: formatUserError(e) }));
-    }
-  }
-
   async function doClear() {
     setClearing(true);
     setCacheError(null);
@@ -183,6 +169,11 @@ export function ScanSettings() {
       </SettingGroup>
 
       <SettingGroup title={t("scan.cache.title")} description={t("scan.cache.desc")}>
+        {configError && (
+          <div className="settings-block" role="alert">
+            <Callout tone="warning" icon={<AlertTriangle size={12} />}>{t("error.saveFailed", { detail: configError })}</Callout>
+          </div>
+        )}
         <SettingRow title={<span className="scan-cache-heading">
           <Database size={12} aria-hidden />
           {t("scan.cache.ttl")}
@@ -191,7 +182,9 @@ export function ScanSettings() {
           <div className="scan-choice-group" role="group" aria-label={t("scan.cache.ttl")}>
             {ttlOptions.map(({ id, label }) => (
               <ScanChoice key={id} label={label} selected={ttlValue === id} custom={id === "custom"}
-                onClick={() => { if (id !== "custom") void changeTtl(id); }} />
+                onClick={() => {
+                  if (id !== "custom") void patchConfig((c) => { c.cache_ttl_secs = toDays(id) * 86400; });
+                }} />
             ))}
           </div>
         } />
@@ -205,6 +198,18 @@ export function ScanSettings() {
               : t("common.dash")}
           </span>
         } />
+        {/*
+          内存缓存读不到时把原因说出来。
+
+          ⚠ 不能把这种情况显示成「0 条」：那会让人以为缓存是空的（甚至以为
+          清缓存生效了），而真实原因（HTTP 客户端没建起来）只在启动横幅里出现过。
+          这个字段由后端在网络组件初始化失败时给出；旧后端没有该字段时不显示。
+        */}
+        {cache?.memory_error && (
+          <div className="settings-block">
+            <Callout tone="warning" icon={<AlertTriangle size={12} />}>{cache.memory_error}</Callout>
+          </div>
+        )}
         <SettingRow title={t("scan.cache.location")} description={<span className="selectable font-mono">{cache?.dir ?? t("common.dash")}</span>}
           controls={<Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} disabled={!IN_TAURI || !cache?.dir}
             onClick={() => { if (cache?.dir) void openPathSafe(cache.dir); }}>

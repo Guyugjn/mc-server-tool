@@ -798,15 +798,8 @@ pub struct Config {
 
     /// 单次扫描的并发上限（旧字段，保留兼容；实际读取 `scan.concurrency`）
     pub worker_limit: usize,
-    /// 缓存有效期，秒。
-    ///
-    /// ⚠ **这是实际生效的那个值，不是 `Cache::with_default_ttl()`。**
-    /// `make_http_client` 用 `Cache::with_disk(Duration::from_secs(ttl_secs), …)`
-    /// 构造缓存，所以改默认 TTL 必须**同时**改这里，否则改了个寂寞。
-    ///
-    /// 2026-11-05 用户要求「同一个模组缓存三天」，7 天 → 3 天。
-    /// 与它配套的是缓存键带版本号（`CacheKey::with_version`）：
-    /// 版本变了立刻重查，不必等这三天。
+    /// 应用缓存有效期（秒）。缺省为 30 天，保留已保存的显式值。
+    /// 查询键包含版本，版本变化后不复用旧版本的结果。
     pub cache_ttl_secs: u64,
 
     pub ui: UiConfig,
@@ -856,7 +849,7 @@ impl Default for Config {
             output: OutputConfig::default(),
             rules: RuleSet::default(),
             worker_limit: 4,
-            cache_ttl_secs: 3 * 24 * 3600,
+            cache_ttl_secs: 30 * 24 * 3600,
             ui: UiConfig::default(),
             paths: PathConfig::default(),
             scan: ScanConfig::default(),
@@ -1002,6 +995,19 @@ pub struct ConfigStore {
     path: PathBuf,
     load_failure: std::sync::Mutex<Option<String>>,
     observed_existing: std::sync::atomic::AtomicBool,
+    revision: std::sync::Mutex<ConfigRevision>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigRevision {
+    Unobserved,
+    Missing,
+    Present(sha2::digest::Output<sha2::Sha256>),
+}
+
+fn config_revision(bytes: &[u8]) -> ConfigRevision {
+    use sha2::Digest;
+    ConfigRevision::Present(sha2::Sha256::digest(bytes))
 }
 
 impl ConfigStore {
@@ -1010,6 +1016,7 @@ impl ConfigStore {
             path: path.into(),
             load_failure: std::sync::Mutex::new(None),
             observed_existing: std::sync::atomic::AtomicBool::new(false),
+            revision: std::sync::Mutex::new(ConfigRevision::Unobserved),
         }
     }
 
@@ -1050,16 +1057,23 @@ impl ConfigStore {
 
     /// 只有初次缺失可直接使用默认配置；已有文件读取或解析错误必须可见。
     pub fn try_load(&self) -> Result<Config, ConfigLoadError> {
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = self.read_config();
         *self
             .load_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             result.as_ref().err().map(std::string::ToString::to_string);
-        result
+        result.map(|(config, observed)| {
+            *revision = observed;
+            config
+        })
     }
 
-    fn read_config(&self) -> Result<Config, ConfigLoadError> {
+    fn read_config(&self) -> Result<(Config, ConfigRevision), ConfigLoadError> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 self.observed_existing
@@ -1075,7 +1089,7 @@ impl ConfigStore {
                     && std::fs::symlink_metadata(&self.path)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {
-                    return Ok(Config::default());
+                    return Ok((Config::default(), ConfigRevision::Missing));
                 }
                 return Err(ConfigLoadError::Read {
                     path: self.path.clone(),
@@ -1112,7 +1126,7 @@ impl ConfigStore {
                 } else {
                     Theme::Dark
                 };
-                Ok(cfg)
+                Ok((cfg, config_revision(text.as_bytes())))
             }
             Err(source) => Err(ConfigLoadError::Parse {
                 path: self.path.clone(),
@@ -1172,6 +1186,10 @@ impl ConfigStore {
     /// 兼容入口：明确备份并移除原路径后，解除故障写入保护。
     /// 完整出厂重置应使用 `commit_reset_after_backup`，仅在默认配置落盘成功后解除保护。
     pub fn allow_reset_after_backup(&self) {
+        *self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ConfigRevision::Unobserved;
         self.observed_existing
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self
@@ -1188,15 +1206,35 @@ impl ConfigStore {
         if let Some(detail) = self.load_failure() {
             return Err(ConfigError::LoadBlocked(detail));
         }
-        // 保存前也检查原件，覆盖运行期间才损坏或变为不可读的配置。
-        self.try_load()
-            .map_err(|error| ConfigError::LoadBlocked(error.to_string()))?;
-        self.write_config(config)
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = self.lock_writer()?;
+        // 必须在跨进程锁内重新读取旧版本，且不把它误记为本进程已载入的版本。
+        let (_, on_disk) = self.read_config().map_err(|error| {
+            let message = error.to_string();
+            *self
+                .load_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
+            ConfigError::LoadBlocked(message)
+        })?;
+        if *revision != ConfigRevision::Unobserved && *revision != on_disk {
+            return Err(ConfigError::ConcurrentChange);
+        }
+        *revision = self.write_config(config)?;
+        Ok(())
     }
 
     /// 原件已备份且其余重置清理成功后，安全替换配置；失败保留原件与故障保护。
     pub fn commit_reset_after_backup(&self, config: &Config) -> Result<(), ConfigError> {
-        self.write_config(config)?;
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = self.lock_writer()?;
+        *revision = self.write_config(config)?;
         *self
             .load_failure
             .lock()
@@ -1204,27 +1242,58 @@ impl ConfigStore {
         Ok(())
     }
 
-    fn write_config(&self, config: &Config) -> Result<(), ConfigError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+    fn parent_dir(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    fn lock_writer(&self) -> Result<std::fs::File, ConfigError> {
+        use std::fs::{OpenOptions, TryLockError};
+        std::fs::create_dir_all(self.parent_dir())?;
+        // 锁文件不存放配置，不截断、不删除；持锁范围包括版本核对与发布。
+        let path = self.path.with_extension("json.write-lock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(std::io::Error::other("配置写锁不是普通文件").into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(3).custom_flags(0x0020_0000);
+        }
+        let lock = options.open(path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(std::io::Error::other("配置写锁不是普通文件").into());
+        }
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(TryLockError::WouldBlock) => Err(ConfigError::WriterBusy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn write_config(&self, config: &Config) -> Result<ConfigRevision, ConfigError> {
+        use std::io::Write;
         let mut normalized = config.clone();
         normalized.ui.normalize_appearance();
         normalized.normalize_client_list_source();
-        let text = serde_json::to_string_pretty(&normalized)
+        let text = serde_json::to_vec_pretty(&normalized)
             .map_err(|e| ConfigError::Serialize(e.to_string()))?;
-
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
+        let mut file = tempfile::NamedTempFile::new_in(self.parent_dir())?;
+        file.write_all(&text)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path).map_err(|error| error.error)?;
         self.observed_existing
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
+        Ok(config_revision(&text))
     }
 }
 
@@ -1248,6 +1317,12 @@ pub enum ConfigLoadError {
 pub enum ConfigError {
     #[error("配置加载故障尚未解决，禁止覆盖原件：{0}")]
     LoadBlocked(String),
+
+    #[error("同一数据目录的另一个窗口正在保存设置，等待片刻后重试")]
+    WriterBusy,
+
+    #[error("配置已被其他窗口或程序更新，本次未覆盖；请重启以读取最新设置后重试")]
+    ConcurrentChange,
 
     #[error("写入配置失败：{0}")]
     Io(#[from] std::io::Error),
@@ -1469,6 +1544,18 @@ mod tests {
         let store = ConfigStore::new(std::env::temp_dir().join("不存在的目录/配置.json"));
         let cfg = store.load();
         assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.cache_ttl_secs, 2_592_000);
+    }
+
+    #[test]
+    fn 缓存只对缺省值使用三十天() {
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.cache_ttl_secs, 2_592_000);
+        for saved in [259_200, 604_800, 604_801, 7_776_000] {
+            let config: Config =
+                serde_json::from_value(serde_json::json!({ "cache_ttl_secs": saved })).unwrap();
+            assert_eq!(config.cache_ttl_secs, saved);
+        }
     }
 
     #[test]
@@ -1483,6 +1570,33 @@ mod tests {
         assert_eq!(back.scan.concurrency, 8);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 并发配置写入拒绝过期版本并保留旧的暂存文件() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ConfigStore::default_location(dir.path());
+        let second = ConfigStore::default_location(dir.path());
+        let mut older = first.try_load().unwrap();
+        let mut newer = second.try_load().unwrap();
+        let existing = first.path().with_extension("json.tmp");
+        std::fs::write(&existing, "不属于新保存的旧文件").unwrap();
+
+        let lock = first.lock_writer().unwrap();
+        assert!(matches!(second.save(&newer), Err(ConfigError::WriterBusy)));
+        drop(lock);
+        newer.scan.concurrency = 7;
+        second.save(&newer).unwrap();
+        older.scan.concurrency = 8;
+        assert!(matches!(
+            first.save(&older),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert_eq!(first.try_load().unwrap().scan.concurrency, 7);
+        assert_eq!(
+            std::fs::read_to_string(existing).unwrap(),
+            "不属于新保存的旧文件"
+        );
     }
 
     #[test]

@@ -1,13 +1,14 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Bound;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use redb::backends::FileBackend;
 use redb::{
     CompactionMode, ConcurrencyMode, Database, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableHandle, TransactionError, WriteTransaction,
+    ReadableTableMetadata, Table, TableDefinition, TableHandle, TransactionError, WriteTransaction,
 };
 
 use super::files::{Access, Folder, MAX_SCANNED_FILES, remove_legacy};
@@ -20,6 +21,7 @@ const ROWS: TableDefinition<u64, (u64, u32, &[u8])> =
     TableDefinition::new("query_response_rows_v1");
 const AGE: TableDefinition<(u64, u32, u64), u64> = TableDefinition::new("query_response_age_v1");
 const LEGACY_SEEN: TableDefinition<u64, ()> = TableDefinition::new("query_response_legacy_seen_v1");
+const USAGE: TableDefinition<(), (u64, u64)> = TableDefinition::new("query_response_usage_v1");
 const MAGIC: [u8; 9] = *b"redb\x1a\x0a\xa9\x0d\x0a";
 const DATABASE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SOFT_FILE_LIMIT: u64 = 4 * MAX_DISK_BYTES;
@@ -129,76 +131,210 @@ fn read_legacy(
     }))
 }
 
-#[derive(Default)]
+type AgeKey = (u64, u32, u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DiskBudget {
-    entries: usize,
+    entries: u64,
     bytes: u64,
 }
 
 impl DiskBudget {
-    fn fits(&self, size: u64) -> bool {
-        self.entries < MAX_DISK_ENTRIES && self.bytes.saturating_add(size) <= MAX_DISK_BYTES
+    fn fits(self, size: u64) -> bool {
+        self.entries < MAX_DISK_ENTRIES as u64
+            && size <= MAX_ENTRY_BYTES as u64
+            && self
+                .bytes
+                .checked_add(size)
+                .is_some_and(|sum| sum <= MAX_DISK_BYTES)
     }
 
-    fn add(&mut self, size: u64) {
-        self.entries += 1;
-        self.bytes += size;
-    }
-}
-
-fn prune(
-    tx: &WriteTransaction,
-    now: SystemTime,
-    ttl: Duration,
-    replace: Option<u64>,
-) -> Result<DiskBudget> {
-    let mut index = tx.open_table(AGE).map_err(redb::Error::from)?;
-    let mut rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-    let mut budget = DiskBudget::default();
-    let mut expired = Vec::new();
-    for row in index.iter().map_err(redb::Error::from)? {
-        let (key, len) = row.map_err(redb::Error::from)?;
-        let (seconds, nanos, digest) = key.value();
-        let size = len.value();
-        if expired.len() + budget.entries >= MAX_DISK_ENTRIES || size > MAX_ENTRY_BYTES as u64 {
+    fn add(&mut self, size: u64) -> Result<()> {
+        if !self.fits(size) {
             return Err(other("查询缓存索引超过上限"));
         }
-        if replace == Some(digest) || !fresh((seconds, nanos), now, ttl) {
-            expired.push((seconds, nanos, digest));
-        } else {
-            budget.add(size);
+        self.entries += 1;
+        self.bytes += size;
+        Ok(())
+    }
+
+    fn remove(&mut self, size: u64) -> Result<()> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(inconsistent_usage)?;
+        self.bytes = self
+            .bytes
+            .checked_sub(size)
+            .ok_or_else(inconsistent_usage)?;
+        Ok(())
+    }
+}
+
+fn inconsistent_usage() -> Error {
+    other("查询缓存记录、索引与用量不一致")
+}
+
+struct Records<'tx> {
+    rows: Table<'tx, u64, (u64, u32, &'static [u8])>,
+    age: Table<'tx, AgeKey, u64>,
+    usage: Table<'tx, (), (u64, u64)>,
+    budget: DiskBudget,
+}
+
+impl<'tx> Records<'tx> {
+    fn open(tx: &'tx WriteTransaction) -> Result<Self> {
+        let rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
+        let age = tx.open_table(AGE).map_err(redb::Error::from)?;
+        let usage = tx.open_table(USAGE).map_err(redb::Error::from)?;
+        let count = age.len().map_err(redb::Error::from)?;
+        if count > MAX_DISK_ENTRIES as u64 || rows.len().map_err(redb::Error::from)? != count {
+            return Err(inconsistent_usage());
         }
-    }
-    for key in expired {
-        index.remove(key).map_err(redb::Error::from)?;
-        rows.remove(key.2).map_err(redb::Error::from)?;
-    }
-    Ok(budget)
-}
-
-fn insert(tx: &WriteTransaction, digest: u64, time: Timestamp, bytes: &[u8]) -> Result<()> {
-    let mut index = tx.open_table(AGE).map_err(redb::Error::from)?;
-    let mut rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-    rows.insert(digest, (time.0, time.1, bytes))
-        .map_err(redb::Error::from)?;
-    index
-        .insert((time.0, time.1, digest), bytes.len() as u64)
-        .map_err(redb::Error::from)?;
-    Ok(())
-}
-
-fn evict_for(tx: &WriteTransaction, budget: &mut DiskBudget, new_size: u64) -> Result<()> {
-    let mut index = tx.open_table(AGE).map_err(redb::Error::from)?;
-    let mut rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-    while !budget.fits(new_size) {
-        let Some((key, len)) = index.pop_first().map_err(redb::Error::from)? else {
-            return Err(other("查询缓存淘汰时索引与用量不一致"));
+        let budget = if let Some(usage) = usage.get(()).map_err(redb::Error::from)? {
+            let (entries, bytes) = usage.value();
+            if entries != count || bytes > MAX_DISK_BYTES || bytes > count * MAX_ENTRY_BYTES as u64
+            {
+                return Err(inconsistent_usage());
+            }
+            DiskBudget { entries, bytes }
+        } else {
+            // 旧库首次写入才重建，并与本次写入原子提交。验证原记录，但不改其时间和正文。
+            let mut budget = DiskBudget::default();
+            for indexed in age.iter().map_err(redb::Error::from)? {
+                let (key, size) = indexed.map_err(redb::Error::from)?;
+                let (seconds, nanos, digest) = key.value();
+                let row = rows.get(digest).map_err(redb::Error::from)?;
+                if nanos >= 1_000_000_000
+                    || !row.is_some_and(|row| {
+                        let (row_sec, row_nanos, body) = row.value();
+                        (row_sec, row_nanos) == (seconds, nanos)
+                            && body.len() as u64 == size.value()
+                    })
+                {
+                    return Err(inconsistent_usage());
+                }
+                budget.add(size.value())?;
+            }
+            budget
         };
-        rows.remove(key.value().2).map_err(redb::Error::from)?;
-        budget.entries -= 1;
-        budget.bytes -= len.value();
+        Ok(Self {
+            rows,
+            age,
+            usage,
+            budget,
+        })
     }
-    Ok(())
+
+    fn save_usage(&mut self) -> Result<()> {
+        self.usage
+            .insert((), (self.budget.entries, self.budget.bytes))
+            .map_err(redb::Error::from)?;
+        Ok(())
+    }
+
+    fn timestamp(&self, digest: u64) -> Result<Option<Timestamp>> {
+        Ok(self
+            .rows
+            .get(digest)
+            .map_err(redb::Error::from)?
+            .map(|row| {
+                let (seconds, nanos, _) = row.value();
+                (seconds, nanos)
+            }))
+    }
+
+    fn remove(&mut self, key: AgeKey) -> Result<()> {
+        let size = self
+            .age
+            .remove(key)
+            .map_err(redb::Error::from)?
+            .ok_or_else(inconsistent_usage)?
+            .value();
+        let row = self
+            .rows
+            .remove(key.2)
+            .map_err(redb::Error::from)?
+            .ok_or_else(inconsistent_usage)?;
+        let (seconds, nanos, body) = row.value();
+        if (seconds, nanos) != (key.0, key.1)
+            || body.len() as u64 != size
+            || size > MAX_ENTRY_BYTES as u64
+        {
+            return Err(inconsistent_usage());
+        }
+        self.budget.remove(size)
+    }
+
+    fn prune(&mut self, now: SystemTime, ttl: Duration) -> Result<usize> {
+        let mut expired = Vec::new();
+        let mut append = |range: redb::Range<'_, AgeKey, u64>| -> Result<()> {
+            for row in range {
+                if expired.len() as u64 >= self.budget.entries {
+                    return Err(inconsistent_usage());
+                }
+                expired.push(row.map_err(redb::Error::from)?.0.value());
+            }
+            Ok(())
+        };
+        if let Some((seconds, nanos)) = stamp(now) {
+            if let Some((seconds, nanos)) = now.checked_sub(ttl).and_then(stamp) {
+                // 等于有效期的记录仍有效，边界前的键才过期。
+                append(
+                    self.age
+                        .range(..(seconds, nanos, u64::MIN))
+                        .map_err(redb::Error::from)?,
+                )?;
+            }
+            // 系统时钟回拨后，未来记录仍按原规则视为失效。
+            append(
+                self.age
+                    .range((
+                        Bound::Excluded((seconds, nanos, u64::MAX)),
+                        Bound::Unbounded,
+                    ))
+                    .map_err(redb::Error::from)?,
+            )?;
+        } else {
+            // 当前时间早于纪元时，库中的所有记录都来自未来。
+            append(self.age.iter().map_err(redb::Error::from)?)?;
+        }
+        let visited = expired.len();
+        for key in expired {
+            self.remove(key)?;
+        }
+        Ok(visited)
+    }
+
+    fn insert(&mut self, digest: u64, time: Timestamp, bytes: &[u8]) -> Result<()> {
+        let size = bytes.len() as u64;
+        self.budget.add(size)?;
+        if self
+            .rows
+            .insert(digest, (time.0, time.1, bytes))
+            .map_err(redb::Error::from)?
+            .is_some()
+            || self
+                .age
+                .insert((time.0, time.1, digest), size)
+                .map_err(redb::Error::from)?
+                .is_some()
+        {
+            return Err(inconsistent_usage());
+        }
+        Ok(())
+    }
+
+    fn evict_for(&mut self, new_size: u64) -> Result<()> {
+        while !self.budget.fits(new_size) {
+            let oldest = self
+                .age
+                .first()
+                .map_err(redb::Error::from)?
+                .ok_or_else(inconsistent_usage)?
+                .0
+                .value();
+            self.remove(oldest)?;
+        }
+        Ok(())
+    }
 }
 
 impl Store {
@@ -223,6 +359,10 @@ impl Store {
                 tx.open_table(ROWS).map_err(redb::Error::from)?;
                 tx.open_table(AGE).map_err(redb::Error::from)?;
                 tx.open_table(LEGACY_SEEN).map_err(redb::Error::from)?;
+                tx.open_table(USAGE)
+                    .map_err(redb::Error::from)?
+                    .insert((), (0, 0))
+                    .map_err(redb::Error::from)?;
                 tx.commit().map_err(redb::Error::from)?;
                 db.close().map_err(redb::Error::from)?;
                 stage.as_file().sync_all()?;
@@ -275,28 +415,31 @@ impl Store {
         {
             let tx = database.begin_read().map_err(redb::Error::from)?;
             let tables = tx.list_tables().map_err(redb::Error::from)?;
-            let mut count = 0;
+            let mut has_usage = false;
             for table in tables {
-                if table.name() != ROWS.name()
+                if table.name() == USAGE.name() {
+                    has_usage = true;
+                } else if table.name() != ROWS.name()
                     && table.name() != AGE.name()
                     && table.name() != LEGACY_SEEN.name()
                 {
                     return Err(other("查询缓存库包含未知表，未修改"));
                 }
-                count += 1;
             }
-            if count != 3
-                || tx
-                    .list_multimap_tables()
-                    .map_err(redb::Error::from)?
-                    .next()
-                    .is_some()
+            if tx
+                .list_multimap_tables()
+                .map_err(redb::Error::from)?
+                .next()
+                .is_some()
             {
                 return Err(other("查询缓存库的表结构无法识别，未修改"));
             }
             tx.open_table(ROWS).map_err(redb::Error::from)?;
             tx.open_table(AGE).map_err(redb::Error::from)?;
             tx.open_table(LEGACY_SEEN).map_err(redb::Error::from)?;
+            if has_usage {
+                tx.open_table(USAGE).map_err(redb::Error::from)?;
+            }
         }
         Ok((database, file))
     }
@@ -307,6 +450,30 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        Self::prepare_in_folder(folder, path, ttl)
+    }
+
+    pub(super) fn prepare_writable(path: &Path, ttl: Duration) -> Result<Option<Self>> {
+        let folder = Folder::open(path, true)?;
+        let store = Self::prepare_in_folder(folder, path, ttl)?;
+        if store.is_none() {
+            // 没有库可验证时，实际测试同目录的暂存文件权限，但不建立空库。
+            Folder::open(path, false)?.stage()?.close()?;
+        }
+        Ok(store)
+    }
+
+    pub(super) fn verify_writable(&self) -> Result<()> {
+        // 核验目录中的库仍能读写打开，并且跨进程写锁可取得。不提交探测事务。
+        self.folder
+            .file(OsStr::new(QUERY_DATABASE_FILE), Access::Database)?;
+        begin_write(&self.database)?
+            .abort()
+            .map_err(redb::Error::from)?;
+        Ok(())
+    }
+
+    fn prepare_in_folder(folder: Folder, path: &Path, ttl: Duration) -> Result<Option<Self>> {
         let names = folder
             .entries()?
             .take(MAX_SCANNED_FILES)
@@ -351,7 +518,8 @@ impl Store {
         self.check_space()?;
         let tx = begin_write(&self.database)?;
         let now = SystemTime::now();
-        let mut budget = prune(&tx, now, ttl, None)?;
+        let mut records = Records::open(&tx)?;
+        records.prune(now, ttl)?;
         let mut committed = Vec::new();
         for legacy in batch {
             if !fresh(legacy.time, now, ttl) {
@@ -362,15 +530,14 @@ impl Store {
                 .get(legacy.digest)
                 .map_err(redb::Error::from)?
                 .is_some();
-            let rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-            let exists = rows
+            let exists = records
+                .rows
                 .get(legacy.digest)
                 .map_err(redb::Error::from)?
                 .map(|row| {
                     let (seconds, nanos, bytes) = row.value();
                     (seconds, nanos) >= legacy.time || bytes == legacy.bytes
                 });
-            drop(rows);
             if already_migrated
                 || seen.len().map_err(redb::Error::from)? >= MAX_SCANNED_FILES as u64
             {
@@ -387,13 +554,14 @@ impl Store {
                 continue;
             }
             let size = legacy.bytes.len() as u64;
-            if budget.fits(size) {
-                insert(&tx, legacy.digest, legacy.time, &legacy.bytes)?;
+            if records.budget.fits(size) {
+                records.insert(legacy.digest, legacy.time, &legacy.bytes)?;
                 seen.insert(legacy.digest, ()).map_err(redb::Error::from)?;
-                budget.add(size);
                 committed.push(legacy);
             }
         }
+        records.save_usage()?;
+        drop(records);
         tx.commit().map_err(redb::Error::from)?;
         for entry in committed {
             if let Err(error) = remove_legacy(entry.file) {
@@ -416,7 +584,10 @@ impl Store {
             drop(table);
             drop(tx);
             let tx = begin_write(&self.database)?;
-            prune(&tx, SystemTime::now(), ttl, None)?;
+            let mut records = Records::open(&tx)?;
+            records.prune(SystemTime::now(), ttl)?;
+            records.save_usage()?;
+            drop(records);
             tx.commit().map_err(redb::Error::from)?;
             return Ok(None);
         };
@@ -457,17 +628,24 @@ impl Store {
         let timestamp = stamp(time).ok_or_else(|| other("查询缓存写入时间无效"))?;
         self.check_space()?;
         let tx = begin_write(&self.database)?;
-        let mut budget = prune(&tx, SystemTime::now(), ttl, Some(digest))?;
-        evict_for(&tx, &mut budget, value.len() as u64)?;
-        insert(&tx, digest, timestamp, value.as_bytes())?;
+        let mut records = Records::open(&tx)?;
+        records.prune(SystemTime::now(), ttl)?;
+        if let Some((seconds, nanos)) = records.timestamp(digest)? {
+            records.remove((seconds, nanos, digest))?;
+        }
+        records.evict_for(value.len() as u64)?;
+        records.insert(digest, timestamp, value.as_bytes())?;
+        records.save_usage()?;
+        drop(records);
         tx.commit().map_err(redb::Error::from)?;
         Ok(())
     }
 
     pub(super) fn invalidate(&self, digest: u64, expected: &str, ttl: Duration) -> Result<()> {
         let tx = begin_write(&self.database)?;
-        let mut rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-        let record = rows
+        let mut records = Records::open(&tx)?;
+        let record = records
+            .rows
             .get(digest)
             .map_err(redb::Error::from)?
             .and_then(|row| {
@@ -476,12 +654,9 @@ impl Store {
                     .then_some((seconds, nanos, digest))
             });
         if let Some(key) = record {
-            rows.remove(digest).map_err(redb::Error::from)?;
-            tx.open_table(AGE)
-                .map_err(redb::Error::from)?
-                .remove(key)
-                .map_err(redb::Error::from)?;
-            drop(rows);
+            records.remove(key)?;
+            records.save_usage()?;
+            drop(records);
             tx.commit().map_err(redb::Error::from)?;
         }
         Ok(())
@@ -490,20 +665,19 @@ impl Store {
     fn clear_database(&mut self, report: &mut CacheClearReport) -> Result<()> {
         let before = self.file.metadata()?.len();
         let tx = begin_write(&self.database)?;
-        let (mut count, mut bytes) = (0u64, 0u64);
-        {
-            let mut rows = tx.open_table(ROWS).map_err(redb::Error::from)?;
-            rows.retain(|_, (_, _, value)| {
-                count += 1;
-                bytes = bytes.saturating_add(value.len() as u64);
-                false
-            })
+        let mut records = Records::open(&tx)?;
+        let budget = records.budget;
+        records
+            .rows
+            .retain(|_, _| false)
             .map_err(redb::Error::from)?;
-            tx.open_table(AGE)
-                .map_err(redb::Error::from)?
-                .retain(|_, _| false)
-                .map_err(redb::Error::from)?;
-        }
+        records
+            .age
+            .retain(|_, _| false)
+            .map_err(redb::Error::from)?;
+        records.budget = DiskBudget::default();
+        records.save_usage()?;
+        drop(records);
         if report.failed_files == 0 {
             tx.open_table(LEGACY_SEEN)
                 .map_err(redb::Error::from)?
@@ -511,8 +685,8 @@ impl Store {
                 .map_err(redb::Error::from)?;
         }
         tx.commit().map_err(redb::Error::from)?;
-        report.disk_entries += count;
-        report.disk_logical_bytes += bytes;
+        report.disk_entries += budget.entries;
+        report.disk_logical_bytes += budget.bytes;
         let compact = self
             .database
             .compact(CompactionMode::Balanced)

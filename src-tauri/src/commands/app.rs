@@ -41,14 +41,21 @@ pub async fn reset_all_data(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _scan = crate::ScanRunningGuard::try_acquire(state.scan_running())
-        .ok_or("扫描仍在进行，结束后再恢复出厂设置。")?;
-    let _build = crate::BuildRunningGuard::try_acquire(state.build_running())
-        .ok_or("构建仍在进行，结束后再恢复出厂设置。")?;
-    let _apply = crate::ApplyRunningGuard::try_acquire(state.apply_running())
-        .ok_or("复制仍在进行，结束后再恢复出厂设置。")?;
-    let _import = crate::BuildRunningGuard::try_acquire(state.import_running())
-        .ok_or("整合包仍在导入，结束后再恢复出厂设置。")?;
+    let _resources = crate::acquire_operation([
+        (state.scan_running(), "扫描仍在进行，结束后再恢复出厂设置。"),
+        (
+            state.build_running(),
+            "构建仍在进行，结束后再恢复出厂设置。",
+        ),
+        (
+            state.apply_running(),
+            "复制仍在进行，结束后再恢复出厂设置。",
+        ),
+        (
+            state.import_running(),
+            "整合包仍在导入，结束后再恢复出厂设置。",
+        ),
+    ])?;
     reset_data_state(&state).await?;
 
     // 3) 窗口状态：在插件的 app_config_dir 下，与数据目录不是同一个地方。
@@ -82,6 +89,10 @@ async fn reset_data_state(state: &AppState) -> Result<(), String> {
         .backup_before_reset()
         .map_err(|error| format!("配置原件备份失败，未执行重置：{error}"))?;
     clear_cache_state(state).await?;
+    let data_dir = state.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || crate::credentials::clear_curseforge_credential(&data_dir))
+        .await
+        .map_err(|error| format!("移除本机凭据任务未完成：{error}"))??;
     remove_reset_data(state.data_dir())?;
     let (_, _, result) = crate::persist_config_change(
         &state.config_cache,
@@ -142,12 +153,11 @@ fn remove_reset_data(dir: &std::path::Path) -> Result<(), String> {
 }
 
 /// 出厂重置的用户文件范围；配置最后替换，日志单独保留。
-pub(super) fn reset_data_files() -> [&'static str; 4] {
+pub(super) fn reset_data_files() -> [&'static str; 3] {
     [
         "config.json",
         "last-result.json",
         crate::clientlist::LIST_FILE_NAME,
-        crate::credentials::FILE_NAME,
     ]
 }
 
@@ -174,7 +184,14 @@ pub fn app_info(state: State<'_, AppState>) -> AppInfo {
         version: triage_core::VERSION.to_string(),
         platform: std::env::consts::OS.to_string(),
         data_dir: state.data_dir().display().to_string(),
-        logging_warning: state.logging_warning.clone(),
+        logging_warning: match (
+            state.logging_warning.as_deref(),
+            state.runtime_log_warning.current(),
+        ) {
+            (Some(startup), Some(runtime)) => Some(format!("{startup}\n{runtime}")),
+            (Some(startup), None) => Some(startup.to_owned()),
+            (None, runtime) => runtime,
+        },
     }
 }
 
@@ -287,24 +304,25 @@ pub fn init_status(state: State<'_, AppState>) -> InitStatus {
 ///
 /// 返回 `true` 表示这次成功了。前端据此清掉错误提示。
 ///
-/// **不重试缓存目录**：那是一个 `create_dir_all`，失败原因几乎只有权限，
-/// 重试同样是失败，只会让用户反复点。真要修必须先改权限。
+/// 网络就绪后重新核验磁盘缓存；仍不可写时保持降级状态。
 #[tauri::command]
-pub fn retry_init(state: State<'_, AppState>) -> bool {
+pub async fn retry_init(state: State<'_, AppState>) -> Result<bool, String> {
     if let Err(error) = state.retry_config_load() {
         state.set_init_failure("读取配置", &error);
-        return false;
+        return Ok(false);
     }
-    match state.retry_http_init() {
+    if let Err(error) = state.retry_http_init() {
+        state.set_init_failure("初始化网络客户端", &error);
+        return Ok(false);
+    }
+    match state.prepare_query_cache().await {
         Ok(()) => {
-            tracing::info!("手动重试初始化：网络客户端已就绪");
-            true
+            tracing::info!("手动重试初始化：网络客户端和磁盘缓存已就绪");
+            Ok(true)
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "手动重试初始化失败");
-            // 失败原因也要更新，否则界面上会一直显示旧的原因
-            state.set_init_failure("初始化网络客户端", &e);
-            false
+        Err(error) => {
+            tracing::warn!(%error, "手动重试初始化：磁盘缓存仍不可用");
+            Ok(false)
         }
     }
 }
@@ -413,6 +431,11 @@ fn save_config_state(state: &AppState, config: triage_config::Config) -> Result<
     // 并发：0 会让扫描一个模组都查不动，上限与 `effective_concurrency` 保持一致。
     config.scan.concurrency = config.scan.concurrency.clamp(1, 32);
 
+    // 端口：0 会让服务端绑定操作系统分配的随机端口，用户与朋友都连不上，
+    // 而启动验证用的临时属性本来就是 server-port=0，不会替用户发现这个问题。
+    // u16 已覆盖 65535 上限，这里只需兜住 0。
+    config.server.properties.port = config.server.properties.port.max(1);
+
     state.try_mutate_config(|current| replace_settings(current, config))?;
     Ok(())
 }
@@ -453,7 +476,13 @@ mod tests {
         let original = state.config();
         state.config.save(&original).unwrap();
         let bytes = std::fs::read(state.config.path()).unwrap();
-        std::fs::create_dir(state.config.path().with_extension("json.tmp")).unwrap();
+        let lock_path = state.config.path().with_extension("json.write-lock");
+        let occupied = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        occupied.try_lock().unwrap();
         let mut incoming = original.clone();
         incoming.ui.background.opacity = 0.17;
         assert!(save_config_state(&state, incoming.clone()).is_err());
@@ -462,7 +491,7 @@ mod tests {
             original.ui.background.opacity
         );
         assert_eq!(std::fs::read(state.config.path()).unwrap(), bytes);
-        std::fs::remove_dir(state.config.path().with_extension("json.tmp")).unwrap();
+        drop(occupied);
         save_config_state(&state, incoming).unwrap();
         assert_eq!(state.config().ui.background.opacity, 0.17);
         assert_eq!(state.config.try_load().unwrap().ui.background.opacity, 0.17);
@@ -616,7 +645,7 @@ mod tests {
         std::fs::write(&path, "{损坏配置").unwrap();
         let state = crate::config_test_state(&root);
         let original_failure = state.config.load_failure();
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        std::fs::create_dir(path.with_extension("json.write-lock")).unwrap();
         assert!(
             reset_data_state(&state)
                 .await
@@ -626,7 +655,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{损坏配置");
         assert_eq!(state.config.load_failure(), original_failure);
         assert_eq!(state.config().enabled_sources().len(), 0);
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        std::fs::remove_dir(path.with_extension("json.write-lock")).unwrap();
         reset_data_state(&state).await.unwrap();
         assert!(state.config.load_failure().is_none());
         assert_eq!(

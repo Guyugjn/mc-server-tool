@@ -168,7 +168,7 @@ pub(in crate::installer) fn read_staged(path: &Path) -> Result<File, String> {
     let info = winapi_util::file::information(&file)
         .map_err(|error| format!("无法核验临时文件硬链接数：{error}"))?;
     if !metadata.is_file()
-        || crate::builder::world_is_link(&metadata)
+        || crate::path_safety::is_link_or_reparse(&metadata)
         || info.number_of_links() != 1
     {
         return Err("临时下载文件不是独立的普通文件。".into());
@@ -193,7 +193,7 @@ fn open_directory(path: &Path) -> Result<File, String> {
     let metadata = file
         .metadata()
         .map_err(|e| format!("无法读取下载目录属性：{e}"))?;
-    if crate::builder::world_is_link(&metadata) || !metadata.is_dir() {
+    if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
         return Err(format!("下载目录不是安全的普通目录：{}", path.display()));
     }
     Ok(file)

@@ -1,7 +1,7 @@
 //! 镜像优先、官方备用；退避和全局额度始终由统一客户端管理。
 
 use super::{ModrinthSource, SITE, cancelled};
-use crate::inconclusive_kind;
+use crate::{FetchFailure, fetch_failure, inconclusive_kind};
 use serde::de::DeserializeOwned;
 use triage_core::{Evidence, EvidenceKind};
 use triage_net::{FetchOutcome, HttpClient, throttle::InflightTicket};
@@ -39,7 +39,7 @@ impl ModrinthSource {
         let mut legacy = None;
         let mut notes = Vec::new();
         let mut failure = None;
-        for (index, base) in [&self.mirror, &self.official].into_iter().enumerate() {
+        for (index, base) in self.bases.iter().enumerate() {
             if ticket.is_closed() {
                 return Err(cancelled());
             }
@@ -76,25 +76,29 @@ impl ModrinthSource {
                         notes: Vec::new(),
                     });
                 }
-                Ok(FetchOutcome::NotFound) => notes.push(format!("{endpoint}未找到此记录")),
-                Ok(FetchOutcome::RateLimited { retry_after }) => {
-                    notes.push(format!(
-                        "{endpoint}：{}",
-                        triage_net::rate_limit_reason(retry_after)
-                    ));
-                    failure = Some(EvidenceKind::RateLimited);
-                }
-                Ok(FetchOutcome::Failed(reason)) => {
-                    notes.push(format!("{endpoint}请求未完成：{reason}"));
-                    failure = Some(EvidenceKind::NetworkError);
-                }
                 Ok(FetchOutcome::FromCache(_)) => {
+                    // 缓存里没有可解析的响应体：这段数据不能当真
                     notes.push(format!("{endpoint}未返回可解析的缓存数据"));
                     failure = Some(EvidenceKind::NetworkError);
                 }
-                Err(error) => {
-                    notes.push(format!("{endpoint}请求异常：{error}"));
-                    failure = Some(EvidenceKind::NetworkError);
+                other => {
+                    let classified = fetch_failure(&other).expect("成功分支已在上方处理");
+                    match &classified {
+                        // 这个端点没有这条记录，不改写前一个端点的失败性质
+                        FetchFailure::NotFound => notes.push(format!("{endpoint}未找到此记录")),
+                        FetchFailure::RateLimited { reason } => {
+                            notes.push(format!("{endpoint}：{reason}"));
+                            failure = Some(classified.kind());
+                        }
+                        FetchFailure::Failed { reason } => {
+                            notes.push(format!("{endpoint}请求未完成：{reason}"));
+                            failure = Some(classified.kind());
+                        }
+                        FetchFailure::Error { message } => {
+                            notes.push(format!("{endpoint}请求异常：{message}"));
+                            failure = Some(classified.kind());
+                        }
+                    }
                 }
             }
         }

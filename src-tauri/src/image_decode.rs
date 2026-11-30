@@ -94,6 +94,31 @@ pub fn decode_sample(bytes: &[u8]) -> Option<DecodedImage> {
     })
 }
 
+/// 为旧版已安装、尚无缩略图的壁纸补一份 256px 侧车；失败只影响下次启动再解码。
+fn write_thumbnail(path: &Path, sample: &DecodedImage) {
+    let thumb = path.with_extension("thumb.png");
+    let Some(image) = image::RgbImage::from_raw(
+        u32::from(sample.width),
+        u32::from(sample.height),
+        sample.pixels.clone(),
+    ) else {
+        return;
+    };
+    let _ = image.save(thumb);
+}
+
+fn thumbnail_is_fresh(source: &Path) -> bool {
+    let thumb = source.with_extension("thumb.png");
+    let (Ok(source_meta), Ok(thumb_meta)) = (std::fs::metadata(source), std::fs::metadata(&thumb))
+    else {
+        return false;
+    };
+    match (source_meta.modified(), thumb_meta.modified()) {
+        (Ok(source_time), Ok(thumb_time)) => thumb_time >= source_time,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct WallpaperCache {
     entry: Option<(CacheKey, Option<Arc<DecodedImage>>)>,
@@ -119,18 +144,37 @@ impl WallpaperCache {
 static WALLPAPER: LazyLock<Mutex<WallpaperCache>> =
     LazyLock::new(|| Mutex::new(WallpaperCache::default()));
 
-/// 配色、标题栏、正文和诊断共享同一份缩略 RGB；失败同样缓存。
-pub fn wallpaper(path: &Path) -> Option<Arc<DecodedImage>> {
+fn wallpaper_from(path: &Path, sample_path: &Path) -> Option<Arc<DecodedImage>> {
     let mut cache = WALLPAPER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = CacheKey::from_path(path)?;
     cache.get_or_load(key.clone(), || {
-        let bytes = read_bounded(path).ok()?;
+        let bytes = read_bounded(sample_path).ok()?;
         let image = decode_sample(&bytes)?;
+        // 从原图回退时顺手补一份缩略图，下一次启动直接读小图。
+        if sample_path == path {
+            write_thumbnail(path, &image);
+        }
         // 读取期间被替换时不发布与键不对应的像素。
         (CacheKey::from_path(path)? == key).then_some(image)
     })
+}
+
+/// 配色、标题栏、正文和诊断共享同一份缩略 RGB；失败同样缓存。
+#[cfg(test)]
+pub fn wallpaper(path: &Path) -> Option<Arc<DecodedImage>> {
+    wallpaper_from(path, path)
+}
+
+/// 背景图专用：优先读安装时生成的 256px 缩略图，避免为小样本解码整张原图。
+pub fn wallpaper_optimized(path: &Path) -> Option<Arc<DecodedImage>> {
+    let sample_path = if thumbnail_is_fresh(path) {
+        path.with_extension("thumb.png")
+    } else {
+        path.to_owned()
+    };
+    wallpaper_from(path, &sample_path)
 }
 
 #[cfg(test)]

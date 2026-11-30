@@ -68,9 +68,9 @@ const INSTALL_LOG_NAME: &str = "加载器安装日志.txt";
 const OFFICIAL_LOG_NAME: &str = "官方加载器安装日志.txt";
 
 fn ordinary_log(path: &Path) -> bool {
-    crate::builder::reject_world_link_ancestors(path).is_ok()
+    crate::path_safety::reject_link_ancestors(path).is_ok()
         && std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && !crate::builder::world_is_link(&meta))
+            .is_ok_and(|meta| meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta))
 }
 
 pub(crate) fn install_log_path(directory: &Path) -> Option<String> {
@@ -86,7 +86,7 @@ pub(crate) async fn record_install_failure(directory: &Path, error: &InstallErro
         return;
     }
     let path = directory.join(INSTALL_LOG_NAME);
-    if let Err(error) = crate::builder::reject_world_link_ancestors(&path) {
+    if let Err(error) = crate::path_safety::reject_link_ancestors(&path) {
         tracing::warn!(%error, "无法安全地保存安装失败信息");
         return;
     }
@@ -1596,7 +1596,7 @@ fn is_version_char(c: char) -> bool {
 
 /// 下载落盘拒绝经过符号链接及重解析点。
 fn supervise_destination(path: &Path) -> Result<(), String> {
-    crate::builder::reject_world_link_ancestors(path)
+    crate::path_safety::reject_link_ancestors(path)
 }
 
 /// 输出目录必须存在且确实是目录。
@@ -1796,7 +1796,7 @@ fn runtime_fingerprint(
     if cancel() {
         return Err(cancelled());
     }
-    crate::builder::reject_world_link_ancestors(path)?;
+    crate::path_safety::reject_link_ancestors(path)?;
     let io_error =
         |error| InstallError::Failed(format!("读取加载器工件 {} 失败：{error}", path.display()));
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1812,7 +1812,7 @@ fn runtime_fingerprint(
     };
     let is_regular = |metadata: &std::fs::Metadata| {
         metadata.is_file()
-            && !crate::builder::world_is_link(metadata)
+            && !crate::path_safety::is_link_or_reparse(metadata)
             && metadata.len() <= MAX_DOWNLOAD_BYTES
     };
     if !is_regular(&metadata) {

@@ -13,8 +13,7 @@ import {
   ArrowRight,
   CheckCircle2,
   FolderOpen,
-  ListFilter,
-  ScanLine,
+  Funnel,
   X,
   XCircle,
 } from "lucide-react";
@@ -27,6 +26,7 @@ import { IN_TAURI } from "../lib/bridge";
 import { checkPath } from "../lib/path-check";
 import { t } from "../i18n";
 import { AppMark } from "./AppMark";
+import { ScanPlay } from "./ScanPlay";
 import { 时长, 缓动 } from "../lib/motion";
 
 const STEPS = [
@@ -36,12 +36,12 @@ const STEPS = [
     desc: t("wizard.step1.desc"),
   },
   {
-    icon: ScanLine,
+    icon: ScanPlay,
     title: t("wizard.step2.title"),
     desc: t("wizard.step2.desc"),
   },
   {
-    icon: ListFilter,
+    icon: Funnel,
     title: t("wizard.step3.title"),
     desc: t("wizard.step3.desc"),
   },
@@ -93,7 +93,7 @@ export function Wizard() {
             className="absolute top-4 right-4 rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-faint hover:text-ink"
             aria-label={t("wizard.skip")}
           >
-            <X size={14} />
+            <X size={14} aria-hidden />
           </button>
 
           <div className="flex items-center gap-2.5">
@@ -115,7 +115,7 @@ export function Wizard() {
               <div key={s.title} className="flex gap-3 py-2.5">
                 <div className="relative flex shrink-0 flex-col items-center">
                   <div className="flex size-7 items-center justify-center rounded-full bg-brand-soft text-brand">
-                    <Icon size={14} />
+                    <Icon size={14} aria-hidden />
                   </div>
                   {i < STEPS.length - 1 && (
                     <div className="mt-1 w-px flex-1 bg-hairline-strong" />
@@ -190,7 +190,7 @@ export function Wizard() {
           <div className="flex-1" />
           <Button
             variant="primary"
-            trailing={<ArrowRight size={12} />}
+            trailing={<ArrowRight size={12} aria-hidden />}
             disabled={!IN_TAURI}
             onClick={async () => {
               const picked = await open({ directory: true, multiple: false });

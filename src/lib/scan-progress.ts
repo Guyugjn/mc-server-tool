@@ -1,9 +1,9 @@
 import type { ScanStage, StageEstimate } from "./types";
 
-type Phase = "preparing" | "enumerating" | "reading" | "online" | "recheck" | "finished" | "finalizing";
+type Phase = "preparing" | "enumerating" | "reading" | "online" | "recheck" | "finished" | "finalizing" | "copying-output";
 type Counter = { done: number; total: number };
 type Sample = { at: number; done: number };
-const phaseOrder: readonly Phase[] = ["preparing", "enumerating", "reading", "online", "recheck", "finished", "finalizing"];
+const phaseOrder: readonly Phase[] = ["preparing", "enumerating", "reading", "online", "recheck", "finished", "finalizing", "copying-output"];
 const SAMPLE_INTERVAL_MS = 1_500;
 const ESTIMATE_UPDATE_MS = 6_000;
 const NO_PROGRESS_MS = 15_000;
@@ -14,6 +14,7 @@ function phaseOf(stage: ScanStage): Phase | undefined {
     case "preparing":
     case "enumerating":
     case "finished":
+    case "copying-output":
     case "finalizing": return stage.kind;
     case "reading-metadata":
     case "local-verdict": return "reading";
@@ -89,7 +90,7 @@ export function createScanProgress(mayGoOnline: boolean, mayRecheck: boolean) {
       if (stage.kind === "querying-source" || stage.kind === "retrying") return null;
       const changed = next !== phase;
       if ("done" in stage && !changed && counter && (stage.total !== counter.total || stage.done <= counter.done)) return null;
-      if (!changed && (stage.kind === "finished" || stage.kind === "finalizing")) return null;
+      if (!changed && (stage.kind === "finished" || stage.kind === "finalizing" || stage.kind === "copying-output")) return null;
       if (changed) {
         counter = null;
         estimate = createStageEstimator();

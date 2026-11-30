@@ -7,6 +7,27 @@ import { formatSize } from "./units";
 const 生产文件 = readdirSync("src", { recursive: true, encoding: "utf8" })
   .filter((文件) => /\.tsx?$/.test(文件) && !文件.includes(".test."));
 
+/**
+ * 读一个源文件里所有 `import … from "x"` 的模块说明符。
+ *
+ * 用语法树而不是正则/字符串匹配：格式化、引号风格、换行、别名都不影响结果，
+ * 查的只是「这个文件到底依赖了谁」这条模块边界事实。
+ */
+function 导入来源(路径: string): string[] {
+  const 语法树 = ts.createSourceFile(
+    路径,
+    readFileSync(路径, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+    路径.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  return 语法树.statements
+    .filter(ts.isImportDeclaration)
+    .map((声明) => 声明.moduleSpecifier)
+    .filter(ts.isStringLiteral)
+    .map((说明) => 说明.text);
+}
+
 describe("前端结构回归", () => {
   it("Motion组件不绕过共享时长与缓动令牌，减少动效允许零时长", () => {
     for (const 文件 of 生产文件.filter((文件) => 文件.endsWith(".tsx"))) {
@@ -17,26 +38,26 @@ describe("前端结构回归", () => {
   });
 
   it("基础UI不反向依赖业务store或桌面bridge", () => {
-    const source = readFileSync("src/components/ui.tsx", "utf8");
-    expect(source).not.toMatch(/from\s+["'][^"']*(?:store\/app|lib\/bridge)["']/);
+    // 用语法树只查「导入了什么」，而不是匹配源码文本：格式化、引号风格、
+    // 换行都不影响结论，真正被禁止的只是这条依赖边。
+    const 说明 = 导入来源("src/components/ui.tsx");
+    expect(说明.some((模块) => /(?:store\/app|lib\/bridge)$/.test(模块))).toBe(false);
   });
 
   it("JVM生成与完整展示引用同一份策略声明", () => {
-    const frontend = readFileSync("src/pages/settings/Server.tsx", "utf8");
-    const backend = readFileSync("crates/triage-config/src/lib.rs", "utf8");
     const policy = JSON.parse(readFileSync("src/lib/jvm-policy.json", "utf8"));
     expect(policy).toEqual({ g1gc_args: ["-XX:+UseG1GC"] });
-    expect(frontend).toContain('import jvmPolicy from "../../lib/jvm-policy.json"');
-    expect(frontend).toContain("jvmPolicy.g1gc_args.map(");
-    expect(frontend).not.toMatch(/g1gc_args\.(?:slice|filter)|PRESET_PREVIEW|previewTail/);
-    expect(backend).toContain('include_str!("../../../src/lib/jvm-policy.json")');
-    expect(backend).toContain("out.extend(JVM_POLICY.g1gc_args.iter().cloned())");
+
+    // 这里只守真正的模块边界：设置页必须从这份共享声明导入，而不是自己抄一份
+    // 常量。渲染结果是否等于声明内容，由 src/pages/settings/Server.test.tsx 的
+    // DOM 断言覆盖；后端展开的同一份参数由 src-tauri/tests/ipc_contract.rs 的
+    // 「jvm_预设来自前端共享策略声明且完整展开」覆盖。
+    expect(导入来源("src/pages/settings/Server.tsx")).toContain("../../lib/jvm-policy.json");
   });
 
-  it("字节展示仅使用统一大小格式化，覆盖四档单位", () => {
-    const 源码 = readFileSync("src/components/DataLocationNotice.tsx", "utf8");
-    expect(源码).not.toContain("formatBytes");
-    expect(源码).toContain('import { formatSize } from "../lib/units"');
+  it("字节展示的统一格式化覆盖四档单位", () => {
+    // 格式化函数的真实行为。数据位置弹窗确实用它，由
+    // src/components/DataLocationNotice.test.tsx 的渲染断言覆盖（1.00 GB / 1.5 KB）。
     expect([formatSize(512), formatSize(1536), formatSize(1024 ** 2), formatSize(1024 ** 3)])
       .toEqual(["512 B", "1.5 KB", "1.0 MB", "1.00 GB"]);
   });

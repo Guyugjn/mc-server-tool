@@ -1,6 +1,6 @@
 //! 生成与依赖预检共用的分类快照、按作用域推导的候选和确认标记。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -31,10 +31,36 @@ pub struct DependencyPreflightReport {
     pub findings: Vec<DependencyPreflightFinding>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SnapshotUse {
+    Build,
+    Dependencies,
+}
+
+impl SnapshotUse {
+    fn purpose(self) -> &'static str {
+        match self {
+            Self::Build => "生成",
+            Self::Dependencies => "核对依赖",
+        }
+    }
+}
+
+pub(super) fn load_effective(
+    store: &crate::store::Store,
+    overrides: &triage_config::OverrideTable,
+) -> Result<SavedResult, String> {
+    store
+        .load_effective_result(overrides)
+        .map_err(|error| format!("读取完整分类结果失败：{error}。请重新完整分类。"))?
+        .ok_or_else(|| "没有可用的完整分类结果，请先完成当前实例的模组分类。".into())
+}
+
 pub(super) fn validate_source(
     client_root: &Path,
     saved: &SavedResult,
-    mismatch: &str,
+    latest_scan: u64,
+    usage: SnapshotUse,
 ) -> Result<PathBuf, String> {
     if saved.cancelled || saved.profiles.is_empty() {
         return Err("分类结果不完整，请先完成当前实例的模组分类。".into());
@@ -43,7 +69,16 @@ pub(super) fn validate_source(
     let mods = crate::path_probe::resolve_path(&client_root.join("mods"))?;
     let source = crate::path_probe::resolve_path(Path::new(&saved.directory))?;
     if source != client && source != mods {
-        return Err(mismatch.into());
+        return Err(format!(
+            "分类目录与当前实例不一致，请重新分类后再{}。",
+            usage.purpose()
+        ));
+    }
+    if latest_scan != 0 && latest_scan != saved.run_id {
+        return Err(format!(
+            "分类结果已失效，请完成本轮分类后重新{}。",
+            usage.purpose()
+        ));
     }
     Ok(client)
 }
@@ -166,42 +201,57 @@ fn retain_required_optional(profiles: &[ModProfile], selected: &mut [bool]) {
     }
 }
 
-pub(super) fn validate_scanned_mods(
-    mods_dir: &std::path::Path,
-    profiles: &[triage_core::ModProfile],
-) -> Result<(), String> {
-    let mut scanned: Vec<_> = profiles
-        .iter()
-        .map(|profile| (profile.file_name.clone(), profile.file_size))
-        .collect();
-    let mut current = Vec::new();
-    let entries = std::fs::read_dir(mods_dir)
-        .map_err(|e| format!("无法检查客户端模组目录，请重新分类：{e}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("无法检查客户端模组目录，请重新分类：{e}"))?;
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("jar"))
-        {
-            continue;
-        }
-        let metadata = std::fs::metadata(&path)
-            .map_err(|e| format!("无法检查模组 {}，请重新分类：{e}", path.display()))?;
-        if metadata.is_file() {
-            current.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                metadata.len(),
-            ));
-        }
+const MODS_CHANGED: &str = "客户端模组文件已变化，请重新分类后再生成。";
+
+pub(super) fn snapshot_files(
+    mods_dir: &Path,
+    expected: &BTreeMap<String, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let entries = crate::scanner::jar_file_names(mods_dir)?;
+    if !entries.iter().eq(expected.keys()) {
+        return Err(MODS_CHANGED.into());
     }
-    scanned.sort_unstable();
-    current.sort_unstable();
-    if scanned != current {
-        return Err("客户端模组文件已变化，请重新分类后再生成。".into());
+    Ok(entries
+        .into_iter()
+        .map(|name| mods_dir.join(name))
+        .collect())
+}
+
+pub(super) fn validate_scanned_mods(
+    mods_dir: &Path,
+    profiles: &[ModProfile],
+) -> Result<(), String> {
+    let entries = crate::scanner::jar_file_names(mods_dir)?;
+    let scanned: std::collections::BTreeMap<_, _> = profiles
+        .iter()
+        .map(|profile| (profile.file_name.as_str(), profile.file_size))
+        .collect();
+    if scanned.len() != profiles.len()
+        || !entries
+            .iter()
+            .map(String::as_str)
+            .eq(scanned.keys().copied())
+    {
+        return Err(MODS_CHANGED.into());
+    }
+    for (name, size) in scanned {
+        let meta = std::fs::metadata(mods_dir.join(name))
+            .map_err(|e| format!("无法检查模组 {name}，请重新分类：{e}"))?;
+        if !meta.is_file() || meta.len() != size {
+            return Err(MODS_CHANGED.into());
+        }
     }
     Ok(())
+}
+
+pub(super) fn validate_current(
+    mods_dir: &Path,
+    profiles: &[ModProfile],
+    expected: &BTreeMap<String, String>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    validate_scanned_mods(mods_dir, profiles)?;
+    validate_snapshot(mods_dir, expected, cancel)
 }
 
 pub(super) fn saved_digests(
@@ -320,11 +370,7 @@ pub(super) fn build_preflight_report(
     overrides: &triage_config::OverrideTable,
     include_unresolved: bool,
 ) -> Result<DependencyPreflightReport, String> {
-    let client = validate_source(
-        client_root,
-        saved,
-        "分类目录与当前实例不一致，请重新分类后再核对依赖。",
-    )?;
+    let client = validate_source(client_root, saved, 0, SnapshotUse::Dependencies)?;
     let effective = crate::store::effective_test_result(saved.clone(), overrides);
     let selection = select_profiles(&effective, include_unresolved, true);
     report_for_selection(&client, &effective, overrides, &selection)

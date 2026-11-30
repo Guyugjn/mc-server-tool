@@ -28,15 +28,16 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
-  Hammer,
+  PenLine,
   RefreshCw,
   Search,
-  Settings2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -66,13 +67,16 @@ import {
   type SideRequirement,
 } from "../lib/types";
 import { filterProfiles, useApp, type SideFilter } from "../store/app";
+import { useVisibleSelection } from "../store/visible-selection";
 import * as api from "../lib/bridge";
 import { IN_TAURI } from "../lib/bridge";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 import { matchesOverride, overrideRecordKey, resolveOverride } from "../lib/override-scope";
 import { 时长, 缓动 } from "../lib/motion";
+import { WorkspaceActiveContext } from "./WorkspaceHost";
 
+const EMPTY_PROFILES: ModProfile[] = [];
 const NAME_COLLATOR = new Intl.Collator("zh-CN");
 const MCMOD_SEARCH_URL = "https://search.mcmod.cn/s";
 
@@ -125,15 +129,17 @@ export function ResultsTable({
   viewOnly?: boolean;
   compactEmpty?: boolean;
 }) {
-  const result = useApp((s) => s.result);
-  const live = useApp((s) => s.live);
-  const scanning = useApp((s) => s.scanning);
-  const filter = useApp((s) => s.filter);
+  const active = useContext(WorkspaceActiveContext);
+  const result = useVisibleSelection(active, (s) => s.result, null);
+  const live = useVisibleSelection(active, (s) => s.live, EMPTY_PROFILES);
+  const scanning = useVisibleSelection(active, (s) => s.scanning, false);
+  const clearingResult = useApp((s) => active && s.clearingResult);
+  const filter = useVisibleSelection(active, (s) => s.filter, "all");
   const setFilter = useApp((s) => s.setFilter);
-  const search = useApp((s) => s.search);
+  const search = useVisibleSelection(active, (s) => s.search, "");
   const setSearch = useApp((s) => s.setSearch);
-  const inspectingId = useApp((s) => s.inspectingId);
-  const config = useApp((s) => s.config);
+  const inspectingId = useVisibleSelection(active, (s) => s.inspectingId, null);
+  const density = useVisibleSelection(active, (s) => s.config?.ui.density ?? "comfortable", "comfortable");
   const recheckPending = useApp((s) => s.recheckPending);
 
   const searchId = useId();
@@ -227,7 +233,6 @@ export function ResultsTable({
     return { all: source.length, "both-sides": both, "display-only": client, "server-optional": optional, unresolved };
   }, [source]);
 
-  const density = config?.ui.density ?? "comfortable";
   /*
    * 行高：**压缩**。
    * 原来是 9px / 5px（comfortable / compact），一屏只能看到十来行；
@@ -265,7 +270,7 @@ export function ResultsTable({
     <div className="results-table flex min-h-0 min-w-0 flex-1 flex-col">
       {!scanning && result?.warnings && result.warnings.length > 0 && (
         <div role="status" className="shrink-0 px-4 py-2">
-          <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+          <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
             <p className="font-medium">{t("results.scanWarnings")}</p>
             <ul className="list-inside list-disc break-words">
               {result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
@@ -325,10 +330,10 @@ export function ResultsTable({
           <Button
             size="sm"
             variant="ghost"
-            icon={<RefreshCw size={12} />}
-            disabled={pendingCount === 0 || scanning}
+            icon={<RefreshCw size={12} aria-hidden />}
+            disabled={pendingCount === 0 || scanning || clearingResult}
             disabledReason={
-              pendingCount === 0
+              clearingResult ? t("task.running") : pendingCount === 0
                 ? t("results.recheckPendingEmpty")
                 : t("results.recheckPendingHint")
             }
@@ -344,7 +349,7 @@ export function ResultsTable({
             id={searchId}
             dense
             ghost
-            leading={<Search size={12} />}
+            leading={<Search size={12} aria-hidden />}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t("table.searchPlaceholder")}
@@ -369,7 +374,7 @@ export function ResultsTable({
                   title={t("common.clearSearch")}
                   className="flex size-6 items-center justify-center rounded-[var(--radius-control)] text-ink-faint transition-colors hover:bg-faint hover:text-ink"
                 >
-                  <X size={12} />
+                  <X size={12} aria-hidden />
                 </button>
               ) : undefined
             }
@@ -705,7 +710,7 @@ function NoMatchState({
 
   return (
     <EmptyState
-      icon={<Search size={20} />}
+      icon={<Search size={20} aria-hidden />}
       title={t("table.noMatch.title")}
       description={description}
       compact
@@ -826,6 +831,7 @@ const Row = memo(function Row({
                 <AlertTriangle
                   size={12}
                   className="shrink-0 text-unsure"
+                  role="img"
                   aria-label={t("table.contestedTitle")}
                 />
               )}
@@ -833,6 +839,7 @@ const Row = memo(function Row({
                 <AlertTriangle
                   size={12}
                   className="shrink-0 text-unsure"
+                  role="img"
                   aria-label={t("table.dependencyWarning")}
                 />
               )}
@@ -955,9 +962,9 @@ export function DetailPanel({
   const clearOverride = useApp((s) => s.clearOverride);
   const revealPath = useApp((s) => s.revealPath);
   const copyFileName = useApp((s) => s.copyFileName);
-  const config = useApp((s) => s.config);
+  const config = useVisibleSelection(active, (s) => s.config, null);
   const notify = useApp((s) => s.notify);
-  const scanning = useApp((s) => s.scanning);
+  const scanning = useVisibleSelection(active, (s) => s.scanning, false);
   const reduce = useReducedMotion();
 
   const headingId = useId();
@@ -1277,7 +1284,7 @@ export function DetailPanel({
 
         {/* ── 2. 改判（含备注） ── */}
         {!viewOnly && profile.mod_id && (
-          <PanelSection icon={<Settings2 size={12} />} title={t("detail.override")}>
+          <PanelSection icon={<PenLine size={12} />} title={t("detail.override")}>
             {effectiveScope && (
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                 <p className="text-micro text-ink-muted">
@@ -1381,12 +1388,12 @@ export function DetailPanel({
 
         {/* ── 3. 快捷操作 ── */}
         {IN_TAURI && (
-          <PanelSection icon={<Hammer size={12} />} title={t("detail.section.actions")}>
+          <PanelSection icon={<Zap size={12} />} title={t("detail.section.actions")}>
             <div className="button-group-surface grid grid-cols-2 gap-1.5">
               <Button
                 size="sm"
                 variant="secondary"
-                icon={<FolderOpen size={12} />}
+                icon={<FolderOpen size={12} aria-hidden />}
                 title={t("detail.revealHint")}
                 // 失败必给原因与下一步：store 的封装内部会推通知
                 onClick={() => void revealPath(profile.file_path)}
@@ -1396,7 +1403,7 @@ export function DetailPanel({
               <Button
                 size="sm"
                 variant="secondary"
-                icon={<Copy size={12} />}
+                icon={<Copy size={12} aria-hidden />}
                 onClick={() => void handleCopyName()}
               >
                 {copied ? t("notice.copiedFileName") : t("common.copyFileName")}
@@ -1508,7 +1515,7 @@ export function DetailPanel({
               「为什么这一条被判得这么保守」的关键解释。 */}
           {profile.warnings.length > 0 && (
             <div className="col-span-full mt-1">
-              <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+              <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
                 <p className="text-micro font-medium">
                   {t("detail.metaWarnings")}
                 </p>

@@ -392,7 +392,7 @@ pub async fn get_adaptive_text(
     // 解码 + 三块区域取样是 CPU 活（一张 7 MB 壁纸约几十毫秒），
     // 放阻塞线程池，不占 tokio 的工作线程。
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let img = crate::image_decode::wallpaper(&path)?;
+        let img = crate::image_decode::wallpaper_optimized(&path)?;
         adaptive_text_from_image(&img, ctx)
     })
     .await;
@@ -453,7 +453,7 @@ pub async fn adaptive_text_diagnostics(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let img = crate::image_decode::wallpaper(&path)?;
+        let img = crate::image_decode::wallpaper_optimized(&path)?;
         Some(decide_surfaces(&img, ctx))
     })
     .await;

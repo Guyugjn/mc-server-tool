@@ -11,44 +11,38 @@
 
 import { create } from "zustand";
 import type {
-  AppInfo,
   BackgroundConfig,
   BuildProgressPayload,
-  BuildResult,
-  LaunchRepairView,
-  ClientInstance,
   Config,
   Density,
-  JavaRuntime,
   ModProfile,
   Notice,
-  OutputPreview,
-  OutputReport,
   ScanResult,
   ScanStage,
   ScanSummary,
-  StageEstimate,
-  SelfCheckReport,
   SideRequirement,
-  SourceView,
   Skin,
   TaskState,
   Theme,
   PaletteTokens,
   UiConfig,
-  OverrideContext,
   PackImportFailure,
   PackImportResult,
+  RequestedProfile,
 } from "../lib/types";
 import { idleTask } from "../lib/types";
-import type { ClassifyLogEntry } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { formatUserError } from "../lib/bridge";
-import { modsDirOf, normalizeDirPath } from "../lib/paths";
+import { modsDirOfInstanceRoot, normalizeDirPath } from "../lib/paths";
 import { isLightSkin } from "../lib/skins";
 import { ClassifyLogBuffer } from "./classify-log";
 import { createScanRowBatch } from "../lib/scan-row-batch";
+import { createScanProgressBatch } from "../lib/scan-progress-batch";
 import { createScanProgress } from "../lib/scan-progress";
+import { createStoreRuntime, resetStoreRuntime } from "./runtime";
+export { filterProfiles, summaryStats } from "./selectors";
+import type { AppState, PackImportRun, RepairSession } from "./app-types";
+export type { ClassifyTab, Module, SettingsTab, SideFilter } from "./app-types";
 import { overrideRecordKey } from "../lib/override-scope";
 import { isCompleteScanFor } from "../lib/flow";
 import { isAppClosing } from "../lib/task-admission";
@@ -56,105 +50,36 @@ import { t } from "../i18n";
 import { isVisualPaused, subscribeVisualPaused } from "../lib/visual-lifecycle";
 import { applyCompactLayout, applyUiScale, DEFAULT_UI_SCALE, normalizeUiScale } from "../lib/ui-scale";
 
-/** 初始配置读取合并，避免 StrictMode 或重试入口并发恢复两份视图。 */
-let initFlight: Promise<void> | null = null;
-type ImportInstanceState =
-  | { status: "idle" | "loading" }
-  | { status: "loaded"; root: string }
-  | { status: "failed"; error: string };
-type PackImportRun = {
-  id: number;
-  started: boolean;
-  finished: boolean;
-  stage: string;
-  cancel: "idle" | "requested" | "waiting" | "accepted";
-  cancelInFlight: boolean;
-};
+const runtime = createStoreRuntime();
 
-let lastImportRun = 0;
-let activePackImport: PackImportRun | null = null;
-/** 背景图请求序号，用于丢弃过期的读取结果 */
-let bgSeq = 0;
-let paletteSeq = 0;
-/** 背景参数请求串行化，避免旧结果覆盖新修改。 */
-let backgroundSaveFlight: Promise<void> | null = null;
-let backgroundEditSeq = 0;
-const appearanceEditSeq = { theme: 0, density: 0, skin: 0, scale: 0 };
-const scaleApplications = new Set<Promise<void>>();
+/** 测试夹具用：复位在途请求、序号与计时器，避免跨用例顺序污染。 */
+export function resetStoreRuntimeForTests() {
+  resetStoreRuntime(runtime);
+}
+
+/** 初始配置读取合并，避免 StrictMode 或重试入口并发恢复两份视图。 */
 
 async function applyTrackedUiScale(percent: unknown): Promise<void> {
   const pending = applyUiScale(percent);
-  scaleApplications.add(pending);
-  try { await pending; } finally { scaleApplications.delete(pending); }
+  runtime.scaleApplications.add(pending);
+  try { await pending; } finally { runtime.scaleApplications.delete(pending); }
 }
-let backgroundSaved: BackgroundConfig | null = null;
-let backgroundFileFlight: Promise<void> | null = null;
-const backgroundWaiting = new Set<Promise<void>>();
 
 /** 选图和重置先完成，再处理期间提交的背景参数。 */
 async function runBackgroundFileOperation(action: () => Promise<void>): Promise<void> {
-  while (backgroundFileFlight) await backgroundFileFlight.catch(() => {});
+  while (runtime.backgroundFileFlight) await runtime.backgroundFileFlight.catch(() => {});
   const flight = action();
-  backgroundFileFlight = flight;
+  runtime.backgroundFileFlight = flight;
   try {
     await flight;
   } finally {
-    if (backgroundFileFlight === flight) backgroundFileFlight = null;
+    if (runtime.backgroundFileFlight === flight) runtime.backgroundFileFlight = null;
   }
 }
-
-/**
- * 客户端实例探测的请求序号。
- *
- * 与 `bgSeq` 同一套用途：探测要读目录、可能还要读 jar 判断加载器，
- * 用户连点两次目录时两次响应顺序不保证，晚到的旧结果会覆盖新选的实例。
- * 只认最后一次。
- */
-let probeSeq = 0;
-/** 手选 Java 的版本号，防止较慢的自动推荐覆盖用户刚做的选择。 */
-let javaSelectionSeq = 0;
-
-/**
- * 通知序号。
- *
- * 用单调递增的整数而不是 `Date.now()`：同一毫秒内连续发两条通知时，
- * 时间戳会相同，React 的 key 就重复了，其中一条会渲染异常。
- */
-let noticeSeq = 0;
 
 /** 通知同时最多显示几条。超出挤掉最旧的 */
 const NOTICE_LIMIT = 3;
 
-/**
- * 本地扫描轮次 token。
- *
- * 见 `runScan` 里 `isCurrent` 的注释：它覆盖「已发起新一轮、但还不知道
- * 后端 run_id」的那段窗口期，光靠 `run_id` 过滤不住。
- */
-let scanToken = 0;
-/** 换轮时立即释放旧队列和订阅；迟到的订阅仍由各轮 finally 回收。 */
-let disposeScanEvents: (() => void) | null = null;
-let buildWarningRun = 0;
-let lastBuildRun = 0;
-let scanStarting = false;
-let buildStarting = false;
-let cancelWarningSequence = 0;
-let scanReady = true;
-let buildReady = true;
-let scanCancelSent = false;
-let buildCancelSent = false;
-
-let outputPreviewSeq = 0;
-type OutputSnapshot = { plan: api.OutputRequest; profiles: ModProfile[] };
-let outputSnapshot: OutputSnapshot | null = null;
-
-/** 分类日志的实时订阅句柄。重新订阅前必须先解绑旧的，否则会重复追加。 */
-let unlistenClassifyLog: (() => void) | null = null;
-let classifyLogGeneration = 0;
-let classifyLogRun: number | null = null;
-let lastClassifyLogRun = 0;
-let classifyLogBuffer = new ClassifyLogBuffer();
-let classifyLogTimer: ReturnType<typeof setTimeout> | null = null;
 const CLASSIFY_LOG_BATCH_MS = 50;
 
 /** 成功通知的自动消失时长。错误通知**不会**自动消失 */
@@ -162,24 +87,6 @@ const NOTICE_SUCCESS_MS = 3000;
 
 /** 配置写盘的合并窗口与待写内容 */
 const CONFIG_SAVE_DEBOUNCE_MS = 300;
-let pendingConfig: Config | null = null;
-let pendingConfigBefore: Config | null = null;
-let configSaveTimer: ReturnType<typeof setTimeout> | null = null;
-/** 正在执行的写盘；关闭窗口必须等它完成，后续整份配置也不能越过它。 */
-let configSaveFlight: Promise<void> | null = null;
-/**
- * 最近一次落盘失败的详情。关闭窗口时要用它决定「是否放行」。
- *
- * 为 null 表示没有未解决的失败。前端在关闭拦截里读它：
- * 有值就问用户「还要关吗」，没值就直接关。
- */
-let lastConfigSaveError: string | null = null;
-/** 失败修改与其原始基线分开保留；界面回滚不等于用户放弃修改。 */
-let failedConfig: { desired: Config; before: Config } | null = null;
-let configRecovering = false;
-/** 配置仍受恢复保护时禁止本地再次排队；网络失败不影响已恢复配置。 */
-let configRecoveryBlocked = false;
-
 /** 只重放失败批次改过的字段，其余字段沿用当前权威状态。 */
 function replayConfigChanges(before: unknown, desired: unknown, current: unknown): unknown {
   if (JSON.stringify(before) === JSON.stringify(desired)) return current;
@@ -198,21 +105,21 @@ function replayConfigChanges(before: unknown, desired: unknown, current: unknown
 }
 
 function retainFailedConfig(desired: Config, before: Config): void {
-  if (!failedConfig) {
-    failedConfig = { desired, before };
+  if (!runtime.failedConfig) {
+    runtime.failedConfig = { desired, before };
     return;
   }
-  const previous = replayConfigChanges(failedConfig.before, failedConfig.desired, before);
-  failedConfig = {
+  const previous = replayConfigChanges(runtime.failedConfig.before, runtime.failedConfig.desired, before);
+  runtime.failedConfig = {
     desired: replayConfigChanges(before, desired, previous) as Config,
-    before: failedConfig.before,
+    before: runtime.failedConfig.before,
   };
 }
 
 /** 把一条错误记下来，供关闭拦截判断。成功落盘时清空 */
 function markConfigSaveError(e: unknown): string {
   const detail = formatUserError(e);
-  lastConfigSaveError = detail;
+  runtime.lastConfigSaveError = detail;
   return detail;
 }
 
@@ -227,72 +134,71 @@ function markConfigSaveError(e: unknown): string {
  * （关闭拦截、显式保存）await 它即可。
  */
 function scheduleConfigSave(next: Config, before: Config): Promise<void> {
-  if (!pendingConfigBefore) pendingConfigBefore = before;
-  pendingConfig = next;
+  if (!runtime.pendingConfigBefore) runtime.pendingConfigBefore = before;
+  runtime.pendingConfig = next;
 
-  if (configSaveTimer !== null) {
-    clearTimeout(configSaveTimer);
-    configSaveTimer = null;
+  if (runtime.configSaveTimer !== null) {
+    clearTimeout(runtime.configSaveTimer);
+    runtime.configSaveTimer = null;
   }
 
   return new Promise<void>((resolve) => {
     // 同一个窗口里的所有调用方共享一次落盘，落盘后统一 resolve。
     // 用模块级数组而不是闭包链：多次调用会覆盖计时器，
     // 若把 resolve 挂在各自的闭包里，被覆盖的那些就永远不会 resolve。
-    scheduledResolvers.push(resolve);
+    runtime.scheduledResolvers.push(resolve);
 
-    configSaveTimer = setTimeout(() => {
-      configSaveTimer = null;
+    runtime.configSaveTimer = setTimeout(() => {
+      runtime.configSaveTimer = null;
       void flushConfigSave();
     }, CONFIG_SAVE_DEBOUNCE_MS);
   });
 }
 
 /** 当前合并窗口里等待通知的 resolve 回调 */
-const scheduledResolvers: (() => void)[] = [];
 
 /** 唤醒所有等待中的调用方。无论成功失败都要唤醒——await 方需要知道「结束了」 */
 function resolveScheduled(): void {
-  const list = scheduledResolvers.slice();
-  scheduledResolvers.length = 0;
+  const list = runtime.scheduledResolvers.slice();
+  runtime.scheduledResolvers.length = 0;
   for (const r of list) r();
 }
 
 /** 把待写的配置真正落盘。页面卸载前、以及关闭窗口前都会调它。 */
 async function flushConfigSave(): Promise<void> {
-  if (scaleApplications.size) {
-    await Promise.allSettled([...scaleApplications]);
+  if (runtime.scaleApplications.size) {
+    await Promise.allSettled([...runtime.scaleApplications]);
     return flushConfigSave();
   }
-  if (configSaveTimer !== null) {
-    clearTimeout(configSaveTimer);
-    configSaveTimer = null;
+  if (runtime.configSaveTimer !== null) {
+    clearTimeout(runtime.configSaveTimer);
+    runtime.configSaveTimer = null;
   }
   // 选图与背景参数也会写配置，整份配置保存必须等它们结束。
-  if (backgroundFileFlight) {
-    await backgroundFileFlight.catch(() => {});
+  if (runtime.backgroundFileFlight) {
+    await runtime.backgroundFileFlight.catch(() => {});
     return flushConfigSave();
   }
-  if (backgroundWaiting.size) {
-    await Promise.all([...backgroundWaiting]);
+  if (runtime.backgroundWaiting.size) {
+    await Promise.all([...runtime.backgroundWaiting]);
     return flushConfigSave();
   }
-  if (backgroundSaveFlight) {
-    await backgroundSaveFlight;
+  if (runtime.backgroundSaveFlight) {
+    await runtime.backgroundSaveFlight;
     return flushConfigSave();
   }
   // 即使排队内容已被取走，写盘仍可能在途；不能把它当成已保存。
-  if (configSaveFlight) {
-    await configSaveFlight;
+  if (runtime.configSaveFlight) {
+    await runtime.configSaveFlight;
     return flushConfigSave();
   }
   // 没有排队的写入就什么都不做。
   // 这一步必须在取 rollback 之前判断：`pendingConfig` 与 `pendingConfigBefore`
   // 是同一次 scheduleConfigSave 里成对写入的，前者为空即代表没排队的写入，
   // 此时后者也必然为空，不能拿去回滚。
-  const scheduled = pendingConfig;
+  const scheduled = runtime.pendingConfig;
   if (!scheduled) {
-    pendingConfigBefore = null;
+    runtime.pendingConfigBefore = null;
     // 没有排队写入也要唤醒等待方，否则 await patchConfig 的调用方会挂住
     resolveScheduled();
     return;
@@ -302,14 +208,14 @@ async function flushConfigSave(): Promise<void> {
   // 关闭窗口时这就是最后一班车。
   // 少了这一句，用户在「拖完滑块立刻关窗」时，计时器还没到期就被
   // 窗口销毁打断了——正是 P0 那条「关闭窗口时异步保存可能丢配置」。
-  if (configSaveTimer !== null) {
-    clearTimeout(configSaveTimer);
-    configSaveTimer = null;
+  if (runtime.configSaveTimer !== null) {
+    clearTimeout(runtime.configSaveTimer);
+    runtime.configSaveTimer = null;
   }
 
-  const rollback = pendingConfigBefore;
-  pendingConfig = null;
-  pendingConfigBefore = null;
+  const rollback = runtime.pendingConfigBefore;
+  runtime.pendingConfig = null;
+  runtime.pendingConfigBefore = null;
 
   // ⚠ 落盘时用的是**内存里的最新配置**，不是 `pendingConfig` 那份快照。
   //
@@ -339,29 +245,43 @@ async function flushConfigSave(): Promise<void> {
   toSave.ui = normalizeAppearance(toSave.ui);
 
   // 每批只唤醒自己的调用方，不能提前结束下一批的 await。
-  const resolvers = scheduledResolvers.splice(0);
-  configSaveFlight = Promise.resolve().then(async () => {
+  const resolvers = runtime.scheduledResolvers.splice(0);
+  runtime.configSaveFlight = Promise.resolve().then(async () => {
     try {
       await api.saveConfig(toSave);
-      lastConfigSaveError = null;
-      failedConfig = null;
-      useApp.setState({ configError: null });
+      runtime.lastConfigSaveError = null;
+      runtime.failedConfig = null;
+      const enabled = new Map(toSave.sources?.map((source) => [source.id, source.enabled]));
+      useApp.setState((state) => ({
+        configError: null,
+        sources: state.sources.map((source) => {
+          const saved = enabled.get(source.id) ?? false;
+          return source.enabled === saved ? source : { ...source, enabled: saved };
+        }),
+      }));
     } catch (e) {
       const detail = markConfigSaveError(e);
-      if (rollback) retainFailedConfig(toSave, rollback);
-      useApp.setState({
-        // 后续操作已产生新配置时，旧请求失败不能覆盖新操作。
-        ...(rollback && useApp.getState().config === latest ? { config: rollback } : {}),
+      if (rollback) {
+        retainFailedConfig(toSave, rollback);
+        // 下一批仍携带未确认的修改；若它也失败，应退回最后成功的配置。
+        if (runtime.pendingConfigBefore) {
+          runtime.pendingConfigBefore = replayConfigChanges(latest, rollback, runtime.pendingConfigBefore) as Config;
+        }
+      }
+      useApp.setState((state) => ({
+        config: rollback && !runtime.pendingConfig && state.config
+          ? replayConfigChanges(latest, rollback, state.config) as Config
+          : state.config,
         configError: detail,
-      });
+      }));
     } finally {
-      configSaveFlight = null;
+      runtime.configSaveFlight = null;
       for (const resolve of resolvers) resolve();
     }
   });
-  await configSaveFlight;
+  await runtime.configSaveFlight;
   // 关闭拦截等待的是整个队列清空，不只是当前这一批。
-  if (pendingConfig) await flushConfigSave();
+  if (runtime.pendingConfig) await flushConfigSave();
 }
 
 /**
@@ -374,13 +294,13 @@ async function flushConfigSave(): Promise<void> {
  * 导出成函数而不是让 App 直接读模块变量，是为了让「判断依据」只有一处。
  */
 export function pendingSaveState(): { hasPending: boolean; error: string | null } {
-  return { hasPending: scaleApplications.size > 0 || pendingConfig !== null || configSaveFlight !== null || backgroundSaveFlight !== null || backgroundFileFlight !== null || backgroundWaiting.size > 0, error: lastConfigSaveError };
+  return { hasPending: runtime.scaleApplications.size > 0 || runtime.pendingConfig !== null || runtime.configSaveFlight !== null || runtime.backgroundSaveFlight !== null || runtime.backgroundFileFlight !== null || runtime.backgroundWaiting.size > 0, error: runtime.lastConfigSaveError };
 }
 
 /** 清掉失败记录。用户明确选择「不保存直接关」时调 */
 export function clearConfigSaveError(): void {
-  lastConfigSaveError = null;
-  failedConfig = null;
+  runtime.lastConfigSaveError = null;
+  runtime.failedConfig = null;
 }
 
 // 关闭窗口前把还没落到磁盘的配置冲一次。
@@ -393,309 +313,6 @@ if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
     void flushConfigSave();
   });
-}
-
-/** 三个主模块 */
-export type Module = "classify" | "build" | "settings";
-
-/** 分类模块内的二级标签 */
-export type ClassifyTab = "flow" | "pick" | "scan" | "results";
-
-/** 设置模块内的二级标签 */
-export type SettingsTab =
-  | "sources"
-  | "scan"
-  | "overrides"
-  | "about"
-  | "paths"
-  | "appearance";
-
-/** 结果表的分类筛选 */
-export type SideFilter = "all" | SideRequirement;
-
-type RepairOperation = "preview" | "apply" | "undo";
-type RepairSession = {
-  runId: number;
-  view: LaunchRepairView | null;
-  busy: RepairOperation | null;
-  error: string | null;
-};
-
-interface AppState {
-  /* ── 基础信息 ── */
-  appInfo: AppInfo | null;
-  config: Config | null;
-  sources: SourceView[];
-  loadingConfig: boolean;
-  configError: string | null;
-
-  /* ── 通知 ── */
-  notices: Notice[];
-  notify: {
-    success: (message: string, action?: Notice["action"]) => void;
-    warning: (message: string, action?: Notice["action"]) => void;
-    error: (message: string, action?: Notice["action"]) => void;
-  };
-  dismissNotice: (id: number) => void;
-
-  taskWarnings: { key: string; kind: "scan" | "build"; detail: string; outcome: "failed" | "cancelled" | "cancelFailed" }[];
-  taskWarningSeen: string[];
-  taskWarningDetails: Record<string, string>;
-  warnTask: (key: string, kind: "scan" | "build", detail: string, outcome?: "failed" | "cancelled" | "cancelFailed") => void;
-  acknowledgeTaskWarning: () => void;
-
-  /* ── 统一的长任务状态（扫描 / 构建 / 复制） ── */
-  scanTask: TaskState;
-  buildTask: TaskState;
-  applyTask: TaskState;
-
-  /* ── 扫描 ── */
-  scanning: boolean;
-  stage: ScanStage | null;
-  progressText: string;
-  progressPercent: number | null;
-  scanRead: number;
-  scanPending: number | null;
-  scanEta: StageEstimate | null;
-  scanEventRunId: number;
-  /** 逐条填充中的实时列表 */
-  live: ModProfile[];
-  result: ScanResult | null;
-  scanError: string | null;
-  selectedDir: string;
-  /** 结果是否来自上次会话（用于提示「这是上次的结果」） */
-  restored: boolean;
-  /**
-   * 未经改判覆盖的原始判定快照。
-   *
-   * 撤销改判时要靠它把自动结论还回去。不能拿 `result.profiles` 当基线，
-   * 因为那份里已经有一条被换成手工结论了。
-   * 只保存扫描或快照中未含人工裁决的档案；被覆盖且没有旧自动值的项不入基线。
-   * 局部重扫更新对应档案，全量回退仅沿用同目录、同文件属性的已知自动结论。
-   */
-  baselineProfiles: ModProfile[];
-
-  /* ── 分类落地 ── */
-  outputPreview: OutputPreview | null;
-  outputReport: OutputReport | null;
-  /**
-   * 上次分类整理预览的目标目录。
-   *
-   * ⚠ 不能从 `outputPreview` 里取：复制成功时预览会被清空（预览是
-   * 「将要发生什么」的快照，做完就作废），而报告里只有文件清单、没有目录。
-   * 结果就是「复制成功了，打开目录按钮却全是灰的」——用户刚做完最想做的
-   * 那件事，恰好做不了。
-   *
-   * 在预览算出来那一刻留一份，复制结束后仍可打开目标目录。
-   */
-  lastApplyTargets: OutputPreview["targets"] | null;
-
-  /* ── 生成服务端 ── */
-  clientInstance: ClientInstance | null;
-  importBusy: boolean;
-  importTask: TaskState & { reused?: number };
-  importResult: PackImportResult | null;
-  importError: PackImportFailure | null;
-  importArchivePath: string | null;
-  importInstance: ImportInstanceState;
-  importCancelError: string | null;
-  importPack: (archivePath: string) => Promise<void>;
-  cancelPackImport: () => Promise<void>;
-  retryImportedInstance: () => Promise<void>;
-  /**
-   * 刚刚切换过客户端实例。
-   *
-   * 只用来驱动一句提示，让用户知道「旧状态已经被清掉了」。
-   * 自动重置是静默的，如果没有这句话，用户会觉得
-   * 「我刚才选的 Java 怎么突然没了」。
-   */
-  clientSwitched: boolean;
-  javaRuntimes: JavaRuntime[];
-  building: boolean;
-  buildStageText: string;
-  buildPercent: number | null;
-  buildResult: BuildResult | null;
-  buildError: string | null;
-  buildFailureDir: string | null;
-  launchRepair: RepairSession | null;
-  runLaunchRepair: (operation: RepairOperation, runId: number, attemptId: string, planId?: string) => Promise<void>;
-  dismissRepairPlan: () => void;
-
-  /* ── 自检 ── */
-  selfCheck: SelfCheckReport | null;
-
-  /* ── 界面 ── */
-  module: Module;
-  classifyTab: ClassifyTab;
-  settingsTab: SettingsTab;
-  filter: SideFilter;
-  search: string;
-  /** 当前在详情面板里展开的模组 ID */
-  inspectingId: string | null;
-  /** 首次引导是否显示 */
-  showWizard: boolean;
-
-  /* ── 动作 ── */
-  init: () => Promise<void>;
-  setModule: (m: Module) => void;
-  setClassifyTab: (t: ClassifyTab) => void;
-  setSettingsTab: (t: SettingsTab) => void;
-  setFilter: (f: SideFilter) => void;
-  setSearch: (s: string) => void;
-  /**
-   * 换一个要扫描的目录。
-   *
-   * ⚠ **不是纯 set**。旧实现只改 `selectedDir`，结果列表与统计卡
-   * 仍然属于上一个目录：用户选完 B 目录，顶栏副标题还写着
-   * 「分类完成 128 个」，表格里全是 A 的条目，点开始分类前他无法分辨
-   * 「这是 B 的结果」还是「这是 A 的残留」。
-   *
-   * 所以换目录时把与**那一次扫描**绑定的东西一起清掉；
-   * 同一目录重复选（点两次「浏览」选同一个文件夹）不触发清空，
-   * 否则用户只是想重新确认路径就把结果弄丢了。
-   */
-  setSelectedDir: (d: string) => void;
-  inspect: (id: string | null) => void;
-  dismissWizard: () => Promise<void>;
-  dismissClientSwitched: () => void;
-
-  setDensity: (d: Density) => Promise<void>;
-  /** 换皮肤：同时把主题同步成该皮肤的明暗归属。 */
-  setSkin: (s: Skin) => Promise<void>;
-  setUiScale: (percent: number, compactLayout?: boolean) => Promise<void>;
-  setCompactLayout: (compact: boolean) => Promise<void>;
-  resetAppearance: () => Promise<void>;
-
-  /** 背景图当前解析出的 data URL。null 表示没有可用背景 */
-  backgroundUrl: string | null;
-  /**
-   * 当前生效的自适应配色。null 表示用的是 `styles.css` 的静态令牌。
-   *
-   * 只读展示用（比如外观页显示「当前主色」）。**真正的注入不走这个字段**，
-   * 而是 `applyPalette` 直接写行内变量——让「界面长什么样」依赖
-   * React 状态会有一次渲染延迟，换背景图时会闪一下。
-   */
-  palette: PaletteTokens | null;
-  paletteMode: "auto" | "custom";
-  paletteSource: "default" | "image" | "custom";
-  customPaletteHex: string | null;
-  setPaletteMode: (mode: "auto" | "custom") => void;
-  setCustomPalette: (hex: string) => Promise<boolean>;
-  /**
-   * 当前生效的自适应文字色。null 表示用的是 `styles.css` 的静态令牌。
-   *
-   * 与 `palette` 同理，**真正的注入不走这个字段**，而是 `applyAdaptiveText`
-   * 直接写行内变量 `--app-ink*`。这里存一份是为了让外观页能显示
-   * 「当前按壁纸解出的对比度是多少」，以及让「是否达标」有据可查。
-   */
-  adaptiveText: api.AdaptiveText | null;
-  refreshBackground: () => Promise<void>;
-  /**
-   * 只重算自适应文字色，不碰背景图与品牌色。
-   *
-   * 切主题、改压暗/卡片浓度之后都要走这条路：那几项都会改变壁纸的
-   * **合成基底**，而 `--app-ink*` 是按合成基底解出来的。
-   */
-  refreshAdaptiveTextOnly: () => Promise<void>;
-  /** 从磁盘选一张图并设为背景；传空字符串清除 */
-  chooseBackground: (path: string) => Promise<void>;
-  updateBackground: (patch: Partial<BackgroundConfig>) => Promise<void>;
-
-  toggleSource: (id: string, enabled: boolean) => Promise<void>;
-  setRecheck: (enabled: boolean) => Promise<void>;
-  /** 改一处配置并落盘，返回的 Promise 在写盘完成后才 resolve */
-  patchConfig: (fn: (c: Config) => void) => Promise<void>;
-  /** 立刻把排队中的配置写盘。关闭窗口前与「保存」按钮用 */
-  flushConfig: () => Promise<void>;
-  retryConfigSave: () => Promise<void>;
-  recoverConfig: () => Promise<boolean>;
-
-  runScan: (options?: { autoOutput?: boolean }) => Promise<void>;
-  /** 只重扫上次结果里仍是「待确认」的那些 */
-  recheckPending: () => Promise<void>;
-  cancel: () => Promise<void>;
-  dispatchScanCancel: () => Promise<void>;
-  dispatchBuildCancel: () => Promise<void>;
-  clearResult: () => Promise<void>;
-
-  setOverride: (
-    modId: string,
-    requirement: SideRequirement,
-    note: string,
-    context?: OverrideContext,
-  ) => Promise<void>;
-  clearOverride: (modId: string, recordKey?: string) => Promise<void>;
-  clearAllOverrides: () => Promise<void>;
-
-  previewOutput: (overwrite: boolean) => Promise<void>;
-  invalidateOutputPreview: () => void;
-  /** 返回是否真的复制成功：调用方据此决定要不要点亮「已复制」 */
-  applyOutput: (overwrite: boolean) => Promise<boolean>;
-  cancelApply: () => Promise<void>;
-
-  /**
-   * 分类过程日志。
-   *
-   * 只保留最近若干条：它是排查现场，不是审计记录。界面按需筛选，
-   * 不在这里做过滤——过滤属于视图，属于状态只会让两份列表不同步。
-   */
-  classifyLog: ClassifyLogEntry[];
-  /** 因超出上限被丢弃的条数 */
-  classifyLogDropped: number;
-  /** 区间计数预算耗尽时仅提供已知下界，等待后端快照校准。 */
-  classifyLogDroppedAtLeast: boolean;
-  /** 开始记录分类日志（新一轮扫描前调用） */
-  resetClassifyLog: () => Promise<void>;
-  /** 扫描结束后核对日志范围，仅补取缺失区间。 */
-  refreshClassifyLog: (runId?: number) => Promise<void>;
-  exportClassifyLog: (mode?: api.ExportMode, runId?: number) => Promise<api.ExportResult>;
-
-  probeClient: (root: string, allowUnrecognized?: boolean, imported?: PackImportResult) => Promise<void>;
-  findJava: (force?: boolean) => Promise<void>;
-  /** 是否已经扫描过 Java。用于避免每次进页面都重扫 */
-  javaScanned: boolean;
-  /** Java 扫描进行中 */
-  javaLoading: boolean;
-  /**
-   * 当前选中的 java.exe 路径。
-   *
-   * 放在 store 而不是 Build 页的局部 state：探测客户端实例之后要
-   * 按游戏版本自动挑一个 Java（`pickJavaFor`），而探测逻辑在 store 里。
-   * 两边各存一份会出现「自动挑了但界面没变」。
-   */
-  javaPath: string;
-  setJavaPath: (path: string) => void;
-  inspectJava: (path: string) => Promise<boolean>;
-  startBuild: (params: {
-    clientRoot: string;
-    worldName?: string | null;
-    javaPath: string;
-    copyDirs: string[];
-    verifyLaunch: boolean;
-    /** 开服检测：真的跑一次服务端，失败时把日志与诊断交出来 */
-    checkLaunch: boolean;
-    zipAfter: boolean;
-    zipOnly?: boolean;
-    /** 服务端图标来源图片路径；为空表示不生成 */
-    serverIcon: string | null;
-    acceptEula: boolean;
-    /** 用户明确确认「就用这个低版本 Java 继续」 */
-    acceptJavaRisk: boolean;
-    /** 本次生成明确确认保留待确认项，不复用其它批次的确认。 */
-    acceptUnresolved?: boolean;
-    includeOptional?: boolean;
-    dependencyPreflightToken?: string;
-  }) => Promise<void>;
-  cancelBuild: () => Promise<void>;
-
-  /* ── 系统集成：统一带成功/失败反馈。返回值表示「是否真的成功」 ── */
-  openPathSafe: (path: string, successMessage?: string) => Promise<boolean>;
-  revealPath: (path: string) => Promise<boolean>;
-  copyFileName: (name: string) => Promise<boolean>;
-  copyText: (text: string) => Promise<boolean>;
-  copySummary: () => Promise<boolean>;
-
-  runSelfCheck: () => Promise<void>;
 }
 
 /**
@@ -711,7 +328,7 @@ function pushNotice(
   set: (fn: (s: AppState) => Partial<AppState>) => void,
   input: Omit<Notice, "id">,
 ) {
-  const id = ++noticeSeq;
+  const id = ++runtime.noticeSeq;
 
   set((s) => {
     // 同文案同级别已经在显示：只保留新的那条（相当于「刷新」）
@@ -1113,9 +730,9 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
   let pending = 0;
   let closed = false;
   const listeners = new Set<() => void>();
-  const current = () => !closed && token === scanToken;
+  const current = () => !closed && token === runtime.scanToken;
   const accepts = (runId: number) => {
-    if (scanStarting || !current() || runId <= previousRun || (run !== 0 && runId !== run)) return false;
+    if (runtime.scanStarting || !current() || runId <= previousRun || (run !== 0 && runId !== run)) return false;
     if (run === 0) {
       run = runId;
       useApp.setState({ scanEventRunId: runId });
@@ -1123,24 +740,52 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
     return true;
   };
   const ready = () => {
-    scanReady = true;
+    runtime.scanReady = true;
     if (useApp.getState().scanTask.status === "cancelling") void useApp.getState().dispatchScanCancel();
   };
+  const progressBatch = createScanProgressBatch<{
+    stage: ScanStage;
+    next: NonNullable<ReturnType<ReturnType<typeof createScanProgress>["update"]>>;
+    text: string;
+  }>((item) => {
+    if (item.stage.kind === "copying-output" && (useApp.getState().scanTask.status === "cancelling" || runtime.scanCancelSent)) {
+      useApp.getState().warnTask(`scan-late-${token}`, "scan", t("task.warning.cancelTooLate"), "cancelFailed");
+    }
+    useApp.setState((s) => {
+      const cancelling = s.scanTask.status === "cancelling" && item.stage.kind !== "copying-output";
+      return {
+        stage: item.next.description,
+        progressText: item.text,
+        progressPercent: item.next.percent,
+        scanRead: item.next.read,
+        scanEta: item.next.eta,
+        scanTask: {
+          ...s.scanTask,
+          status: cancelling ? "cancelling" : "running",
+          stage: cancelling ? t("task.cancelling") : item.text,
+          percent: item.next.percent,
+          done: item.next.done,
+          total: item.next.total,
+        },
+      };
+    });
+  });
   const dispose = () => {
     if (closed) return;
     closed = true;
     onDispose?.();
+    progressBatch.dispose();
     for (const unlisten of listeners) unlisten();
     listeners.clear();
-    if (disposeScanEvents === dispose) disposeScanEvents = null;
+    if (runtime.disposeScanEvents === dispose) runtime.disposeScanEvents = null;
   };
   const register = async (subscription: Promise<() => void>) => {
     const unlisten = await subscription;
     if (!current()) unlisten();
     else listeners.add(unlisten);
   };
-  disposeScanEvents?.();
-  disposeScanEvents = dispose;
+  runtime.disposeScanEvents?.();
+  runtime.disposeScanEvents = dispose;
   return {
     current,
     dispose,
@@ -1150,7 +795,7 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
       return progress;
     },
     close() {
-      if (token === scanToken) scanStarting = false;
+      if (token === runtime.scanToken) runtime.scanStarting = false;
       dispose();
     },
     async subscribe() {
@@ -1158,31 +803,17 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
       if (pendingSaveState().hasPending) {
         await flushConfigSave();
         if (!current()) return false;
-        if (lastConfigSaveError) throw new Error(t("error.saveFailed", { detail: lastConfigSaveError }));
+        if (runtime.lastConfigSaveError) throw new Error(t("error.saveFailed", { detail: runtime.lastConfigSaveError }));
       }
       const mayGoOnline = useApp.getState().config?.sources?.some((source) => source.enabled && source.id !== "builtin-client-list") ?? true;
       progress = createScanProgress(mayGoOnline, recheck && mayGoOnline);
       await register(api.onScanProgress((p) => {
         if (!accepts(p.run_id)) return;
-        ready();
+        if (p.stage.kind === "copying-output") runtime.scanReady = true;
+        else ready();
         const next = progress.update(p.stage, performance.now());
         if (!next) return;
-        const text = api.describeStage(next.description);
-        useApp.setState((s) => ({
-          stage: next.description,
-          progressText: text,
-          progressPercent: next.percent,
-          scanRead: next.read,
-          scanEta: next.eta,
-          scanTask: {
-            ...s.scanTask,
-            status: s.scanTask.status === "cancelling" ? "cancelling" : "running",
-            stage: s.scanTask.status === "cancelling" ? t("task.cancelling") : text,
-            percent: next.percent,
-            done: next.done,
-            total: next.total,
-          },
-        }));
+        progressBatch.push({ stage: p.stage, next, text: api.describeStage(next.description) });
       }));
       if (!current()) return false;
       await register(api.onScanRow((p) => {
@@ -1205,11 +836,11 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
         useApp.setState({ scanning: false, scanTask: taskCancelled(0, 0, t("task.warning.cancelled")) });
         return false;
       }
-      scanStarting = false;
+      runtime.scanStarting = false;
       return true;
     },
     fail(error: unknown) {
-      if (token !== scanToken) return;
+      if (token !== runtime.scanToken) return;
       const detail = formatUserError(error);
       useApp.getState().warnTask(`scan-${token}`, "scan", detail);
       useApp.setState((s) => ({
@@ -1270,6 +901,7 @@ export const useApp = create<AppState>((set, get) => ({
   applyTask: idleTask(),
 
   scanning: false,
+  clearingResult: false,
   stage: null,
   progressText: "",
   progressPercent: null,
@@ -1332,18 +964,16 @@ export const useApp = create<AppState>((set, get) => ({
   showWizard: false,
 
   async init() {
-    if (initFlight) return initFlight;
+    if (runtime.initFlight) return runtime.initFlight;
     const before = get();
-    const token = scanToken;
+    const token = runtime.scanToken;
     const flight = (async () => {
       set({ loadingConfig: true, configError: null });
       try {
-        const [info, view, history] = await Promise.all([
-          api.getAppInfo(),
-          api.loadConfig(),
-          api.loadLastResult().then((last) => ({ last, error: null }), (error: unknown) => ({ last: null, error: formatUserError(error) })),
-        ]);
-        const { last, error: historyError } = history;
+        const history = before.config === null
+          ? api.loadLastResult().then((last) => ({ last, error: null }), (error: unknown) => ({ last: null, error: formatUserError(error) }))
+          : null;
+        const [info, view] = await Promise.all([api.getAppInfo(), api.loadConfig()]);
         // 重试期间的新配置修改优先，不用迟到的整份配置覆盖用户输入。
         if (get().config !== before.config) return;
 
@@ -1360,26 +990,36 @@ export const useApp = create<AppState>((set, get) => ({
         // 缩放等待期间的配置更改优先，不能被旧初始化快照覆盖。
         if (get().config !== before.config) return;
 
-        // 只在首次初始化恢复磁盘结果；重试不能覆盖已经开始的新扫描与改判。
-        const restore = before.config === null && token === scanToken &&
-          get().selectedDir === before.selectedDir && !get().scanning;
-        const patched = restore && last ? last.profiles : [];
+        const restoreDir = before.config === null && token === runtime.scanToken &&
+          get().selectedDir === before.selectedDir && !get().scanning && !get().clearingResult;
+        const selectedDir = restoreDir ? view.config.paths.last_mods_dir ?? "" : get().selectedDir;
         set({
           appInfo: info,
           config: view.config,
           sources: view.sources,
-          ...(restore ? {
-            selectedDir: view.config.paths.last_mods_dir ?? "",
-            result: last ? { ...last, profiles: patched, summary: recountAll(patched, last.summary) } : null,
-            live: patched,
-            // 人工裁决不构成自动基线；历史快照中未被覆盖的档案才可用于还原。
-            baselineProfiles: automaticBaselines(patched),
-            restored: last !== null,
-          } : {}),
+          selectedDir,
           showWizard: !view.config.ui.first_run_done,
+          loadingConfig: false,
         });
-        if (restore && historyError !== null) get().notify.warning(t("history.loadFailed", { detail: historyError }));
-        if (restore && last) for (const warning of last.warnings ?? []) get().notify.warning(warning);
+        if (restoreDir && history) void history.then(({ last, error }) => {
+          const current = get();
+          if (token !== runtime.scanToken || current.selectedDir !== selectedDir || current.scanning ||
+              current.clearingResult || current.config?.overrides !== view.config.overrides ||
+              current.result !== before.result) return;
+          if (error !== null) {
+            current.notify.warning(t("history.loadFailed", { detail: error }));
+            return;
+          }
+          if (!last) return;
+          const profiles = last.profiles;
+          set({
+            result: { ...last, profiles, summary: recountAll(profiles, last.summary) },
+            live: profiles,
+            baselineProfiles: automaticBaselines(profiles),
+            restored: true,
+          });
+          for (const warning of last.warnings ?? []) current.notify.warning(warning);
+        });
 
         // 静态皮肤已应用，先释放可操作首屏；可选壁纸、取色与文字色不阻塞窗口显示。
         // 延后到本轮同步收尾之后启动，refreshBackground 仍使用 bgSeq 隔离旧请求。
@@ -1393,11 +1033,11 @@ export const useApp = create<AppState>((set, get) => ({
         set({ loadingConfig: false });
       }
     })();
-    initFlight = flight;
+    runtime.initFlight = flight;
     try {
       await flight;
     } finally {
-      if (initFlight === flight) initFlight = null;
+      if (runtime.initFlight === flight) runtime.initFlight = null;
     }
   },
 
@@ -1445,9 +1085,9 @@ export const useApp = create<AppState>((set, get) => ({
      * 顶栏的选目录按钮在扫描中是禁用的，但**拖放入口没有禁用**——
      * 这是唯一可达的路径，也是这条缺陷真实存在的原因。
      */
-    scanToken += 1;
-    disposeScanEvents?.();
-    disposeScanEvents = null;
+    runtime.scanToken += 1;
+    runtime.disposeScanEvents?.();
+    runtime.disposeScanEvents = null;
 
     set({
       selectedDir,
@@ -1477,7 +1117,7 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   setJavaPath: (javaPath) => {
-    javaSelectionSeq += 1;
+    runtime.javaSelectionSeq += 1;
     set({ javaPath });
   },
   inspect: (inspectingId) => set({ inspectingId }),
@@ -1512,7 +1152,7 @@ export const useApp = create<AppState>((set, get) => ({
      * 自增之后，每次调用都是一轮新世代，在途的旧请求会被自己那句
      * `seq !== bgSeq` 挡掉。
      */
-    const seq = ++bgSeq;
+    const seq = ++runtime.bgSeq;
     if (!get().config?.ui.glass) {
       applyAdaptiveText(null);
       set({ adaptiveText: null });
@@ -1521,12 +1161,12 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       if (isVisualPaused()) return;
       const ink = await api.getAdaptiveText();
-      if (seq !== bgSeq || isVisualPaused()) return;
+      if (seq !== runtime.bgSeq || isVisualPaused()) return;
       applyAdaptiveText(ink);
       set({ adaptiveText: ink });
     } catch {
       // 取不到结论就回落静态令牌——这是正常路径，不是错误
-      if (seq === bgSeq && !isVisualPaused()) {
+      if (seq === runtime.bgSeq && !isVisualPaused()) {
         applyAdaptiveText(null);
         set({ adaptiveText: null });
       }
@@ -1535,7 +1175,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   async setDensity(_density) {
     const density: Density = "compact";
-    appearanceEditSeq.density += 1;
+    runtime.appearanceEditSeq.density += 1;
     applyDensity(density);
     set((s) => ({
       config: s.config ? { ...s.config, ui: { ...s.config.ui, density } } : null,
@@ -1546,8 +1186,8 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async setSkin(skin) {
-    appearanceEditSeq.skin += 1;
-    appearanceEditSeq.theme += 1;
+    runtime.appearanceEditSeq.skin += 1;
+    runtime.appearanceEditSeq.theme += 1;
     const cur = get().config;
     if (!cur) return;
     /*
@@ -1564,13 +1204,13 @@ export const useApp = create<AppState>((set, get) => ({
      */
     const light = isLightSkin(skin);
     const nextTheme: Theme = light ? "light" : "dark";
-    const seq = ++bgSeq;
+    const seq = ++runtime.bgSeq;
 
     applyTheme(nextTheme);
     applyAppearance(skin);
     const automaticPalette = get().paletteMode === "auto";
     if (automaticPalette) {
-      ++paletteSeq;
+      ++runtime.paletteSeq;
       applyPalette(null);
     }
     applyAdaptiveText(null);
@@ -1592,7 +1232,7 @@ export const useApp = create<AppState>((set, get) => ({
       c.ui.skin = skin;
       c.ui.theme = nextTheme;
     });
-    if (seq !== bgSeq || isVisualPaused()) return;
+    if (seq !== runtime.bgSeq || isVisualPaused()) return;
 
     // 保存失败可能回滚配置，DOM 必须跟随实际留下的值
     const kept = get().config?.ui;
@@ -1607,18 +1247,18 @@ export const useApp = create<AppState>((set, get) => ({
 
   async setUiScale(percent, compactLayout) {
     if (!get().config) return;
-    const version = ++appearanceEditSeq.scale;
+    const version = ++runtime.appearanceEditSeq.scale;
     const next = normalizeUiScale(percent);
     // 原生拒绝或失败时不保存尚未生效的选择。
     try {
       await applyTrackedUiScale(next);
     } catch (error) {
-      if (version === appearanceEditSeq.scale) {
+      if (version === runtime.appearanceEditSeq.scale) {
         await applyTrackedUiScale(get().config?.ui.scale_percent).catch(() => {});
       }
       throw error;
     }
-    if (version !== appearanceEditSeq.scale) return;
+    if (version !== runtime.appearanceEditSeq.scale) return;
     if (compactLayout !== undefined) applyCompactLayout(compactLayout);
     await get().patchConfig((c) => {
       c.ui.scale_percent = next;
@@ -1638,9 +1278,9 @@ export const useApp = create<AppState>((set, get) => ({
    * 所以这里一次性算好新配置、一次性应用、一次性落盘。
    */
   async resetAppearance() {
-    if (configRecovering || configRecoveryBlocked) return;
-    const versions = { ...appearanceEditSeq };
-    const oldPaletteRequest = ++paletteSeq;
+    if (runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    const versions = { ...runtime.appearanceEditSeq };
+    const oldPaletteRequest = ++runtime.paletteSeq;
     let preservationSave: Promise<void> | undefined;
     await get().flushConfig();
     await runBackgroundFileOperation(async () => {
@@ -1661,26 +1301,26 @@ export const useApp = create<AppState>((set, get) => ({
       const latest = current.ui;
       const ui = {
         ...latest,
-        theme: appearanceEditSeq.theme === versions.theme && latest.theme === before.theme ? saved.theme : latest.theme,
-        density: appearanceEditSeq.density === versions.density && latest.density === before.density ? saved.density : latest.density,
-        skin: appearanceEditSeq.skin === versions.skin && latest.skin === before.skin ? saved.skin : latest.skin,
+        theme: runtime.appearanceEditSeq.theme === versions.theme && latest.theme === before.theme ? saved.theme : latest.theme,
+        density: runtime.appearanceEditSeq.density === versions.density && latest.density === before.density ? saved.density : latest.density,
+        skin: runtime.appearanceEditSeq.skin === versions.skin && latest.skin === before.skin ? saved.skin : latest.skin,
         material: "frosted" as const,
         glass: true,
         lightweight: false,
-        scale_percent: appearanceEditSeq.scale === versions.scale && latest.scale_percent === before.scale_percent ? normalizeUiScale(saved.scale_percent) : normalizeUiScale(latest.scale_percent),
-        compact_layout: appearanceEditSeq.scale === versions.scale && latest.compact_layout === before.compact_layout ? (saved.compact_layout ?? true) : (latest.compact_layout ?? true),
+        scale_percent: runtime.appearanceEditSeq.scale === versions.scale && latest.scale_percent === before.scale_percent ? normalizeUiScale(saved.scale_percent) : normalizeUiScale(latest.scale_percent),
+        compact_layout: runtime.appearanceEditSeq.scale === versions.scale && latest.compact_layout === before.compact_layout ? (saved.compact_layout ?? true) : (latest.compact_layout ?? true),
         background: saved.background,
       };
-      if (failedConfig) failedConfig.desired = { ...failedConfig.desired, ui };
-      ++bgSeq;
+      if (runtime.failedConfig) runtime.failedConfig.desired = { ...runtime.failedConfig.desired, ui };
+      ++runtime.bgSeq;
       applyTheme(ui.theme);
       applyDensity(ui.density);
       applyAppearance(ui.skin);
       applyCompactLayout(ui.compact_layout);
       applyBackground(null, undefined);
-      const resetPalette = oldPaletteRequest === paletteSeq || get().paletteMode === "auto";
+      const resetPalette = oldPaletteRequest === runtime.paletteSeq || get().paletteMode === "auto";
       if (resetPalette) {
-        ++paletteSeq;
+        ++runtime.paletteSeq;
         applyPalette(null);
       }
       applyAdaptiveText(null);
@@ -1702,7 +1342,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   setPaletteMode(mode) {
     if (get().paletteMode === mode) return;
-    ++paletteSeq;
+    ++runtime.paletteSeq;
     if (mode === "custom") {
       set({ paletteMode: mode });
       return;
@@ -1715,8 +1355,8 @@ export const useApp = create<AppState>((set, get) => ({
   async setCustomPalette(hex) {
     if (get().paletteMode !== "custom") return false;
     const input = hex.trim();
-    const seq = ++paletteSeq;
-    const current = () => seq === paletteSeq && get().paletteMode === "custom";
+    const seq = ++runtime.paletteSeq;
+    const current = () => seq === runtime.paletteSeq && get().paletteMode === "custom";
     let tokens: PaletteTokens | null;
     try {
       tokens = await api.paletteFromAccent(input);
@@ -1735,16 +1375,16 @@ export const useApp = create<AppState>((set, get) => ({
     if (!api.IN_TAURI || isVisualPaused()) return;
     // 记住这次请求的序号：用户快速连点两下「选图」时，
     // 先发出去的那次可能后返回，把新的覆盖掉。
-    const seq = ++bgSeq;
+    const seq = ++runtime.bgSeq;
     try {
       const url = await api.backgroundUrl();
-      if (seq !== bgSeq || isVisualPaused()) return;
+      if (seq !== runtime.bgSeq || isVisualPaused()) return;
       const bg = get().config?.ui.background;
       applyBackground(url, bg);
       set({ backgroundUrl: url });
     } catch {
       // 读背景失败不该打扰用户：回落到底色即可
-      if (seq === bgSeq && !isVisualPaused()) {
+      if (seq === runtime.bgSeq && !isVisualPaused()) {
         applyBackground(null, undefined);
         set({ backgroundUrl: null });
       }
@@ -1761,10 +1401,10 @@ export const useApp = create<AppState>((set, get) => ({
      * 期间如果旧配色还挂着，用户会看到「新背景 + 旧品牌色」的中间态，
      * 那比直接闪回默认色更别扭。
      */
-    if (seq !== bgSeq || isVisualPaused()) return;
+    if (seq !== runtime.bgSeq || isVisualPaused()) return;
     if (get().paletteMode === "auto") {
-      const request = ++paletteSeq;
-      const current = () => request === paletteSeq && seq === bgSeq && get().paletteMode === "auto" && !isVisualPaused();
+      const request = ++runtime.paletteSeq;
+      const current = () => request === runtime.paletteSeq && seq === runtime.bgSeq && get().paletteMode === "auto" && !isVisualPaused();
       applyPalette(null);
       set({ palette: null, paletteSource: "default" });
       try {
@@ -1790,14 +1430,14 @@ export const useApp = create<AppState>((set, get) => ({
      * 同样只在「背景变了」时需要重算。
      */
     try {
-      if (seq !== bgSeq || isVisualPaused()) return;
+      if (seq !== runtime.bgSeq || isVisualPaused()) return;
       const ink = await api.getAdaptiveText();
-      if (seq !== bgSeq || isVisualPaused()) return;
+      if (seq !== runtime.bgSeq || isVisualPaused()) return;
       applyAdaptiveText(ink);
       set({ adaptiveText: ink });
     } catch {
       // 浏览器预览 / 命令未注册 / 无背景图：回落到静态令牌，不打扰用户
-      if (seq === bgSeq && !isVisualPaused()) {
+      if (seq === runtime.bgSeq && !isVisualPaused()) {
         applyAdaptiveText(null);
         set({ adaptiveText: null });
       }
@@ -1805,52 +1445,52 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async chooseBackground(path) {
-    if (configRecovering || configRecoveryBlocked) return;
+    if (runtime.configRecovering || runtime.configRecoveryBlocked) return;
     await get().flushConfig();
     await runBackgroundFileOperation(async () => {
       const bg = normalizeBackground(await api.setBackground(path));
       set((s) => ({
         config: s.config ? { ...s.config, ui: { ...s.config.ui, background: bg } } : null,
       }));
-      if (failedConfig) failedConfig.desired = {
-        ...failedConfig.desired, ui: { ...failedConfig.desired.ui, background: bg },
+      if (runtime.failedConfig) runtime.failedConfig.desired = {
+        ...runtime.failedConfig.desired, ui: { ...runtime.failedConfig.desired.ui, background: bg },
       };
       await get().refreshBackground();
     });
   },
 
   async updateBackground(patch) {
-    if (backgroundFileFlight) {
-      const waiting = backgroundFileFlight.catch(() => {}).then(() => get().updateBackground(patch));
-      backgroundWaiting.add(waiting);
+    if (runtime.backgroundFileFlight) {
+      const waiting = runtime.backgroundFileFlight.catch(() => {}).then(() => get().updateBackground(patch));
+      runtime.backgroundWaiting.add(waiting);
       try {
         await waiting;
       } finally {
-        backgroundWaiting.delete(waiting);
+        runtime.backgroundWaiting.delete(waiting);
       }
       return;
     }
     const originalConfig = get().config;
     const cur = originalConfig?.ui.background;
-    if (!cur || configRecovering || configRecoveryBlocked) return;
-    if (!backgroundSaveFlight) backgroundSaved = normalizeBackground(cur);
-    const retryBackground = failedConfig
-      ? (replayConfigChanges(failedConfig.before, failedConfig.desired, originalConfig) as Config).ui.background
+    if (!cur || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    if (!runtime.backgroundSaveFlight) runtime.backgroundSaved = normalizeBackground(cur);
+    const retryBackground = runtime.failedConfig
+      ? (replayConfigChanges(runtime.failedConfig.before, runtime.failedConfig.desired, originalConfig) as Config).ui.background
       : cur;
     const next = normalizeBackground({ ...retryBackground, ...patch });
-    if (failedConfig) failedConfig.desired = { ...failedConfig.desired, ui: { ...failedConfig.desired.ui, background: next } };
-    const seq = ++backgroundEditSeq;
-    ++bgSeq;
+    if (runtime.failedConfig) runtime.failedConfig.desired = { ...runtime.failedConfig.desired, ui: { ...runtime.failedConfig.desired.ui, background: next } };
+    const seq = ++runtime.backgroundEditSeq;
+    ++runtime.bgSeq;
     set((s) => ({
       config: s.config ? { ...s.config, ui: { ...s.config.ui, background: next } } : null,
     }));
     applyBackground(next.enabled ? get().backgroundUrl : null, next);
 
-    const previous = backgroundSaveFlight;
+    const previous = runtime.backgroundSaveFlight;
     const flight = (async () => {
       if (previous) await previous;
       // 整份配置写入已经开始时，必须等它结束再发送背景参数。
-      if (configSaveFlight) await configSaveFlight;
+      if (runtime.configSaveFlight) await runtime.configSaveFlight;
       try {
         const saved = normalizeBackground(await api.updateBackgroundOptions({
           enabled: next.enabled,
@@ -1861,8 +1501,8 @@ export const useApp = create<AppState>((set, get) => ({
           backdrop_blur: next.backdrop_blur,
           card_opacity: next.card_opacity,
         }));
-        backgroundSaved = saved;
-        if (seq !== backgroundEditSeq) return;
+        runtime.backgroundSaved = saved;
+        if (seq !== runtime.backgroundEditSeq) return;
         set((s) => ({
           config: s.config ? { ...s.config, ui: { ...s.config.ui, background: saved } } : null,
         }));
@@ -1873,8 +1513,8 @@ export const useApp = create<AppState>((set, get) => ({
           await get().refreshAdaptiveTextOnly();
         }
       } catch (error) {
-        if (seq !== backgroundEditSeq) return;
-        const saved = backgroundSaved;
+        if (seq !== runtime.backgroundEditSeq) return;
+        const saved = runtime.backgroundSaved;
         const desired = get().config;
         if (desired && originalConfig) retainFailedConfig(desired, {
           ...originalConfig, ui: { ...originalConfig.ui, background: saved ?? originalConfig.ui.background },
@@ -1891,13 +1531,13 @@ export const useApp = create<AppState>((set, get) => ({
         await get().refreshAdaptiveTextOnly();
       }
     })();
-    backgroundSaveFlight = flight;
+    runtime.backgroundSaveFlight = flight;
     try {
       await flight;
     } finally {
-      if (backgroundSaveFlight === flight) {
-        backgroundSaveFlight = null;
-        backgroundSaved = null;
+      if (runtime.backgroundSaveFlight === flight) {
+        runtime.backgroundSaveFlight = null;
+        runtime.backgroundSaved = null;
       }
     }
   },
@@ -1922,15 +1562,15 @@ export const useApp = create<AppState>((set, get) => ({
    */
   async patchConfig(fn) {
     const current = get().config;
-    if (!current || configRecovering || configRecoveryBlocked) return;
+    if (!current || runtime.configRecovering || runtime.configRecoveryBlocked) return;
     const before = { ...current, ui: normalizeAppearance(current.ui) };
 
-    const next = structuredClone(failedConfig
-      ? replayConfigChanges(failedConfig.before, failedConfig.desired, before) as Config
+    const next = structuredClone(runtime.failedConfig
+      ? replayConfigChanges(runtime.failedConfig.before, runtime.failedConfig.desired, before) as Config
       : before);
     fn(next);
     next.ui = normalizeAppearance(next.ui);
-    failedConfig = null;
+    runtime.failedConfig = null;
     set({ config: next });
 
     await scheduleConfigSave(next, before);
@@ -1941,7 +1581,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async retryConfigSave() {
-    if (failedConfig && !pendingConfig && !configSaveFlight) {
+    if (runtime.failedConfig && !runtime.pendingConfig && !runtime.configSaveFlight) {
       const scheduled = get().patchConfig(() => {});
       await flushConfigSave();
       await scheduled;
@@ -1959,18 +1599,18 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async recoverConfig() {
-    if (configRecovering) return false;
-    configRecovering = true;
+    if (runtime.configRecovering) return false;
+    runtime.configRecovering = true;
     try {
       // 先结束旧请求，再恢复；安全配置上的编辑不得覆盖重新读取的原配置。
-      if (initFlight) await initFlight;
+      if (runtime.initFlight) await runtime.initFlight;
       await flushConfigSave();
       const initialized = await api.retryInit();
       // retry_init 的布尔值也包含网络初始化；配置可能已经恢复，不能继续重放旧安全快照。
-      pendingConfig = null;
-      pendingConfigBefore = null;
-      failedConfig = null;
-      configRecoveryBlocked = true;
+      runtime.pendingConfig = null;
+      runtime.pendingConfigBefore = null;
+      runtime.failedConfig = null;
+      runtime.configRecoveryBlocked = true;
       await get().init();
       if (get().configError) throw new Error(get().configError!);
       const status = await api.initStatus();
@@ -1979,18 +1619,15 @@ export const useApp = create<AppState>((set, get) => ({
         set({ configError: detail });
         return false;
       }
-      configRecoveryBlocked = false;
+      runtime.configRecoveryBlocked = false;
       clearConfigSaveError();
       return initialized;
     } finally {
-      configRecovering = false;
+      runtime.configRecovering = false;
     }
   },
 
   async toggleSource(id, enabled) {
-    set((s) => ({
-      sources: s.sources.map((x) => (x.id === id ? { ...x, enabled } : x)),
-    }));
     await get().patchConfig((c) => {
       const entry = c.sources.find((x) => x.id === id);
       if (entry) entry.enabled = enabled;
@@ -2021,12 +1658,12 @@ export const useApp = create<AppState>((set, get) => ({
   async runScan({ autoOutput = false } = {}) {
     if (get().importBusy) { get().notify.warning(t("packImport.locked")); return; }
     const { selectedDir, config } = get();
-    if (!selectedDir || !config || get().scanning) return;
+    if (!selectedDir || !config || get().scanning || get().clearingResult) return;
 
-    const myToken = ++scanToken;
-    scanStarting = true;
-    scanReady = false;
-    scanCancelSent = false;
+    const myToken = ++runtime.scanToken;
+    runtime.scanStarting = true;
+    runtime.scanReady = false;
+    runtime.scanCancelSent = false;
 
     // 日志先本地清空（同步），订阅与补拉放到后台。
     //
@@ -2034,7 +1671,7 @@ export const useApp = create<AppState>((set, get) => ({
     // 不该推迟扫描启动，否则「点了开始要等一下才动」。
     // 补拉一次全量兜住「事件在订阅完成前就发出」的窗口。
     void get().resetClassifyLog().catch((error: unknown) => {
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
     });
 
@@ -2068,7 +1705,7 @@ export const useApp = create<AppState>((set, get) => ({
     });
 
     const rows = createScanRowBatch<ModProfile>((updates) => {
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
       set((s) => {
         const live = s.live.slice();
         for (const [index, profile] of updates) {
@@ -2093,7 +1730,7 @@ export const useApp = create<AppState>((set, get) => ({
 
       // token 已经变了说明用户在等待期间又发起了新一轮或清空了结果，
       // 这一轮的结果就不要再写进界面了（否则会把新一轮的数据覆盖掉）。
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
 
       // 用后端给的真实 run_id 校准，之后只认这一轮的事件
       const progress = session.finish(result.run_id);
@@ -2126,10 +1763,10 @@ export const useApp = create<AppState>((set, get) => ({
       for (const warning of result.warnings ?? []) get().notify.warning(warning);
 
       await get().refreshClassifyLog(result.run_id).catch((e: unknown) => {
-        if (myToken === scanToken) get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
+        if (myToken === runtime.scanToken) get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
       });
     } catch (e) {
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
       // 没有最终快照时保留已收到的行，包括不足一批的尾部。
       rows.flush();
       session.dispose();
@@ -2148,7 +1785,7 @@ export const useApp = create<AppState>((set, get) => ({
   async recheckPending() {
     if (get().importBusy) { get().notify.warning(t("packImport.locked")); return; }
     const { selectedDir, config, result } = get();
-    if (!selectedDir || !config || get().scanning) return;
+    if (!selectedDir || !config || get().scanning || get().clearingResult) return;
 
     const pendingCount =
       result?.profiles.filter((p) => p.verdict.requirement === "unresolved").length ?? 0;
@@ -2157,12 +1794,12 @@ export const useApp = create<AppState>((set, get) => ({
       return;
     }
 
-    const myToken = ++scanToken;
-    scanStarting = true;
-    scanReady = false;
-    scanCancelSent = false;
+    const myToken = ++runtime.scanToken;
+    runtime.scanStarting = true;
+    runtime.scanReady = false;
+    runtime.scanCancelSent = false;
     void get().resetClassifyLog().catch((error: unknown) => {
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(error) }));
     });
 
@@ -2200,7 +1837,7 @@ export const useApp = create<AppState>((set, get) => ({
         only_unresolved: true,
       });
 
-      if (myToken !== scanToken) return;
+      if (myToken !== runtime.scanToken) return;
       const progress = session.finish(fresh.run_id);
       const read = fresh.processed ?? (fresh.partial && !fresh.cancelled ? progress.read : fresh.profiles.length);
       if (!fresh.cancelled && get().scanTask.status === "cancelling") get().warnTask(`scan-late-${myToken}`, "scan", t("task.warning.cancelTooLate"), "cancelFailed");
@@ -2222,7 +1859,7 @@ export const useApp = create<AppState>((set, get) => ({
       for (const warning of fresh.warnings ?? []) get().notify.warning(warning);
       if (!fresh.cancelled) get().notify.success(progressText);
       await get().refreshClassifyLog(fresh.run_id).catch((e: unknown) => {
-        if (myToken === scanToken) get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
+        if (myToken === runtime.scanToken) get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
       });
     } catch (e) {
       session.fail(e);
@@ -2232,8 +1869,8 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async cancel() {
-    if (!get().scanning || get().scanTask.status !== "running") return;
-    scanCancelSent = false;
+    if (!get().scanning || get().scanTask.status !== "running" || get().stage?.kind === "copying-output") return;
+    runtime.scanCancelSent = false;
     // 先把状态切到「取消中」再发命令：按钮要立刻变成不可点的
     //「正在停止…」，否则用户会连点，而每一次点击都是一次 IPC。
     set((s) => ({
@@ -2244,16 +1881,16 @@ export const useApp = create<AppState>((set, get) => ({
           : s.scanTask,
     }));
 
-    if (!scanStarting && scanReady) await get().dispatchScanCancel();
+    if (!runtime.scanStarting && runtime.scanReady) await get().dispatchScanCancel();
   },
 
   async dispatchScanCancel() {
-    if (scanCancelSent || !get().scanning || get().scanTask.status !== "cancelling") return;
-    scanCancelSent = true;
-    const token = scanToken;
+    if (runtime.scanCancelSent || !get().scanning || get().scanTask.status !== "cancelling") return;
+    runtime.scanCancelSent = true;
+    const token = runtime.scanToken;
     try {
       const accepted = await api.cancelScan();
-      if (accepted === false && token === scanToken && get().scanning && get().stage?.kind === "finalizing") {
+      if (accepted === false && token === runtime.scanToken && get().scanning && get().stage?.kind === "finalizing") {
         set((s) => {
           if (s.scanTask.status !== "cancelling" || !s.stage) return s;
           const text = api.describeStage(s.stage);
@@ -2261,12 +1898,13 @@ export const useApp = create<AppState>((set, get) => ({
         });
       }
     } catch (e) {
-      if (token === scanToken) scanCancelSent = false;
-      get().warnTask(`scan-cancel-${++cancelWarningSequence}`, "scan", formatUserError(e), "cancelFailed");
+      if (token !== runtime.scanToken || !get().scanning || get().stage?.kind === "copying-output") return;
+      runtime.scanCancelSent = false;
+      get().warnTask(`scan-cancel-${++runtime.cancelWarningSequence}`, "scan", formatUserError(e), "cancelFailed");
       // 取消失败要告诉用户，但不能把界面卡在「取消中」——
       // 后端可能已经停了，也可能还在跑，让扫描自然结束最稳。
       get().notify.warning(t("error.withNextStep", { detail: formatUserError(e) }));
-      if (token !== scanToken || !get().scanning) return;
+      if (token !== runtime.scanToken || !get().scanning) return;
       set((s) => {
         // `stage` 仍保留最近一次接受的扫描事件；取消文案只覆盖任务标题。
         const text = s.stage ? api.describeStage(s.stage) : t("classify.preparing");
@@ -2287,56 +1925,46 @@ export const useApp = create<AppState>((set, get) => ({
    * 用户看到清空了但重启后结果又回来。现在**先清后端，成功了再清界面**。
    */
   async clearResult() {
+    if (get().clearingResult) return;
     if (get().scanning) { get().notify.warning(t("task.warning.scanBusy")); return; }
-    // 让还在跑的这一轮作废：清空之后到达的进度/行事件都不该再写进界面
-    scanToken += 1;
-    disposeScanEvents?.();
-    disposeScanEvents = null;
+    const token = ++runtime.scanToken;
+    set({ clearingResult: true });
+    runtime.disposeScanEvents?.();
+    runtime.disposeScanEvents = null;
 
     try {
       await api.clearLastResult();
+      if (token === runtime.scanToken) {
+        set({
+          result: null,
+          live: [],
+          inspectingId: null,
+          stage: null,
+          progressText: "",
+          progressPercent: null,
+          scanRead: 0,
+          scanPending: null,
+          scanEta: null,
+          scanError: null,
+          restored: false,
+          outputPreview: null,
+          outputReport: null,
+          baselineProfiles: [],
+          lastApplyTargets: null,
+          scanTask: idleTask(),
+        });
+      }
+      get().notify.success(t("notice.resultCleared"));
     } catch (e) {
       const detail = formatUserError(e);
       get().notify.error(t("notice.resultClearFailed", { detail }));
-      // 后端没清掉，界面也保持原样——否则会出现「界面空了但文件还在」
-      return;
+    } finally {
+      set({ clearingResult: false });
     }
-
-    set({
-      result: null,
-      live: [],
-      inspectingId: null,
-      stage: null,
-      progressText: "",
-      progressPercent: null,
-      scanRead: 0,
-      scanPending: null,
-      scanEta: null,
-      scanError: null,
-      restored: false,
-      outputPreview: null,
-      outputReport: null,
-      /*
-       * ⚠ 下面这三项原来漏了，各有实际后果：
-       *
-       * - `baselineProfiles`：留着上一批的对象，之后对某条模组
-       *   「撤销改判」时会把结论还原成上一批的基线；
-       * - `lastApplyTargets`：「打开服务端目录」按钮仍然可点，
-       *   指向已经不属于当前结果的目录；
-       * - `scanning`：上面 `scanToken += 1` 之后，在途那一轮的
-       *   `startScan` 会直接 return，**再没有人把它设回 false**——
-       *   界面就永久停在「正在扫描」。
-       */
-      baselineProfiles: [],
-      lastApplyTargets: null,
-      scanning: false,
-      scanTask: idleTask(),
-    });
-    get().notify.success(t("notice.resultCleared"));
   },
 
   async setOverride(modId, requirement, note, context) {
-    const token = scanToken;
+    const token = runtime.scanToken;
     const { entry, result } = await api.setOverride(modId, requirement, note, context);
     const key = overrideRecordKey(entry);
     get().invalidateOutputPreview();
@@ -2344,12 +1972,12 @@ export const useApp = create<AppState>((set, get) => ({
       config: s.config ? { ...s.config, overrides: [entry, ...s.config.overrides.filter((record) => overrideRecordKey(record) !== key)] } : null,
       ...acceptOverrideResult(s, result, token),
     }));
-    if (token === scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
+    if (token === runtime.scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
     get().notify.success(t("notice.overrideSet", { side: sideLabel(requirement) }));
   },
 
   async clearOverride(modId, recordKey) {
-    const token = scanToken;
+    const token = runtime.scanToken;
     try {
       const result = await api.clearOverride(modId, recordKey);
       get().invalidateOutputPreview();
@@ -2358,7 +1986,7 @@ export const useApp = create<AppState>((set, get) => ({
           (recordKey !== undefined && overrideRecordKey(entry) !== recordKey)) } : null,
         ...acceptOverrideResult(s, result, token),
       }));
-      if (token === scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
+      if (token === runtime.scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
       get().notify.success(t("notice.overrideCleared"));
     } catch (error) {
       get().notify.error(t("error.withNextStep", { detail: formatUserError(error) }));
@@ -2366,7 +1994,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async clearAllOverrides() {
-    const token = scanToken;
+    const token = runtime.scanToken;
     try {
       const result = await api.clearAllOverrides();
       get().invalidateOutputPreview();
@@ -2374,7 +2002,7 @@ export const useApp = create<AppState>((set, get) => ({
         config: s.config ? { ...s.config, overrides: [] } : null,
         ...acceptOverrideResult(s, result, token),
       }));
-      if (token === scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
+      if (token === runtime.scanToken) for (const warning of result?.warnings ?? []) get().notify.warning(warning);
       get().notify.success(t("notice.overrideCleared"));
     } catch (error) {
       get().notify.error(t("error.withNextStep", { detail: formatUserError(error) }));
@@ -2382,77 +2010,77 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   invalidateOutputPreview() {
-    outputPreviewSeq += 1;
-    outputSnapshot = null;
+    runtime.outputPreviewSeq += 1;
+    runtime.outputSnapshot = null;
     set({ outputPreview: null });
   },
 
   /** 清空旧代日志并按短批次发布；完成扫描后再补拉，避免读到后端重置前的旧快照。 */
   async resetClassifyLog() {
-    const generation = ++classifyLogGeneration;
-    unlistenClassifyLog?.();
-    unlistenClassifyLog = null;
-    if (classifyLogTimer !== null) clearTimeout(classifyLogTimer);
-    classifyLogTimer = null;
-    classifyLogRun = null;
-    classifyLogBuffer = new ClassifyLogBuffer();
+    const generation = ++runtime.classifyLogGeneration;
+    runtime.unlistenClassifyLog?.();
+    runtime.unlistenClassifyLog = null;
+    if (runtime.classifyLogTimer !== null) clearTimeout(runtime.classifyLogTimer);
+    runtime.classifyLogTimer = null;
+    runtime.classifyLogRun = null;
+    runtime.classifyLogBuffer = new ClassifyLogBuffer();
     set({ classifyLog: [], classifyLogDropped: 0, classifyLogDroppedAtLeast: false });
     const unlisten = await api.onClassifyLog((entry) => {
-      if (generation !== classifyLogGeneration || entry.run_id === null || entry.run_id <= lastClassifyLogRun) return;
-      if (classifyLogRun !== null && entry.run_id < classifyLogRun) return;
-      if (classifyLogRun !== entry.run_id) {
-        classifyLogRun = entry.run_id;
-        classifyLogBuffer = new ClassifyLogBuffer();
+      if (generation !== runtime.classifyLogGeneration || entry.run_id === null || entry.run_id <= runtime.lastClassifyLogRun) return;
+      if (runtime.classifyLogRun !== null && entry.run_id < runtime.classifyLogRun) return;
+      if (runtime.classifyLogRun !== entry.run_id) {
+        runtime.classifyLogRun = entry.run_id;
+        runtime.classifyLogBuffer = new ClassifyLogBuffer();
       }
-      if (!classifyLogBuffer.add(entry)) return;
-      if (classifyLogTimer !== null) return;
-      classifyLogTimer = setTimeout(() => {
-        if (generation !== classifyLogGeneration) return;
-        classifyLogTimer = null;
-        set(classifyLogBuffer.snapshot());
+      if (!runtime.classifyLogBuffer.add(entry)) return;
+      if (runtime.classifyLogTimer !== null) return;
+      runtime.classifyLogTimer = setTimeout(() => {
+        if (generation !== runtime.classifyLogGeneration) return;
+        runtime.classifyLogTimer = null;
+        set(runtime.classifyLogBuffer.snapshot());
       }, CLASSIFY_LOG_BATCH_MS);
     });
-    if (generation !== classifyLogGeneration) {
+    if (generation !== runtime.classifyLogGeneration) {
       unlisten();
       return;
     }
-    unlistenClassifyLog = unlisten;
+    runtime.unlistenClassifyLog = unlisten;
   },
 
   async refreshClassifyLog(runId) {
-    const generation = classifyLogGeneration;
-    const current = () => generation === classifyLogGeneration;
+    const generation = runtime.classifyLogGeneration;
+    const current = () => generation === runtime.classifyLogGeneration;
     const meta = await api.readClassifyLog({ runId, metadataOnly: true });
     if (!current() || !meta.complete || meta.run_id === null || (runId !== undefined && meta.run_id !== runId)) return;
     const run = meta.run_id;
-    if (classifyLogRun !== run) {
-      if (classifyLogRun !== null && classifyLogRun > run) return;
-      classifyLogRun = run;
-      classifyLogBuffer = new ClassifyLogBuffer();
+    if (runtime.classifyLogRun !== run) {
+      if (runtime.classifyLogRun !== null && runtime.classifyLogRun > run) return;
+      runtime.classifyLogRun = run;
+      runtime.classifyLogBuffer = new ClassifyLogBuffer();
     }
-    const matching = (snap: api.ClassifyLogSnapshot) => current() && classifyLogRun === run && snap.run_id === run;
-    const gaps = classifyLogBuffer.missingRanges(meta.first_seq, meta.next_seq);
+    const matching = (snap: api.ClassifyLogSnapshot) => current() && runtime.classifyLogRun === run && snap.run_id === run;
+    const gaps = runtime.classifyLogBuffer.missingRanges(meta.first_seq, meta.next_seq);
     let full = gaps === null;
     let dropped = meta.dropped;
     for (const [fromSeq, toSeq] of gaps ?? []) {
       const snap = await api.readClassifyLog({ runId: run, fromSeq, toSeq });
       if (!matching(snap)) return;
       if (!snap.complete) { full = true; break; }
-      classifyLogBuffer.merge(snap.entries, snap.dropped);
+      runtime.classifyLogBuffer.merge(snap.entries, snap.dropped);
       dropped = Math.max(dropped, snap.dropped);
     }
     if (full) {
       const snap = await api.readClassifyLog({ runId: run });
       if (!matching(snap) || !snap.complete) return;
-      classifyLogBuffer.merge(snap.entries, snap.dropped);
+      runtime.classifyLogBuffer.merge(snap.entries, snap.dropped);
       dropped = Math.max(dropped, snap.dropped);
     }
-    if (!current() || classifyLogRun !== run) return;
-    classifyLogBuffer.merge([], dropped);
-    lastClassifyLogRun = Math.max(lastClassifyLogRun, run);
-    if (classifyLogTimer !== null) clearTimeout(classifyLogTimer);
-    classifyLogTimer = null;
-    set(classifyLogBuffer.snapshot());
+    if (!current() || runtime.classifyLogRun !== run) return;
+    runtime.classifyLogBuffer.merge([], dropped);
+    runtime.lastClassifyLogRun = Math.max(runtime.lastClassifyLogRun, run);
+    if (runtime.classifyLogTimer !== null) clearTimeout(runtime.classifyLogTimer);
+    runtime.classifyLogTimer = null;
+    set(runtime.classifyLogBuffer.snapshot());
   },
 
   async exportClassifyLog(mode, runId) {
@@ -2464,16 +2092,26 @@ export const useApp = create<AppState>((set, get) => ({
     const { config, selectedDir, live, result, applyTask } = get();
     if (!config || applyTask.status === "running" || applyTask.status === "cancelling") return;
 
-    const seq = outputPreviewSeq;
+    const seq = runtime.outputPreviewSeq;
     const plan = { mods_dir: selectedDir, overwrite };
-    const profiles = structuredClone((result?.profiles ?? live).filter(Boolean));
+    // 预览与落地只需要身份、大小、摘要和分类结论；传投影而不是整份档案，
+    // 避免 structuredClone + IPC 对几千条档案各复制一份。
+    const profiles: RequestedProfile[] = (result?.profiles ?? live)
+      .filter(Boolean)
+      .map((profile) => ({
+        id: profile.id,
+        file_name: profile.file_name,
+        file_size: profile.file_size,
+        file_sha256: profile.file_sha256 ?? null,
+        verdict: { requirement: profile.verdict.requirement },
+      }));
     try {
       const preview = await api.previewOutput(plan, profiles);
-      if (seq !== outputPreviewSeq) return;
-      outputSnapshot = { plan, profiles };
+      if (seq !== runtime.outputPreviewSeq) return;
+      runtime.outputSnapshot = { plan, profiles };
       set({ outputPreview: preview, outputReport: null, lastApplyTargets: preview.targets });
     } catch (e) {
-      if (seq !== outputPreviewSeq) return;
+      if (seq !== runtime.outputPreviewSeq) return;
       /*
        * ⚠ 预览失败只发通知，**不写 `scanError`**。
        *
@@ -2490,7 +2128,7 @@ export const useApp = create<AppState>((set, get) => ({
   async applyOutput(overwrite) {
     if (get().importBusy) { get().notify.warning(t("packImport.locked")); return false; }
     const { config, outputPreview } = get();
-    const snapshot = outputSnapshot;
+    const snapshot = runtime.outputSnapshot;
     if (!config || !outputPreview || !snapshot || snapshot.plan.overwrite !== overwrite) return false;
 
     // 上一轮正在跑就不许再发一次：重复点击会并发复制同一批文件，
@@ -2501,8 +2139,8 @@ export const useApp = create<AppState>((set, get) => ({
 
     const plan = snapshot.plan;
     const profiles = snapshot.profiles;
-    outputPreviewSeq += 1;
-    outputSnapshot = null;
+    runtime.outputPreviewSeq += 1;
+    runtime.outputSnapshot = null;
 
     set({
       outputPreview: null,
@@ -2623,12 +2261,12 @@ export const useApp = create<AppState>((set, get) => ({
       current.notify.warning(t("packImport.locked"));
       return;
     }
-    const previousRun = lastImportRun;
+    const previousRun = runtime.lastImportRun;
     const run: PackImportRun = {
       id: 0, started: false, finished: false, stage: t("packImport.phase.preparing"),
       cancel: "idle", cancelInFlight: false,
     };
-    activePackImport = run;
+    runtime.activePackImport = run;
     let unlisten: (() => void) | undefined;
     let result: PackImportResult;
     set({ importBusy: true, importArchivePath: archivePath, importResult: null, importError: null,
@@ -2636,10 +2274,10 @@ export const useApp = create<AppState>((set, get) => ({
       importTask: { ...idleTask(), status: "running", stage: run.stage } });
     try {
       unlisten = await api.onPackImportProgress((progress) => {
-        if (activePackImport !== run || !run.started || progress.run_id <= previousRun
+        if (runtime.activePackImport !== run || !run.started || progress.run_id <= previousRun
           || (run.id !== 0 && progress.run_id !== run.id)) return;
         run.id = progress.run_id;
-        lastImportRun = Math.max(lastImportRun, run.id);
+        runtime.lastImportRun = Math.max(runtime.lastImportRun, run.id);
         const labels = {
           preparing: t("packImport.phase.preparing"), extracting: t("packImport.phase.extracting"),
           resolving: t("packImport.phase.resolving"), downloading: t("packImport.phase.downloading"),
@@ -2658,10 +2296,10 @@ export const useApp = create<AppState>((set, get) => ({
       if (run.cancel !== "idle") throw cancelledPackBeforeStart();
       run.started = true;
       result = await api.importPack(archivePath);
-      if (activePackImport !== run) return;
-      lastImportRun = Math.max(lastImportRun, result.run_id);
+      if (runtime.activePackImport !== run) return;
+      runtime.lastImportRun = Math.max(runtime.lastImportRun, result.run_id);
     } catch (error: unknown) {
-      if (activePackImport !== run) return;
+      if (runtime.activePackImport !== run) return;
       const object = !run.started && run.cancel !== "idle" ? cancelledPackBeforeStart()
         : error !== null && typeof error === "object" ? error as Partial<PackImportFailure> : {};
       const failure: PackImportFailure = {
@@ -2672,7 +2310,7 @@ export const useApp = create<AppState>((set, get) => ({
         total: typeof object.total === "number" ? object.total : get().importTask.total,
         reused: typeof object.reused === "number" ? object.reused : 0,
       };
-      activePackImport = null;
+      runtime.activePackImport = null;
       set({ importBusy: false, importError: failure, importCancelError: null,
         importTask: { ...get().importTask, status: failure.cancelled ? "cancelled" : "failed",
           stage: t(failure.cancelled ? "packImport.cancelled" : "packImport.failed"),
@@ -2680,7 +2318,7 @@ export const useApp = create<AppState>((set, get) => ({
       get().notify.error(failure.message);
       return;
     } finally {
-      if (activePackImport === run) activePackImport = null;
+      if (runtime.activePackImport === run) runtime.activePackImport = null;
       unlisten?.();
     }
     if (run.cancel !== "idle") get().notify.warning(t("task.warning.cancelTooLate"));
@@ -2690,7 +2328,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async cancelPackImport() {
-    const run = activePackImport;
+    const run = runtime.activePackImport;
     if (!run || run.cancelInFlight || run.cancel === "accepted" || run.finished) return;
     run.cancel = "requested";
     set((state) => ({ importCancelError: null,
@@ -2703,7 +2341,7 @@ export const useApp = create<AppState>((set, get) => ({
     let error: string | null = null;
     try { accepted = await api.cancelPackImport(); }
     catch (reason) { error = formatUserError(reason); }
-    if (activePackImport !== run) return;
+    if (runtime.activePackImport !== run) return;
     run.cancelInFlight = false;
     if (accepted && ready) {
       run.cancel = "accepted";
@@ -2747,12 +2385,12 @@ export const useApp = create<AppState>((set, get) => ({
      * 是同一套手法。catch 分支也要校验：一次失败的旧探测不该把
      * 新选中的实例清成 null。
      */
-    const seq = ++probeSeq;
+    const seq = ++runtime.probeSeq;
 
     if (!imported) set({ buildError: null });
     try {
       const inst = await api.probeClientInstance(root, allowUnrecognized);
-      if (seq !== probeSeq || (imported && get().importResult !== imported)) return;
+      if (seq !== runtime.probeSeq || (imported && get().importResult !== imported)) return;
 
       // ⚠ 切换客户端实例必须清掉与「旧实例」绑定的状态。
       //
@@ -2768,10 +2406,10 @@ export const useApp = create<AppState>((set, get) => ({
       // `javaScanned` **不重置**：Java 是机器上装的东西，不随整合包变。
       // 重置它会让用户每换一次实例就多跑十几次 `java -version`。
       const changed = get().clientInstance?.root !== inst.root;
-      const javaSeq = ++javaSelectionSeq;
+      const javaSeq = ++runtime.javaSelectionSeq;
       // 生成流程的分类对象就是当前实例的 mods，不要求用户重复选目录。
       // 同一路径复用已有结果；换实例时由目录切换统一清除旧分类。
-      get().setSelectedDir(modsDirOf(inst.root));
+      get().setSelectedDir(modsDirOfInstanceRoot(inst.root));
       set({
         clientInstance: inst,
         clientSwitched: changed,
@@ -2787,7 +2425,7 @@ export const useApp = create<AppState>((set, get) => ({
       await get().patchConfig((c) => {
         c.paths.last_client_root = root;
       });
-      if (seq !== probeSeq) return;
+      if (seq !== runtime.probeSeq) return;
 
       // 探测出游戏版本后顺手挑一个合适的 Java。
       //
@@ -2803,11 +2441,11 @@ export const useApp = create<AppState>((set, get) => ({
           const picked = await api.pickJavaFor(inst.game_version);
           // 自动挑 Java 比探测本身更慢，这里更要挡住过期结果：
           // 晚到的旧实例挑选结果会把新实例的 Java 覆盖掉
-          if (seq === probeSeq && javaSeq === javaSelectionSeq && picked) {
+          if (seq === runtime.probeSeq && javaSeq === runtime.javaSelectionSeq && picked) {
             set({ javaPath: picked.path });
           }
         } catch (e) {
-          if (seq !== probeSeq) return;
+          if (seq !== runtime.probeSeq) return;
           // 自动挑选失败不该打断探测流程，用户仍可手动选。
           // 但要说一声，否则用户面对一个空的 Java 列表不知道为什么。
           get().notify.warning(
@@ -2817,7 +2455,7 @@ export const useApp = create<AppState>((set, get) => ({
       }
     } catch (e) {
       // 过期探测的失败不能清掉新实例
-      if (seq !== probeSeq || (imported && get().importResult !== imported)) return;
+      if (seq !== runtime.probeSeq || (imported && get().importResult !== imported)) return;
       const detail = formatUserError(e);
       if (imported) {
         if (get().importInstance.status === "loading") {
@@ -2886,8 +2524,8 @@ export const useApp = create<AppState>((set, get) => ({
   async startBuild(params) {
     const { config, clientInstance, live, result: classificationResult, selectedDir, scanning, building } = get();
     if (isAppClosing() || building || get().importBusy || !config || !clientInstance) return;
-    const modsDir = modsDirOf(clientInstance.root);
-    if (scanning || normalizeDir(params.clientRoot) !== normalizeDir(clientInstance.root)
+    const modsDir = modsDirOfInstanceRoot(clientInstance.root);
+    if (scanning || get().clearingResult || normalizeDir(params.clientRoot) !== normalizeDir(clientInstance.root)
       || normalizeDir(selectedDir) !== normalizeDir(modsDir)
       || !isCompleteScanFor(classificationResult, modsDir)) {
       get().notify.warning(t("build.classify.needScan"));
@@ -2898,10 +2536,10 @@ export const useApp = create<AppState>((set, get) => ({
       return;
     }
 
-    const warningRun = ++buildWarningRun;
-    buildStarting = true;
-    buildReady = false;
-    buildCancelSent = false;
+    const warningRun = ++runtime.buildWarningRun;
+    runtime.buildStarting = true;
+    runtime.buildReady = false;
+    runtime.buildCancelSent = false;
     // 确认只改变复制选择，不修改待确认标签及其证据。
     const serverMods = live
       .filter((p) => p && (p.verdict.requirement === "both-sides"
@@ -2934,18 +2572,18 @@ export const useApp = create<AppState>((set, get) => ({
     // 前面的监听退不掉），事件必须按 run_id 过滤（否则上一轮构建的
     // 尾部事件会污染新一轮的进度文案）。
     let myRun = 0;
-    const previousRun = lastBuildRun;
+    const previousRun = runtime.lastBuildRun;
     let active = true;
     let terminalCancelled = false;
     let unlisten: (() => void) | undefined;
 
     try {
       unlisten = await api.onBuildProgress((p: BuildProgressPayload) => {
-        if (!active || buildStarting || p.run_id <= previousRun || (myRun !== 0 && p.run_id !== myRun)) return;
+        if (!active || runtime.buildStarting || p.run_id <= previousRun || (myRun !== 0 && p.run_id !== myRun)) return;
         myRun = p.run_id;
-        buildReady = true;
+        runtime.buildReady = true;
         if (get().buildTask.status === "cancelling") void get().dispatchBuildCancel();
-        lastBuildRun = Math.max(lastBuildRun, p.run_id);
+        runtime.lastBuildRun = Math.max(runtime.lastBuildRun, p.run_id);
         if (p.stage.kind === "failed") {
           terminalCancelled = p.stage.cancelled === true;
           get().warnTask(`build-${warningRun}`, "build", p.stage.error, terminalCancelled ? "cancelled" : "failed");
@@ -2977,13 +2615,13 @@ export const useApp = create<AppState>((set, get) => ({
       });
 
       if (get().buildTask.status === "cancelling") {
-        buildStarting = false;
+        runtime.buildStarting = false;
         active = false;
         get().warnTask(`build-${warningRun}`, "build", t("task.warning.cancelled"), "cancelled");
         set({ building: false, buildTask: taskCancelled(0, serverMods.length, t("task.warning.cancelled")) });
         return;
       }
-      buildStarting = false;
+      runtime.buildStarting = false;
       const result = await api.startBuild({
         client_root: params.clientRoot,
         world_name: params.worldName ?? null,
@@ -3013,7 +2651,7 @@ export const useApp = create<AppState>((set, get) => ({
         dependency_preflight_token: params.dependencyPreflightToken,
       });
       myRun = result.run_id;
-      lastBuildRun = Math.max(lastBuildRun, result.run_id);
+      runtime.lastBuildRun = Math.max(runtime.lastBuildRun, result.run_id);
       active = false;
       if (get().buildTask.status === "cancelling") get().warnTask(`build-late-${warningRun}`, "build", t("task.warning.cancelTooLate"), "cancelFailed");
 
@@ -3067,10 +2705,10 @@ export const useApp = create<AppState>((set, get) => ({
               }),
       }));
     } finally {
-      if (warningRun === buildWarningRun) {
-        buildStarting = false;
-        buildReady = true;
-        buildCancelSent = false;
+      if (warningRun === runtime.buildWarningRun) {
+        runtime.buildStarting = false;
+        runtime.buildReady = true;
+        runtime.buildCancelSent = false;
       }
       unlisten?.();
     }
@@ -3095,9 +2733,9 @@ export const useApp = create<AppState>((set, get) => ({
     const busyText = t(operation === "preview" ? "repair.previewing" : operation === "undo" ? "repair.undoing" : "repair.running");
     const session: RepairSession = { runId, view: view && { ...view, action: null }, busy: operation, error: null };
     // 复验复用构建停止/关窗守卫；预览与撤销没有 Java 子进程，等待命令落定即可。
-    const seq = ++buildWarningRun;
-    buildReady = operation === "apply";
-    buildCancelSent = false;
+    const seq = ++runtime.buildWarningRun;
+    runtime.buildReady = operation === "apply";
+    runtime.buildCancelSent = false;
     set({ launchRepair: session, building: true, buildStageText: busyText, buildPercent: null,
       buildTask: { ...idleTask(), status: "running", stage: busyText } });
     let nextSession: RepairSession = { ...session, busy: null };
@@ -3112,9 +2750,9 @@ export const useApp = create<AppState>((set, get) => ({
       const detail = formatUserError(error);
       nextSession.error = t("repair.refreshError", { reason: detail });
     } finally {
-      if (buildWarningRun === seq) {
-        buildReady = true;
-        buildCancelSent = false;
+      if (runtime.buildWarningRun === seq) {
+        runtime.buildReady = true;
+        runtime.buildCancelSent = false;
         const sameBuild = get().buildResult === result;
         set({ building: false, ...(sameBuild ? { launchRepair: nextSession, buildTask: before.buildTask,
           buildStageText: before.buildStageText, buildPercent: before.buildPercent } : { launchRepair: null }) });
@@ -3125,7 +2763,7 @@ export const useApp = create<AppState>((set, get) => ({
   async cancelBuild() {
     const task = get().buildTask;
     if (!get().building || task.status !== "running") return;
-    buildCancelSent = false;
+    runtime.buildCancelSent = false;
     // 立刻切到「取消中」，按钮随即不可点（文档 P2 明确要求）
     set((s) => ({
       buildStageText: t("classify.stopping"),
@@ -3135,23 +2773,23 @@ export const useApp = create<AppState>((set, get) => ({
           : s.buildTask,
     }));
 
-    if (!buildStarting && buildReady) await get().dispatchBuildCancel();
+    if (!runtime.buildStarting && runtime.buildReady) await get().dispatchBuildCancel();
   },
 
   async dispatchBuildCancel() {
-    if (buildCancelSent || !get().building || get().buildTask.status !== "cancelling") return;
-    buildCancelSent = true;
-    const run = buildWarningRun;
+    if (runtime.buildCancelSent || !get().building || get().buildTask.status !== "cancelling") return;
+    runtime.buildCancelSent = true;
+    const run = runtime.buildWarningRun;
     try {
       const accepted = await api.cancelBuild();
-      if (!accepted && run === buildWarningRun && get().launchRepair?.busy === "apply") {
+      if (!accepted && run === runtime.buildWarningRun && get().launchRepair?.busy === "apply") {
         throw new Error(t("repair.cancelFailed"));
       }
     } catch (e) {
-      if (run !== buildWarningRun || !get().building) return;
-      if (run === buildWarningRun) buildCancelSent = false;
-      get().warnTask(`build-cancel-${++cancelWarningSequence}`, "build", formatUserError(e), "cancelFailed");
-      set((s) => run === buildWarningRun && s.building && s.buildTask.status === "cancelling"
+      if (run !== runtime.buildWarningRun || !get().building) return;
+      if (run === runtime.buildWarningRun) runtime.buildCancelSent = false;
+      get().warnTask(`build-cancel-${++runtime.cancelWarningSequence}`, "build", formatUserError(e), "cancelFailed");
+      set((s) => run === runtime.buildWarningRun && s.building && s.buildTask.status === "cancelling"
         ? { buildStageText: t("task.buildTitle"), buildTask: { ...s.buildTask, status: "running", stage: t("task.buildTitle") } }
         : {});
       get().notify.warning(
@@ -3315,7 +2953,7 @@ function hasManualVerdict(profile: ModProfile): boolean {
 }
 
 function acceptOverrideResult(state: AppState, result: ScanResult | null, token: number): Partial<AppState> {
-  if (!result || !state.result || scanToken !== token || state.scanning || state.result.run_id !== result.run_id ||
+  if (!result || !state.result || runtime.scanToken !== token || state.scanning || state.result.run_id !== result.run_id ||
     normalizeDir(state.result.directory) !== normalizeDir(result.directory)) return {};
   const { output_directory, output_report, output_error } = state.result;
   return {
@@ -3370,75 +3008,10 @@ function recountAll(profiles: ModProfile[], base: ScanSummary): ScanSummary {
   return s;
 }
 
-/** 按当前筛选条件过滤结果 */
-export function filterProfiles(
-  profiles: ModProfile[],
-  filter: SideFilter,
-  search: string,
-): ModProfile[] {
-  const q = search.trim().toLowerCase();
-
-  return profiles.filter((p) => {
-    if (!p) return false;
-    if (filter !== "all" && p.verdict.requirement !== filter) return false;
-    if (!q) return true;
-    return searchHaystack(p).includes(q);
-  });
-}
-
-/**
- * 一条档案的可搜索文本。
- *
- * ⚠ 必须缓存。原来这里在 `filterProfiles` 里现场 `join(" ").toLowerCase()`：
- * 几百个模组、每个都拼一份含全部支撑依据的长字符串，而用户每敲一个键就会
- * 重跑一遍整个过滤 —— 也就是每敲一个字就重新拼几百份字符串、再逐条做子串查找。
- * 结果是输入框在千级列表下明显卡顿，而卡顿发生在最需要即时反馈的地方。
- *
- * 缓存键是档案对象本身：扫描与改判都会产出新对象（store 里从不原地改），
- * 所以「对象换了」恰好等价于「内容可能变了」，不需要额外的失效逻辑。
- * 用 `WeakMap` 是为了让旧档案被回收——用户重新扫描时，上一轮那几百个对象
- * 不该因为被缓存引用而一直留着。
- */
-const haystackCache = new WeakMap<ModProfile, string>();
-
-function searchHaystack(p: ModProfile): string {
-  const cached = haystackCache.get(p);
-  if (cached !== undefined) return cached;
-
-  // 搜索覆盖文件名、显示名、模组 ID、描述与判定依据，用户想查什么都能命中
-  const built = [
-    p.file_name,
-    p.display_name,
-    p.mod_id,
-    p.description,
-    ...p.verdict.supporting.map((e) => e.rationale),
-  ]
-    .join(" ")
-    .toLowerCase();
-
-  haystackCache.set(p, built);
-  return built;
-}
-
-/** 从汇总里取用于指标卡的数据 */
-export function summaryStats(summary: ScanSummary | null) {
-  if (!summary) return null;
-  return {
-    total: summary.total,
-    bothSides: summary.both_sides,
-    displayOnly: summary.display_only,
-    serverOptional: summary.server_optional ?? 0,
-    unresolved: summary.unresolved,
-    contested: summary.contested,
-    damaged: summary.damaged,
-    seconds: (summary.elapsed_ms / 1000).toFixed(1),
-  };
-}
-
 // 视觉暂停不改扫描、下载、生成和日志订阅；只隔离已经发出的视觉请求。
 subscribeVisualPaused(() => {
   if (isVisualPaused()) {
-    ++bgSeq;
+    ++runtime.bgSeq;
     return;
   }
   // 隐藏期间保存失败可能回滚配置；恢复时先按最终配置同步外观，再恢复采样。

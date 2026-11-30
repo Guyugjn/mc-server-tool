@@ -49,7 +49,7 @@ impl ModrinthSource {
             }
             // 只有镜像与官方各自成功返回完整映射，且两次都没有该键，才跳过后续单哈希查询。
             let mut mirror_missing = BTreeSet::new();
-            for (endpoint_index, base) in [&self.mirror, &self.official].into_iter().enumerate() {
+            for (endpoint_index, base) in self.bases.iter().enumerate() {
                 if pending.is_empty() || context.is_cancelled() {
                     break;
                 }
@@ -88,29 +88,26 @@ impl ModrinthSource {
                     }
                     _ => continue,
                 };
-                // 混入错误字段、未知键或其他未请求条目的响应可以采纳已核验的命中，但不能证明缺项。
-                let complete_map = records.keys().all(|key| requested.contains(key));
-                for (hash, indices) in &mut pending {
-                    let Some(raw) = records.get(hash) else {
-                        if !complete_map {
-                            continue;
-                        }
-                        if endpoint_index == 0 {
-                            mirror_missing.insert(hash.clone());
-                        } else if mirror_missing.contains(hash) {
-                            context.record_modrinth_missing(hash);
-                        }
+                let mut complete_map = true;
+                let mut returned = BTreeSet::new();
+                for (hash, raw) in records {
+                    let Some(indices) = pending.get_mut(&hash) else {
+                        complete_map = false;
                         continue;
                     };
-                    let Ok(version) = serde_json::from_value::<Version>(raw.clone()) else {
+                    let Ok(version) = serde_json::from_value::<Version>(raw) else {
+                        complete_map = false;
                         continue;
                     };
-                    if version.environment.is_none() {
-                        continue;
-                    }
+                    // 缺失可选的环境声明不破坏文件身份，但不能从批量响应直接给出侧别。
+                    let mut matched = false;
                     indices.retain(|&index| {
                         let profile = &profiles[index];
-                        if !version_matches(&version, hash, profile) {
+                        if !version_matches(&version, &hash, profile) {
+                            return true;
+                        }
+                        matched = true;
+                        if version.environment.is_none() {
                             return true;
                         }
                         let mut evidence = version_side_evidence(
@@ -126,6 +123,18 @@ impl ModrinthSource {
                         results[index] = Some(vec![evidence]);
                         false
                     });
+                    complete_map &= matched;
+                    returned.insert(hash);
+                }
+                // 损坏、错配和未请求的记录不影响独立命中，但整份响应不能再证明缺项。
+                if complete_map {
+                    for hash in pending.keys().filter(|hash| !returned.contains(*hash)) {
+                        if endpoint_index == 0 {
+                            mirror_missing.insert(hash.clone());
+                        } else if mirror_missing.contains(hash) {
+                            context.record_modrinth_missing(hash);
+                        }
+                    }
                 }
                 pending.retain(|_, indices| !indices.is_empty());
             }

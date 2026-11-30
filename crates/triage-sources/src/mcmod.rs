@@ -18,15 +18,16 @@
 //!
 //! ## 反爬
 //!
-//! 这里的实现只做**页面文本的启发式提取**，不做浏览器自动化——那需要
-//! 额外的重型依赖。接口已经预留（见 [`McModSource::prerequisite`]）。
+//! 这里的实现只做页面文本的启发式提取，不做浏览器自动化。
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequirement, text};
 use triage_net::{FetchOutcome, HttpClient};
 
-use crate::{RemoteSource, inconclusive, inconclusive_kind};
+use crate::{
+    FetchFailure, ProbeEndpoint, RemoteSource, fetch_failure, inconclusive, inconclusive_kind,
+};
 
 const SITE: &str = "mcmod";
 const SEARCH_BASE: &str = "https://search.mcmod.cn/s";
@@ -137,6 +138,16 @@ async fn fetch_search_page(http: &HttpClient, url: &str, version: &str) -> Searc
 
 pub struct McModSource;
 
+impl McModSource {
+    pub const PROBE_ENDPOINTS: &'static [ProbeEndpoint] = &[ProbeEndpoint {
+        site: SITE,
+        base: PAGE_BASE,
+        path: "/",
+        query: "",
+        label: "",
+    }];
+}
+
 #[async_trait]
 impl RemoteSource for McModSource {
     fn id(&self) -> &'static str {
@@ -145,10 +156,6 @@ impl RemoteSource for McModSource {
 
     fn label(&self) -> &'static str {
         "MC百科"
-    }
-
-    fn prerequisite(&self) -> Option<&'static str> {
-        Some("该站点有反爬保护，可能需要人工完成一次验证")
     }
 
     async fn probe(&self, profile: &ModProfile, http: &HttpClient) -> Vec<Evidence> {
@@ -293,29 +300,21 @@ async fn fetch_detail_page(
     url: &str,
     version: &str,
 ) -> Result<String, Evidence> {
-    let (kind, reason) = match http
+    let failure = match http
         .get_text_versioned(SITE, "mcmod-page", url, version)
         .await
     {
         Ok(FetchOutcome::Ok(page) | FetchOutcome::FromCache(page)) => return Ok(page),
-        Ok(FetchOutcome::RateLimited { retry_after }) => (
-            EvidenceKind::RateLimited,
-            format!("条目详情页：{}", triage_net::rate_limit_reason(retry_after)),
-        ),
-        Ok(FetchOutcome::NotFound) => (
-            EvidenceKind::NotFound,
-            "找到条目但详情页已不存在".to_owned(),
-        ),
-        Ok(FetchOutcome::Failed(reason)) => (
-            EvidenceKind::NetworkError,
-            format!("条目详情页读取失败：{reason}"),
-        ),
-        Err(error) => (
-            EvidenceKind::NetworkError,
-            format!("条目详情页请求异常：{error}"),
-        ),
+        other => fetch_failure(&other).expect("成功分支已在上方返回"),
     };
-    Err(inconclusive_kind("mcmod", "MC百科", kind, reason))
+    let reason = match &failure {
+        // 条目在搜索结果里，但详情页已经不在了
+        FetchFailure::NotFound => "找到条目但详情页已不存在".to_owned(),
+        FetchFailure::RateLimited { reason } => format!("条目详情页：{reason}"),
+        FetchFailure::Failed { reason } => format!("条目详情页读取失败：{reason}"),
+        FetchFailure::Error { message } => format!("条目详情页请求异常：{message}"),
+    };
+    Err(inconclusive_kind("mcmod", "MC百科", failure.kind(), reason))
 }
 
 /// 一条搜索结果。
@@ -328,16 +327,30 @@ pub struct Candidate {
 }
 
 /// 页面里是否出现了验证/拦截的迹象。
+///
+/// 标记分两类：中文标记没有大小写折叠，直接按字面量找；两条 ASCII 标记
+/// 用逐字节的大小写无关比较。这样不必为每个抓取页整页折叠一次小写
+/// （50–300 KB 的页面每次都要付一份等长 `String`）。
 pub fn looks_like_captcha(html: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "安全验证",
-        "验证码",
-        "访问过于频繁",
-        "cf-challenge",
-        "just a moment",
-    ];
-    let lower = html.to_lowercase();
-    MARKERS.iter().any(|m| lower.contains(&m.to_lowercase()))
+    const MARKERS: &[&str] = &["安全验证", "验证码", "访问过于频繁"];
+    const ASCII_MARKERS: &[&str] = &["cf-challenge", "just a moment"];
+
+    MARKERS.iter().any(|marker| html.contains(marker))
+        || ASCII_MARKERS
+            .iter()
+            .any(|marker| contains_ignore_ascii_case(html, marker))
+}
+
+/// 大小写无关的 ASCII 子串查找，不分配。
+///
+/// 标记全是 ASCII，所以按字节窗口比较就够：非 ASCII 字节不可能等于 ASCII
+/// 字节，不会误命中；在字节上滑动也不会切入半个字符。
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// 页面是否是「搜索太频繁」的软限流页。
@@ -879,7 +892,7 @@ pub fn extract_environment_evidence(
         return inconclusive(
             "mcmod",
             "MC百科",
-            format!("条目「{}」没有写运行环境", truncate(title, 24)),
+            format!("条目「{}」没有写运行环境", text::truncate_chars(title, 24)),
         )
         .with_reference(url.to_string());
     };
@@ -887,7 +900,7 @@ pub fn extract_environment_evidence(
     let requirement = (relation == text::NameMatch::Exact)
         .then(|| env.requirement())
         .flatten();
-    let shown = truncate(title, 30);
+    let shown = text::truncate_chars(title, 30);
 
     Evidence::new(
         "mcmod",
@@ -1010,15 +1023,6 @@ impl Environment {
 
 use crate::url_encoding::percent_query;
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else {
-        format!("{}…", chars[..max_chars].iter().collect::<String>())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,6 +1090,52 @@ mod tests {
         assert!(looks_like_captcha("<title>安全验证</title>"));
         assert!(looks_like_captcha("请完成验证码"));
         assert!(!looks_like_captcha("<html>正常页面</html>"));
+    }
+
+    /// 改造后的判定必须与「整页折叠小写」的旧写法逐条一致。
+    ///
+    /// 旧写法每次抓取都把整页 `to_lowercase()`，再对每个标记各自折叠一次；
+    /// 现在中文标记按字面量找、两条 ASCII 标记按大小写无关的字节比较。
+    /// 这里把旧算法留在测试里当对照：任何一条样本判定不同就失败。
+    #[test]
+    fn 验证码嗅探与整页折叠的旧写法一致() {
+        fn 旧写法(html: &str) -> bool {
+            const MARKERS: &[&str] = &[
+                "安全验证",
+                "验证码",
+                "访问过于频繁",
+                "cf-challenge",
+                "just a moment",
+            ];
+            let lower = html.to_lowercase();
+            MARKERS.iter().any(|m| lower.contains(&m.to_lowercase()))
+        }
+
+        for (html, expected) in [
+            // 中文标记没有大小写折叠，按字面量命中
+            ("<title>安全验证</title>", true),
+            ("请输入验证码", true),
+            ("访问过于频繁，请稍后再试", true),
+            ("<html>正常页面</html>", false),
+            ("搜索太频繁，请稍后再试。", false),
+            // 两条 ASCII 标记大小写无关
+            ("<div class=\"cf-challenge\">", true),
+            ("<div class=\"CF-CHALLENGE\">", true),
+            ("<script>CF-Challenge-Platform</script>", true),
+            ("<title>Just a moment...</title>", true),
+            ("<title>JUST A MOMENT...</title>", true),
+            // 少一个字符就不算
+            ("cf-challeng", false),
+            // 多字节字符混在页面里不影响判定
+            ("模组页面 🐛 加载中", false),
+        ] {
+            assert_eq!(
+                looks_like_captcha(html),
+                旧写法(html),
+                "与旧写法判定不一致：{html}"
+            );
+            assert_eq!(looks_like_captcha(html), expected, "判定不符：{html}");
+        }
     }
 
     // ── 软限流页（2026-11-05 事故的根因）──

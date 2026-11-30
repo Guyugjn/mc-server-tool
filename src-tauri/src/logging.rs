@@ -24,7 +24,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing_subscriber::EnvFilter;
 
@@ -40,18 +40,55 @@ pub const JSONL_LOG: &str = "modtriage.jsonl";
 /// `File` 的实现，靠 `Mutex` 串行化（一次只有一条日志在写，竞争极低）。
 ///
 /// **为什么自己写而不是用 `tracing_appender::rolling`**：见模块头注释。
-pub struct FileWriter(Mutex<std::fs::File>);
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeLogWarning(Arc<OnceLock<String>>);
+
+impl RuntimeLogWarning {
+    pub(crate) fn current(&self) -> Option<String> {
+        self.0.get().cloned()
+    }
+
+    fn observe<T>(&self, stream: &str, result: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(error) = &result {
+            self.0.get_or_init(|| {
+                format!(
+                    "{stream} 运行中写入失败，日志可能不完整。请检查磁盘空间和目录权限：{error}"
+                )
+            });
+        }
+        result
+    }
+}
+
+pub struct FileWriter {
+    file: Mutex<std::fs::File>,
+    stream: &'static str,
+    warning: RuntimeLogWarning,
+}
 
 impl FileWriter {
     /// 打开（或创建）一个追加写的日志文件。
     ///
     /// 返回原始 I/O 错误供调用方记录；日志写不进去不该妨碍用户用软件。
-    pub fn open(path: &Path) -> std::io::Result<Self> {
+    #[cfg(test)]
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Self::open_with_warning(path, "测试日志", RuntimeLogWarning::default())
+    }
+
+    fn open_with_warning(
+        path: &Path,
+        stream: &'static str,
+        warning: RuntimeLogWarning,
+    ) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        Ok(Self(Mutex::new(file)))
+        Ok(Self {
+            file: Mutex::new(file),
+            stream,
+            warning,
+        })
     }
 }
 
@@ -59,7 +96,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileWriter {
     type Writer = FileWriterGuard<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        FileWriterGuard(&self.0)
+        FileWriterGuard(self)
     }
 }
 
@@ -68,22 +105,34 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileWriter {
 /// flush 是必要的：`BufWriter` 之类会攒着，而崩溃现场的日志如果还留在
 /// 用户态缓冲区里就等于没写。这里底层是裸 `File`（无缓冲），
 /// flush 本身几乎零成本，但它保证了「写完就真的落到内核」。
-pub struct FileWriterGuard<'a>(&'a Mutex<std::fs::File>);
+pub struct FileWriterGuard<'a>(&'a FileWriter);
 
 impl std::io::Write for FileWriterGuard<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.lock() {
-            Ok(mut file) => file.write(buf),
-            // 锁中毒不该让打日志这件事变成 panic 源
-            Err(poisoned) => poisoned.into_inner().write(buf),
-        }
+        let result = self
+            .0
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(buf)
+            .and_then(|written| {
+                if written == 0 && !buf.is_empty() {
+                    Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+                } else {
+                    Ok(written)
+                }
+            });
+        self.0.warning.observe(self.0.stream, result)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        match self.0.lock() {
-            Ok(mut file) => file.flush(),
-            Err(poisoned) => poisoned.into_inner().flush(),
-        }
+        let result = self
+            .0
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush();
+        self.0.warning.observe(self.0.stream, result)
     }
 }
 
@@ -102,6 +151,7 @@ pub struct LogGuard {
     pub fallback_note_path: Option<PathBuf>,
     /// 本次日志故障原因与可用的备用说明位置，供界面展示。
     pub failure_message: Option<String>,
+    pub(crate) runtime_warning: RuntimeLogWarning,
 }
 
 fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<FileWriter>) {
@@ -109,8 +159,9 @@ fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<F
     let directory_error = std::fs::create_dir_all(&log_dir).err();
     let human_path = log_dir.join(HUMAN_LOG);
     let jsonl_path = log_dir.join(JSONL_LOG);
-    let human = FileWriter::open(&human_path);
-    let jsonl = FileWriter::open(&jsonl_path);
+    let runtime_warning = RuntimeLogWarning::default();
+    let human = FileWriter::open_with_warning(&human_path, "人类可读日志", runtime_warning.clone());
+    let jsonl = FileWriter::open_with_warning(&jsonl_path, "结构化日志", runtime_warning.clone());
     let human_error = human.as_ref().err().map(ToString::to_string);
     let jsonl_error = jsonl.as_ref().err().map(ToString::to_string);
     let mut guard = LogGuard {
@@ -119,6 +170,7 @@ fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<F
         jsonl_ok: jsonl.is_ok(),
         fallback_note_path: None,
         failure_message: None,
+        runtime_warning,
     };
     if !guard.human_ok || !guard.jsonl_ok {
         let note = format!(
@@ -332,6 +384,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn 运行期文件拒绝写入后独立保留首条警告() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let warning = RuntimeLogWarning::default();
+        let writer = FileWriter {
+            file: Mutex::new(std::fs::File::open(temp.path()).unwrap()),
+            stream: "首个日志流",
+            warning: warning.clone(),
+        };
+        assert!(warning.current().is_none());
+        assert!(FileWriterGuard(&writer).write_all(b"test").is_err());
+        let first = warning.current().unwrap();
+        assert!(first.contains("首个日志流"));
+        let _ = warning.observe::<()>("另一个日志流", Err(std::io::Error::other("故障")));
+        assert_eq!(warning.current().as_deref(), Some(first.as_str()));
     }
 
     /// 文件 writer 能追加写，且 `drop` 之后内容仍在盘上（说明真的 flush 了）。

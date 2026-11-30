@@ -62,6 +62,15 @@ describe("分类进度的真实计数", () => {
     expect(scan.update(rechecking(0, 3), 30)).toMatchObject({ done: 0, read: 4 });
     expect(scan.update(online(4, 4), 35)).toBeNull();
   });
+
+  it("复制不累计扫描计数且不会被迟到的核验回退", () => {
+    const scan = createScanProgress(false, false);
+    scan.update(reading(4, 4), 0);
+    scan.update({ kind: "finalizing", total: 4 }, 1);
+    expect(scan.update({ kind: "copying-output" }, 2)).toMatchObject({ read: 4, percent: 99, eta: null });
+    expect(scan.update({ kind: "finalizing", total: 4 }, 3)).toBeNull();
+    expect(scan.update({ kind: "copying-output" }, 4)).toBeNull();
+  });
 });
 
 describe("分类阶段 ETA", () => {

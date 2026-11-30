@@ -27,7 +27,7 @@ import { 时长, 缓动 } from "./lib/motion";
 import { clearConfigSaveError, pendingSaveState, useApp } from "./store/app";
 import { Button, Callout } from "./components/ui";
 import { AppNotices } from "./components/AppNotices";
-import { IN_TAURI, formatUserError, initStatus, retryInit, probePath } from "./lib/bridge";
+import { IN_TAURI, formatUserError, getAppInfo, initStatus, retryInit, probePath } from "./lib/bridge";
 import { t } from "./i18n";
 import { waitForBuildShutdown } from "./lib/build-shutdown";
 import { setAppClosing } from "./lib/task-admission";
@@ -44,7 +44,8 @@ export default function App() {
   const scanning = useApp((s) => s.scanning);
   const building = useApp((s) => s.building);
   const configError = useApp((s) => s.configError);
-  const loggingWarning = useApp((s) => s.appInfo?.logging_warning);
+  const startupLoggingWarning = useApp((s) => s.appInfo?.logging_warning);
+  const loggingWarning = useLoggingWarning(startupLoggingWarning);
   const showWizard = useApp((s) => s.showWizard);
   const loadingConfig = useApp((s) => s.loadingConfig);
   const initialLoadSettled = useRef(!loadingConfig);
@@ -309,6 +310,35 @@ function ViewFade({
  * ⚠ 只查一次，不轮询。初始化是**一次性**的后台任务，不存在「过一会儿自己好了」——
  * 轮询只会让日志变吵，而不会改变结果。
  */
+function useLoggingWarning(startupWarning: string | null | undefined) {
+  const [latest, setLatest] = useState<string | null>(null);
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    let disposed = false;
+    let inFlight = false;
+    async function readWarning() {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      try {
+        const info = await getAppInfo();
+        if (!disposed) setLatest(info.logging_warning ?? null);
+      } catch {
+        // 诊断失败不抹掉已知的故障状态。
+      } finally {
+        inFlight = false;
+      }
+    }
+    const timer = window.setInterval(() => void readWarning(), 5000);
+    document.addEventListener("visibilitychange", readWarning);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", readWarning);
+    };
+  }, []);
+  return latest ?? startupWarning;
+}
+
 function useInitStatus() {
   const notify = useApp((s) => s.notify);
   const configReady = useApp((s) => s.config !== null);
@@ -376,7 +406,7 @@ function useInitStatus() {
  */
 function scanFinishing(): boolean {
   const { scanning, stage } = useApp.getState();
-  return scanning && stage?.kind === "finalizing";
+  return scanning && (stage?.kind === "finalizing" || stage?.kind === "copying-output");
 }
 
 function useCloseGuard() {
@@ -466,8 +496,13 @@ function useCloseGuard() {
         const win = getCurrentWindow();
 
         const un = await win.onCloseRequested(async (event) => {
-          // 已经放行过一次就直接关，否则会无限拦自己
-          if (closingRef.current) return;
+          // 再次收到关闭请求时，任务可能已经进入不可中断阶段。
+          if (closingRef.current) {
+            if (!useApp.getState().importBusy && !scanFinishing() && !useApp.getState().building) return;
+            closingRef.current = false;
+            setAppClosing(false);
+            setSaving(false);
+          }
 
           event.preventDefault();
 

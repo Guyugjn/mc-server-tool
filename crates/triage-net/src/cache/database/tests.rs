@@ -67,6 +67,7 @@ fn 两个实例同时建库仍共享且清除不拆库() {
         assert_eq!(report.disk_entries, 2);
         assert_eq!(report.disk_files, 0);
         assert!(second.get(1, ttl).unwrap().is_none());
+        核对磁盘用量(&second, (0, 0));
         assert!(path.join(QUERY_DATABASE_FILE).is_file());
         assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
     });
@@ -97,15 +98,186 @@ fn 旧缓存残留不会回填覆盖更新值或复活已失效条目() {
     std::fs::write(&old, "旧结果").unwrap();
     let mut store = Store::prepare(dir.path(), ttl).unwrap().unwrap();
     assert_eq!(store.get(4, ttl).unwrap().unwrap().value, "旧结果");
-    store.put(4, "新结果", ttl, SystemTime::now()).unwrap();
+    核对磁盘用量(&store, (1, "旧结果".len() as u64));
+    store.put(4, "新的结果", ttl, SystemTime::now()).unwrap();
+    核对磁盘用量(&store, (1, "新的结果".len() as u64));
     std::fs::write(&old, "旧结果").unwrap();
     let fresh = Store::prepare(dir.path(), ttl).unwrap().unwrap();
-    assert_eq!(fresh.get(4, ttl).unwrap().unwrap().value, "新结果");
-    fresh.invalidate(4, "新结果", ttl).unwrap();
+    assert_eq!(fresh.get(4, ttl).unwrap().unwrap().value, "新的结果");
+    fresh.invalidate(4, "新的结果", ttl).unwrap();
+    核对磁盘用量(&fresh, (0, 0));
     std::fs::write(&old, "旧结果").unwrap();
     let reopened = Store::prepare(dir.path(), ttl).unwrap().unwrap();
     assert!(reopened.get(4, ttl).unwrap().is_none());
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "旧结果");
+}
+
+fn 核对磁盘用量(store: &Store, expected: (u64, u64)) {
+    let tx = store.database.begin_read().unwrap();
+    let usage = tx.open_table(USAGE).unwrap();
+    assert_eq!(usage.get(()).unwrap().unwrap().value(), expected);
+    let rows = tx.open_table(ROWS).unwrap();
+    let age = tx.open_table(AGE).unwrap();
+    assert_eq!(rows.len().unwrap(), expected.0);
+    assert_eq!(age.len().unwrap(), expected.0);
+    let sum: u64 = rows
+        .iter()
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            let (seconds, nanos, body) = value.value();
+            let size = body.len() as u64;
+            assert_eq!(
+                age.get((seconds, nanos, key.value()))
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                size
+            );
+            size
+        })
+        .sum();
+    assert_eq!(sum, expected.1);
+}
+
+#[test]
+fn 升级已发布的三表库后保留时间正文及迁移凭条() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(QUERY_DATABASE_FILE);
+    let ttl = Duration::from_hours(1);
+    let (sec, nanos) = stamp(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let original = "旧库实存正文".as_bytes();
+    let first = builder().create(&path).unwrap();
+    let tx = begin_write(&first).unwrap();
+    tx.open_table(ROWS)
+        .unwrap()
+        .insert(1, (sec, nanos, original))
+        .unwrap();
+    tx.open_table(AGE)
+        .unwrap()
+        .insert((sec, nanos, 1), original.len() as u64)
+        .unwrap();
+    tx.open_table(LEGACY_SEEN).unwrap().insert(1, ()).unwrap();
+    tx.commit().unwrap();
+    first.close().unwrap();
+
+    let mut store = Store::open(dir.path(), false).unwrap().unwrap();
+    assert_eq!(
+        store.get(1, ttl).unwrap().unwrap().value.as_bytes(),
+        original
+    );
+    assert_eq!(
+        store
+            .database
+            .begin_read()
+            .unwrap()
+            .list_tables()
+            .unwrap()
+            .count(),
+        3
+    );
+    store.put(2, "追加", ttl, SystemTime::now()).unwrap();
+    let independent = Store::open(dir.path(), false).unwrap().unwrap();
+    核对磁盘用量(&independent, (2, (original.len() + "追加".len()) as u64));
+    let tx = independent.database.begin_read().unwrap();
+    let rows = tx.open_table(ROWS).unwrap();
+    assert_eq!(
+        rows.get(1).unwrap().unwrap().value(),
+        (sec, nanos, original)
+    );
+    assert!(
+        tx.open_table(LEGACY_SEEN)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .is_some()
+    );
+    // 历史程序仅接受三张表；它会因新增用量表而拒绝附加，不清除记录。
+    assert_eq!(
+        tx.list_tables()
+            .unwrap()
+            .filter(|table| ![ROWS.name(), AGE.name(), LEGACY_SEEN.name()].contains(&table.name()))
+            .map(|table| table.name().to_owned())
+            .collect::<Vec<_>>(),
+        [USAGE.name()]
+    );
+}
+
+#[test]
+fn 满库清期只访问过期与未来区间而不读取其余索引项() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), true).unwrap().unwrap();
+    let now = SystemTime::now();
+    let ttl = Duration::from_hours(1);
+    let edge = now - ttl;
+    // Windows 的系统时间分辨率是 100ns，用可跨平台表示的最小间隔测试边界。
+    let delta = Duration::from_nanos(100);
+    let tx = begin_write(&store.database).unwrap();
+    let mut records = Records::open(&tx).unwrap();
+    for digest in 0..MAX_DISK_ENTRIES as u64 {
+        let time = match digest {
+            0 => edge - delta,
+            1 => now + delta,
+            _ => edge,
+        };
+        records.insert(digest, stamp(time).unwrap(), b"a").unwrap();
+    }
+    records.save_usage().unwrap();
+    drop(records);
+    tx.commit().unwrap();
+    核对磁盘用量(&store, (2048, 2048));
+
+    let tx = begin_write(&store.database).unwrap();
+    let mut records = Records::open(&tx).unwrap();
+    assert_eq!(records.prune(now, ttl).unwrap(), 2);
+    assert_eq!(records.prune(now, ttl).unwrap(), 0);
+    assert_eq!(
+        records.budget,
+        DiskBudget {
+            entries: 2046,
+            bytes: 2046
+        }
+    );
+    assert_eq!(records.timestamp(2).unwrap(), stamp(edge));
+    records.save_usage().unwrap();
+    drop(records);
+    tx.commit().unwrap();
+    核对磁盘用量(&store, (2046, 2046));
+
+    let write_time = SystemTime::now();
+    let ttl = Duration::from_hours(2);
+    for digest in [3000, 3001, 3002] {
+        store.put(digest, "b", ttl, write_time).unwrap();
+    }
+    assert!(
+        store.get(2, ttl).unwrap().is_none(),
+        "同时间按原年龄索引顺序淘汰最旧键"
+    );
+    assert!(store.get(3, ttl).unwrap().is_some());
+    核对磁盘用量(&store, (2048, 2048));
+}
+
+#[test]
+fn 事务取消后正文索引和用量一同回滚() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Store::open(dir.path(), true).unwrap().unwrap();
+    let second = Store::open(dir.path(), false).unwrap().unwrap();
+    let now = SystemTime::now();
+    let (sec, nanos) = stamp(now).unwrap();
+    let ttl = Duration::from_hours(1);
+    first.put(1, "原值", ttl, now).unwrap();
+    let tx = begin_write(&first.database).unwrap();
+    let mut records = Records::open(&tx).unwrap();
+    records.remove((sec, nanos, 1)).unwrap();
+    records.insert(2, (sec, nanos), b"new").unwrap();
+    records.save_usage().unwrap();
+    drop(records);
+    tx.abort().unwrap();
+    assert_eq!(second.get(1, ttl).unwrap().unwrap().value, "原值");
+    assert!(second.get(2, ttl).unwrap().is_none());
+    核对磁盘用量(&second, (1, "原值".len() as u64));
+    second.invalidate(1, "原值", ttl).unwrap();
+    核对磁盘用量(&second, (0, 0));
 }
 
 #[test]

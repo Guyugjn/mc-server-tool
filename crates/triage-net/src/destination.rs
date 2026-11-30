@@ -6,6 +6,7 @@ use reqwest::{Url, dns};
 
 use crate::client::FetchError;
 
+// 连接许可独立于来源端点描述，新端点不会自动获得连接资格。
 const SOURCE_HOSTS: &[(&str, &[&str])] = &[
     ("minekuai", &["api.minekuai.cn"]),
     ("modrinth", &["api.modrinth.com", "mod.mcimirror.top"]),
@@ -77,6 +78,12 @@ impl DestinationPolicy {
             )),
         }
     }
+}
+
+/// 仅静态检查传输层的生产目标许可，不发请求、不解析 DNS。
+#[cfg(feature = "test-support")]
+pub fn validate_source_destination(site: &str, url: &str) -> Result<(), FetchError> {
+    DestinationPolicy::Sources.parse(site, url).map(|_| ())
 }
 
 /// 连接器直接使用此处返回的候选地址，不会在检查后再解析来源域名。

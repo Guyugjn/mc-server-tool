@@ -48,17 +48,17 @@ impl BuildBatch {
 }
 
 pub(super) fn regular_file(path: &Path) -> bool {
-    crate::builder::reject_world_link_ancestors(path).is_ok()
+    crate::path_safety::reject_link_ancestors(path).is_ok()
         && std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && !crate::builder::world_is_link(&meta))
+            .is_ok_and(|meta| meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta))
 }
 
 pub(super) fn output_folder(path: &Path) -> Option<String> {
-    if crate::builder::reject_world_link_ancestors(path).is_err() {
+    if crate::path_safety::reject_link_ancestors(path).is_err() {
         return None;
     }
     std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_dir() && !crate::builder::world_is_link(&meta))
+        .is_ok_and(|meta| meta.is_dir() && !crate::path_safety::is_link_or_reparse(&meta))
         .then(|| path.display().to_string())
 }
 

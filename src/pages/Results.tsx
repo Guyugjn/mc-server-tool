@@ -1,41 +1,45 @@
 /** 分类结果页：单行状态与操作，分类计数和筛选统一由表格标签承载。 */
-import { AlertTriangle, Copy, Download, FolderOpen, Hammer, X } from "lucide-react";
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Copy, FileDown, FolderOpen, Server, X } from "lucide-react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { checkPath, invalidatePathCheck, wasPathWarningAccepted } from "../lib/path-check";
 import { Button, Checkbox } from "../components/ui";
 import { DetailPanel, ResultsTable } from "../components/ResultsTable";
 import { WorkspaceActiveContext } from "../components/WorkspaceHost";
 import { useApp, summaryStats } from "../store/app";
+import { useVisibleSelection } from "../store/visible-selection";
 import { IN_TAURI } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { needsAttention } from "../lib/types";
-import type { OutputConfig as ExportFormats } from "../lib/types";
+import type { ModProfile, OutputConfig as ExportFormats } from "../lib/types";
 import { t } from "../i18n";
 import { trimDirSeparators } from "../lib/paths";
 
-export function Results({ embedded = false, viewOnly = false, classification = false }: {
+const EMPTY_PROFILES: ModProfile[] = [];
+
+export function Results({ embedded = false, viewOnly = false, classification = false, actions }: {
   embedded?: boolean;
   viewOnly?: boolean;
   classification?: boolean;
+  actions?: ReactNode;
 } = {}) {
-  const inspectingId = useApp((s) => s.inspectingId);
+  const workspaceActive = useContext(WorkspaceActiveContext);
+  const inspectingId = useVisibleSelection(workspaceActive, (s) => s.inspectingId, null);
   const inspect = useApp((s) => s.inspect);
-  const live = useApp((s) => s.live);
-  const result = useApp((s) => s.result);
-  const scanning = useApp((s) => s.scanning);
-  const scanRead = useApp((s) => s.scanning ? s.scanRead : 0);
-  const config = useApp((s) => s.config);
+  const live = useVisibleSelection(workspaceActive, (s) => s.live, EMPTY_PROFILES);
+  const result = useVisibleSelection(workspaceActive, (s) => s.result, null);
+  const scanning = useVisibleSelection(workspaceActive, (s) => s.scanning, false);
+  const scanRead = useVisibleSelection(workspaceActive, (s) => s.scanning ? s.scanRead : 0, 0);
+  const config = useVisibleSelection(workspaceActive, (s) => s.config, null);
   const patchConfig = useApp((s) => s.patchConfig);
   const setModule = useApp((s) => s.setModule);
   const probeClient = useApp((s) => s.probeClient);
   const copySummary = useApp((s) => s.copySummary);
   const openPathSafe = useApp((s) => s.openPathSafe);
   const notify = useApp((s) => s.notify);
-  const restored = useApp((s) => s.restored);
-  const module = useApp((s) => s.module);
+  const restored = useVisibleSelection(workspaceActive, (s) => s.restored, false);
+  const module = useVisibleSelection(workspaceActive, (s) => s.module, "classify");
   const workspace = useRef<HTMLDivElement>(null);
-  const workspaceActive = useContext(WorkspaceActiveContext);
   const [detailHost, setDetailHost] = useState<Element | null>(null);
   const bindWorkspace = useCallback((element: HTMLDivElement | null) => {
     workspace.current = element;
@@ -153,12 +157,12 @@ export function Results({ embedded = false, viewOnly = false, classification = f
       seconds: null as string | null,
     };
   }, [scanning, result, profiles]);
-  const inspecting = profiles.find((p) => p.id === inspectingId) ?? null;
+  const inspecting = useMemo(() => inspectingId ? profiles.find((p) => p.id === inspectingId) ?? null : null, [profiles, inspectingId]);
   const attentionCount = useMemo(() => profiles.filter(needsAttention).length, [profiles]);
-  const attentionDetail = checkParts({
+  const attentionDetail = useMemo(() => checkParts({
     ...stats,
     dependency: profiles.filter((p) => p.verdict.inconclusive?.some((e) => e.provider === "dependency-rescue")).length,
-  });
+  }), [stats, profiles]);
   const hasUsableResult = !viewOnly && !scanning && result !== null && stats.bothSides + stats.serverOptional + stats.displayOnly > 0;
   const autoOutput = classification && !scanning && !result?.cancelled ? result : null;
   const autoDirectory = autoOutput?.output_directory;
@@ -279,7 +283,7 @@ export function Results({ embedded = false, viewOnly = false, classification = f
             {autoDirectory && <Button size="sm" variant="secondary" icon={<FolderOpen size={13} aria-hidden />}
               title={autoDirectory} onClick={() => void openPathSafe(autoDirectory)}>{t("results.openAutoOutput")}</Button>}
             {!viewOnly && (!classification || profiles.length > 0) && <>
-              <Button size="sm" variant="ghost" icon={<Download size={12} />} onClick={openExportPanel}
+              <Button size="sm" variant="ghost" icon={<FileDown size={13} aria-hidden />} onClick={openExportPanel}
                 disabled={!result || scanning} disabledReason={scanning ? t("task.running") : t("results.empty.desc")}>
                 {t("results.export")}
               </Button>
@@ -289,10 +293,11 @@ export function Results({ embedded = false, viewOnly = false, classification = f
               </Button>
             </>}
             {hasUsableResult && !embedded && (
-              <Button size="sm" variant="ghost" icon={<Hammer size={12} />} onClick={() => void takeToBuild()}>
+              <Button size="sm" variant="ghost" icon={<Server size={13} aria-hidden />} onClick={() => void takeToBuild()}>
                 {t("results.complete.gotoBuild")}
               </Button>
             )}
+            {actions}
           </div>
           {autoError && <div className="w-full min-w-0 text-meta text-danger">
             <p className="break-words" role="alert">{t("results.autoSaveError", { reason: autoError })}</p>

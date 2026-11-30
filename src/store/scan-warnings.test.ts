@@ -142,7 +142,8 @@ describe("扫描保存警告传播", () => {
     const preparing: ProgressPayload = { run_id: 23, stage: { kind: "preparing" } };
     progress(preparing);
     await vi.waitFor(() => expect(api.cancelScan).toHaveBeenCalledTimes(1));
-    expect(useApp.getState().stage).toEqual(preparing.stage);
+    // 进度事件按 100ms 窗口合并，状态更新是异步的。
+    await vi.waitFor(() => expect(useApp.getState().stage).toEqual(preparing.stage));
     expect(useApp.getState().scanTask.status).toBe("cancelling");
     expect(useApp.getState().scanning).toBe(true);
     progress(preparing);

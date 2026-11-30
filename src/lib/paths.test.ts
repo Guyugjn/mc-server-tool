@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modsDirOf, normalizeDirPath, normalizeDirPathFolded, trimDirSeparators } from "./paths";
+import { modsDirOfInstanceRoot, normalizeDirPath, normalizeDirPathFolded, trimDirSeparators } from "./paths";
 
 describe("目录比较的共享口径", () => {
   it("统一分隔符和尾部分隔符，但保留大小写及UNC前缀", () => {
@@ -13,10 +13,10 @@ describe("目录比较的共享口径", () => {
     expect(normalizeDirPath("/实例/../mods/")).toBe("/实例/../mods");
   });
 
-  it("实际路径换算保留原始方向与大小写，已有mods不重复拼接", () => {
+  it("实际路径换算保留原始方向与大小写，确认的根始终追加子目录", () => {
     expect(trimDirSeparators("D:\\实例\\")).toBe("D:\\实例");
-    expect(modsDirOf("D:\\实例\\")).toBe("D:\\实例\\mods");
-    expect(modsDirOf("D:/实例/")).toBe("D:/实例/mods");
-    expect(modsDirOf("D:/实例/MODS/")).toBe("D:/实例/MODS");
+    expect(modsDirOfInstanceRoot("D:\\实例\\")).toBe("D:\\实例\\mods");
+    expect(modsDirOfInstanceRoot("D:/实例/")).toBe("D:/实例/mods");
+    expect(modsDirOfInstanceRoot("D:/实例/MODS/")).toBe("D:/实例/MODS/mods");
   });
 });

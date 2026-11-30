@@ -12,14 +12,16 @@ use super::archive::{DownloadFile, PendingFile};
 use super::model::{ImportCallbacks, ImportCredentials, ImportFormat};
 use super::safety::{self, ExpectedHash, MAX_FILE};
 
-const MIRROR: &str = "https://mod.mcimirror.top/curseforge/v1";
 const OFFICIAL: &str = "https://api.curseforge.com/v1";
+const CURSEFORGE_MINECRAFT_GAME_ID: u64 = 432;
 const METADATA_LIMIT: usize = 2 * 1024 * 1024;
+const MANUAL_IMPORT: &str =
+    "未跳过该必需文件；已完成进度保留。可使用 CurseForge 官方客户端安装后，从本地实例继续。";
 
 #[derive(Clone, Copy)]
 pub(super) enum UrlRole {
     File,
-    Api,
+    OfficialApi,
 }
 
 pub(super) fn trusted_url(raw: &str, role: UrlRole) -> Result<Url, String> {
@@ -34,14 +36,13 @@ pub(super) fn trusted_url(raw: &str, role: UrlRole) -> Result<Url, String> {
     }
     let host = url.host_str().ok_or("下载地址缺少主机")?;
     let allowed = match role {
-        UrlRole::Api => matches!(host, "api.curseforge.com" | "mod.mcimirror.top"),
+        UrlRole::OfficialApi => host == "api.curseforge.com",
         UrlRole::File => matches!(
             host,
             "cdn.modrinth.com"
                 | "edge.forgecdn.net"
                 | "media.forgecdn.net"
                 | "mediafilez.forgecdn.net"
-                | "mod.mcimirror.top"
         ),
     };
     if !allowed || url.query().is_some() {
@@ -52,6 +53,7 @@ pub(super) fn trusted_url(raw: &str, role: UrlRole) -> Result<Url, String> {
 
 pub(super) fn client() -> Result<Client, String> {
     Client::builder()
+        .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(180))
@@ -72,60 +74,23 @@ pub(super) async fn resolve(
             project_id,
             file_id,
         } => {
-            // 先尝试无密钥镜像；只有官方 API 请求才可能携带凭据。
-            match cf_resolve(client, MIRROR, *project_id, *file_id, None, callbacks).await {
-                Ok(file) => Ok(file),
-                Err(error) if error == super::pipeline::CANCELLED || (callbacks.cancel)() => {
-                    Err(error)
-                }
-                Err(mirror_error) => {
-                    let Some(key) = credentials
-                        .curseforge_api_key
-                        .as_deref()
-                        .filter(|key| !key.trim().is_empty())
-                    else {
-                        return Err(format!(
-                            "CurseForge 镜像无法完成文件解析：{mirror_error}。官方备用需要本机密钥设置；未跳过该文件，已完成进度保留。"
-                        ));
-                    };
-                    cf_resolve(client, OFFICIAL, *project_id, *file_id, Some(key), callbacks).await
-                        .map_err(|error| add_context(error, |error| format!("CurseForge 镜像与官方均未完成文件解析：{error}。未跳过该文件，已完成进度保留。")))
-                }
-            }
+            let key = credentials
+                .curseforge_api_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("CurseForge 自动导入需要本机密钥，以核实官方文件身份。{MANUAL_IMPORT}")
+                })?;
+            cf_resolve(client, *project_id, *file_id, key, callbacks)
+                .await
+                .map_err(|error| {
+                    add_context(error, |error| {
+                        format!("未能核实 CurseForge 官方文件信息：{error}。{MANUAL_IMPORT}")
+                    })
+                })
         }
     }
 }
-
-/// 镜像给出元数据但实际下载失败时，仍只通过官方元数据备用，不推导下载链接。
-pub(super) async fn official_fallback(
-    client: &Client,
-    pending: &PendingFile,
-    credentials: &ImportCredentials,
-    callbacks: &ImportCallbacks,
-) -> Result<DownloadFile, String> {
-    let PendingFile::Curseforge {
-        project_id,
-        file_id,
-    } = pending
-    else {
-        return Err("文件下载失败，已保留当前导入进度".into());
-    };
-    let key = credentials
-        .curseforge_api_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or("镜像文件下载失败，官方备用需要本机密钥；未跳过该必需文件")?;
-    cf_resolve(
-        client,
-        OFFICIAL,
-        *project_id,
-        *file_id,
-        Some(key),
-        callbacks,
-    )
-    .await
-}
-
 #[derive(Deserialize)]
 struct Envelope<T> {
     data: T,
@@ -134,13 +99,13 @@ struct Envelope<T> {
 #[serde(rename_all = "camelCase")]
 struct CfFile {
     id: u64,
+    game_id: u64,
     mod_id: u64,
     file_name: String,
     file_length: u64,
     download_url: Option<String>,
     hashes: Vec<CfHash>,
-    #[serde(default)]
-    is_available: Option<bool>,
+    is_available: bool,
 }
 #[derive(Deserialize)]
 struct CfHash {
@@ -151,6 +116,7 @@ struct CfHash {
 #[serde(rename_all = "camelCase")]
 struct CfProject {
     id: u64,
+    game_id: u64,
     class_id: Option<u64>,
     #[serde(default)]
     allow_mod_distribution: Option<bool>,
@@ -158,26 +124,42 @@ struct CfProject {
 
 async fn cf_resolve(
     client: &Client,
-    base: &str,
     project: u64,
     file: u64,
-    key: Option<&str>,
+    key: &str,
     callbacks: &ImportCallbacks,
 ) -> Result<DownloadFile, String> {
-    let bytes = api_bytes(
+    let bytes = official_api_bytes(
         client,
-        &format!("{base}/mods/{project}/files/{file}"),
+        &format!("{OFFICIAL}/mods/{project}/files/{file}"),
         key,
         callbacks,
     )
     .await?;
+    let project_bytes = official_api_bytes(
+        client,
+        &format!("{OFFICIAL}/mods/{project}"),
+        key,
+        callbacks,
+    )
+    .await?;
+    parse_official_file(&bytes, &project_bytes, project, file)
+}
+
+pub(super) fn parse_official_file(
+    bytes: &[u8],
+    project_bytes: &[u8],
+    project: u64,
+    file: u64,
+) -> Result<DownloadFile, String> {
     let response: Envelope<CfFile> =
-        serde_json::from_slice(&bytes).map_err(|_| "平台文件信息不完整或格式异常")?;
+        serde_json::from_slice(bytes).map_err(|_| "平台文件信息不完整或格式异常")?;
     let value = response.data;
-    if value.id != file || value.mod_id != project {
+    if value.id != file || value.mod_id != project || value.game_id != CURSEFORGE_MINECRAFT_GAME_ID
+    {
         return Err("平台返回的文件身份与整合包不符".into());
     }
-    if value.is_available == Some(false) {
+    if !value.is_available {
         return Err("平台声明该文件当前不可用".into());
     }
     if value.file_length > MAX_FILE {
@@ -187,20 +169,20 @@ async fn cf_resolve(
         .download_url
         .ok_or("平台未提供可下载地址，可能限制第三方下载；不会推导绕过地址")?;
     source_url(&url, ImportFormat::Curseforge)?;
-    let hash = value
-        .hashes
-        .iter()
-        .find(|hash| hash.algo == 1)
-        .ok_or("平台未提供受支持的 SHA-1 文件摘要")?;
+    // 官方 API 的 SHA-1 仅作官方 HTTPS 工件传输校验，不用于信任镜像或旧的本地副本。
+    let mut hashes = value.hashes.iter().filter(|hash| hash.algo == 1);
+    let hash = hashes.next().ok_or("平台未提供受支持的 SHA-1 文件摘要")?;
+    if hashes.next().is_some() {
+        return Err("平台返回了不唯一的 SHA-1 文件摘要".into());
+    }
     let hash = ExpectedHash::parse("sha1", &hash.value)?;
-    let bytes = api_bytes(client, &format!("{base}/mods/{project}"), key, callbacks).await?;
     let response: Envelope<CfProject> =
-        serde_json::from_slice(&bytes).map_err(|_| "平台项目信息不完整或格式异常")?;
-    if response.data.id != project {
+        serde_json::from_slice(project_bytes).map_err(|_| "平台项目信息不完整或格式异常")?;
+    if response.data.id != project || response.data.game_id != CURSEFORGE_MINECRAFT_GAME_ID {
         return Err("平台项目身份不符".into());
     }
-    if response.data.allow_mod_distribution == Some(false) {
-        return Err("平台项目限制第三方分发，无法自动导入该必需文件".into());
+    if response.data.allow_mod_distribution != Some(true) {
+        return Err("平台未确认允许第三方分发，无法自动导入该必需文件".into());
     }
     let directory = match response.data.class_id {
         Some(6) => "mods",
@@ -221,23 +203,17 @@ async fn cf_resolve(
     })
 }
 
-async fn api_bytes(
+async fn official_api_bytes(
     client: &Client,
     raw: &str,
-    key: Option<&str>,
+    key: &str,
     callbacks: &ImportCallbacks,
 ) -> Result<Vec<u8>, String> {
-    let url = trusted_url(raw, UrlRole::Api)?;
-    let mut request = client.get(url.clone());
-    if let Some(key) = key {
-        if url.host_str() != Some("api.curseforge.com") {
-            return Err("禁止向镜像发送官方凭据".into());
-        }
-        let mut value = reqwest::header::HeaderValue::from_str(key)
-            .map_err(|_| "本机平台密钥格式无效".to_string())?;
-        value.set_sensitive(true);
-        request = request.header("x-api-key", value);
-    }
+    let url = trusted_url(raw, UrlRole::OfficialApi)?;
+    let mut value = reqwest::header::HeaderValue::from_str(key)
+        .map_err(|_| "本机平台密钥格式无效".to_string())?;
+    value.set_sensitive(true);
+    let request = client.get(url).header("x-api-key", value);
     // API 不接受重定向，避免凭据随跳转传播；错误中不输出 reqwest URL 或请求头。
     let mut response = cancellable(request.send(), callbacks)
         .await?
@@ -279,12 +255,7 @@ pub(super) fn source_url(raw: &str, source: ImportFormat) -> Result<Url, String>
         ImportFormat::Mrpack => url.host_str() == Some("cdn.modrinth.com"),
         ImportFormat::Curseforge => matches!(
             url.host_str(),
-            Some(
-                "edge.forgecdn.net"
-                    | "media.forgecdn.net"
-                    | "mediafilez.forgecdn.net"
-                    | "mod.mcimirror.top"
-            )
+            Some("edge.forgecdn.net" | "media.forgecdn.net" | "mediafilez.forgecdn.net")
         ),
     };
     if allowed {
@@ -323,40 +294,6 @@ async fn response(
     Err("文件下载重定向次数超过上限".into())
 }
 
-pub(super) async fn obtain_with_fallback(
-    client: &Client,
-    root: &Path,
-    staging: &safety::Staging,
-    pending: &PendingFile,
-    file: &DownloadFile,
-    credentials: &ImportCredentials,
-    callbacks: &ImportCallbacks,
-) -> Result<bool, String> {
-    match obtain(client, root, staging, file, callbacks).await {
-        Ok(reused) => Ok(reused),
-        Err(original) if original == super::pipeline::CANCELLED || (callbacks.cancel)() => {
-            Err(original)
-        }
-        Err(original) if matches!(pending, PendingFile::Curseforge { .. }) => {
-            let fallback = official_fallback(client, pending, credentials, callbacks)
-                .await
-                .map_err(|error| {
-                    add_context(error, |error| {
-                        format!("镜像下载未完成：{original}；官方备用未完成：{error}")
-                    })
-                })?;
-            if fallback.path != file.path
-                || fallback.size != file.size
-                || fallback.hash != file.hash
-            {
-                return Err("镜像与官方文件身份或内容摘要不一致，未自动替换".into());
-            }
-            obtain(client, root, staging, &fallback, callbacks).await
-        }
-        Err(error) => Err(error),
-    }
-}
-
 pub(super) async fn obtain(
     client: &Client,
     root: &Path,
@@ -370,15 +307,17 @@ pub(super) async fn obtain(
         move || safety::target(&root, &path)
     })
     .await?;
-    let reuse = super::blocking({
-        let target = target.clone();
-        let expected = file.clone();
-        let cancel = callbacks.cancel.clone();
-        move || safety::verified(&target, expected.size, &expected.hash, &*cancel)
-    })
-    .await?;
-    if reuse {
-        return Ok(true);
+    if file.source == ImportFormat::Mrpack {
+        let reuse = super::blocking({
+            let target = target.clone();
+            let expected = file.clone();
+            let cancel = callbacks.cancel.clone();
+            move || safety::verified(&target, expected.size, &expected.hash, &*cancel)
+        })
+        .await?;
+        if reuse {
+            return Ok(true);
+        }
     }
     let mut last_error = "文件没有可用的下载地址".to_string();
     for url in &file.urls {
@@ -392,6 +331,11 @@ pub(super) async fn obtain(
             }
             Err(error) => last_error = error,
         }
+    }
+    if file.source == ImportFormat::Curseforge {
+        return Err(add_context(last_error, |error| {
+            format!("CurseForge 官方下载未完成：{error}。{MANUAL_IMPORT}")
+        }));
     }
     Err(last_error)
 }

@@ -7,7 +7,12 @@ use serde::Deserialize;
 use triage_core::dependency::BundledMod;
 use zip::{ZipArchive, result::ZipError};
 
-use crate::{Probe, limited::open_with_budget, sanitize::strip_bom};
+use crate::{
+    Probe,
+    limited::open_with_budget,
+    probes::forge::{FORGE_ENTRY_PATH, NEOFORGE_ENTRY_PATH, valid_mod_id},
+    sanitize::strip_bom,
+};
 
 const INDEX: &str = "META-INF/jarjar/metadata.json";
 const MAX_ITEMS: usize = 32;
@@ -98,14 +103,6 @@ fn bytes<R: Read + Seek>(
 
 type Identities = BTreeMap<String, String>;
 
-fn valid_id(id: &str) -> bool {
-    (2..=64).contains(&id.len())
-        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-}
-
 /// 同一个内包如果具有两套 TOML，必须对身份、版本达成一致，不能自动挑一套。
 fn inner(
     data: Vec<u8>,
@@ -117,12 +114,10 @@ fn inner(
     let mut archive =
         open_with_budget(Cursor::new(data), read_limit).map_err(|_| "内包目录不可验证或超限")?;
     let mut found: Option<(String, Identities)> = None;
-    for probe in probes.iter().filter(|p| {
-        matches!(
-            p.entry_path(),
-            "META-INF/neoforge.mods.toml" | "META-INF/mods.toml"
-        )
-    }) {
+    for probe in probes
+        .iter()
+        .filter(|p| matches!(p.entry_path(), NEOFORGE_ENTRY_PATH | FORGE_ENTRY_PATH))
+    {
         let Some(raw) = bytes(&mut archive, probe.entry_path(), MAX_DESCRIPTOR, left)? else {
             continue;
         };
@@ -132,7 +127,7 @@ fn inner(
         for (id, version) in std::iter::once((meta.mod_id, meta.version))
             .chain(meta.bundled_mods.into_iter().map(|m| (m.mod_id, m.version)))
         {
-            if !valid_id(&id) || ids.insert(id, version).is_some() {
+            if !valid_mod_id(&id) || ids.insert(id, version).is_some() {
                 return Err("内层提供者身份无效或重复");
             }
         }

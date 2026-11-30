@@ -32,6 +32,9 @@ function useStageEstimate(estimate: StageEstimate | null, stage: ScanStage | nul
   }, [deadline]);
 
   const expired = deadline !== undefined && (expiredAt === deadline || performance.now() >= deadline);
+  if (stage?.kind === "copying-output") {
+    return { state: "copying-output", text: t("task.scanCopyingOutput") };
+  }
   if (stage?.kind === "finished" || stage?.kind === "finalizing") {
     return { state: "finalizing", text: t("task.scanFinalizing") };
   }
@@ -61,13 +64,14 @@ export function ScanProgress({ className }: { className?: string }) {
   const estimateId = useId();
   if (status !== "running" && status !== "cancelling" && status !== "success") return null;
 
-  const value = status === "success" ? 100
+  const copying = status === "running" && stage?.kind === "copying-output";
+  const value = status === "success" ? 100 : copying ? null
     : percent === null || !Number.isFinite(percent) ? null
     : Math.max(0, Math.min(99, Math.round(percent)));
   return (
     <div data-scan-progress={status} className={className}>
       <div className="grid grid-cols-[minmax(0,1fr)_5ch] items-center gap-2">
-        <ProgressBar value={value} label={t("task.scanTitle")} height={9} active={status === "running"}
+        <ProgressBar value={value} label={t(copying ? "task.scanCopyPhase" : "task.scanTitle")} height={9} active={status === "running"}
           describedBy={status === "running" ? estimateId : undefined}
           tone={status === "success" ? "keep" : status === "cancelling" ? "unsure" : "brand"} />
         <span data-scan-percent aria-hidden="true" className="whitespace-nowrap text-right font-mono text-meta font-semibold text-ink tabular-nums">

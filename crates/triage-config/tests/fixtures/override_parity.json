@@ -1,0 +1,154 @@
+{
+  "cases": [
+    {
+      "name": "file 优先于 version-loader 与 all，且哈希大小写不敏感",
+      "entries": [
+        {
+          "mod_id": "jei",
+          "requirement": "display-only",
+          "scope": "all",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        },
+        {
+          "mod_id": "jei",
+          "requirement": "both-sides",
+          "scope": "version-loader",
+          "mod_version": "1.2.3",
+          "loader": "fabric",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        },
+        {
+          "mod_id": "jei",
+          "requirement": "server-optional",
+          "scope": "file",
+          "file_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ],
+      "profile": {
+        "mod_id": "jei",
+        "version": "1.2.3",
+        "loader": "fabric",
+        "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected_record_key": "[\"jei\",\"file\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"
+    },
+    {
+      "name": "version-loader 优先于 all",
+      "entries": [
+        {
+          "mod_id": "create",
+          "requirement": "display-only",
+          "scope": "all",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        },
+        {
+          "mod_id": "create",
+          "requirement": "both-sides",
+          "scope": "version-loader",
+          "mod_version": "0.5.1",
+          "loader": "forge",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ],
+      "profile": {
+        "mod_id": "create",
+        "version": "0.5.1",
+        "loader": "forge",
+        "file_sha256": null
+      },
+      "expected_record_key": "[\"create\",\"version-loader\",\"0.5.1\",\"forge\"]"
+    },
+    {
+      "name": "只有 all 时使用全版本记录",
+      "entries": [
+        {
+          "mod_id": "sodium",
+          "requirement": "display-only",
+          "scope": "all",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ],
+      "profile": {
+        "mod_id": "sodium",
+        "version": "0.6.0",
+        "loader": "fabric",
+        "file_sha256": null
+      },
+      "expected_record_key": "[\"sodium\",\"all\"]"
+    },
+    {
+      "name": "版本不匹配时回落到 all",
+      "entries": [
+        {
+          "mod_id": "ae2",
+          "requirement": "both-sides",
+          "scope": "version-loader",
+          "mod_version": "15.0.0",
+          "loader": "forge",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        },
+        {
+          "mod_id": "ae2",
+          "requirement": "unresolved",
+          "scope": "all",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ],
+      "profile": {
+        "mod_id": "ae2",
+        "version": "15.1.0",
+        "loader": "forge",
+        "file_sha256": null
+      },
+      "expected_record_key": "[\"ae2\",\"all\"]"
+    },
+    {
+      "name": "没有文件哈希时用 version-loader",
+      "entries": [
+        {
+          "mod_id": "kubejs",
+          "requirement": "server-optional",
+          "scope": "file",
+          "file_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        },
+        {
+          "mod_id": "kubejs",
+          "requirement": "both-sides",
+          "scope": "version-loader",
+          "mod_version": "2001.1.0",
+          "loader": "neo-forge",
+          "note": "",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ],
+      "profile": {
+        "mod_id": "kubejs",
+        "version": "2001.1.0",
+        "loader": "neo-forge",
+        "file_sha256": null
+      },
+      "expected_record_key": "[\"kubejs\",\"version-loader\",\"2001.1.0\",\"neo-forge\"]"
+    }
+  ]
+}

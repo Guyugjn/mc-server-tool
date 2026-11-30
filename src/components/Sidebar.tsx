@@ -38,15 +38,15 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   ArrowLeft,
   Database,
-  Info,
   FolderCog,
-  Hammer,
-  ListFilter,
+  Funnel,
+  Info,
   Palette,
   PenLine,
   ScanLine,
   Search,
-  Settings2,
+  Server,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -70,9 +70,9 @@ import { indicatorGeometry } from "../lib/indicator-geometry";
  * 序号会暗示必须先走①，那是错的——②自己第一步就是选实例。
  */
 const NAV_ITEMS: { id: Module; label: string; icon: LucideIcon; hint: string }[] = [
-  { id: "classify", label: t("sidebar.nav.classify"), icon: ListFilter, hint: t("sidebar.nav.classifyHint") },
-  { id: "build", label: t("sidebar.nav.build"), icon: Hammer, hint: t("sidebar.nav.buildHint") },
-  { id: "settings", label: t("sidebar.nav.settings"), icon: Settings2, hint: t("sidebar.nav.settingsHint") },
+  { id: "classify", label: t("sidebar.nav.classify"), icon: Funnel, hint: t("sidebar.nav.classifyHint") },
+  { id: "build", label: t("sidebar.nav.build"), icon: Server, hint: t("sidebar.nav.buildHint") },
+  { id: "settings", label: t("sidebar.nav.settings"), icon: SlidersHorizontal, hint: t("sidebar.nav.settingsHint") },
 ];
 
 /**
@@ -245,6 +245,7 @@ export function Sidebar() {
                     <Icon
                       size={14}
                       strokeWidth={2}
+                      aria-hidden
                       className={
                         active ? "shrink-0 text-brand" : "shrink-0 text-current"
                       }
@@ -274,7 +275,7 @@ export function Sidebar() {
         <div className="px-3 pb-2">
           <IconButton
             className="appearance-shortcut"
-            icon={<><Palette size={14} /><span className="launcher-appearance-label">{t("settings.tab.appearance")}</span></>}
+            icon={<><Palette size={14} aria-hidden /><span className="launcher-appearance-label">{t("settings.tab.appearance")}</span></>}
             label={t("sidebar.openAppearance")}
             size="sm"
             onClick={() => {
@@ -371,7 +372,7 @@ function SettingsNav({
             "transition-colors duration-150 hover:bg-faint hover:text-ink",
           )}
         >
-          <ArrowLeft size={12} strokeWidth={2} className="shrink-0" />
+          <ArrowLeft size={12} strokeWidth={2} className="shrink-0" aria-hidden />
           <span className="flex-1 text-left">{t("settings.nav.back")}</span>
         </button>
       </div>
@@ -425,7 +426,7 @@ function SettingsNav({
                 aria-label={t("common.clearSearch")}
                 className="absolute top-1/2 right-1 -translate-y-1/2 rounded-[4px] p-0.5 text-ink-faint hover:text-ink"
               >
-                <X size={11} />
+                <X size={11} aria-hidden />
               </button>
             )}
           </div>
@@ -462,6 +463,7 @@ function SettingsNav({
                     <Icon
                       size={12}
                       strokeWidth={2}
+                      aria-hidden
                       className={active ? "shrink-0 text-brand" : "shrink-0 text-current"}
                     />
                     <span className="flex-1 truncate text-left">{label}</span>

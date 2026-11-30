@@ -9,6 +9,7 @@ import { useApp } from "../store/app";
 import { idleTask, type ModProfile, type ScanResult } from "../lib/types";
 import type { ClassifyLogEntry } from "../lib/bridge";
 import { t } from "../i18n";
+import { checkPath, invalidatePathCheck } from "../lib/path-check";
 
 vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), IN_TAURI: true }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -107,6 +108,32 @@ it("选择目录失败可重试；在途双击与离开模块后的迟到回执�
   expect(useApp.getState().selectedDir).toBe("");
 });
 
+it("选择目录后离开结果步骤即作废校验，来回切换也不提交旧路径", async () => {
+  useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results" });
+  vi.mocked(open).mockResolvedValueOnce("D:/不应采用/mods");
+  let resolve!: (accepted: boolean) => void;
+  vi.mocked(checkPath).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  render(<页面 />);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("results.changeDirectory") })); });
+  expect(checkPath).toHaveBeenCalledWith("D:/不应采用/mods", "mods", { scope: "classify-directory-picker" });
+  act(() => {
+    useApp.getState().setClassifyTab("scan");
+    useApp.getState().setClassifyTab("results");
+  });
+  expect(invalidatePathCheck).toHaveBeenCalledWith("classify-directory-picker");
+  await act(async () => resolve(true));
+  expect(useApp.getState().selectedDir).toBe(目录);
+  expect(useApp.getState().result).toBe(快照);
+});
+
+it("默认步骤收到迟到的历史快照时，把扫描区焦点移到结果区", () => {
+  useApp.setState({ selectedDir: 目录 });
+  render(<页面 />);
+  screen.getByRole("button", { name: "开始分类" }).focus();
+  act(() => useApp.setState({ result: 快照, restored: true }));
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.tab.results") }));
+});
+
 it("扫描日志直接显示，结果及日志的筛选和滚动在两步骤往返中保持", () => {
   useApp.setState({ selectedDir: 目录, result: 快照 });
   const { container } = render(<页面 draft />);
@@ -199,6 +226,46 @@ it("自动输出部分失败保留结果及本轮目录，且能展开失败文�
   expect(本次输出.parentElement?.classList.contains("button-group-surface")).toBe(false);
   fireEvent.click(本次输出);
   expect(useApp.getState().openPathSafe).toHaveBeenCalledWith(output_directory);
+});
+
+it("结果可直接重扫，扫描完成后焦点回到结果区", () => {
+  useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results" });
+  render(<页面 />);
+  const 重扫 = screen.getByRole("button", { name: t("build.classify.rerun") });
+  重扫.focus();
+  fireEvent.click(重扫);
+  expect(useApp.getState().runScan).toHaveBeenCalledExactlyOnceWith({ autoOutput: true });
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.steps.scan") }));
+  act(() => useApp.setState({ scanning: false, result: { ...快照, run_id: 2 }, scanTask: { ...idleTask(), status: "success" } }));
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.tab.results") }));
+});
+
+it("结果可直接打开目录选择，取消不离开，选中后不自动重扫", async () => {
+  useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results" });
+  vi.mocked(open).mockResolvedValueOnce(null).mockResolvedValueOnce("D:/另一个实例/mods");
+  render(<页面 />);
+  const 更换 = screen.getByRole("button", { name: t("results.changeDirectory") });
+  await act(async () => { fireEvent.click(更换); });
+  expect(useApp.getState().result).toBe(快照);
+  expect(useApp.getState().classifyTab).toBe("results");
+  await act(async () => { fireEvent.click(更换); });
+  expect(useApp.getState().selectedDir).toBe("D:/另一个实例/mods");
+  expect(useApp.getState().runScan).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.steps.scan") }));
+});
+
+it("核验、复制各有独立文案，复制已提交时不暴露可用停止动作", () => {
+  useApp.setState({ selectedDir: 目录, classifyTab: "scan", scanning: true, scanTask: { ...idleTask(), status: "running" }, stage: { kind: "finalizing", total: 3 } });
+  render(<页面 />);
+  expect(screen.getByText(t("classify.steps.saving"))).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: t("classify.stop") }).disabled).toBe(false);
+  act(() => useApp.setState({ stage: { kind: "copying-output" } }));
+  expect(screen.getByText(t("stage.copyingOutput"))).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("classify.stop") })).toBeNull();
+  const 复制 = screen.getByRole<HTMLButtonElement>("button", { name: t("classify.steps.copying") });
+  expect(复制.disabled).toBe(true);
+  fireEvent.click(复制);
+  expect(useApp.getState().cancel).not.toHaveBeenCalled();
 });
 
 it("局部重扫留在结果，隐藏的文本输入不抢日志快捷键", () => {

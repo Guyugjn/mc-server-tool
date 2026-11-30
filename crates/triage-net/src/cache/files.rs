@@ -3,6 +3,8 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::{QUERY_DATABASE_FILE, QueryDiskSummary, is_legacy_cache_file};
+
 pub(super) const MAX_SCANNED_FILES: usize = 32_768;
 
 pub(super) struct Folder {
@@ -17,6 +19,39 @@ pub(super) struct Folder {
 pub(super) enum Access {
     Database,
     Legacy,
+    #[cfg(windows)]
+    Inspect,
+}
+
+pub(super) fn measure(path: &Path) -> io::Result<QueryDiskSummary> {
+    let folder = match Folder::open(path, false) {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(QueryDiskSummary::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut summary = QueryDiskSummary::default();
+    let entries = folder.entries()?;
+    for (index, name) in entries.enumerate() {
+        if index >= MAX_SCANNED_FILES {
+            return Err(io::Error::other("查询缓存目录超过安全枚举上限，未完整统计"));
+        }
+        let name = name?;
+        if name != QUERY_DATABASE_FILE && !is_legacy_cache_file(Path::new(&name)) {
+            continue;
+        }
+        match folder.file_len(&name) {
+            Ok(Some(size)) => {
+                summary.files += 1;
+                summary.bytes = summary.bytes.saturating_add(size);
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(summary)
 }
 
 fn checked_directory(file: &File) -> io::Result<()> {
@@ -152,12 +187,36 @@ impl Folder {
     }
 
     pub(super) fn file(&self, name: &OsStr, access: Access) -> io::Result<(File, Metadata)> {
+        self.checked_file(name, access)?
+            .ok_or_else(|| io::Error::other("查询缓存文件不是独立的普通文件"))
+    }
+
+    fn checked_file(&self, name: &OsStr, access: Access) -> io::Result<Option<(File, Metadata)>> {
         let file = self.open_file(name, access)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || is_link(&metadata) || link_count(&file, &metadata)? != 1 {
-            return Err(io::Error::other("查询缓存文件不是独立的普通文件"));
+            return Ok(None);
         }
-        Ok((file, metadata))
+        Ok(Some((file, metadata)))
+    }
+
+    #[cfg(windows)]
+    fn file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        Ok(self
+            .checked_file(name, Access::Inspect)?
+            .map(|(_, metadata)| metadata.len()))
+    }
+
+    #[cfg(unix)]
+    fn file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        use rustix::fs::{AtFlags, FileType, statat};
+        let stat = statat(&self.root, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Ok(None);
+        }
+        u64::try_from(stat.st_size)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 
     #[cfg(windows)]
@@ -165,6 +224,7 @@ impl Folder {
         use std::fs::OpenOptions;
         use std::os::windows::fs::OpenOptionsExt;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const GENERIC_READ: u32 = 0x8000_0000;
         const DELETE: u32 = 0x0001_0000;
         let mut options = OpenOptions::new();
@@ -172,6 +232,11 @@ impl Folder {
         match access {
             Access::Legacy => options.access_mode(GENERIC_READ | DELETE).share_mode(1),
             Access::Database => options.write(true).share_mode(3),
+            // 仅获取元数据；不要求读取或删除正文，也不阻止其他实例迁移旧件。
+            Access::Inspect => options
+                .access_mode(0)
+                .share_mode(7)
+                .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS),
         };
         options.open(self.path.join(name))
     }

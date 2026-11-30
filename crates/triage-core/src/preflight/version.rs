@@ -167,7 +167,18 @@ fn fabric_predicate(raw: &str, version: &str) -> VersionMatch {
             if target.len() != 3 || current.len() != 3 {
                 return VersionMatch::Unknown;
             }
-            let shared = if op == "~" { 2 } else { 1 };
+            // caret 的兼容范围按「首个非零位」截断：^1.2.3 兼容 1.x，
+            // ^0.2.3 兼容 0.2.x，^0.0.1 只兼容 0.0.1。只比较主版本会把
+            // 0.x 的不兼容升级误判为满足，而预检的错误方向必须保守。
+            let shared = if op == "~" {
+                2
+            } else if target[0] > 0 {
+                1
+            } else if target[1] > 0 {
+                2
+            } else {
+                3
+            };
             matched(ordering != Ordering::Less && current[..shared] == target[..shared])
         }
         _ => VersionMatch::Unknown,
@@ -243,10 +254,13 @@ mod tests {
             (">=1.2 <2", "1.5.0", VersionMatch::Satisfied),
             (">=1.2 <2", "2.0", VersionMatch::Unsatisfied),
             ("1.2.x", "1.3", VersionMatch::Unsatisfied),
-            ("^0.2.3", "0.3.0", VersionMatch::Satisfied),
+            ("^0.2.3", "0.3.0", VersionMatch::Unsatisfied),
             ("^0.2.3", "0.2.2", VersionMatch::Unsatisfied),
+            ("^0.2.3", "0.2.9", VersionMatch::Satisfied),
             ("^0.2.3", "1.0.0", VersionMatch::Unsatisfied),
-            ("^0.0.1", "0.9.0", VersionMatch::Satisfied),
+            ("^0.0.1", "0.9.0", VersionMatch::Unsatisfied),
+            ("^0.0.1", "0.0.1", VersionMatch::Satisfied),
+            ("^0.0.1", "0.0.2", VersionMatch::Unsatisfied),
             (
                 "^18446744073709551615.0.0",
                 "18446744073709551615.1.0",

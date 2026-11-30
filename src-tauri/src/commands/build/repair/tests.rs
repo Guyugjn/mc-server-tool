@@ -128,6 +128,19 @@ async fn 三类失败从真实构建输出逐轮确认复验再撤销() {
         assert_eq!(step.attempts.len(), 1);
         assert!(step.attempts[0].reached_done);
         assert!(step.attempts[0].failure.is_none());
+        let out = f.root.path().join("生成服");
+        for n in [1, 2] {
+            let properties =
+                fs::read_to_string(out.join(format!("启动前监听配置-{n}.txt"))).unwrap();
+            assert!(properties.contains("server-ip=127.0.0.1\n"));
+            assert!(properties.contains("server-port=0\n"));
+            assert!(properties.contains("enable-rcon=false\n"));
+        }
+        assert_eq!(
+            fs::read_to_string(out.join("server.properties")).unwrap(),
+            triage_config::ServerPropertiesDefaults::default().render()
+        );
+        assert!(!out.join(crate::launch::RECOVERY_NAME).exists());
         assert!(step.action.is_none());
         assert!(step.stop_reason.as_deref().unwrap().contains("通过"));
         assert!(

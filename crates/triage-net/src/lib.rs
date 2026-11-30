@@ -15,6 +15,8 @@ pub mod throttle;
 
 pub use cache::{Cache, CacheClearReport, CacheKey};
 pub use client::{FetchOutcome, HttpClient, rate_limit_reason};
+#[cfg(feature = "test-support")]
+pub use destination::validate_source_destination;
 pub use response_policy::looks_like_mcmod_soft_limit;
 pub use throttle::{
     DEFAULT_MAX_INFLIGHT, InflightLimiter, InflightPermit, Permit, SiteLimiter, ThrottleConfig,

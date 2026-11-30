@@ -8,7 +8,8 @@ param(
     [switch]$CacheMigration,
     [string]$LegacyCacheFixture,
     [switch]$VisualEvidence,
-    [ValidateSet('paper', 'graphite')][string]$Skin = 'paper'
+    [ValidateSet('paper', 'graphite')][string]$Skin = 'paper',
+    [switch]$ReportBuiltExecutable
 )
 
 $ErrorActionPreference = 'Stop'
@@ -321,6 +322,15 @@ public sealed class SmokeDesktop : IDisposable {
         }
     }
     $built = if ($BuiltExecutable) { (Resolve-Path -LiteralPath $BuiltExecutable).Path } else { Join-Path $targetDir "release\$exe" }
+    if ($ReportBuiltExecutable) {
+        if (!$env:GITHUB_OUTPUT) { throw '缺少用于回传构建产物路径的 GITHUB_OUTPUT。' }
+        # GitHub 输出要求无 BOM 的 UTF-8；Windows PowerShell 的 -Encoding UTF8 会添加 BOM。
+        [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "built_executable=$built`n", [Text.UTF8Encoding]::new($false))
+    }
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($built)
+    if ($versionInfo.ProductVersion -cne $tauriConfig.version -or $versionInfo.FileVersion -cne $tauriConfig.version) {
+        throw "发行 EXE 的 PE 版本应为 $($tauriConfig.version)，实际 ProductVersion=$($versionInfo.ProductVersion)，FileVersion=$($versionInfo.FileVersion)。"
+    }
     $isolatedExe = Join-Path $run.FullName $exe
     Copy-Item -LiteralPath $built -Destination $isolatedExe
     $imageHash = (Get-FileHash -LiteralPath $isolatedExe -Algorithm SHA256).Hash
@@ -460,12 +470,15 @@ public sealed class SmokeDesktop : IDisposable {
         }
         $outputDirs = @(Get-ChildItem -LiteralPath $data -Directory | Where-Object { $_.Name -cmatch '^\d{4}年\d{2}月\d{2}日\d{2}时\d{2}分$' })
         if ($outputDirs.Count -ne 1) { throw "预期一个分钟命名的批次目录，实际 $($outputDirs.Count) 个。" }
-        $copied = @(Get-ChildItem -LiteralPath $outputDirs[0].FullName -File -Filter '*.jar' -Recurse)
+        $copied = @(Get-ChildItem -LiteralPath $outputDirs[0].FullName -File -Filter '*.jar' -Recurse | Get-FileHash -Algorithm SHA256)
         if ($copied.Count -ne 24) { throw "便携分类目录中的合成档案数量应为 24，实际 $($copied.Count)。" }
+        $sourceBeforeByName = @($sourceHashes | ForEach-Object { [PSCustomObject]@{ Name = Split-Path $_.Path -Leaf; SHA256 = $_.Hash } })
+        $copiedByName = @($copied | ForEach-Object { [PSCustomObject]@{ Name = Split-Path $_.Path -Leaf; SHA256 = $_.Hash } })
+        if (Compare-Object $sourceBeforeByName $copiedByName -Property Name,SHA256) { throw '自动归档文件名或 SHA-256 与合成源档案不一致。' }
         $sourceAfter = @(Get-ChildItem -LiteralPath $mods -File -Filter '*.jar' | Get-FileHash -Algorithm SHA256 | Sort-Object Path)
         if (Compare-Object $sourceHashes $sourceAfter -Property Path,Hash) { throw '复制改变了合成源档案。' }
         if (Get-UiElement '^整理输出 · ' $buttonType -Regex) { throw '分类模块仍显示手动整理步骤。' }
-        Write-SmokeLog "自动保存 24 个合成档案到 data/$($outputDirs[0].Name)，源档案不变。"
+        Write-SmokeLog "自动保存 24 个合成档案到 data/$($outputDirs[0].Name)，副本摘要一致，源档案不变。"
         if ($VisualEvidence) { Save-SmokeScreenshot 'classify-results.png' }
         Invoke-OwnedButton '^扫描模组 · ' -Regex
         $progressBar = Wait-Smoke '返回扫描可查看真实进度' { Get-UiElement '扫描' ([System.Windows.Automation.ControlType]::ProgressBar) }
@@ -474,6 +487,7 @@ public sealed class SmokeDesktop : IDisposable {
         if (!$progressBar.TryGetCurrentPattern($patternId, [ref]$range) -or $range.Current.Value -ne 100) {
             throw '完成的扫描进度条未显示 100。'
         }
+        Write-SmokeLog '已进入分类结果、显示本次输出入口，扫描进度为 100%。'
         $null = Wait-Smoke '日志筛选记录数已更新' { Get-UiElement '^全部（[1-9]\d*）$' $buttonType -Regex }
         Invoke-OwnedButton '专注日志'
         try {
@@ -511,6 +525,11 @@ public sealed class SmokeDesktop : IDisposable {
     if ((Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash -ne $beforeHash -or
         (Get-Item -LiteralPath $config).LastWriteTimeUtc -ne $beforeWrite) { throw '只读冒烟期间夹具配置发生变更。' }
     if (!$ScanProgress -and (Test-Path -LiteralPath (Join-Path $data 'last-result.json'))) { throw '只读冒烟产生了扫描结果文件。' }
+
+    $phase = '核对关于页发行版本'
+    Invoke-OwnedButton '关于'
+    $null = Wait-Smoke '关于页的程序版本' { Get-UiElement "v$($tauriConfig.version)" ([System.Windows.Automation.ControlType]::Text) }
+    Write-SmokeLog "关于页与发行 EXE 的 PE 版本一致：v$($tauriConfig.version)。"
 } catch {
     $failure = $_
     Write-SmokeLog "失败：$($_.Exception.Message)"

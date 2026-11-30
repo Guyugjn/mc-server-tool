@@ -160,7 +160,14 @@ fn 下载地址拒绝本地明文伪域和凭据() {
         );
     }
     assert!(trusted_url("https://cdn.modrinth.com/data/a.jar", UrlRole::File).is_ok());
-    assert!(trusted_url("https://api.curseforge.com/v1/mods/1", UrlRole::Api).is_ok());
+    assert!(trusted_url("https://api.curseforge.com/v1/mods/1", UrlRole::OfficialApi).is_ok());
+    assert!(
+        trusted_url(
+            "https://mod.mcimirror.top/curseforge/v1/mods/1",
+            UrlRole::OfficialApi
+        )
+        .is_err()
+    );
     assert!(trusted_url("https://api.curseforge.com/v1/mods/1", UrlRole::File).is_err());
 }
 
@@ -315,8 +322,133 @@ fn 逐跳来源边界不允许跨来源() {
             "https://mod.mcimirror.top/a",
             super::ImportFormat::Curseforge
         )
-        .is_ok()
+        .is_err()
     );
+    for host in [
+        "edge.forgecdn.net",
+        "media.forgecdn.net",
+        "mediafilez.forgecdn.net",
+    ] {
+        assert!(
+            super::download::source_url(
+                &format!("https://{host}/a"),
+                super::ImportFormat::Curseforge
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn 官方工件身份固定项目文件分发与官方地址() {
+    let file = serde_json::json!({"data": {
+        "id": 21, "gameId": 432, "modId": 12, "isAvailable": true, "fileName": "测试模组.jar",
+        "fileLength": 3, "downloadUrl": "https://edge.forgecdn.net/files/21/fixture.jar",
+        "hashes": [{"algo": 1, "value": "A".repeat(40)}]
+    }});
+    let project = serde_json::json!({"data": {"id": 12, "gameId": 432, "classId": 6, "allowModDistribution": true}});
+    let parse = |file: &serde_json::Value, project: &serde_json::Value| {
+        super::download::parse_official_file(
+            &serde_json::to_vec(file).unwrap(),
+            &serde_json::to_vec(project).unwrap(),
+            12,
+            21,
+        )
+    };
+    let resolved = parse(&file, &project).unwrap();
+    assert_eq!(resolved.path, "mods/测试模组.jar");
+    assert_eq!(resolved.size, 3);
+    assert_eq!(resolved.hash, ExpectedHash::Sha1("a".repeat(40)));
+    for (field, value) in [
+        ("id", serde_json::json!(22)),
+        ("modId", serde_json::json!(13)),
+        ("gameId", serde_json::json!(1)),
+        ("isAvailable", serde_json::json!(false)),
+        ("isAvailable", serde_json::json!(null)),
+        ("downloadUrl", serde_json::json!(null)),
+        (
+            "downloadUrl",
+            serde_json::json!("https://mod.mcimirror.top/a"),
+        ),
+        ("hashes", serde_json::json!([])),
+        (
+            "hashes",
+            serde_json::json!([{"algo": 1, "value": "a".repeat(40)}, {"algo": 1, "value": "b".repeat(40)}]),
+        ),
+    ] {
+        let mut changed = file.clone();
+        changed["data"][field] = value;
+        assert!(parse(&changed, &project).is_err(), "应拒绝 {field}");
+    }
+    for (field, value) in [
+        ("id", serde_json::json!(13)),
+        ("gameId", serde_json::json!(1)),
+        ("allowModDistribution", serde_json::json!(false)),
+        ("allowModDistribution", serde_json::json!(null)),
+        ("classId", serde_json::json!(null)),
+    ] {
+        let mut changed = project.clone();
+        changed["data"][field] = value;
+        assert!(parse(&file, &changed).is_err(), "应拒绝 {field}");
+    }
+}
+
+#[tokio::test]
+async fn 无官方凭据不会发布遗留的未完成实例() {
+    let temp = TestDir::new();
+    let mut manifest: serde_json::Value = serde_json::from_slice(CF).unwrap();
+    manifest["files"] = serde_json::json!([{"projectID": 12, "fileID": 21, "required": true}]);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let path = temp.pack(&[("manifest.json", &bytes)]);
+    let prepared = archive::prepare(&path, &|| false).unwrap();
+    let data = temp.0.join("data");
+    let workspace = safety::workspace(&data, &prepared.archive_sha256).unwrap();
+    let instance = workspace.join("instance");
+    let old_file = instance.join("mods/fixture.jar");
+    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    std::fs::write(&old_file, b"old").unwrap();
+    let mut config = triage_config::Config::default();
+    assert!(config.set_source_enabled("curseforge", true));
+    let error = super::import_pack(
+        ImportRequest {
+            archive_path: path.display().to_string(),
+        },
+        data,
+        config,
+        ImportCredentials::default(),
+        callbacks(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("CurseForge 官方客户端"));
+    assert_eq!(error.completed, 0);
+    assert!(!instance.join(super::INSTANCE_DESCRIPTOR).exists());
+    assert_eq!(std::fs::read(old_file).unwrap(), b"old");
+    assert_eq!(read_progress(&workspace)["status"], "failed");
+}
+
+#[tokio::test]
+async fn 不用官方弱摘要复用旧网络副本即使字节完全匹配() {
+    let temp = TestDir::new();
+    let old_file = temp.0.join("mods/fixture.jar");
+    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    std::fs::write(&old_file, b"old").unwrap();
+    let hash = safety::hash_reader::<sha1::Sha1>(&b"old"[..], 3, &|| false).unwrap();
+    let file = archive::DownloadFile {
+        source: super::ImportFormat::Curseforge,
+        path: "mods/fixture.jar".into(),
+        size: 3,
+        hash: ExpectedHash::Sha1(hash),
+        urls: Vec::new(),
+    };
+    let client = super::download::client().unwrap();
+    let staging = safety::Staging::begin(&temp.0).unwrap();
+    assert!(
+        super::download::obtain(&client, &temp.0, &staging, &file, &callbacks())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(old_file).unwrap(), b"old");
 }
 
 #[test]

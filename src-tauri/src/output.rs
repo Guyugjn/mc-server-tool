@@ -113,7 +113,7 @@ fn copy_snapshot_to_date(
 ) -> Result<AutomaticOutput, String> {
     let source = fs::canonicalize(&snapshot.directory)
         .map_err(|error| format!("无法访问本轮分类目录：{error}"))?;
-    crate::builder::reject_world_link_ancestors(data)?;
+    crate::path_safety::reject_link_ancestors(data)?;
     let real_data = fs::canonicalize(data)
         .map_err(|error| format!("无法访问程序的数据目录 {}：{error}", data.display()))?;
     if crate::path_probe::contains_path(&source, &real_data) {
@@ -157,7 +157,7 @@ fn copy_snapshot_to_date(
             validate_for_source(&plan, &source)?;
             let metadata = fs::symlink_metadata(&root)
                 .map_err(|error| format!("无法访问 {}：{error}", root.display()))?;
-            if !metadata.is_dir() || crate::builder::world_is_link(&metadata) {
+            if !metadata.is_dir() || crate::path_safety::is_link_or_reparse(&metadata) {
                 return Err("副本位置不再是安全的普通目录。".into());
             }
             crate::validate::openable_path(&root.display().to_string())
@@ -181,7 +181,7 @@ impl OutputPlan {
         dry_run: bool,
     ) -> Result<Self, String> {
         let root = crate::data_dir::OutputCategory::Classification.path(data);
-        crate::builder::reject_world_link_ancestors(&root)?;
+        crate::path_safety::reject_link_ancestors(&root)?;
         let actual_root = crate::path_probe::resolve_path(&root)?;
         let source_path = crate::path_probe::resolve_path(Path::new(&saved.directory))?;
         if crate::path_probe::contains_path(&source_path, &actual_root)
@@ -327,10 +327,49 @@ fn valid_jar_name(name: &str) -> bool {
 }
 
 /// 前端档案只用于核对当前展示的分类；不用于决定源文件、目标或预期摘要。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RequestedProfile {
+    pub id: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub file_sha256: Option<String>,
+    pub verdict: RequestedVerdict,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct RequestedVerdict {
+    pub requirement: SideRequirement,
+}
+
+impl From<&ModProfile> for RequestedProfile {
+    fn from(profile: &ModProfile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            file_name: profile.file_name.clone(),
+            file_size: profile.file_size,
+            file_sha256: profile.file_sha256.clone(),
+            verdict: RequestedVerdict {
+                requirement: profile.verdict.requirement,
+            },
+        }
+    }
+}
+
 pub(super) fn prepare(
     plan: &OutputPlan,
     saved: &SavedResult,
     requested: &[ModProfile],
+    latest_scan: u64,
+) -> Result<Vec<PreparedCopy>, String> {
+    let requested: Vec<RequestedProfile> = requested.iter().map(RequestedProfile::from).collect();
+    prepare_requested(plan, saved, &requested, latest_scan)
+}
+
+/// 预览与落地只需要身份、大小、摘要和分类结论，不接收整份 ModProfile。
+pub(crate) fn prepare_requested(
+    plan: &OutputPlan,
+    saved: &SavedResult,
+    requested: &[RequestedProfile],
     latest_scan: u64,
 ) -> Result<Vec<PreparedCopy>, String> {
     if saved.cancelled
@@ -492,7 +531,9 @@ pub(crate) fn digest_hex(bytes: &[u8]) -> String {
 
 fn destination_exists(path: &Path, overwrite: bool) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if overwrite && (!meta.is_file() || crate::builder::world_is_link(&meta)) => {
+        Ok(meta)
+            if overwrite && (!meta.is_file() || crate::path_safety::is_link_or_reparse(&meta)) =>
+        {
             Err(io::Error::other("同名目标不是普通文件，已保留原目标"))
         }
         Ok(_) => Ok(true),
@@ -514,7 +555,7 @@ fn apply_one(
         .ok_or_else(|| io::Error::other("无法识别扫描目录"))?;
     let mut source = (|| {
         let meta = fs::symlink_metadata(from)?;
-        if !meta.is_file() || crate::builder::world_is_link(&meta) {
+        if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) {
             return Err(io::Error::other("源路径不是普通文件"));
         }
         File::open(from)
@@ -615,7 +656,7 @@ fn validate_for_source(plan: &OutputPlan, mods: &Path) -> Result<(), String> {
     let real_mods = crate::path_probe::resolve_path(mods)?;
     let mut resolved = Vec::new();
     for (label, dir) in &targets {
-        crate::builder::reject_world_link_ancestors(dir)?;
+        crate::path_safety::reject_link_ancestors(dir)?;
         let actual = crate::path_probe::resolve_path(dir)?;
         match fs::metadata(&actual) {
             Ok(meta) if !meta.is_dir() => return Err(format!("{label}的目标路径不是目录")),

@@ -42,8 +42,8 @@ it("原生拖放监听失败后提示使用手动入口，关闭拖放后不再�
   } finally { warn.mockRestore(); }
 });
 
-it("扫描最终核验与自动归档尚未收尾时不会关闭窗口", async () => {
-  useApp.setState({ scanning: true, stage: { kind: "finalizing", total: 5 } });
+it.each([{ kind: "finalizing", total: 5 }, { kind: "copying-output" }] as const)("扫描阶段 $kind 尚未收尾时不会关闭窗口", async (stage) => {
+  useApp.setState({ scanning: true, stage });
   render(<App />);
   await vi.waitFor(() => expect(windowMock.callback).not.toBeNull());
   await act(async () => { await windowMock.callback!({ preventDefault: vi.fn() }); });
@@ -54,6 +54,19 @@ it("扫描最终核验与自动归档尚未收尾时不会关闭窗口", async (
     await windowMock.callback!({ preventDefault: vi.fn() });
   });
   expect(windowMock.close).toHaveBeenCalledOnce();
+});
+
+it("二次原生关闭事件前进入复制阶段时撤销放行", async () => {
+  const preventDefault = vi.fn();
+  windowMock.close.mockImplementationOnce(async () => {
+    useApp.setState({ scanning: true, stage: { kind: "copying-output" } });
+    await windowMock.callback!({ preventDefault });
+  });
+  render(<App />);
+  await vi.waitFor(() => expect(windowMock.callback).not.toBeNull());
+  await act(async () => { await windowMock.callback!({ preventDefault: vi.fn() }); });
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(useApp.getState().notices.some(({ message }) => message === t("classify.closeSaving"))).toBe(true);
 });
 
 it("生成中关窗先确认且等待请求真正收尾，失败进度不提前关闭", async () => {

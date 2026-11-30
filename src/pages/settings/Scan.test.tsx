@@ -2,17 +2,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { ScanSettings } from "./Scan";
-import { useApp } from "../../store/app";
+import { clearConfigSaveError, useApp } from "../../store/app";
 import * as api from "../../lib/bridge";
 import { idleTask, type Config } from "../../lib/types";
 
 vi.mock("../../lib/bridge", async (original) => ({
   ...(await original<typeof import("../../lib/bridge")>()),
   IN_TAURI: true,
-  cacheInfo: vi.fn(), clientListStatus: vi.fn(), setCacheTtl: vi.fn(), clearQueryCache: vi.fn(),
+  cacheInfo: vi.fn(), clientListStatus: vi.fn(), saveConfig: vi.fn(async () => {}), clearQueryCache: vi.fn(),
 }));
 
 const originalActions = { patchConfig: useApp.getState().patchConfig, notify: useApp.getState().notify };
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 const config = (seconds: number): Config => ({
   scan: { retries: 2 }, cache_ttl_secs: seconds,
   recheck: { enabled: true, extra_sources: [] },
@@ -24,9 +30,10 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.mocked(api.cacheInfo).mockResolvedValue({ dir: "D:/缓存", entries: 0, bytes: 0, ttl_secs: 259200 });
   vi.mocked(api.clientListStatus).mockResolvedValue({ active: 3, excepted: 0 } as never);
-  vi.mocked(api.setCacheTtl).mockImplementation(async (days) => days * 86400);
+  vi.mocked(api.saveConfig).mockReset().mockResolvedValue(undefined);
+  clearConfigSaveError();
   vi.mocked(api.clearQueryCache).mockResolvedValue({ memory_entries: 2, disk_files: 3, disk_bytes: 1024, disk_entries: 120 });
-  useApp.setState({ config: config(3 * 86400), scanTask: idleTask(), patchConfig: vi.fn(async (update) => {
+  useApp.setState({ config: config(3 * 86400), scanTask: idleTask(), configError: null, patchConfig: vi.fn(async (update) => {
     const next = structuredClone(useApp.getState().config!);
     update(next);
     useApp.setState({ config: next });
@@ -35,11 +42,11 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); useApp.setState(originalActions); });
 
 describe("COR-BD03F：缓存时长精确显示", () => {
-  it("默认三天准确选中，不因渲染改写配置，保留7/30/90天选项", async () => {
+  it.each([30, 7])("后端返回 %d 天时准确选中，渲染不写盘", async (selected) => {
+    useApp.setState({ config: config(selected * 86400) });
     await act(async () => { render(<ScanSettings />); });
-    expect(screen.getByRole("button", { name: "3 天" }).getAttribute("aria-pressed")).toBe("true");
-    for (const days of [7, 30, 90]) expect(screen.getByRole("button", { name: `${days} 天` }).getAttribute("aria-pressed")).toBe("false");
-    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    for (const days of [3, 7, 30, 90]) expect(screen.getByRole("button", { name: `${days} 天` }).getAttribute("aria-pressed")).toBe(String(days === selected));
+    expect(api.saveConfig).not.toHaveBeenCalled();
     expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
   });
 
@@ -50,26 +57,52 @@ describe("COR-BD03F：缓存时长精确显示", () => {
     expect(custom.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: "3 天" }).getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(custom);
-    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    expect(api.saveConfig).not.toHaveBeenCalled();
     expect(useApp.getState().config?.cache_ttl_secs).toBe(259201);
   });
 
-  it("缓存时长落盘失败不修改当前值或发送成功通知", async () => {
-    vi.mocked(api.setCacheTtl).mockRejectedValueOnce(new Error("缓存配置保存失败"));
+  it("缓存时长落盘失败回滚、显示错误且不发送成功通知", async () => {
+    useApp.setState({ patchConfig: originalActions.patchConfig });
+    vi.mocked(api.saveConfig).mockRejectedValueOnce(new Error("缓存配置保存失败"));
     await act(async () => { render(<ScanSettings />); });
     fireEvent.click(screen.getByRole("button", { name: "7 天" }));
-    await waitFor(() => expect(useApp.getState().notify.error).toHaveBeenCalled());
+    await act(async () => { await useApp.getState().flushConfig(); });
     expect(useApp.getState().config?.cache_ttl_secs).toBe(259200);
-    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    expect(api.saveConfig).toHaveBeenCalledOnce();
+    expect(screen.getByRole("alert").textContent).toContain("缓存配置保存失败");
     expect(useApp.getState().notify.success).not.toHaveBeenCalled();
   });
 
-  it("用户主动选择三天才写入，并同步后端返回的真实秒数", async () => {
-    useApp.setState({ config: config(30 * 86400) });
+  it("用户主动选择三天只通过普通配置入口写入一次", async () => {
+    useApp.setState({ config: config(30 * 86400), patchConfig: originalActions.patchConfig });
     await act(async () => { render(<ScanSettings />); });
     fireEvent.click(screen.getByRole("button", { name: "3 天" }));
-    await waitFor(() => expect(api.setCacheTtl).toHaveBeenCalledWith(3));
-    await waitFor(() => expect(useApp.getState().config?.cache_ttl_secs).toBe(259200));
+    await act(async () => { await useApp.getState().flushConfig(); });
+    expect(api.saveConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cache_ttl_secs: 259200 }));
+  });
+
+  it("七天保存挂起时选三十天，新选择不越过旧写入，最终写入三十天", async () => {
+    const first = deferred();
+    const second = deferred();
+    vi.mocked(api.saveConfig).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    useApp.setState({ patchConfig: originalActions.patchConfig });
+    await act(async () => { render(<ScanSettings />); });
+    let flushed!: Promise<void>;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "7 天" }));
+      flushed = useApp.getState().flushConfig();
+    });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "30 天" }));
+      expect(screen.getByRole("button", { name: "30 天" }).getAttribute("aria-pressed")).toBe("true");
+      expect(api.saveConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cache_ttl_secs: 7 * 86400 }));
+      await act(async () => { first.resolve(); });
+      expect(api.saveConfig).toHaveBeenCalledTimes(2);
+      expect(api.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ cache_ttl_secs: 30 * 86400 }));
+    } finally {
+      await act(async () => { first.resolve(); second.resolve(); await flushed; });
+    }
+    expect(useApp.getState().config?.cache_ttl_secs).toBe(30 * 86400);
   });
 });
 
@@ -107,19 +140,19 @@ describe("扫描设置离散选项的可读状态", () => {
     fireEvent.click(within(retries).getByRole("button", { name: `${count} 次` }));
     await waitFor(() => expect(useApp.getState().config?.scan.retries).toBe(count));
     expect(useApp.getState().config?.cache_ttl_secs).toBe(259200);
-    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    expect(api.saveConfig).not.toHaveBeenCalled();
     const selected = within(retries).getByRole("button", { name: `${count} 次` });
     expect(selected.getAttribute("aria-pressed")).toBe("true");
     expect(within(selected).getByText("已选")).toBeTruthy();
   });
 
-  it("缓存每个预设选中后都有勾选与文字，保留后端天数契约", async () => {
+  it("缓存每个预设选中后都有勾选与文字，配置使用秒数", async () => {
     await act(async () => { render(<ScanSettings />); });
     const group = screen.getByRole("group", { name: "保留时长" });
     for (const days of [3, 7, 30, 90]) {
       const choice = within(group).getByRole("button", { name: `${days} 天` });
       fireEvent.click(choice);
-      await waitFor(() => expect(api.setCacheTtl).toHaveBeenLastCalledWith(days));
+      expect(useApp.getState().config?.cache_ttl_secs).toBe(days * 86400);
       await waitFor(() => expect(choice.getAttribute("aria-pressed")).toBe("true"));
       expect(within(choice).getByText("已选")).toBeTruthy();
       expect(choice.querySelector("svg")).toBeTruthy();
@@ -134,7 +167,7 @@ describe("扫描设置离散选项的可读状态", () => {
     const custom = within(group).getByRole("button", { name: "自定义（259201 秒）" });
     expect(within(custom).getByText("已选")).toBeTruthy();
     fireEvent.click(custom);
-    expect(api.setCacheTtl).not.toHaveBeenCalled();
+    expect(api.saveConfig).not.toHaveBeenCalled();
     expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
     fireEvent.click(within(group).getByRole("button", { name: "7 天" }));
     await waitFor(() => expect(useApp.getState().config?.cache_ttl_secs).toBe(7 * 86400));
@@ -184,6 +217,28 @@ describe("缓存清理结果", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
     await waitFor(() => expect(screen.getByText("磁盘缓存文件删除失败")).toBeTruthy());
     expect(useApp.getState().notify.success).not.toHaveBeenCalled();
+  });
+});
+
+describe("REL-E0346：内存缓存不可用时给出原因", () => {
+  it("HTTP 客户端不可用时不把内存缓存装成 0，而是显示后端给出的原因", async () => {
+    vi.mocked(api.cacheInfo).mockResolvedValue({
+      dir: "D:/缓存", entries: 3, bytes: 1024,
+      memory_entries: 0, memory_error: "HTTP 客户端不可用：TLS 初始化失败", ttl_secs: 259200,
+    });
+    await act(async () => { render(<ScanSettings />); });
+    expect(screen.getByText("HTTP 客户端不可用：TLS 初始化失败")).toBeTruthy();
+    // 磁盘统计照常显示，不受内存缓存不可用影响。
+    expect(screen.getByText(/3 个缓存文件/)).toBeTruthy();
+  });
+
+  it("没有 memory_error 时不显示任何不可用提示", async () => {
+    vi.mocked(api.cacheInfo).mockResolvedValue({
+      dir: "D:/缓存", entries: 0, bytes: 0, memory_entries: 0, ttl_secs: 259200,
+    });
+    await act(async () => { render(<ScanSettings />); });
+    expect(screen.queryByText(/客户端不可用/)).toBeNull();
+    expect(screen.getByText("（暂无缓存文件）")).toBeTruthy();
   });
 });
 

@@ -48,8 +48,12 @@ pub struct EffectiveSavedResult {
 struct PersistedResult {
     #[serde(flatten)]
     result: SavedResult,
+    /// 旧格式保存完整自动基线；新格式只保存与展示结果的差异，
+    /// 由 `automatic_profile_diffs = true` 区分。
     #[serde(default)]
     automatic_profiles: Vec<ModProfile>,
+    #[serde(default)]
+    automatic_profile_diffs: bool,
     #[serde(default)]
     raw_automatic_baseline: bool,
 }
@@ -114,6 +118,30 @@ fn apply_current_verdicts(result: &mut SavedResult, overrides: &OverrideTable) {
 }
 
 impl PersistedResult {
+    /// 新格式把自动基线压缩成「与展示结果不同的条目」；读取时以展示结果为底
+    /// 还原完整基线，避免同一份档案数组在磁盘上出现两遍。
+    fn expand_automatic_baseline(mut self) -> Self {
+        if !self.automatic_profile_diffs {
+            return self;
+        }
+        let mut expanded = self.result.profiles.clone();
+        let mut positions: std::collections::HashMap<String, usize> = expanded
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| (profile.id.clone(), index))
+            .collect();
+        for diff in std::mem::take(&mut self.automatic_profiles) {
+            if let Some(&index) = positions.get(&diff.id) {
+                expanded[index] = diff;
+            } else {
+                positions.insert(diff.id.clone(), expanded.len());
+                expanded.push(diff);
+            }
+        }
+        self.automatic_profiles = expanded;
+        self
+    }
+
     fn has_raw_baseline(&self) -> bool {
         self.raw_automatic_baseline
             && self.automatic_profiles.len() == self.result.profiles.len()
@@ -190,6 +218,7 @@ pub(crate) fn effective_test_result(result: SavedResult, overrides: &OverrideTab
     PersistedResult {
         result,
         automatic_profiles: Vec::new(),
+        automatic_profile_diffs: false,
         raw_automatic_baseline: false,
     }
     .effective(overrides)
@@ -219,7 +248,8 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StoreError::Io(error)),
         };
-        let stored = serde_json::from_slice(&bytes).map_err(StoreError::Parse)?;
+        let stored: PersistedResult = serde_json::from_slice(&bytes).map_err(StoreError::Parse)?;
+        let stored = stored.expand_automatic_baseline();
         Ok(Some((stored, bytes)))
     }
 
@@ -279,6 +309,7 @@ impl Store {
             result: PersistedResult {
                 result: stored.result,
                 automatic_profiles: stored.automatic_profiles.clone(),
+                automatic_profile_diffs: false,
                 raw_automatic_baseline: true,
             }
             .effective(overrides),
@@ -296,6 +327,7 @@ impl Store {
         self.write_persisted(&PersistedResult {
             result,
             automatic_profiles,
+            automatic_profile_diffs: false,
             raw_automatic_baseline: true,
         })
     }
@@ -341,6 +373,7 @@ impl Store {
         let persisted = PersistedResult {
             result: update,
             automatic_profiles,
+            automatic_profile_diffs: false,
             raw_automatic_baseline: true,
         };
         self.write_persisted(&persisted)?;
@@ -352,10 +385,46 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
 
-        let bytes = serde_json::to_vec(saved)?;
         let (temporary, mut file) = crate::output::open_unique_temp(&self.result_path)?;
         let result = (|| {
-            file.write_all(&bytes)?;
+            // 只写与展示结果不同的自动基线条目；相同档案在读取时从 result.profiles
+            // 重建，磁盘占用与启动解析量不再翻倍。
+            let displayed: std::collections::HashMap<&str, &ModProfile> = saved
+                .result
+                .profiles
+                .iter()
+                .map(|profile| (profile.id.as_str(), profile))
+                .collect();
+            let differences: Vec<&ModProfile> = saved
+                .automatic_profiles
+                .iter()
+                .filter(|base| {
+                    displayed.get(base.id.as_str()).is_none_or(|profile| {
+                        !same_profile_snapshot(base, profile)
+                            || base.overridden != profile.overridden
+                            || serde_json::to_vec(&base.verdict).ok()
+                                != serde_json::to_vec(&profile.verdict).ok()
+                    })
+                })
+                .collect();
+            #[derive(Serialize)]
+            struct PersistedWire<'a> {
+                #[serde(flatten)]
+                result: &'a SavedResult,
+                automatic_profiles: Vec<&'a ModProfile>,
+                automatic_profile_diffs: bool,
+                raw_automatic_baseline: bool,
+            }
+            let wire = PersistedWire {
+                result: &saved.result,
+                automatic_profiles: differences,
+                automatic_profile_diffs: true,
+                raw_automatic_baseline: saved.raw_automatic_baseline,
+            };
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, &wire).map_err(std::io::Error::other)?;
+            writer.flush()?;
+            drop(writer);
             file.sync_all()?;
             drop(file);
             std::fs::rename(&temporary, &self.result_path)
@@ -715,6 +784,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored.directory, "D:/我的世界/整合包/mods");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 自动基线只落盘差异且加载后完整还原() {
+        let dir = temp_dir("baseline-diff");
+        let store = Store::new(&dir);
+
+        // 基线与展示结果完全一致时，不应再落第二份完整档案数组。
+        let result = graph();
+        let baseline = result.profiles.clone();
+        store.save_scan(result, baseline.clone()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.result_path()).unwrap()).unwrap();
+        assert_eq!(raw["automatic_profile_diffs"], true);
+        assert_eq!(
+            raw["automatic_profiles"].as_array().unwrap().len(),
+            0,
+            "完全相同的自动基线不应重复写盘"
+        );
+        let restored = store
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.profiles.len(), baseline.len());
+        assert_eq!(
+            restored.profiles[0].verdict.requirement,
+            SideRequirement::Unresolved
+        );
+
+        // 只有被改判的一个条目与基线不同，差异数组应只含它。
+        let mut changed = graph();
+        changed.profiles[0].verdict.requirement = SideRequirement::DisplayOnly;
+        changed.profiles[0].overridden = true;
+        store.save_scan(changed, baseline).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.result_path()).unwrap()).unwrap();
+        assert_eq!(
+            raw["automatic_profiles"].as_array().unwrap().len(),
+            1,
+            "差异数组应只保存被改判的那一条"
+        );
+        let restored = store
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored.profiles[0].verdict.requirement,
+            SideRequirement::Unresolved,
+            "读取时必须以差异覆盖展示结果，还原改判前的自动基线"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

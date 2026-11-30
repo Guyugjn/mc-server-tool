@@ -1,6 +1,6 @@
 /** 生成服务端：实例、分类、Java、生成选项与执行。 */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { BuildWorkspace } from "../components/BuildWorkspace";
 import { LauncherScene } from "../components/LauncherScene";
 import { Results } from "./Results";
@@ -14,12 +14,11 @@ import {
   CheckCircle2,
   FileText,
   FolderOpen,
-  Hammer,
   Info,
-  ListFilter,
   Lock,
   Package,
   RotateCcw,
+  Server,
   Square,
   X,
   XCircle,
@@ -36,6 +35,7 @@ import {
   SwitchField,
   TaskBar,
 } from "../components/ui";
+import { ScanPlay } from "../components/ScanPlay";
 import { ScanProgress } from "../components/ScanProgress";
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
@@ -47,7 +47,7 @@ import { loaderLabel, type BuildResult, type DependencyPreflightReport } from ".
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 import { JAVA_TABLE, requiredJavaFor } from "../lib/java";
-import { modsDirOf, normalizeDirPath } from "../lib/paths";
+import { modsDirOfInstanceRoot, normalizeDirPath } from "../lib/paths";
 import { checkPath, invalidatePathCheck, wasPathWarningAccepted } from "../lib/path-check";
 import {
   FLOWS,
@@ -206,6 +206,7 @@ function StepShell({ n, title, state, isOpen, summary, lockedReason, children }:
 
 function BuildScanTask({ onRetry }: { onRetry?: () => void }) {
   const task = useApp((s) => s.scanTask);
+  const copying = useApp((s) => s.stage?.kind === "copying-output");
   const cancelScan = useApp((s) => s.cancel);
   if (task.status === "idle") return null;
   return (
@@ -214,7 +215,7 @@ function BuildScanTask({ onRetry }: { onRetry?: () => void }) {
         task={task}
         title={t("task.scanTitle")}
         progressContent={<ScanProgress className="mt-1.5" />}
-        onCancel={task.status === "running" || task.status === "cancelling" ? () => void cancelScan() : undefined}
+        onCancel={!copying && (task.status === "running" || task.status === "cancelling") ? () => void cancelScan() : undefined}
         onRetry={onRetry}
       />
     </div>
@@ -257,6 +258,7 @@ export function Build() {
   const selectedDir = useApp((s) => s.selectedDir);
   const setSelectedDir = useApp((s) => s.setSelectedDir);
   const scanning = useApp((s) => s.scanning);
+  const clearingResult = useApp((s) => s.clearingResult);
   const result = useApp((s) => s.result);
   const runScan = useApp((s) => s.runScan);
   const building = useApp((s) => s.building);
@@ -280,8 +282,10 @@ export function Build() {
     names: string[];
     selected: string | null;
     status: "loading" | "ready" | "error";
+    warnings?: string[];
     error?: string;
   } | null>(null);
+  const [worldRefresh, retryWorldListing] = useReducer((attempt: number) => attempt + 1, 0);
   const currentWorld = worlds?.root === clientInstance?.root ? worlds : null;
   const worldRef = useRef(currentWorld);
   worldRef.current = currentWorld;
@@ -293,10 +297,13 @@ export function Build() {
       return;
     }
     let cancelled = false;
-    setWorlds({ root, names: [], selected: null, status: "loading" });
+    setWorlds((previous) => ({ root, names: [], selected: previous?.root === root ? previous.selected : null, status: "loading" }));
     void listClientWorlds(root).then(
-      (names) => {
-        if (!cancelled) setWorlds({ root, names, selected: null, status: "ready" });
+      ({ names, warnings }) => {
+        if (!cancelled) setWorlds((previous) => ({
+          root, names, warnings, status: "ready",
+          selected: previous?.root === root && previous.selected !== null && names.includes(previous.selected) ? previous.selected : null,
+        }));
       },
       (error: unknown) => {
         if (!cancelled) setWorlds({
@@ -306,7 +313,7 @@ export function Build() {
       },
     );
     return () => { cancelled = true; };
-  }, [clientInstance?.root]);
+  }, [clientInstance?.root, worldRefresh]);
   // 初始值取设置页里的「服务端默认值」。那些开关一直存在，
   // 但之前从来没有被读回来过，等于设置页里那一整块是纯装饰
   const [zipAfter, setZipAfter] = useState<boolean | null>(null);
@@ -487,7 +494,7 @@ export function Build() {
     : null;
   const includeOptional = !scanKey || excludedOptionalScan !== scanKey;
   const acceptUnresolved = !scanning && scanKey !== null && acceptedScan === scanKey;
-  const instanceMods = clientInstance ? normalizeDirPath(modsDirOf(clientInstance.root)) : "";
+  const instanceMods = clientInstance ? normalizeDirPath(modsDirOfInstanceRoot(clientInstance.root)) : "";
   const selectedInstanceMods = Boolean(instanceMods && normalizeDirPath(selectedDir) === instanceMods);
   const hasClassification = selectedInstanceMods && isCompleteScanFor(result, instanceMods);
   const instanceResult = result && normalizeDirPath(result.directory) === instanceMods ? result : null;
@@ -667,9 +674,9 @@ export function Build() {
 
   async function scanInstanceMods() {
     const current = useApp.getState();
-    if (!IN_TAURI || !current.clientInstance?.loader_capabilities.can_classify || current.scanning || current.building || current.importBusy ||
+    if (!IN_TAURI || !current.clientInstance?.loader_capabilities.can_classify || current.scanning || current.clearingResult || current.building || current.importBusy ||
         current.applyTask.status === "running" || current.applyTask.status === "cancelling" || pickingInstance) return;
-    setSelectedDir(modsDirOf(current.clientInstance.root));
+    setSelectedDir(modsDirOfInstanceRoot(current.clientInstance.root));
     setActiveStep(2);
     try {
       await runScan();
@@ -856,11 +863,11 @@ export function Build() {
             />
             {failureDir && !buildResult && (
               <div className="build-phase-actions">
-                <Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} onClick={() => void openPathSafe(failureDir)}>
+                <Button size="sm" variant="ghost" icon={<FolderOpen size={12} aria-hidden />} onClick={() => void openPathSafe(failureDir)}>
                   {t("build.openBatch")}
                 </Button>
                 {buildTask.logPath && (
-                  <Button size="sm" variant="ghost" icon={<FileText size={12} />} onClick={() => void openPathSafe(buildTask.logPath!)}>
+                  <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={() => void openPathSafe(buildTask.logPath!)}>
                     {t("build.openInstallLog")}
                   </Button>
                 )}
@@ -871,7 +878,7 @@ export function Build() {
 
         {/* 当前。Java 阻断时，把原因也提到顶部一份：用户在页面底部点按钮。            未必会回头看第二步的展开。*/}
         {javaRisky && !javaRiskAccepted && (
-          <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+          <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
             <p className="font-medium">
               {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
                 version: clientInstance?.game_version ?? t("build.gameVersionUnknown"),
@@ -896,7 +903,7 @@ export function Build() {
             出了两次错。这个 Callout 只负责「没有任务态可承载」的场景
             （预检查就失败、探测失败、手动 Java 校验失败）。 */}
         {buildError && buildTask.status !== "failed" && (
-          <Callout tone="danger" icon={<AlertTriangle size={12} />}>
+          <Callout tone="danger" icon={<AlertTriangle size={12} aria-hidden />}>
             {buildError}
           </Callout>
         )}
@@ -931,7 +938,7 @@ export function Build() {
               )}
               <Button
                 variant="primary"
-                icon={<FolderOpen size={14} />}
+                icon={<FolderOpen size={14} aria-hidden />}
                 loading={pickingInstance}
                 disabled={!IN_TAURI || building || scanning || importBusy || applying || pickingInstance}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
@@ -1003,7 +1010,7 @@ export function Build() {
 
         {/* ════实例切换提示（第 7.2 节） ════*/}
         {clientSwitched && clientInstance && (
-          <Callout tone="info" icon={<Info size={12} />}>
+          <Callout tone="info" icon={<Info size={12} aria-hidden />}>
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
                 <p className="font-medium">{t("build.switched.title")}</p>
@@ -1018,7 +1025,7 @@ export function Build() {
                 aria-label={t("common.close")}
                 title={t("common.close")}
               >
-                <XCircle size={12} />
+                <XCircle size={12} aria-hidden />
               </button>
             </div>
           </Callout>
@@ -1056,15 +1063,15 @@ export function Build() {
                   {t("build.section.classifyDesc")}
                 </p>
                 <p className="mt-1 break-all font-mono text-micro text-ink-faint">
-                  {t("build.classify.dirHint", { dir: modsDirOf(clientInstance!.root) })}
+                  {t("build.classify.dirHint", { dir: modsDirOfInstanceRoot(clientInstance!.root) })}
                 </p>
               </div>
               <Button
                 size="sm"
                 variant={instanceResult ? "ghost" : "primary"}
-                icon={<ListFilter size={12} />}
+                icon={<ScanPlay size={12} aria-hidden />}
                 loading={scanning && selectedInstanceMods}
-                disabled={scanning || building || importBusy || applying || pickingInstance || !IN_TAURI}
+                disabled={scanning || clearingResult || building || importBusy || applying || pickingInstance || !IN_TAURI}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
                 onClick={() => void scanInstanceMods()}
               >
@@ -1073,7 +1080,7 @@ export function Build() {
             </div>
 
             {selectedInstanceMods && (
-              <BuildScanTask onRetry={!scanning && !building && !pickingInstance && IN_TAURI ? () => void scanInstanceMods() : undefined} />
+              <BuildScanTask onRetry={!scanning && !clearingResult && !building && !pickingInstance && IN_TAURI ? () => void scanInstanceMods() : undefined} />
             )}
 
             {result && !scanning && !hasClassification && (
@@ -1146,7 +1153,7 @@ export function Build() {
               <Button
                 size="sm"
                 variant="ghost"
-                icon={<RotateCcw size={12} />}
+                icon={<RotateCcw size={12} aria-hidden />}
                 loading={javaLoading}
                 onClick={() => void findJava(true)}
               >
@@ -1235,7 +1242,7 @@ export function Build() {
               <Button
                 size="sm"
                 variant="ghost"
-                icon={<FolderOpen size={12} />}
+                icon={<FolderOpen size={12} aria-hidden />}
                 onClick={pickJava}
               >
                 {t("build.pickJavaManually")}
@@ -1251,7 +1258,7 @@ export function Build() {
             {javaRisky && (
               <>
                 <div className="px-4 py-2.5">
-                  <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+                  <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
                     <p className="font-medium">
                       {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
                         version:
@@ -1296,7 +1303,7 @@ export function Build() {
           >
             {!javaPath ? (
               <div className="px-4 py-2.5">
-                <Callout tone="info" icon={<Lock size={12} />}>
+                <Callout tone="info" icon={<Lock size={12} aria-hidden />}>
                   {t("build.locked.needJava")}
                 </Callout>
               </div>
@@ -1381,7 +1388,7 @@ export function Build() {
                 </p>
 
                 <div>
-                  <Callout tone="info" icon={<Package size={12} />}>
+                  <Callout tone="info" icon={<Package size={12} aria-hidden />}>
                     {t("build.modsNotNeeded")}
                   </Callout>
                 </div>
@@ -1399,8 +1406,18 @@ export function Build() {
                     ? t("build.world.loading")
                     : currentWorld.status === "error"
                       ? t("build.world.error", { detail: currentWorld.error ?? "" })
-                      : currentWorld.names.length === 0 ? t("build.world.empty") : null}
+                      : currentWorld.warnings?.length
+                        ? t("build.world.partial", { count: currentWorld.warnings.length })
+                        : currentWorld.names.length === 0 ? t("build.world.empty") : null}
                 </p>
+                {!!currentWorld?.warnings?.length && (
+                  <ul className="build-stage-summary">
+                    {currentWorld.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+                  </ul>
+                )}
+                {(currentWorld?.status === "error" || !!currentWorld?.warnings?.length) && (
+                  <Button size="sm" variant="ghost" disabled={building} onClick={retryWorldListing}>{t("build.world.retry")}</Button>
+                )}
                 {currentWorld?.selected != null && (
                   <p className="build-stage-summary">{t("build.world.savesExcluded")}</p>
                 )}
@@ -1443,7 +1460,7 @@ export function Build() {
                 <Button
                   size="sm"
                   variant="ghost"
-                  icon={<FolderOpen size={12} />}
+                  icon={<FolderOpen size={12} aria-hidden />}
                   onClick={() => void pickIcon()}
                 >
                   {t("common.browse")}
@@ -1452,7 +1469,7 @@ export function Build() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    icon={<X size={12} />}
+                    icon={<X size={12} aria-hidden />}
                     disabled={building}
                     onClick={() => {
                       iconPickSeq.current++;
@@ -1549,7 +1566,7 @@ export function Build() {
                 <Button
                   variant="danger"
                   size="lg"
-                  icon={<Square size={12} />}
+                  icon={<Square size={12} aria-hidden />}
                   // 取消中不允许再点：重复发取消指令没有意义，
                   // 而且会让用户以为「点了没反应」
                   disabled={buildTask.status === "cancelling"}
@@ -1563,7 +1580,7 @@ export function Build() {
                 <Button
                   variant="primary"
                   size="lg"
-                  icon={<Hammer size={14} />}
+                  icon={<Server size={14} aria-hidden />}
                   disabled={!canBuild || checkingDependencies}
                   loading={checkingDependencies}
                   disabledReason={navigationReason}
@@ -1578,7 +1595,7 @@ export function Build() {
                 <Button
                   size="lg"
                   variant="secondary"
-                  icon={<RotateCcw size={14} />}
+                  icon={<RotateCcw size={14} aria-hidden />}
                   disabled={!canBuild || checkingDependencies}
                   loading={checkingDependencies}
                   disabledReason={navigationReason}
@@ -1615,7 +1632,7 @@ export function Build() {
                   <Callout
                     key={i}
                     tone="warning"
-                    icon={<AlertTriangle size={12} />}
+                    icon={<AlertTriangle size={12} aria-hidden />}
                   >
                     {b}
                   </Callout>
@@ -1713,7 +1730,7 @@ function DonePanel({
       {/* 验证失败要单独说一句：它不是「没验证」，而是「试了但没起来。*/}
       {!result.launch_verified && launchWasAttempted && result.launch_log && (
         <div className="build-phase-block">
-          <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+          <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
             <p>{t("build.launchVerifiedFailed")}</p>
             <p className="mt-1 font-mono text-micro break-all">
               {result.launch_log}
@@ -1729,7 +1746,7 @@ function DonePanel({
               key={i}
               className="flex items-start gap-1.5 text-micro leading-relaxed text-unsure"
             >
-              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
               <span className="min-w-0">{w}</span>
             </p>
           ))}
@@ -1739,13 +1756,13 @@ function DonePanel({
       <div className="build-phase-actions build-phase-block">
         <Button
           size="sm"
-          icon={<FolderOpen size={12} />}
+          icon={<FolderOpen size={12} aria-hidden />}
           onClick={onOpenDir}
         >
           {t("build.openDir")}
         </Button>
         {result.install_log && (
-          <Button size="sm" variant="ghost" icon={<FileText size={12} />} onClick={onOpenInstallLog}>
+          <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={onOpenInstallLog}>
             {t("build.openInstallLog")}
           </Button>
         )}
@@ -1753,7 +1770,7 @@ function DonePanel({
           <Button
             size="sm"
             variant="ghost"
-            icon={<FileText size={12} />}
+            icon={<FileText size={12} aria-hidden />}
             onClick={onOpenLog}
           >
             {t("build.openLaunchLog")}
@@ -1763,7 +1780,7 @@ function DonePanel({
           <Button
             size="sm"
             variant="ghost"
-            icon={<Package size={12} />}
+            icon={<Package size={12} aria-hidden />}
             onClick={onOpenZip}
           >
             {t("build.openZip")}

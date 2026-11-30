@@ -22,10 +22,7 @@ async fn 批量缺项单查重试同轮只读取一次完整摘要() {
             (500, json!({"error":"离线故障"}))
         }
     });
-    let source = ModrinthSource {
-        mirror: server.base.clone(),
-        official: server.base.clone(),
-    };
+    let source = source(&server, &server);
     let http = client();
     let context = crate::ProbeContext::new(&http, Arc::new(|| false));
     let profile = fixture.profile();
@@ -143,6 +140,64 @@ async fn 部分失败不完整或错配均不能证明双端缺项() {
                 .filter(|(path, _)| path.starts_with("GET /version_file/"))
                 .count(),
             1
+        );
+    }
+}
+
+#[tokio::test]
+async fn 同批坏记录不证明其他文件缺项且保留有效命中() {
+    for bad_from_official in [false, true] {
+        let valid = Fixture::new(21);
+        let incomplete = Fixture::new(22);
+        let omitted = Fixture::new(23);
+        let valid_record = json!({valid.hash.clone(): valid.version()});
+        let bad_record = json!({incomplete.hash.clone(): {"id":"不完整"}});
+        let mut mirror_records = valid_record;
+        let official_records = if bad_from_official {
+            bad_record
+        } else {
+            mirror_records[&incomplete.hash] = bad_record[&incomplete.hash].clone();
+            json!({})
+        };
+        let single = omitted.version();
+        let mirror = Server::new(move |path, _| {
+            if path.starts_with("POST /version_files ") {
+                (200, mirror_records.clone())
+            } else if path.starts_with("GET /version_file/") {
+                (200, single.clone())
+            } else {
+                (500, json!({}))
+            }
+        });
+        let official = Server::new(move |_, _| (200, official_records.clone()));
+        let source = source(&mirror, &official);
+        let http = client();
+        let context = crate::ProbeContext::new(&http, Arc::new(|| false));
+        let profiles = [valid.profile(), incomplete.profile(), omitted.profile()];
+        let result = source
+            .probe_batch_with_context(&profiles, &http, &context)
+            .await;
+        assert_eq!(
+            result[0].as_ref().unwrap()[0].supports,
+            Some(SideRequirement::DisplayOnly),
+        );
+        assert!(result[1].is_none());
+        assert!(result[2].is_none());
+        assert!(!context.modrinth_missing(&omitted.hash));
+        let evidence = source
+            .probe_with_context(&profiles[2], &http, &context)
+            .await;
+        assert_eq!(evidence[0].supports, Some(SideRequirement::DisplayOnly));
+        assert_eq!(evidence[0].confidence, triage_core::Confidence::Verified);
+        assert_eq!(
+            mirror
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path.starts_with("GET /version_file/"))
+                .count(),
+            1,
         );
     }
 }
@@ -399,8 +454,7 @@ fn client() -> HttpClient {
 }
 fn source(mirror: &Server, official: &Server) -> ModrinthSource {
     ModrinthSource {
-        mirror: mirror.base.clone(),
-        official: official.base.clone(),
+        bases: [mirror.base.clone(), official.base.clone()],
     }
 }
 fn all_records(fixtures: &[Fixture]) -> Value {

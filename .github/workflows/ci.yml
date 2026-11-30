@@ -11,9 +11,9 @@
 #   历史上有两步占位已按这条规则处置：前端单元测试转成真门禁，
 #   类型契约漂移整段删除（本项目未采用 specta，见下方说明）。
 #
-# 当前真实状态（2026-11-01 实测）：
+# 当前真实状态（2026-11-29 实测）：
 #   - `cargo fmt --all -- --check`：exit 0，零 diff；
-#   - `npm test`：46 passed（4 个文件）；
+#   - `npm test`：全量测试通过（85 个测试文件 / 1001 项）；
 #   - `npm run check:contrast`：24 项门槛 + 2 项结构断言全 PASS；
 #   - 工作区已启用 [workspace.lints]，clippy 的 all 与 pedantic 都是 warn 级别。
 # =============================================================================
@@ -116,8 +116,10 @@ jobs:
       # 注意：不要在这里加 `| Select-String` 之类的管道。
       # PowerShell 的 $LASTEXITCODE 取的是管道最后一条命令的退出码，
       # 那样会把失败的测试吞成「看起来通过」（项目里被这个坑误导过多次）。
+      # 串行执行与本地门禁保持一致：仓库里有依赖真实时钟的限流/排队用例，
+      # 并行跑会被调度抖动放大成偶发红；失败时保留完整输出便于定位具体用例。
       - name: 单元与集成测试（cargo test）
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
 
       # ── 关于「类型契约漂移检查」：本项目**不做**，原因如下 ────────────────
       #
@@ -207,14 +209,12 @@ jobs:
       # 因此 CI 里直接跑 `npm test` 即可，不需要额外加 `--run`。
       #
       # 这一步曾经是 `if: false` 的占位，理由是「仓库没有 vitest」。
-      # 现在 vitest 已在 devDependencies 里，用例也补齐了（实测 46 passed / 4 个文件），
+      # 现在 vitest 已在 devDependencies 里，用例也补齐了（2026-11-29 实测
+      # 85 个测试文件 / 1001 项全部通过），
       # 所以转正为**阻塞门禁**。
       #
       # 顺序说明：放在 `npm run build` 之后而不是之前，是因为构建是最便宜的
       # 结构性验证（几秒），测试要跑 7~8 秒。先跑快的，失败原因一眼可辨。
-      - name: 归集脚本隔离回归（node test）
-        run: node --test scripts/collect-artifacts.test.mjs
-
       - name: 前端单元测试（vitest）
         run: npm test
 
@@ -253,7 +253,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
 
   windows-smoke:
-    name: Windows 发行形态首屏与只读 IPC
+    name: Windows 发行形态、分类与自动归档
     runs-on: windows-latest
     # 冷缓存下这条链路（npm ci + 完整 Tauri release 构建 + 真实 WebView2 冒烟）
     # 实测约 30 分钟，30 分钟的上限会把「构建慢」误报成「冒烟失败」。
@@ -285,13 +285,30 @@ jobs:
       - name: 安装依赖（npm ci）
         run: npm ci --registry=https://registry.npmjs.org
 
-      - name: 构建隔离发行形态并启动真实 WebView2
+      - name: 核对 Cargo 发行版本与承载值
+        shell: pwsh
+        run: npm run app:build -- --check-only
+
+      - name: 归集脚本隔离回归（node test）
+        shell: pwsh
+        run: node --test scripts/collect-artifacts.test.mjs
+
+      - name: 构建隔离发行形态并验证真实 WebView2 首屏与只读 IPC
         id: native-smoke
         shell: powershell
-        run: .\scripts\smoke-windows.ps1 -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'mcservertool-smoke-evidence')
+        run: .\scripts\smoke-windows.ps1 -ReportBuiltExecutable -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'mcservertool-smoke-evidence')
+
+      - name: Windows 分类与自动归档
+        id: native-classification
+        shell: powershell
+        run: |
+          if (!$env:SMOKE_EXECUTABLE) { throw '上一步未提供构建产物路径，不重新构建。' }
+          .\scripts\smoke-windows.ps1 -BuiltExecutable $env:SMOKE_EXECUTABLE -ScanProgress -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'mcservertool-smoke-evidence')
+        env:
+          SMOKE_EXECUTABLE: ${{ steps.native-smoke.outputs.built_executable }}
 
       - name: 归档冒烟失败证据
-        if: ${{ failure() && steps.native-smoke.outcome == 'failure' }}
+        if: ${{ failure() && (steps.native-smoke.outcome == 'failure' || steps.native-classification.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2；已核验上游标签
         with:
           name: windows-smoke-failure

@@ -15,6 +15,9 @@
 #[allow(dead_code)]
 mod builder;
 
+#[path = "../src/path_safety.rs"]
+mod path_safety;
+
 use std::path::{Path, PathBuf};
 
 fn main() {

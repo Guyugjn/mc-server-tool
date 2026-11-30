@@ -1,7 +1,16 @@
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render } from "@testing-library/react";
 import { AppMark } from "./AppMark";
+import { Wizard } from "./Wizard";
+import { About } from "../pages/About";
+
+vi.mock("../lib/bridge", () => ({
+  IN_TAURI: true,
+  formatUserError: (error: unknown) => String(error),
+  defaultRules: vi.fn(async () => ({ client_entrypoint_hints: [], rows: [] })),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 afterEach(cleanup);
 describe("图标与工作区衔接", () => {
@@ -27,14 +36,23 @@ describe("图标与工作区衔接", () => {
     expect(图.className).not.toMatch(/shadow|bg-|border/);
     expect(container.querySelector("button,a,[tabindex]")).toBeNull();
   });
-  it("首次引导保留应用标记，设置内的判定说明不再重复应用品牌", () => {
-    const 说明 = readFileSync("src/pages/About.tsx", "utf8");
-    const 引导 = readFileSync("src/components/Wizard.tsx", "utf8");
-    expect(说明).not.toContain("<AppMark");
-    expect(引导).toContain("<AppMark size={32} />");
-    expect(说明).not.toContain("<Boxes");
-    expect(引导).not.toContain("<Sparkles");
-    expect(引导).not.toContain('className="brand-mark');
+  it("首次引导保留应用标记，设置内的判定说明不再重复应用品牌", async () => {
+    // 引导面板：渲染后确实带应用标记，并且是真正的引导（有「选择目录并开始」）
+    const 引导 = render(<Wizard />);
+    const 引导标记 = 引导.container.querySelector("img");
+    expect(引导标记?.getAttribute("src")).toContain("app-icon.png");
+    expect(引导.getByRole("button", { name: "选择目录并开始" })).toBeTruthy();
+    expect(引导.container.querySelector("svg.lucide-sparkles")).toBeNull();
+    引导.unmount();
+
+    // 「关于」页只解释判定流程，不再重复应用品牌：渲染后查不到标记、装饰图标或品牌容器
+    // 「判定流程」来自后端规则表，等异步读取落定再断言，避免测试外的状态更新。
+    let 说明!: ReturnType<typeof render>;
+    await act(async () => { 说明 = render(<About />); });
+    expect(说明.container.querySelector('img[src*="app-icon.png"]')).toBeNull();
+    expect(说明.container.querySelector('[class*="brand-mark"]')).toBeNull();
+    expect(说明.container.querySelector("svg.lucide-boxes")).toBeNull();
+    expect(说明.getByText("判定流程")).toBeTruthy();
   });
   it("生成主区与导航共享画布，底部动作不再铺托盘或跨栏边线", () => {
     const 样式 = readFileSync("src/components/build-steps.css", "utf8");

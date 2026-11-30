@@ -93,11 +93,11 @@ pub(crate) fn validate_empty_server_output(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("程序生成的输出路径不是绝对路径。".into());
     }
-    crate::builder::reject_world_link_ancestors(path)?;
+    crate::path_safety::reject_link_ancestors(path)?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("无法检查输出目录 {}：{e}", path.display())),
-        Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
+        Ok(meta) if !meta.is_dir() || crate::path_safety::is_link_or_reparse(&meta) => {
             Err("输出路径不是安全的普通目录，请检查程序旁的数据目录后重试。".into())
         }
         Ok(_) => match std::fs::read_dir(path)

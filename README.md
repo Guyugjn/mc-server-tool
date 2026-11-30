@@ -193,15 +193,17 @@ data/2026年11月22日16时56分/
     <时间>\                   分类副本批次
 ```
 
-拷走 `exe` + `data\` 就是完整迁移。数据目录**强制**在 exe 旁边、写不进去就报错退出，放到 `C:\Program Files\` 或只读介质会启动失败。
+拷走 `exe` + `data\` 可以迁移便携设置及业务文件。本机凭据不随目录迁移；换机器、用户或数据目录后需重新设置。数据目录**强制**在 exe 旁边、写不进去就报错退出，放到 `C:\Program Files\` 或只读介质会启动失败。
 
-唯一例外是窗口位置与大小：`tauri-plugin-window-state` 用 `%APPDATA%\dev.mcservertool.app\.window-state.json`。
+窗口位置与大小由 `tauri-plugin-window-state` 保存在 `%APPDATA%\dev.mcservertool.app\.window-state.json`。升级前请关闭其他旧版副本；新版开始写入后，旧版重新打开时不会使用新版磁盘查询缓存。
 
 「恢复出厂设置」会清空配置、上次结果、学习名单、本机凭据、壁纸与查询缓存，**保留 `logs\` 和导入工作区**，便于排查和重试；导入进行中不能重置。
 
 ### CurseForge 本机凭据
 
-设置 → 数据源里有独立的密钥设置。已有密钥不会读回界面，不写入常规配置、诊断报告或仓库。凭据在本机明文保存，请勿分享。镜像、网页和文件下载请求都不携带密钥；只有整合包导入的官方备用接口默认携带，文件指纹查询需要你单独授权。
+设置 → 数据源里有独立的密钥设置。密钥保存在 Windows 当前用户的本机凭据管理器中，不读回界面、不写入便携目录、常规配置、诊断报告或仓库。自动导入仅向官方 API 核对工件，并从允许的官方文件站点下载；没有密钥时，可通过官方客户端安装后选择本地实例。分类使用官方文件指纹仍须单独授权。
+
+旧版本明文凭据不会被读取、发送或自动迁移。设置页可显式移除旧文件后重新录入；曾经分享过旧目录时，请在平台轮换旧密钥。
 
 ---
 
@@ -227,8 +229,10 @@ npm run check:contrast     # 十套皮肤静态对比度门禁
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
-npm run app:build          # 免安装 exe + NSIS 安装包，并归集
-npm run collect            # 只重跑产物归集
+npm run app:build          # 构建 Windows x64 免安装 exe 和 NSIS 安装包，并归集免安装版
+npm run app:build -- --check-only  # 校验发行版本，不构建、不归集
+npm run app:build -- --build-only  # 只构建，不写 release
+npm run collect -- --source "本次构建的完整 exe 路径" --dry-run  # 预演归集；去掉 --dry-run 才会写入
 ```
 
 排障时设 `MODTRIAGE_LOG=debug`。
@@ -253,12 +257,14 @@ npm run collect            # 只重跑产物归集
 
 | 产物 | 文件名 | 去向 |
 |---|---|---|
-| 免安装 | `MC服务器工具_v{版本}.exe` | `target/release/`，并复制到 `release/` |
-| 安装包 | `MC服务器工具_{版本}_x64-setup.exe` | 只留在 `target/release/bundle/nsis/` |
+| 免安装 | `MC服务器工具_v{版本}.exe` | 默认在 `target/x86_64-pc-windows-msvc/release/`，并归集到 `release/` |
+| 安装包 | `MC服务器工具_{版本}_x64-setup.exe` | 只留在本次构建目录的 `bundle/nsis/` |
 
-`release/` 只保留最新一版免安装程序，不留历史版本；归集按内容哈希判断要不要复制。版本号只在 [tauri.conf.json](src-tauri/tauri.conf.json) 写一次，`mainBinaryName` 与归集脚本都读那里。安装模式是 `currentUser`，不要求管理员权限。
+发行版本以根 [Cargo.toml](Cargo.toml) 的 `[workspace.package].version` 为准。变更版本时同步 [tauri.conf.json](src-tauri/tauri.conf.json) 的 `version`、`mainBinaryName` 以及 [package.json](package.json) 和 [package-lock.json](package-lock.json) 的根包版本；发行门禁不允许这些值与 Cargo 分叉。安装模式是 `currentUser`，不要求管理员权限。
 
-打包后至少验两件事：PE 子系统是 `2`（GUI，`3` 会弹黑框），以及双击能起来、`data\logs` 有新内容——发行版没有控制台，日志是唯一线索。注意发行版进程名是 `mainBinaryName`（`MC服务器工具_v0.1.0`），不是 `modtriage`。
+构建和归集共用 Cargo 报告的实际目标目录，包括 `CARGO_TARGET_DIR` 或 Cargo 配置指定的位置。单独归集时必须传本次构建产生的完整 EXE 路径，不会在默认目录寻找同名旧文件。归集按内容哈希判断是否替换同名文件，不复制 NSIS 安装包，不修改 `release/data`。
+
+打包后检查 PE 子系统是 `2`（GUI，`3` 会弹黑框）、双击启动后 `data\logs` 有新内容，并核对文件属性和「关于」页版本。CI 复用同一次隔离构建，分别检查空状态和 24 个离线合成 JAR 的原生分类、进度与自动归档。发行版进程名是 `mainBinaryName`，不是 `modtriage`。
 
 ---
 

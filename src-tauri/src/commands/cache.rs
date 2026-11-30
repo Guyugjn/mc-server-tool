@@ -19,6 +19,8 @@ pub struct CacheInfo {
     pub entries: u64,
     /// 当前内存缓存条目数，与磁盘文件数分别展示。
     pub memory_entries: usize,
+    /// 内存缓存不可用时的原因；有值时 `memory_entries` 的 0 不代表缓存为空。
+    pub memory_error: Option<String>,
     /// 当前 TTL，秒
     pub ttl_secs: u64,
 }
@@ -43,44 +45,48 @@ pub async fn cache_info(state: State<'_, AppState>) -> Result<CacheInfo, String>
     // 遍历目录可能上万条，放阻塞线程池，别占 tokio 的 worker。
     let (bytes, entries) = tokio::task::spawn_blocking(move || measure_dir(&dir))
         .await
-        .map_err(|e| format!("统计缓存占用时出错：{e}"))?;
+        .map_err(|e| format!("统计缓存占用时出错：{e}"))?
+        .map_err(|e| format!("无法读取磁盘缓存占用：{e}"))?;
+
+    let (memory_entries, memory_error) = match state.http() {
+        Ok(http) => (http.cache().len().await, None),
+        Err(error) => (0, Some(error)),
+    };
 
     Ok(CacheInfo {
         dir: state.cache_dir().display().to_string(),
         bytes,
         entries,
-        memory_entries: if let Ok(http) = state.http() {
-            http.cache().len().await
-        } else {
-            0
-        },
+        memory_entries,
+        memory_error,
         ttl_secs,
     })
 }
 
-/// 只统计已知的普通缓存文件，不跟随目录重解析点或文件链接。
-pub(super) fn measure_dir(dir: &std::path::Path) -> (u64, u64) {
-    if crate::builder::reject_world_link_ancestors(dir).is_err() {
-        return (0, 0);
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0);
+/// 合并查询缓存所有者的摘要和独立判定记忆的空间占用。
+pub(super) fn measure_dir(dir: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    let query = triage_net::cache::measure_query_disk(dir)?;
+    let mut result = (query.bytes, query.files);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        Err(error) => return Err(error),
     };
-    entries.flatten().fold((0, 0), |(bytes, count), entry| {
-        let path = entry.path();
-        let known = entry.file_name() == triage_net::cache::QUERY_DATABASE_FILE
-            || triage_net::cache::is_legacy_cache_file(&path)
-            || crate::scanner::decision_memory::owns_file(&path);
-        if known
-            && let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.is_file()
-            && !crate::builder::world_is_link(&meta)
-        {
-            (bytes.saturating_add(meta.len()), count.saturating_add(1))
-        } else {
-            (bytes, count)
+    for entry in entries {
+        let path = entry?.path();
+        if crate::scanner::decision_memory::owns_file(&path) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta) => {
+                    result.0 = result.0.saturating_add(meta.len());
+                    result.1 = result.1.saturating_add(1);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
-    })
+    }
+    Ok(result)
 }
 
 /// 清空查询缓存，返回删掉的文件数。
@@ -268,7 +274,7 @@ mod tests {
         std::fs::write(dir.join("local-decisions-v1.json"), "abc").unwrap();
         std::fs::write(dir.join("local-decisions-v1.tmp"), "ab").unwrap();
         cache.put(CacheKey::new("p", "结果"), "a".into()).await;
-        let (before_bytes, before_files) = measure_dir(&dir);
+        let (before_bytes, before_files) = measure_dir(&dir).unwrap();
         assert!(before_bytes > 5);
         assert_eq!(before_files, 3);
         let report = clear_cache_layers(Some(&cache), dir.clone()).await.unwrap();
@@ -278,7 +284,7 @@ mod tests {
         assert_eq!(report.memory_entries, 1);
         assert!(!dir.join("local-decisions-v1.json").exists());
         assert!(!dir.join("local-decisions-v1.tmp").exists());
-        assert!(measure_dir(&dir).1 <= 1);
+        assert!(measure_dir(&dir).unwrap().1 <= 1);
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }

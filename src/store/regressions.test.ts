@@ -60,7 +60,6 @@ vi.mock("../lib/bridge", () => {
     defaultRules: vi.fn(),
     cacheInfo: vi.fn(),
     clearQueryCache: vi.fn(),
-    setCacheTtl: vi.fn(),
     buildSummaryMarkdown: vi.fn(),
     describeStage: () => "",
     stagePercent: () => null,
@@ -71,6 +70,7 @@ vi.mock("../lib/bridge", () => {
 import * as api from "../lib/bridge";
 import { useApp } from "./app";
 import { SCAN_ROW_BATCH_MS } from "../lib/scan-row-batch";
+import { SCAN_PROGRESS_BATCH_MS } from "../lib/scan-progress-batch";
 
 /** 一份最小可用配置。字段与 `Config` 逐字对应 */
 function baseConfig() {
@@ -205,6 +205,7 @@ describe("扫描行更新与进度", () => {
     vi.useFakeTimers();
     try {
       onProgress?.({ run_id: 3, stage: { kind: "online-progress", done: 1, total: 3 } } as never);
+      vi.advanceTimersByTime(SCAN_PROGRESS_BATCH_MS);
       onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);
       onRow?.({ run_id: 3, index: 0, total: 3, profile: makeProfile("a") } as never);
       onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);

@@ -7,9 +7,7 @@ mod repair_fs;
 mod script_inventory;
 
 use super::RUN_SEQ;
-use super::build_snapshot::{
-    self, Selection, saved_digests, validate_scanned_mods, validate_snapshot,
-};
+use super::build_snapshot::{self, Selection, SnapshotUse, saved_digests, validate_snapshot};
 use crate::{AppState, store::SavedResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -166,7 +164,7 @@ pub(super) fn preflight_world(
     let Some(name) = world_name else {
         return Ok(None);
     };
-    crate::builder::reject_world_link_ancestors(output)?;
+    crate::path_safety::reject_link_ancestors(output)?;
     triage_config::copyspec::validate_all(specs)?;
     validate_world_copy_specs(specs, client, output)?;
     let source = crate::builder::validate_world(client, name, cancel, scan_tree)?;
@@ -178,7 +176,7 @@ pub(super) fn preflight_world(
         return Err("服务端输出路径与原存档重叠，请检查路径配置后重试。".into());
     }
     match std::fs::symlink_metadata(output) {
-        Ok(meta) if !meta.is_dir() || crate::builder::world_is_link(&meta) => {
+        Ok(meta) if !meta.is_dir() || crate::path_safety::is_link_or_reparse(&meta) => {
             return Err("输出路径不是安全的普通目录。".into());
         }
         Ok(_) => {
@@ -214,7 +212,8 @@ fn protected_copy_target(relative: &std::path::Path) -> Option<&'static str> {
     if name.is_empty() || name == "mods" {
         return Some("复制规格可能写入服务端 mods，请修改目标路径后重试。");
     }
-    if crate::builder::LOADER_RUNTIME_DIRS.contains(&name.as_str())
+    if name == crate::launch::RECOVERY_NAME
+        || crate::builder::LOADER_RUNTIME_DIRS.contains(&name.as_str())
         || std::path::Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
@@ -248,7 +247,7 @@ fn validate_copy_target(
     if let Some(error) = protected_copy_target(relative) {
         return Err(error.into());
     }
-    crate::builder::reject_world_link_ancestors(target)?;
+    crate::path_safety::reject_link_ancestors(target)?;
     let canonical_target = crate::path_probe::resolve_path(target)?;
     if !crate::path_probe::contains_path(canonical_output, &canonical_target) {
         return Err("配置目标不在服务端目录内。".into());
@@ -299,15 +298,12 @@ fn validate_build_snapshot_source(
     saved: &SavedResult,
     latest_scan: u64,
 ) -> Result<PathBuf, String> {
-    let client = build_snapshot::validate_source(
+    build_snapshot::validate_source(
         std::path::Path::new(&req.client_root),
         saved,
-        "分类目录与当前实例不一致，请重新分类后再生成。",
-    )?;
-    if latest_scan != 0 && latest_scan != saved.run_id {
-        return Err("分类结果已失效，请完成本轮分类后重新确认。".into());
-    }
-    Ok(client)
+        latest_scan,
+        SnapshotUse::Build,
+    )
 }
 
 fn apply_build_selection(
@@ -362,53 +358,89 @@ pub(super) fn existing_mod_matches(
     }
 }
 
+fn stream_verified_mod(
+    src: &std::path::Path,
+    expected: &str,
+    cancel: &dyn Fn() -> bool,
+    output: &mut impl std::io::Write,
+) -> Result<u64, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input = std::fs::File::open(src).map_err(|e| format!("读取模组失败：{e}"))?;
+    let before = input.metadata().map_err(|e| format!("检查模组失败：{e}"))?;
+    if !before.is_file() {
+        return Err("待核对的模组不是普通文件，请重新分类。".into());
+    }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 65536];
+    let mut bytes = 0u64;
+    loop {
+        if cancel() {
+            return Err("操作已取消。".into());
+        }
+        let n = input
+            .read(&mut buf)
+            .map_err(|e| format!("读取模组失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes = bytes.saturating_add(n as u64);
+        if bytes > before.len() {
+            return Err("模组内容已变化，请重新分类。".into());
+        }
+        output
+            .write_all(&buf[..n])
+            .map_err(|e| format!("复制模组失败：{e}"))?;
+        hash.update(&buf[..n]);
+    }
+    let after = input.metadata().map_err(|e| format!("复核模组失败：{e}"))?;
+    if bytes != before.len()
+        || after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+        || crate::output::digest_hex(&hash.finalize()) != expected
+    {
+        return Err("模组内容已变化，请重新分类。".into());
+    }
+    output.flush().map_err(|e| format!("写入模组失败：{e}"))?;
+    Ok(bytes)
+}
+
+fn prepare_verified_mod(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    expected: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(tempfile::NamedTempFile, u64), String> {
+    let parent = dst.parent().ok_or("目标模组缺少父目录。")?;
+    let mut output = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("创建模组暂存文件失败：{e}"))?;
+    let bytes = stream_verified_mod(src, expected, cancel, &mut output)?;
+    Ok((output, bytes))
+}
+
+fn publish_verified_mod(
+    staged: tempfile::NamedTempFile,
+    dst: &std::path::Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if cancel() {
+        return Err("操作已取消。".into());
+    }
+    staged
+        .persist_noclobber(dst)
+        .map(|_| ())
+        .map_err(|e| format!("发布模组失败：{e}"))
+}
+
+#[cfg(test)]
 pub(super) fn copy_verified_mod(
     src: &std::path::Path,
     dst: &std::path::Path,
     expected: &str,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
-    let mut input = std::fs::File::open(src).map_err(|e| format!("读取模组失败：{e}"))?;
-    let (temp, mut output) =
-        crate::output::open_unique_temp(dst).map_err(|e| format!("创建临时文件失败：{e}"))?;
-    let result = (|| {
-        let mut hash = Sha256::new();
-        let mut buf = vec![0u8; 65536];
-        loop {
-            if cancel() {
-                return Err("操作已取消。".to_owned());
-            }
-            let n = input
-                .read(&mut buf)
-                .map_err(|e| format!("读取模组失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            output
-                .write_all(&buf[..n])
-                .map_err(|e| format!("复制模组失败：{e}"))?;
-            hash.update(&buf[..n]);
-        }
-        output.flush().map_err(|e| format!("写入模组失败：{e}"))?;
-        let mut actual = String::with_capacity(64);
-        for byte in hash.finalize() {
-            use std::fmt::Write as _;
-            write!(actual, "{byte:02x}").expect("写入字符串不会失败");
-        }
-        if actual != expected {
-            return Err("模组内容已变化，请重新分类。".into());
-        }
-        if cancel() {
-            return Err("操作已取消。".into());
-        }
-        std::fs::hard_link(&temp, dst).map_err(|e| format!("发布模组失败：{e}"))?;
-        Ok(())
-    })();
-    drop(output);
-    let _ = std::fs::remove_file(&temp);
-    result
+    let (staged, _) = prepare_verified_mod(src, dst, expected, cancel)?;
+    publish_verified_mod(staged, dst, cancel)
 }
 
 /// 缺省空名单才允许兼容回退，明确空名单不能被解释成「复制全部」。
@@ -632,15 +664,17 @@ pub async fn start_build(
     };
     let mut batch = None;
     let attempt: Result<BuildResult, String> = async {
-        let Some(_apply_guard) = crate::ApplyRunningGuard::try_acquire(state.apply_running())
-        else {
-            return Err("正在复制分类结果，请等待复制完成后再生成。".into());
-        };
-        // 无论调用方是否提供名单，都由后端核对完整分类与本次确认。
-        // 与扫描共用运行保护，防止校验后启动重扫导致确认在复制前过期。
-        let Some(_scan_guard) = crate::ScanRunningGuard::try_acquire(state.scan_running()) else {
-            return Err("正在分类，请等待分类完成后重新确认并生成。".into());
-        };
+        // 与扫描和复制共用资源，防止确认在复制前失效。
+        let _resources = crate::acquire_operation([
+            (
+                state.apply_running(),
+                "正在复制分类结果，请等待复制完成后再生成。",
+            ),
+            (
+                state.scan_running(),
+                "正在分类，请等待分类完成后重新确认并生成。",
+            ),
+        ])?;
         emit(BuildStage::Precheck {
             message: "检查模组身份".into(),
         });
@@ -648,11 +682,7 @@ pub async fn start_build(
         let config = state.config();
         req.installer_mirror = config.server.installer_mirror;
         let overrides = config.overrides;
-        let saved = state
-            .store()
-            .load_effective_result(&overrides)
-            .map_err(|error| format!("读取完整分类结果失败：{error}。请重新完整分类。"))?
-            .ok_or("没有可用的完整分类结果，请先完成当前实例的模组分类。")?;
+        let saved = build_snapshot::load_effective(state.store(), &overrides)?;
         let latest_scan = super::scan::current_scan_run_id();
         let client = validate_build_snapshot_source(&req, &saved, latest_scan)?;
         let selection =
@@ -674,8 +704,9 @@ pub async fn start_build(
             check_cancel.load(Ordering::SeqCst)
         }));
         tokio::task::spawn_blocking(move || {
-            validate_scanned_mods(&mods_dir, &profiles)?;
-            validate_snapshot(&mods_dir, &check_expected, &|| check_cancel())
+            build_snapshot::validate_current(&mods_dir, &profiles, &check_expected, &|| {
+                check_cancel()
+            })
         })
         .await
         .map_err(|e| format!("检查模组身份失败：{e}"))?
@@ -1126,7 +1157,7 @@ pub(super) fn finalize_zip_only_result(
         if let Some(log) = result.install_log.as_deref() {
             let source = std::path::Path::new(log);
             let target = output.join(source.file_name().ok_or("安装日志缺少文件名。")?);
-            crate::builder::reject_world_link_ancestors(output)?;
+            crate::path_safety::reject_link_ancestors(output)?;
             let mut input =
                 std::fs::File::open(source).map_err(|e| format!("读取安装日志失败：{e}"))?;
             let mut preserved = std::fs::OpenOptions::new()
@@ -1138,7 +1169,7 @@ pub(super) fn finalize_zip_only_result(
                 .map_err(|e| format!("保存批次安装日志失败：{e}"))?;
             result.install_log = Some(target.display().to_string());
         }
-        crate::builder::reject_world_link_ancestors(staging)?;
+        crate::path_safety::reject_link_ancestors(staging)?;
         if let Some(warning) = cleanup_zip_staging(staging, result.zip_path.as_deref())? {
             result.warnings.push(warning);
         }
@@ -1253,7 +1284,7 @@ pub(super) async fn build_server_inner_with_services(
     crate::path_probe::validate_empty_server_output(std::path::Path::new(&req.out_dir))
         .map_err(|e| stage_fail(&emit, "预检查", e))?;
     if let Some(output) = zip_output {
-        crate::builder::reject_world_link_ancestors(output)
+        crate::path_safety::reject_link_ancestors(output)
             .map_err(|e| stage_fail(&emit, "预检查", e))?;
     }
     let mut warnings: Vec<String> = Vec::new();
@@ -1516,20 +1547,12 @@ pub(super) async fn build_server_inner_with_services(
         // 复制结果带回来的额外信息：既有数量，也有需要让用户知道的情况
         let copied = tokio::task::spawn_blocking(
             move || -> Result<(usize, usize, Option<String>, ModsPruneResult, repair_fs::Hashes), String> {
-                validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
-                let jars: Vec<PathBuf> = std::fs::read_dir(&client_mods_for_copy)
-                    .map_err(|e| format!("读取 mods 失败：{e}"))?
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|x| x.to_str())
-                                .is_some_and(|x| x.eq_ignore_ascii_case("jar"))
-                    })
-                    .collect();
-
-                let selected = select_build_mods(jars, &wanted_for_copy, mods_resolved);
+                let staged_dir = tempfile::Builder::new()
+                    .prefix(".modtriage-copy-")
+                    .tempdir_in(&copy_paths)
+                    .map_err(|e| format!("创建模组暂存目录失败：{e}"))?;
+                let jars = build_snapshot::snapshot_files(&client_mods_for_copy, &expected_digests)?;
+                let selected = select_build_mods(jars.clone(), &wanted_for_copy, mods_resolved);
                 if mods_resolved && selected.len() != wanted_for_copy.len() {
                     return Err(format!("本轮已确认 {} 个模组，复制前只找到 {} 个匹配文件。生成已停止，请检查目录并重新分类。", wanted_for_copy.len(), selected.len()));
                 }
@@ -1549,9 +1572,17 @@ pub(super) async fn build_server_inner_with_services(
 
                 let pruned = preserve_existing_mods(&copy_paths);
                 let total = selected.len();
-                let mut n = 0usize;
                 let mut owned = repair_fs::Hashes::new();
                 let mut skipped = 0usize;
+                let mut prepared = Vec::with_capacity(total);
+                let mut verified_bytes = 0;
+                let selected_paths: std::collections::HashSet<_> = selected.iter().collect();
+                for src in jars.iter().filter(|src| !selected_paths.contains(src)) {
+                    let key = src.file_name().and_then(|name| name.to_str())
+                        .ok_or("模组文件名不是有效 UTF-8。")?;
+                    let expected = expected_digests.get(key).ok_or("模组身份缺失，请重新分类。")?;
+                    verified_bytes += stream_verified_mod(src, expected, cancel_copy.as_ref(), &mut std::io::sink())?;
+                }
                 for (i, src) in selected.iter().enumerate() {
                     if cancel_copy() {
                         return Err("操作已取消，未清理旧模组。".into());
@@ -1565,17 +1596,26 @@ pub(super) async fn build_server_inner_with_services(
                     let key = name.to_str().ok_or("模组文件名不是有效 UTF-8。")?;
                     let expected = expected_digests.get(key).ok_or("模组身份缺失，请重新分类。")?;
                     if existing_mod_matches(&dst, expected, cancel_copy.as_ref())? {
+                        verified_bytes += stream_verified_mod(src, expected, cancel_copy.as_ref(), &mut std::io::sink())?;
                         skipped += 1;
                         continue;
                     }
-                    copy_verified_mod(src, &dst, expected, cancel_copy.as_ref())?;
+                    let (stage, bytes) = prepare_verified_mod(src, &staged_dir.path().join(name), expected, cancel_copy.as_ref())?;
+                    verified_bytes += bytes;
+                    prepared.push((stage, dst));
                     owned.insert(key.to_owned(), expected.clone());
-                    n += 1;
                 }
 
+                // 本窗口所有源字节已校验；只有整个快照通过后才发布新文件。
+                build_snapshot::snapshot_files(&client_mods_for_copy, &expected_digests)?;
+                let copied_mods = prepared.len();
+                for (stage, dst) in prepared {
+                    publish_verified_mod(stage, &dst, cancel_copy.as_ref())?;
+                }
                 if cancel_copy() { return Err("操作已取消，未清理旧模组。".into()); }
                 validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
-                Ok((n, skipped, mismatch, pruned, owned))
+                tracing::debug!(verified_bytes, copied_mods, "复制窗口的源文件摘要读取量");
+                Ok((copied_mods, skipped, mismatch, pruned, owned))
             },
         )
         .await
@@ -1657,7 +1697,7 @@ pub(super) async fn build_server_inner_with_services(
             } else {
                 copy_client.join(&spec.source)
             };
-            crate::builder::reject_world_link_ancestors(&src)
+            crate::path_safety::reject_link_ancestors(&src)
                 .map_err(|error| format!("配置源不安全：{error}"))?;
             if !src.is_dir() {
                 return Ok(Ok((0, Vec::new(), script_inventory::Inventory::default())));
@@ -1750,33 +1790,15 @@ pub(super) async fn build_server_inner_with_services(
         );
     }
 
-    // server.properties：存在就按设置合并（只改用户暴露的那几项，其余保留），
-    // 不存在才整份写默认值。之前是每次整份覆盖，把服务端生成的上百项清空。
-    if paths.properties.is_file() {
-        if let Err(e) =
-            merge_properties(&paths.properties, &req.properties, req.world_name.is_some())
+    if let Err(e) = merge_properties(&paths.properties, &req.properties, req.world_name.is_some()) {
+        let message = format!("写入 server.properties 失败：{e}");
+        if req.world_name.is_some()
+            || !paths.properties.is_file()
+            || (req.accept_eula && (req.verify_launch || req.check_launch))
         {
-            if req.world_name.is_some() {
-                return Err(stage_fail(
-                    &emit,
-                    "写启动文件",
-                    format!("更新 server.properties 失败：{e}"),
-                ));
-            }
-            warnings.push(format!("更新 server.properties 失败：{e}"));
+            return Err(stage_fail(&emit, "写启动文件", message));
         }
-    } else {
-        let mut rendered = req.properties.render();
-        if req.world_name.is_some() {
-            rendered.push_str("\nlevel-name=World\n");
-        }
-        std::fs::write(&paths.properties, rendered).map_err(|e| {
-            stage_fail(
-                &emit,
-                "写启动文件",
-                format!("写入 server.properties 失败：{e}"),
-            )
-        })?;
+        warnings.push(message);
     }
 
     // user_jvm_args.txt 是额外 JVM 参数的唯一来源，三平台脚本和原生验证均直接交给 Java 解析。
@@ -1933,14 +1955,6 @@ pub(super) async fn build_server_inner_with_services(
             let outcome = if first.failure.is_some() {
                 first
             } else {
-                merge_properties(&paths.properties, &req.properties, req.world_name.is_some())
-                    .map_err(|e| {
-                        stage_fail(
-                            &emit,
-                            "首次启动",
-                            format!("合并 server.properties 失败：{e}"),
-                        )
-                    })?;
                 verify_installed_runtime(&installed, &out_dir, &cancel, &emit, "复核启动工件")
                     .await?;
                 emit(BuildStage::VerifyLaunch {
@@ -2082,6 +2096,8 @@ pub(super) async fn build_server_inner_with_services(
     }
 
     verify_installed_runtime(&installed, &out_dir, &cancel, &emit, "交付前复核启动工件").await?;
+    crate::launch::ensure_properties_recovered(&out_dir)
+        .map_err(|e| stage_fail(&emit, "交付前复核正式属性", e))?;
 
     // ── 打包 ──
     let zip_path = if req.zip_after {
@@ -2103,7 +2119,7 @@ pub(super) async fn build_server_inner_with_services(
         let (zip_cancel, observed) = observed_cancel(cancel.clone());
         match tokio::task::spawn_blocking(move || {
             if let Some(output) = zip_output {
-                crate::builder::reject_world_link_ancestors(&output)?;
+                crate::path_safety::reject_link_ancestors(&output)?;
                 crate::builder::pack_zip_named_cancellable(
                     &out_for_zip,
                     &output.join("服务端"),
@@ -2268,7 +2284,7 @@ pub(super) fn read_log_for_report(path: &str) -> String {
 
     use std::io::{Read, Seek, SeekFrom};
     let read_tail = || -> std::io::Result<_> {
-        crate::builder::reject_world_link_ancestors(std::path::Path::new(path))
+        crate::path_safety::reject_link_ancestors(std::path::Path::new(path))
             .map_err(std::io::Error::other)?;
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(std::io::Error::other("不是普通日志文件"));
@@ -2501,7 +2517,7 @@ pub(super) fn preserve_existing_mods(mods_dir: &std::path::Path) -> ModsPruneRes
     }
     let manifest = mods_dir.join(MODS_MANIFEST);
     match std::fs::symlink_metadata(&manifest) {
-        Ok(meta) if !meta.is_file() || crate::builder::world_is_link(&meta) => {
+        Ok(meta) if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) => {
             warnings.push("旧模组清单不是普通文件，已保留，不作为清理依据。".into());
         }
         Ok(meta) if meta.len() > 1_048_576 => {
@@ -2759,7 +2775,7 @@ fn copy_spec_tracked(
 ) -> std::io::Result<(usize, Vec<String>, script_inventory::Inventory)> {
     let mut scripts = script_inventory::Inventory::default();
     let reject_links = |path: &std::path::Path| {
-        crate::builder::reject_world_link_ancestors(path)
+        crate::path_safety::reject_link_ancestors(path)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
     };
     reject_links(client)?;
@@ -2813,7 +2829,7 @@ fn copy_spec_tracked(
             }
             let from = entry.path();
             let meta = std::fs::symlink_metadata(&from)?;
-            if crate::builder::world_is_link(&meta) {
+            if crate::path_safety::is_link_or_reparse(&meta) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("配置源包含符号链接或重解析点：{}", from.display()),
@@ -2937,54 +2953,67 @@ pub(super) fn merge_properties(
     want: &triage_config::ServerPropertiesDefaults,
     use_world: bool,
 ) -> std::io::Result<()> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-
-    let mut desired: Vec<(&str, String)> = vec![
-        ("server-port", want.port.to_string()),
-        ("max-players", want.max_players.to_string()),
-        ("view-distance", want.view_distance.to_string()),
-        ("simulation-distance", want.simulation_distance.to_string()),
-        ("online-mode", want.online_mode.to_string()),
-        ("motd", triage_config::escape_properties_value(&want.motd)),
-    ];
+    let existing = crate::launch::read_properties(path)?;
+    let mut rendered = want.render();
     if use_world {
-        desired.push(("level-name", "World".into()));
+        rendered.push_str("level-name=World\n");
     }
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
-
-    for line in existing.lines() {
-        let key = line
-            .trim_start()
-            .split(['=', ':', ' ', '\t'])
-            .next()
-            .unwrap_or("");
-        match desired.iter().find(|(k, _)| *k == key) {
-            Some((k, v)) => {
-                lines.push(format!("{k}={v}"));
-                seen.push(k);
-            }
-            None => lines.push(line.to_string()),
-        }
+    let merged = if let Some(text) = &existing {
+        let desired: Vec<_> = rendered
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        crate::launch::merge_property_records(text, &desired)?
+    } else {
+        rendered
+    };
+    if existing.as_deref() == Some(merged.as_str()) {
+        return Ok(());
     }
-
-    for (k, v) in &desired {
-        if !seen.contains(k) {
-            lines.push(format!("{k}={v}"));
-        }
-    }
-
-    std::fs::write(path, lines.join("\n") + "\n")
+    crate::launch::write_properties(path, &merged, existing.is_some())
 }
 
 #[cfg(test)]
 mod runtime_copy_tests {
     use super::*;
+
+    #[test]
+    fn 快照窗口复制流只读一次且等长源替换仍被后续全量复核发现() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("源");
+        let target = root.path().join("目标");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let copy = source.join("选中.jar");
+        let excluded = source.join("排除.jar");
+        std::fs::write(&copy, b"abc").unwrap();
+        std::fs::write(&excluded, b"wxyz").unwrap();
+        let expected = crate::scanner::jar_snapshot(&source, &|| false).unwrap();
+        let entries = build_snapshot::snapshot_files(&source, &expected).unwrap();
+        assert_eq!(entries.len(), 2);
+        let output = target.join("选中.jar");
+        let (stage, copied) =
+            prepare_verified_mod(&copy, &output, &expected["选中.jar"], &|| false).unwrap();
+        let checked = stream_verified_mod(
+            &excluded,
+            &expected["排除.jar"],
+            &|| false,
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!((copied, checked), (3, 4));
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(stage.path()).unwrap(), b"abc");
+        publish_verified_mod(stage, &output, &|| false).unwrap();
+        std::fs::write(&copy, b"bad").unwrap();
+        assert!(
+            validate_snapshot(&source, &expected, &|| false)
+                .unwrap_err()
+                .contains("已变化")
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"abc");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"bad");
+    }
 
     #[test]
     fn 已确认候选只复制记录中逐字对应的文件() {
