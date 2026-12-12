@@ -23,6 +23,9 @@ it("同一标题外壳服务分类、生成和设置", () => {
   act(() => useApp.getState().setModule("settings"));
   expect(useApp.getState().module).toBe("settings");
   expect(screen.getByRole("heading", { name: t("settings.title") })).toBeTruthy();
+  expect(screen.getByText(t("settings.tab.sources"))).toBeTruthy();
+  act(() => useApp.getState().setSettingsTab("appearance"));
+  expect(screen.getByText(t("settings.tab.appearance"))).toBeTruthy();
   act(() => useApp.getState().setModule("build"));
   expect(container.querySelector("header")).toBe(header);
   expect(screen.getByRole("heading", { name: t("sidebar.nav.build") })).toBeTruthy();

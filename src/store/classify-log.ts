@@ -1,11 +1,32 @@
 import type { ClassifyLogEntry } from "../lib/bridge";
 
+export const CLASSIFY_LOG_RENDER_LIMIT = 500;
+const PAGE_SIZE = 128;
+
+export interface ClassifyLogView {
+  count: number;
+  latest: () => ClassifyLogEntry[];
+}
+
+export const EMPTY_CLASSIFY_LOG = { count: 0, latest: () => [] } satisfies ClassifyLogView;
+export type ClassifyLogState = ClassifyLogView | ClassifyLogEntry[];
+
+export function classifyLogView(value: ClassifyLogState): ClassifyLogView {
+  if (Array.isArray(value)) {
+    return { count: value.length, latest: () => value.slice(-CLASSIFY_LOG_RENDER_LIMIT).reverse() };
+  }
+  return value;
+}
+
 /** 日志按序号索引；仅发布批次时排序，容量淘汰使用最小堆。 */
 export class ClassifyLogBuffer {
   private readonly entries = new Map<number, ClassifyLogEntry>();
   private readonly heap: number[] = [];
   private readonly pending = new Map<number, ClassifyLogEntry>();
-  private published: ClassifyLogEntry[] = [];
+  private readonly pages = new Map<number, ClassifyLogEntry[]>();
+  private oldestPublished = -Infinity;
+  private view: ClassifyLogView = EMPTY_CLASSIFY_LOG;
+  private problems = 0;
   private floor = -Infinity;
   private localDropped = 0;
   private remoteDropped = 0;
@@ -19,12 +40,12 @@ export class ClassifyLogBuffer {
     if (entry.seq < this.floor) return this.recordDiscarded(entry.seq);
     if (this.entries.has(entry.seq)) return false;
     this.entries.set(entry.seq, entry);
+    if (entry.level !== "info") this.problems += 1;
     this.pending.set(entry.seq, entry);
     this.push(entry.seq);
     if (this.entries.size > this.limit) {
       const seq = this.pop();
-      this.entries.delete(seq);
-      this.pending.delete(seq);
+      this.remove(seq);
       this.floor = seq + 1;
       this.recordDiscarded(seq);
     }
@@ -46,11 +67,8 @@ export class ClassifyLogBuffer {
     if (dropped > this.floor) {
       this.floor = dropped;
       while (this.heap.length > 0 && this.heap[0]! < this.floor) {
-        const seq = this.pop();
-        this.entries.delete(seq);
-        this.pending.delete(seq);
+        this.remove(this.pop());
       }
-      this.published = this.published.filter((entry) => entry.seq >= this.floor);
     }
     for (const entry of entries) this.add(entry);
   }
@@ -71,28 +89,60 @@ export class ClassifyLogBuffer {
     return gaps;
   }
 
-  snapshot(): { classifyLog: ClassifyLogEntry[]; classifyLogDropped: number; classifyLogDroppedAtLeast: boolean } {
-    if (this.pending.size > 0) {
-      const fresh = [...this.pending.values()].sort((a, b) => a.seq - b.seq);
-      const previous = this.published.filter((entry) => entry.seq >= this.floor);
-      if (previous.length === 0 || previous[previous.length - 1]!.seq < fresh[0]!.seq) {
-        this.published = previous.concat(fresh);
-      } else {
-        const merged: ClassifyLogEntry[] = [];
-        let i = 0;
-        let j = 0;
-        while (i < previous.length && j < fresh.length) {
-          merged.push(previous[i]!.seq < fresh[j]!.seq ? previous[i++]! : fresh[j++]!);
+  snapshot() {
+    if (this.pending.size > 0 || this.oldestPublished !== this.floor) {
+      const touched = new Map<number, ClassifyLogEntry[]>();
+      const floor = this.floor;
+      const firstPage = Math.floor(floor / PAGE_SIZE);
+      if (floor !== this.oldestPublished) {
+        for (const page of this.pages.keys()) {
+          if (page < firstPage) this.pages.delete(page);
         }
-        this.published = merged.concat(previous.slice(i), fresh.slice(j));
+        const partial = this.pages.get(firstPage)?.filter((entry) => entry.seq >= floor);
+        if (partial?.length) touched.set(firstPage, partial);
+        else this.pages.delete(firstPage);
       }
+      for (const entry of this.pending.values()) {
+        const page = Math.floor(entry.seq / PAGE_SIZE);
+        let values = touched.get(page);
+        if (!values) {
+          values = [...(this.pages.get(page) ?? [])];
+          touched.set(page, values);
+        }
+        values.push(entry);
+      }
+      for (const [page, values] of touched) this.pages.set(page, values.sort((a, b) => a.seq - b.seq));
+      // 只冻结尾页的引用；日志面板未读取时不展开条目数组。
+      const tailPages: ClassifyLogEntry[][] = [];
+      let tailCount = 0;
+      const ordered = [...this.pages.keys()].sort((a, b) => b - a);
+      for (const page of ordered) {
+        const values = this.pages.get(page)!;
+        tailPages.push(values);
+        tailCount += values.length;
+        if (tailCount >= CLASSIFY_LOG_RENDER_LIMIT) break;
+      }
+      let latest: ClassifyLogEntry[] | undefined;
+      this.view = {
+        count: this.entries.size,
+        latest: () => latest ??= latestEntries(tailPages),
+      };
+      this.oldestPublished = floor;
       this.pending.clear();
     }
     return {
-      classifyLog: this.published,
+      classifyLog: this.view,
+      classifyLogProblems: this.problems,
       classifyLogDropped: this.localDropped + this.remoteDropped,
       classifyLogDroppedAtLeast: this.droppedAtLeast,
     };
+  }
+
+  private remove(seq: number): void {
+    const entry = this.entries.get(seq);
+    if (entry && entry.level !== "info") this.problems -= 1;
+    this.entries.delete(seq);
+    this.pending.delete(seq);
   }
 
   private recordDiscarded(seq: number): boolean {
@@ -159,4 +209,15 @@ export class ClassifyLogBuffer {
     heap[i] = last;
     return min;
   }
+}
+
+function latestEntries(pages: readonly ClassifyLogEntry[][]): ClassifyLogEntry[] {
+  const latest: ClassifyLogEntry[] = [];
+  for (const values of pages) {
+    for (let i = values.length - 1; i >= 0 && latest.length < CLASSIFY_LOG_RENDER_LIMIT; i -= 1) {
+      latest.push(values[i]!);
+    }
+    if (latest.length === CLASSIFY_LOG_RENDER_LIMIT) break;
+  }
+  return latest;
 }

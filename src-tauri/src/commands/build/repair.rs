@@ -45,7 +45,7 @@ fn digest(path: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
     if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
         return Err(format!("文件不是合限普通文件：{}", path.display()));
     }
-    crate::scanner::digest_file(path, cancel)
+    crate::scan_files::digest_file(path, cancel)
 }
 impl LaunchInputs {
     pub(super) fn capture(
@@ -56,12 +56,10 @@ impl LaunchInputs {
     ) -> Result<Self, String> {
         let roots = repair_fs::pin_roots(root, client)?;
         let mut hashes = Vec::new();
-        for p in [
-            java.to_owned(),
-            root.join("user_jvm_args.txt"),
-            root.join("variables.txt"),
-            root.join("eula.txt"),
-        ] {
+        let fixed_inputs = crate::diagnostic_names::REPAIR_FIXED_INPUTS
+            .iter()
+            .map(|name| root.join(name));
+        for p in std::iter::once(java.to_owned()).chain(fixed_inputs) {
             hashes.push((p.clone(), digest(&p, cancel)?));
         }
         Ok(Self {
@@ -561,6 +559,7 @@ async fn dispatch(
                         s.seed.inputs.java.clone(),
                         s.seed.root.clone(),
                         s.seed.installed.launch().clone(),
+                        s.seed.active.clone(),
                     ),
                     Err(e) => Next::view(s.failed(e)),
                 }
@@ -568,18 +567,21 @@ async fn dispatch(
         })
     })
     .await?;
-    let (java, root, launch) = match step {
+    let (java, root, launch, expected_mods) = match step {
         Next::View(view) => return Ok(*view),
-        Next::Launch(j, r, l) => (j, r, l),
+        Next::Launch(j, r, l, mods) => (j, r, l, mods),
     };
     let result = crate::launch::run_once_with_budget(
         &java,
         &root,
         &launch,
-        true,
         cancel.as_ref(),
         &|_| {},
-        None,
+        crate::launch::LaunchVerification {
+            wait_for_done: true,
+            budget: None,
+            expected_mods: &expected_mods,
+        },
     )
     .await;
     worker(shared, move |s| Ok(s.finish(result, cancel.as_ref()))).await
@@ -591,7 +593,7 @@ impl Next {
 }
 enum Next {
     View(Box<RepairView>),
-    Launch(PathBuf, PathBuf, crate::installer::RuntimeLaunch),
+    Launch(PathBuf, PathBuf, crate::installer::RuntimeLaunch, Hashes),
 }
 impl Session {
     fn finish(
@@ -619,6 +621,14 @@ impl Session {
         self.attempts.push(attempt);
         if let Err(e) = self.record(json!({"事件":"复验结束","观察":self.latest()})) {
             return self.failed(e);
+        }
+        if self.latest().observation_path.is_empty() {
+            return self.failed(
+                self.latest()
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "本轮启动验证记录不可用。".into()),
+            );
         }
         if let Err(e) = self.launch_guard(cancel) {
             return self.failed(format!("复验后身份核验未通过：{e}"));

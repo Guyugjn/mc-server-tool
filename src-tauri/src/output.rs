@@ -22,7 +22,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use triage_core::{ModProfile, SideRequirement};
 
-use crate::store::SavedResult;
+/// 复制只借用本轮可信身份，不依赖历史文件的序列化结构。
+#[derive(Clone, Copy)]
+pub(crate) struct CopySnapshot<'a> {
+    pub(crate) directory: &'a str,
+    pub(crate) run_id: u64,
+    pub(crate) cancelled: bool,
+    pub(crate) profiles: &'a [ModProfile],
+    pub(crate) jar_digests: Option<&'a std::collections::BTreeMap<String, String>>,
+}
 
 /// 落地计划。
 #[derive(Debug, Clone)]
@@ -94,7 +102,7 @@ pub(super) struct AutomaticOutput {
 /// 每个分类子目录从空目录创建，文件仍沿用逐字节校验及无覆盖发布。
 pub(super) fn copy_automatically(
     data: &Path,
-    snapshot: &SavedResult,
+    snapshot: CopySnapshot<'_>,
     latest_scan: u64,
     finished_at: SystemTime,
 ) -> Result<AutomaticOutput, String> {
@@ -107,11 +115,11 @@ pub(super) fn copy_automatically(
 
 fn copy_snapshot_to_date(
     data: &Path,
-    snapshot: &SavedResult,
+    snapshot: CopySnapshot<'_>,
     latest_scan: u64,
     local_time: &jiff::Zoned,
 ) -> Result<AutomaticOutput, String> {
-    let source = fs::canonicalize(&snapshot.directory)
+    let source = fs::canonicalize(snapshot.directory)
         .map_err(|error| format!("无法访问本轮分类目录：{error}"))?;
     crate::path_safety::reject_link_ancestors(data)?;
     let real_data = fs::canonicalize(data)
@@ -134,8 +142,8 @@ fn copy_snapshot_to_date(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("无法检查分类副本目录 {}：{error}", root.display())),
         }
-        let plan = OutputPlan::at(root.clone(), snapshot.directory.clone(), false, false);
-        let batch = prepare(&plan, snapshot, &snapshot.profiles, latest_scan)?;
+        let plan = OutputPlan::at(root.clone(), snapshot.directory.to_owned(), false, false);
+        let batch = prepare_batch(&plan, snapshot, None, latest_scan)?;
         // 用独占创建决定目录归属；并发出现同名路径时仍不会进入既有目录。
         match fs::create_dir(&root) {
             Ok(()) => {}
@@ -175,7 +183,7 @@ impl OutputPlan {
     /// 同一分类快照复用目标；改判或源文件变化后，不混入旧分类产物。
     pub(crate) fn managed(
         data: &Path,
-        saved: &SavedResult,
+        saved: CopySnapshot<'_>,
         mods_dir: String,
         overwrite: bool,
         dry_run: bool,
@@ -183,7 +191,7 @@ impl OutputPlan {
         let root = crate::data_dir::OutputCategory::Classification.path(data);
         crate::path_safety::reject_link_ancestors(&root)?;
         let actual_root = crate::path_probe::resolve_path(&root)?;
-        let source_path = crate::path_probe::resolve_path(Path::new(&saved.directory))?;
+        let source_path = crate::path_probe::resolve_path(Path::new(saved.directory))?;
         if crate::path_probe::contains_path(&source_path, &actual_root)
             || crate::path_probe::contains_path(&actual_root, &source_path)
         {
@@ -239,48 +247,6 @@ fn target_for(plan: &OutputPlan, req: SideRequirement) -> PathBuf {
         SideRequirement::ServerOptional => PathBuf::from(&plan.optional_dir),
         SideRequirement::Unresolved => PathBuf::from(&plan.pending_dir),
     }
-}
-
-/// 独占创建一个临时文件名，绝不覆盖已存在的文件。
-///
-/// 为什么要**换名重试**而不是固定叫 `<目标>.copying`：
-///
-/// 固定名 + 独占创建的组合有个致命后果——上一次复制中途崩溃（断电、
-/// 关机、强杀）留下的半截 `.copying` 会让这个模组**之后每一次都失败**。
-/// 用户看到的是一份永远复制不全的目录，而他手上没有任何提示告诉他
-/// 「去删掉那个隐藏的临时文件」。实测确认过这条路径：连续两次运行都是
-/// `无法安全创建临时文件：文件存在`。
-///
-/// 也不能回头用「存在就覆盖」——那会把别人正在写的临时文件截断，
-/// 正是这次要防的问题。所以：**换一个没被占用的名字**。
-/// 残留文件原样留着不动（谁是它的主人都轮不到我们删），
-/// 本次复制照常完成，下次运行也照常完成。
-pub(crate) fn open_unique_temp(dest: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    for attempt in 0..100u32 {
-        let mut p = dest.as_os_str().to_os_string();
-        if attempt == 0 {
-            p.push(".copying");
-        } else {
-            p.push(format!(".copying{attempt}"));
-        }
-        let candidate = PathBuf::from(p);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) => {
-                // 被占用就换下一个名字：不覆盖、也不放弃这次复制。
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(e);
-                }
-            }
-        }
-    }
-    Err(std::io::Error::other(
-        "目标目录里同名临时文件过多，请清理残留的 .copying 文件后重试",
-    ))
 }
 
 #[derive(Debug)]
@@ -355,21 +321,42 @@ impl From<&ModProfile> for RequestedProfile {
     }
 }
 
-pub(super) fn prepare(
+#[cfg(test)]
+fn prepare(
     plan: &OutputPlan,
-    saved: &SavedResult,
+    saved: &crate::store::SavedResult,
     requested: &[ModProfile],
     latest_scan: u64,
 ) -> Result<Vec<PreparedCopy>, String> {
     let requested: Vec<RequestedProfile> = requested.iter().map(RequestedProfile::from).collect();
-    prepare_requested(plan, saved, &requested, latest_scan)
+    prepare_requested(plan, test_snapshot(saved), &requested, latest_scan)
+}
+
+#[cfg(test)]
+fn test_snapshot(saved: &crate::store::SavedResult) -> CopySnapshot<'_> {
+    CopySnapshot {
+        directory: &saved.directory,
+        run_id: saved.run_id,
+        cancelled: saved.cancelled,
+        profiles: &saved.profiles,
+        jar_digests: saved.jar_digests.as_ref(),
+    }
 }
 
 /// 预览与落地只需要身份、大小、摘要和分类结论，不接收整份 ModProfile。
 pub(crate) fn prepare_requested(
     plan: &OutputPlan,
-    saved: &SavedResult,
+    saved: CopySnapshot<'_>,
     requested: &[RequestedProfile],
+    latest_scan: u64,
+) -> Result<Vec<PreparedCopy>, String> {
+    prepare_batch(plan, saved, Some(requested), latest_scan)
+}
+
+fn prepare_batch(
+    plan: &OutputPlan,
+    saved: CopySnapshot<'_>,
+    requested: Option<&[RequestedProfile]>,
     latest_scan: u64,
 ) -> Result<Vec<PreparedCopy>, String> {
     if saved.cancelled
@@ -378,23 +365,28 @@ pub(crate) fn prepare_requested(
     {
         return Err("没有可用的完整分类结果，请重新完整分类后再复制。".into());
     }
-    let saved_dir = fs::canonicalize(&saved.directory)
+    let saved_dir = fs::canonicalize(saved.directory)
         .map_err(|err| format!("无法访问上次扫描目录，请重新分类：{err}"))?;
     if crate::path_probe::resolve_path(Path::new(&plan.mods_dir))? != saved_dir {
         return Err("当前目录与分类目录不一致，请重新完整分类后再复制。".into());
     }
     validate_for_source(plan, &saved_dir)?;
     let missing_identity = "分类结果缺少可信的完整 SHA-256，请重新完整分类后再复制。";
-    let digests = saved.jar_digests.as_ref().ok_or(missing_identity)?;
+    let digests = saved.jar_digests.ok_or(missing_identity)?;
     if digests.len() != saved.profiles.len() {
         return Err(missing_identity.into());
     }
     let stale = "分类结果已变化，请刷新分类结果并重新预览后再复制。";
-    if requested.len() != saved.profiles.len() {
+    if requested.is_some_and(|rows| rows.len() != saved.profiles.len()) {
         return Err(stale.into());
     }
-    let mut requested_by_id: HashMap<_, _> = requested.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut requested_by_id = requested.map(|rows| {
+        rows.iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect::<HashMap<_, _>>()
+    });
     let mut names = HashSet::with_capacity(saved.profiles.len());
+    let mut ids = HashSet::with_capacity(saved.profiles.len());
     saved
         .profiles
         .iter()
@@ -423,13 +415,18 @@ pub(crate) fn prepare_requested(
                         .is_some_and(|profile_hash| profile_hash.eq_ignore_ascii_case(digest))
                 })
                 .ok_or(missing_identity)?;
-            let shown = requested_by_id.remove(p.id.as_str()).ok_or(stale)?;
-            if shown.file_name != p.file_name
-                || shown.file_size != p.file_size
-                || shown.file_sha256 != p.file_sha256
-                || shown.verdict.requirement != p.verdict.requirement
-            {
+            if !ids.insert(p.id.as_str()) {
                 return Err(stale.into());
+            }
+            if let Some(requested) = &mut requested_by_id {
+                let shown = requested.remove(p.id.as_str()).ok_or(stale)?;
+                if shown.file_name != p.file_name
+                    || shown.file_size != p.file_size
+                    || shown.file_sha256 != p.file_sha256
+                    || shown.verdict.requirement != p.verdict.requirement
+                {
+                    return Err(stale.into());
+                }
             }
             let requirement = p.verdict.requirement;
             let from = saved_dir.join(&p.file_name);
@@ -520,14 +517,7 @@ fn stream_verified(
     Ok(count)
 }
 
-pub(crate) fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(result, "{byte:02x}").expect("写入字符串不会失败");
-    }
-    result
-}
+pub(crate) use triage_core::digest_hex;
 
 fn destination_exists(path: &Path, overwrite: bool) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -574,22 +564,22 @@ fn apply_one(
     fs::create_dir_all(parent)
         .map_err(|error| io::Error::other(format!("创建目录失败：{error}")))?;
     validate_for_source(plan, source_dir).map_err(io::Error::other)?;
-    let (temp, mut output) = open_unique_temp(to)
+    let mut staged = crate::path_safety::StagedFile::create(to, ".copying")
         .map_err(|error| io::Error::other(format!("无法安全创建临时文件：{error}")))?;
-    let written = stream_verified(&mut source, &mut output, copy, cancel)
-        .and_then(|count| output.sync_all().map(|()| count));
-    drop(output);
-    let published = written.and_then(|count| {
+    let written = stream_verified(&mut source, staged.file(), copy, cancel)
+        .and_then(|count| staged.sync().map(|()| count));
+    written.and_then(move |count| {
         validate_for_source(plan, source_dir).map_err(io::Error::other)?;
         let exists = destination_exists(to, plan.overwrite)?;
         check_cancel(cancel)?;
         if plan.overwrite {
-            fs::rename(&temp, to)?;
+            staged.publish(to, crate::path_safety::PublishMode::Replace)?;
             Ok(Some(count))
         } else if exists {
+            // 目标已存在：放弃发布，暂存文件随 `StagedFile` 一起清理。
             Ok(None)
         } else {
-            match fs::hard_link(&temp, to) {
+            match staged.publish(to, crate::path_safety::PublishMode::NoClobber) {
                 Ok(()) => Ok(Some(count)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
                 Err(error) => Err(io::Error::other(format!(
@@ -597,13 +587,7 @@ fn apply_one(
                 ))),
             }
         }
-    });
-    if !(plan.overwrite && matches!(&published, Ok(Some(_))))
-        && let Err(error) = fs::remove_file(&temp)
-    {
-        tracing::warn!(path = %temp.display(), %error, "无法清理本次复制的暂存文件");
-    }
-    published
+    })
 }
 
 /// 执行复制；发布前的失败仅清理本次创建的暂存文件。
@@ -698,6 +682,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::SavedResult;
     use triage_core::{Confidence, Evidence, Loader, Verdict};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -812,14 +797,14 @@ mod tests {
             make_profile(mods, "待确认.jar", SideRequirement::Unresolved, 6),
         ];
         let saved = snapshot(&source, &profiles);
-        let first = copy_snapshot_to_date(&data, &saved, 7, &local_time).unwrap();
+        let first = copy_snapshot_to_date(&data, test_snapshot(&saved), 7, &local_time).unwrap();
         assert_eq!(Path::new(&first.directory.unwrap()), data.join(base));
         assert_eq!(first.report.copied.len(), 4);
         assert_eq!(first.report.total_bytes, 18);
         assert!(first.report.failed.is_empty());
         let existing = data.join(format!("{base}（2）"));
         fs::write(&existing, "用户文件").unwrap();
-        let next = copy_snapshot_to_date(&data, &saved, 7, &local_time).unwrap();
+        let next = copy_snapshot_to_date(&data, test_snapshot(&saved), 7, &local_time).unwrap();
         let next_root = data.join(format!("{base}（3）"));
         assert_eq!(Path::new(&next.directory.unwrap()), next_root);
         assert_eq!(next.report.copied.len(), 4);
@@ -864,7 +849,7 @@ mod tests {
                 candidate.jar_digests = None;
             }
             assert!(
-                copy_snapshot_to_date(&data, &candidate, latest, &local_time)
+                copy_snapshot_to_date(&data, test_snapshot(&candidate), latest, &local_time)
                     .unwrap_err()
                     .contains("重新完整分类")
             );
@@ -872,7 +857,7 @@ mod tests {
         }
         let empty = snapshot(&source, &[]);
         assert!(
-            copy_snapshot_to_date(&data, &empty, 7, &local_time)
+            copy_snapshot_to_date(&data, test_snapshot(&empty), 7, &local_time)
                 .unwrap_err()
                 .contains("重新完整分类")
         );
@@ -892,7 +877,9 @@ mod tests {
         ];
         let saved = snapshot(&source, &profiles);
         fs::write(mods.join("变更.jar"), b"123").unwrap();
-        let output = copy_snapshot_to_date(&data, &saved, 7, &jiff::Zoned::UNIX_EPOCH).unwrap();
+        let output =
+            copy_snapshot_to_date(&data, test_snapshot(&saved), 7, &jiff::Zoned::UNIX_EPOCH)
+                .unwrap();
         let batch = PathBuf::from(output.directory.unwrap());
         assert_eq!(output.report.copied.len(), 1);
         assert_eq!(output.report.failed.len(), 1);
@@ -972,7 +959,9 @@ mod tests {
         )];
         let saved = snapshot(&source, &profiles);
         let data = root.join("data");
-        let mut plan = OutputPlan::managed(&data, &saved, source.mods_dir, false, true).unwrap();
+        let mut plan =
+            OutputPlan::managed(&data, test_snapshot(&saved), source.mods_dir, false, true)
+                .unwrap();
         let folder = plan.root_dir.join("服务端可选");
         let preview = fixture_preview(&plan, &profiles);
         assert!(Path::new(&preview.targets.root).starts_with(data.join("输出").join("分类模组")));
@@ -981,8 +970,14 @@ mod tests {
         assert!(!folder.exists());
         let mut changed = saved;
         changed.profiles[0].verdict.requirement = SideRequirement::Unresolved;
-        let next =
-            OutputPlan::managed(&data, &changed, plan.mods_dir.clone(), false, true).unwrap();
+        let next = OutputPlan::managed(
+            &data,
+            test_snapshot(&changed),
+            plan.mods_dir.clone(),
+            false,
+            true,
+        )
+        .unwrap();
         assert_ne!(plan.root_dir, next.root_dir);
         assert!(!data.exists());
         plan.server_dir = folder.join("嵌套目录").display().to_string();

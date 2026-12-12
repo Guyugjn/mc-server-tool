@@ -65,13 +65,21 @@ impl Fixture {
             _ => unreachable!(),
         }
         for p in &profiles {
-            fs::write(client.join("mods").join(&p.file_name), b"test jar").unwrap();
+            use std::io::Write;
+            let file = fs::File::create(client.join("mods").join(&p.file_name)).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            let body =
+                json!({"schemaVersion":1,"id":p.mod_id,"version":"1.0","name":p.display_name});
+            zip.write_all(body.to_string().as_bytes()).unwrap();
+            drop(zip.finish().unwrap());
         }
         let mut req:BuildRequest=serde_json::from_value(json!({"client_root":client,"java_path":crate::launch::controlled_process::java(),"loader":"fabric","game_version":"1.20.1","loader_version":mode,"jvm":triage_config::JvmConfig::default(),"properties":triage_config::ServerPropertiesDefaults::default(),"server_mods_resolved":true,"server_mods":selected,"copy_dirs_resolved":true,"copy_dirs":["kubejs"],"accept_eula":true,"check_launch":true})).unwrap();
         req.out_dir = out.display().to_string();
         req.bind_repair = true;
         req.jar_digests =
-            Some(crate::scanner::jar_snapshot(&client.join("mods"), &|| false).unwrap());
+            Some(crate::scan_files::jar_snapshot(&client.join("mods"), &|| false).unwrap());
         let mut build = build_server_inner_with_services(
             req,
             |_| {},
@@ -82,6 +90,7 @@ impl Fixture {
             BuildServices {
                 install: install_fixture,
                 launch_budget: Some(std::time::Duration::from_secs(10)),
+                record_launch_failure: None,
             },
         )
         .await
@@ -132,9 +141,13 @@ async fn 三类失败从真实构建输出逐轮确认复验再撤销() {
         for n in [1, 2] {
             let properties =
                 fs::read_to_string(out.join(format!("启动前监听配置-{n}.txt"))).unwrap();
-            assert!(properties.contains("server-ip=127.0.0.1\n"));
-            assert!(properties.contains("server-port=0\n"));
-            assert!(properties.contains("enable-rcon=false\n"));
+            // 验证沿用正式监听设置：不再注入回环地址或临时端口。
+            assert!(!properties.contains("server-ip=127.0.0.1"));
+            assert!(!properties.contains("server-port=0\n"));
+            assert_eq!(
+                properties,
+                triage_config::ServerPropertiesDefaults::default().render()
+            );
         }
         assert_eq!(
             fs::read_to_string(out.join("server.properties")).unwrap(),
@@ -163,15 +176,12 @@ async fn 三类失败从真实构建输出逐轮确认复验再撤销() {
         let source = Path::new(&action.from);
         assert!(source.is_file());
         let client = f.root.path().join("客户端");
-        let (path, bytes) = match mode {
-            "repair_move" => (client.join("mods/clientmod.jar"), b"test jar".as_slice()),
-            "repair_restore" => (client.join("mods/missinglib.jar"), b"test jar".as_slice()),
-            _ => (
-                client.join("kubejs/server_scripts/broken.js"),
-                b"synthetic script".as_slice(),
-            ),
+        let path = match mode {
+            "repair_move" => client.join("mods/clientmod.jar"),
+            "repair_restore" => client.join("mods/missinglib.jar"),
+            _ => client.join("kubejs/server_scripts/broken.js"),
         };
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(digest(&path, &|| false).unwrap(), action.sha256);
         let journal = fs::read_to_string(back.log_path.unwrap()).unwrap();
         for key in ["确认修复", "已应用", "复验结束", "已撤销", &action.sha256] {
             assert!(journal.contains(key));

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("../lib/bridge", async (original) => ({ ...(await original<typeof import("../lib/bridge")>()), probePath: vi.fn() }));
@@ -34,8 +35,9 @@ it("路径提示展示建议，焦点循环并通过 Escape 取消后恢复", as
   await act(async () => { action = checkPath("D:/实例", "mods", { scope: "dialog-test" }); await Promise.resolve(); });
   expect(screen.getByText(/D:\/实例\/mods/)).toBeTruthy();
   const 弹窗 = screen.getByRole("alertdialog");
-  expect(弹窗.classList.contains("overflow-y-auto")).toBe(true);
-  expect(弹窗.classList.contains("max-h-[calc(100dvh-48px)]")).toBe(true);
+  expect(弹窗.classList.contains("ui-dialog-panel")).toBe(true);
+  expect(readFileSync("src/components/launcher-theme.css", "utf8"))
+    .toMatch(/\.ui-dialog-panel \{[^}]*max-block-size: 100%;[^}]*overflow: auto;/);
   const first = screen.getByText("重新选择");
   const last = screen.getByText("仍使用此路径");
   expect(document.activeElement).toBe(first);

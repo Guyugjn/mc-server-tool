@@ -6,15 +6,16 @@ import { clearConfigSaveError, useApp } from "./store/app";
 import * as api from "./lib/bridge";
 import { t } from "./i18n";
 
-const windowMock = vi.hoisted(() => ({ close: vi.fn(async () => {}), callback: null as null | ((event: { preventDefault: () => void }) => Promise<void>) }));
+type CloseCallback = (event: { preventDefault: () => void }) => Promise<void>;
+const windowMock = vi.hoisted(() => ({ close: vi.fn(async () => {}), callback: null as CloseCallback | null, register: vi.fn<(callback: CloseCallback) => Promise<() => void>>(), unlisten: vi.fn() }));
 const onDragDropEvent = vi.hoisted(() => vi.fn<() => Promise<() => void>>());
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent }) }));
-vi.mock("./lib/bridge", async (original) => ({ ...(await original<typeof import("./lib/bridge")>()), IN_TAURI: true, saveConfig: vi.fn(), initStatus: vi.fn(async () => ({ failed: false })) }));
-vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ close: windowMock.close, onCloseRequested: vi.fn(async (callback) => { windowMock.callback = callback; return () => {}; }) }) }));
+vi.mock("./lib/bridge", async (original) => ({ ...(await original<typeof import("./lib/bridge")>()), IN_TAURI: true, saveConfig: vi.fn(), finishWindowClose: windowMock.close, initStatus: vi.fn(async () => ({ failed: false })) }));
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ onCloseRequested: windowMock.register }) }));
 vi.mock("./lib/visual-lifecycle", () => ({ startVisualLifecycle: () => () => {}, isVisualPaused: () => false, subscribeVisualPaused: () => () => {} }));
 vi.mock("./components/Sidebar", () => ({ Sidebar: () => null }));
 vi.mock("./components/TopBar", () => ({ TopBar: () => null }));
-vi.mock("./components/TitleBar", () => ({ TitleBar: () => null }));
+vi.mock("./components/TitleBar", () => ({ TitleBar: ({ onClose }: { onClose: () => void }) => <button onClick={onClose}>标题栏关闭</button> }));
 vi.mock("./components/Wizard", () => ({ Wizard: () => null }));
 vi.mock("./components/DataLocationNotice", () => ({ DataLocationNotice: () => null }));
 vi.mock("./components/PathCheckDialog", () => ({ PathCheckDialog: () => null }));
@@ -23,6 +24,11 @@ vi.mock("./pages/Results", () => ({ Results: () => null }));
 
 beforeEach(() => {
   clearConfigSaveError(); vi.clearAllMocks(); windowMock.callback = null;
+  windowMock.close.mockReset().mockResolvedValue(undefined);
+  windowMock.register.mockReset().mockImplementation(async (callback) => {
+    windowMock.callback = callback;
+    return () => { windowMock.callback = null; windowMock.unlisten(); };
+  });
   onDragDropEvent.mockReset().mockResolvedValue(() => {});
   useApp.setState({ config: { ui: { theme: "light", background: { enabled: false } }, overrides: [] } as never, loadingConfig: false, init: vi.fn(async () => {}), configError: null, notices: [], importBusy: false, scanning: false, building: false, taskWarnings: [], showWizard: false });
 });
@@ -56,17 +62,48 @@ it.each([{ kind: "finalizing", total: 5 }, { kind: "copying-output" }] as const)
   expect(windowMock.close).toHaveBeenCalledOnce();
 });
 
-it("二次原生关闭事件前进入复制阶段时撤销放行", async () => {
+it("原生闭合命令在复制收尾竞态中拒绝销毁，且系统事件仍被拦截", async () => {
   const preventDefault = vi.fn();
   windowMock.close.mockImplementationOnce(async () => {
     useApp.setState({ scanning: true, stage: { kind: "copying-output" } });
     await windowMock.callback!({ preventDefault });
+    throw new Error("分类任务尚未结束");
   });
   render(<App />);
   await vi.waitFor(() => expect(windowMock.callback).not.toBeNull());
   await act(async () => { await windowMock.callback!({ preventDefault: vi.fn() }); });
   expect(preventDefault).toHaveBeenCalledOnce();
-  expect(useApp.getState().notices.some(({ message }) => message === t("classify.closeSaving"))).toBe(true);
+  expect(useApp.getState().notices.some(({ message }) => message === "分类任务尚未结束")).toBe(true);
+});
+
+it("首次原生监听注册失败时仍等配置落盘；重试后系统关闭只保留一个监听", async () => {
+  windowMock.register.mockRejectedValueOnce(new Error("测试原生注册失败"));
+  let saved!: () => void;
+  vi.mocked(api.saveConfig).mockImplementationOnce(() => new Promise<void>((resolve) => { saved = resolve; }));
+  const patch = useApp.getState().patchConfig((config) => { config.ui.theme = "dark"; });
+  const page = render(<App />);
+  expect(await screen.findByText(/测试原生注册失败/)).toBeTruthy();
+  expect(windowMock.callback).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "标题栏关闭" })); });
+  await vi.waitFor(() => expect(saved).toBeDefined());
+  expect(windowMock.close).not.toHaveBeenCalled();
+  await act(async () => { saved(); await patch; });
+  await vi.waitFor(() => expect(windowMock.close).toHaveBeenCalledOnce());
+
+  page.unmount();
+  windowMock.register.mockRejectedValueOnce(new Error("测试原生注册失败"));
+  const restored = render(<App />);
+  expect(await screen.findByText(/测试原生注册失败/)).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("common.retry") })); });
+  await vi.waitFor(() => expect(windowMock.callback).not.toBeNull());
+  expect(screen.queryByText(/测试原生注册失败/)).toBeNull();
+  expect(windowMock.register).toHaveBeenCalledTimes(3);
+  const preventDefault = vi.fn();
+  await act(async () => { await windowMock.callback!({ preventDefault }); });
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(windowMock.close).toHaveBeenCalledTimes(2);
+  restored.unmount();
+  expect(windowMock.unlisten).toHaveBeenCalledOnce();
 });
 
 it("生成中关窗先确认且等待请求真正收尾，失败进度不提前关闭", async () => {

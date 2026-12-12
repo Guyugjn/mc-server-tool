@@ -5,10 +5,11 @@ vi.mock("../lib/path-check", () => ({ checkPath: vi.fn().mockResolvedValue(true)
 import { Build } from "./Build";
 import { Results } from "./Results";
 
-vi.mock("./settings/Server", () => ({ ServerSettings: () => <div data-testid="服务端配置" /> }));
+const 生成选项渲染 = vi.hoisted(() => vi.fn());
+vi.mock("./settings/Server", () => ({ ServerSettings: () => { 生成选项渲染(); return <div data-testid="服务端配置" />; } }));
 vi.mock("../components/LaunchAttemptsPanel", () => ({
-  LaunchAttemptsPanel: ({ attempts, onOpenPath }: { attempts: Array<{ attempt_id: string; log_path: string }>; onOpenPath: (path: string) => void }) => attempts.length > 0
-    ? <div data-testid="逐轮启动观察">{attempts.map((attempt) => <button key={attempt.attempt_id} onClick={() => onOpenPath(attempt.log_path)}>{attempt.attempt_id}</button>)}</div>
+  LaunchAttemptsPanel: ({ attempts, onOpenPath }: { attempts: Array<{ attempt_id: string; log_path: string; observation_path?: string }>; onOpenPath: (path: string) => void }) => attempts.length > 0
+    ? <div data-testid="逐轮启动观察">{attempts.map((attempt) => <button key={attempt.attempt_id} onClick={() => onOpenPath(attempt.log_path || attempt.observation_path || "")}>{attempt.attempt_id}</button>)}</div>
     : null,
 }));
 
@@ -28,14 +29,16 @@ import { listClientWorlds } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { TaskWarningDialog } from "../App";
 import { setAppClosing } from "../lib/task-admission";
+import { WorkspaceActiveContext } from "../components/WorkspaceHost";
 
 vi.mock("../lib/bridge", async (original) => ({
   ...(await original<typeof import("../lib/bridge")>()),
   IN_TAURI: true,
   listClientWorlds: vi.fn().mockResolvedValue({ names: [], warnings: [] }),
   preflightDependencies: vi.fn(async () => ({ token: "测试预检", findings: [], checked_mods: 1 })),
+  checkInstallNetwork: vi.fn(),
   onScanProgress: vi.fn(async () => () => {}),
-  onScanRow: vi.fn(async () => () => {}),
+  onScanRows: vi.fn(async () => () => {}),
   startScan: vi.fn(),
   onBuildProgress: vi.fn(async () => () => {}),
   startBuild: vi.fn(),
@@ -113,6 +116,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(listClientWorlds).mockReset().mockResolvedValue({ names: [], warnings: [] });
   vi.mocked(api.preflightDependencies).mockReset().mockResolvedValue({ token: "测试预检", findings: [], checked_mods: 1 });
+  vi.mocked(api.checkInstallNetwork).mockReset().mockResolvedValue({ loader_version: "0.16.0", artifact_url: "https://meta.fabricmc.net/" });
   vi.mocked(checkPath).mockReset().mockResolvedValue(true);
   vi.mocked(wasPathWarningAccepted).mockReturnValue(false);
   vi.stubGlobal("matchMedia", (query: string) => ({
@@ -126,7 +130,7 @@ beforeEach(() => {
       paths: {},
       server: { copy_dirs: [], zip_after: false, verify_launch: false },
     } as unknown as Config,
-    clientInstance: { root: "D:/实例", loader: "fabric", loader_capabilities: { recognized: true, can_classify: true, auto_install: "supported" }, warnings: [], loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [] },
+    clientInstance: { root: "D:/实例", loader: "fabric", loader_capabilities: { auto_install: "supported" }, warnings: [], loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [] },
     clientSwitched: false,
     javaRuntimes: [{ path: "C:/Java/bin/java.exe", major: 17, version: "17.0.1", arch: "64", vendor: "示例", source: "registry" }],
     javaPath: "C:/Java/bin/java.exe",
@@ -137,10 +141,12 @@ beforeEach(() => {
     selectedDir: result.directory,
     scanning: false,
     building: false,
-    importBusy: false, importTask: idleTask(), importResult: null, importError: null, importArchivePath: null, applyTask: idleTask(),
+    importBusy: false, importTask: idleTask(), importResult: null, importError: null, importArchivePath: null,
+    importInstance: { status: "idle" },
     taskWarnings: [], taskWarningSeen: [], taskWarningDetails: {},
     buildError: null,
     buildFailureDir: null,
+    buildFailureAttempt: null,
     buildResult: null,
     buildTask: idleTask(),
     scanTask: idleTask(),
@@ -167,6 +173,18 @@ describe("任务中断确认", () => {
     fireEvent.click(screen.getByRole("button", { name: t("build.openInstallLog") }));
     expect(open.mock.calls).toEqual([[outDir], [installLog]]);
     expect(vi.mocked(api.startBuild).mock.calls[0]![0]).not.toHaveProperty("out_dir");
+  });
+  it("启动前阻止的结构化观察可从生成错误直接打开", async () => {
+    const open = vi.fn().mockResolvedValue(true);
+    useApp.setState({ ...原始任务, openPathSafe: open });
+    const receipt = { attempt_id: "启动前检查夹具", phase: "configuration", duration_ms: 590, termination_reason: "exited-before-ready", log_path: "", observation_path: "D:/输出/真实观察.json" };
+    vi.mocked(api.startBuild).mockRejectedValueOnce({ message: "未启动 Java", out_dir: "D:/输出", launch_attempt: receipt });
+    await act(async () => { await useApp.getState().startBuild({ clientRoot: "D:/实例", javaPath: "java", copyDirs: [], verifyLaunch: true, checkLaunch: true, zipAfter: false, serverIcon: null, acceptEula: true, acceptJavaRisk: false }); });
+    expect(useApp.getState().buildFailureAttempt).toBe(receipt);
+    expect(useApp.getState().buildResult).toBeNull();
+    await renderBuild();
+    fireEvent.click(screen.getByRole("button", { name: receipt.attempt_id }));
+    expect(open).toHaveBeenCalledExactlyOnceWith(receipt.observation_path);
   });
   it.each([true, false])("启动业务失败保留诊断但不显示成功，且必须确认（诊断=%s）", async (有诊断) => {
     useApp.setState({ ...原始任务, patchConfig: vi.fn(async () => {}) });
@@ -235,6 +253,31 @@ describe("任务中断确认", () => {
     await act(async () => { reject(new Error("复制存档已取消；部分 World 保留")); await task; });
   });
 
+  it("生成进度终态事件只显示收尾，迟到阶段不回退，命令成功后才完成", async () => {
+    useApp.setState({ ...原始任务 });
+    let event!: Parameters<typeof api.onBuildProgress>[0];
+    let finish!: (value: Awaited<ReturnType<typeof api.startBuild>>) => void;
+    vi.mocked(api.onBuildProgress).mockImplementationOnce(async (callback) => { event = callback; return () => {}; });
+    vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const task = useApp.getState().startBuild({ clientRoot: "D:/实例", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
+    await waitFor(() => expect(finish).toBeDefined());
+    const run_id = ++构建事件序号;
+    act(() => event({ run_id, stage: { kind: "download-installer", done: 2, total: 4, url: "" } }));
+    expect(useApp.getState().buildTask).toMatchObject({ percent: 50, progressLabel: t("bstage.progress.download") });
+    act(() => event({ run_id, stage: { kind: "advisory", message: "附加提示" } }));
+    expect(useApp.getState().buildTask.percent).toBe(50);
+    act(() => event({ run_id, stage: { kind: "done", out_dir: "D:/保存", zip: null } }));
+    act(() => event({ run_id, stage: { kind: "copy-mods", done: 1, total: 2 } }));
+    expect(useApp.getState().buildTask).toMatchObject({ status: "running", stage: t("build.guide.finishing"), percent: null });
+    expect(useApp.getState().building).toBe(true);
+    await act(async () => {
+      finish({ run_id, out_dir: "D:/保存", copied_mods: 2, copied_configs: 1, warnings: [], zip_path: null,
+        launch_verified: false, launch_failed: false, launch_log: null, diagnosis: null });
+      await task;
+    });
+    expect(useApp.getState().buildTask).toMatchObject({ status: "success", percent: 100 });
+  });
+
   it("关闭确认或保存期间迟到的预检不能启动新构建", async () => {
     useApp.setState({ ...原始任务 });
     setAppClosing(true);
@@ -270,8 +313,10 @@ describe("任务中断确认", () => {
     await waitFor(() => expect(reject).toBeDefined());
     await act(async () => { await useApp.getState().cancelBuild(); });
     expect(api.cancelBuild).not.toHaveBeenCalled();
-    act(() => { event({ run_id: 101, stage: { kind: "failed", error: "构建已取消", retryable: false, stage_label: "停止", cancelled: true } } as never); });
+    const run_id = ++构建事件序号;
+    act(() => { event({ run_id, stage: { kind: "precheck", message: "检查输入目录" } } as never); });
     await waitFor(() => expect(api.cancelBuild).toHaveBeenCalledTimes(1));
+    act(() => { event({ run_id, stage: { kind: "failed", error: "构建已取消", retryable: false, stage_label: "停止", cancelled: true } } as never); });
     await act(async () => { reject(new Error("构建已取消")); await task; });
     expect(useApp.getState().buildTask.status).toBe("cancelled");
   });
@@ -285,12 +330,13 @@ describe("任务中断确认", () => {
     vi.mocked(api.startBuild).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const task = useApp.getState().startBuild({ clientRoot: "D:/实例", javaPath: "java", copyDirs: [], verifyLaunch: false, checkLaunch: false, zipAfter: false, serverIcon: null, acceptEula: false, acceptJavaRisk: false });
     await waitFor(() => expect(finish).toBeDefined());
-    act(() => { event({ run_id: 102, stage: { kind: "failed", error: "模拟事件", retryable: false, stage_label: "处理" } } as never); });
+    const run_id = ++构建事件序号;
+    act(() => { event({ run_id, stage: { kind: "precheck", message: "检查输入目录" } } as never); });
     useApp.setState({ buildTask: { ...useApp.getState().buildTask, status: "running" }, taskWarnings: [] });
     await act(async () => { await useApp.getState().cancelBuild(); });
     expect(useApp.getState().buildTask.status).toBe("running");
     expect(useApp.getState().taskWarnings.at(-1)).toMatchObject({ outcome: "cancelFailed", detail: expect.stringContaining("停止请求失败") });
-    await act(async () => { finish({ run_id: 102, copied_mods: 1 } as never); await task; });
+    await act(async () => { finish({ run_id, copied_mods: 1 } as never); await task; });
   });
 
   it.each([
@@ -517,6 +563,83 @@ describe("生成服务端异步动作回归", () => {
     await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ zipOnly: true })));
   });
 
+  it("计划反映实际生成选项，配置变化会刷新计划", async () => {
+    const instance = useApp.getState().clientInstance!;
+    const config = useApp.getState().config!;
+    useApp.setState({
+      clientInstance: { ...instance, dirs: [{ name: "kubejs", path: "D:/实例/kubejs", file_count: 2, bytes: 2, recommended: true, loader_managed: false }] },
+      config: { ...config, server: { ...config.server, installer_mirror: false, zip_after: true, verify_launch: true } },
+    });
+    await renderBuild();
+    expandGenerate();
+    const plan = within(screen.getByRole("region", { name: t("build.plan.title") }));
+    expect(plan.getByText("Fabric · 0.16.0")).toBeTruthy();
+    expect(plan.getByText("Java 17.0.1")).toBeTruthy();
+    expect(plan.getByText(t("build.plan.directoryAndZip"))).toBeTruthy();
+    expect(plan.getByText(t("build.plan.officialOnly"))).toBeTruthy();
+    expect(plan.getByText(t("build.plan.willNotLaunch"))).toBeTruthy();
+    expect(plan.queryByText(t("build.plan.usesFormalListening"))).toBeNull();
+    expect(plan.getByText("kubejs")).toBeTruthy();
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.zipOnly") }));
+    fireEvent.click(screen.getByRole("switch", { name: t("build.acceptEula") }));
+    expandGenerate();
+    expect(plan.getByText(t("build.plan.zipOnly"))).toBeTruthy();
+    expect(plan.getByText(t("build.verifyLaunch"))).toBeTruthy();
+    expect(plan.getByText(t("build.plan.usesFormalListening"))).toBeTruthy();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copyDirs: ["kubejs"], zipAfter: true, zipOnly: true, verifyLaunch: true, acceptEula: true })));
+  });
+
+  it("安装网络检测用实际版本，仅按需发起且不阻断生成", async () => {
+    const instance = useApp.getState().clientInstance!;
+    useApp.setState({ clientInstance: { ...instance, game_version: " 1.20.1 ", loader_version: " 0.16.0 " } });
+    let finish!: (value: Awaited<ReturnType<typeof api.checkInstallNetwork>>) => void;
+    vi.mocked(api.checkInstallNetwork).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await renderBuild();
+    expandGenerate();
+    expect(api.checkInstallNetwork).not.toHaveBeenCalled();
+    const optional = screen.getByText(t("build.guide.network")).closest("details")!;
+    expect(optional.open).toBe(false);
+    fireEvent.click(within(optional).getByText(t("build.guide.network")));
+    const button = screen.getByRole("button", { name: t("build.installCheck.action") });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(api.checkInstallNetwork).toHaveBeenCalledExactlyOnceWith("fabric", "1.20.1", "0.16.0");
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(startBuild).toHaveBeenCalledOnce());
+    await act(async () => { finish({ loader_version: "0.16.0", artifact_url: "https://meta.fabricmc.net/" }); });
+    expect(screen.getByText(t("build.installCheck.ok", { version: "0.16.0", url: "https://meta.fabricmc.net/" }))).toBeTruthy();
+  });
+
+  it("同一实例的加载器版本变化或离开生成步骤后，忽略旧探活回执，当前错误可以重试", async () => {
+    const finishes: Array<(value: Awaited<ReturnType<typeof api.checkInstallNetwork>>) => void> = [];
+    vi.mocked(api.checkInstallNetwork)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishes.push(resolve); }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishes.push(resolve); }))
+      .mockRejectedValueOnce({ message: "无法连接 NeoForge 官方端点" });
+    await renderBuild();
+    const check = () => {
+      const summary = screen.getByText(t("build.guide.network"));
+      if (!summary.closest("details")?.open) fireEvent.click(summary);
+      fireEvent.click(screen.getByRole("button", { name: t("build.installCheck.action") }));
+    };
+    expandGenerate();
+    check();
+    const old = useApp.getState().clientInstance!;
+    await update({ clientInstance: { ...old, loader_version: "0.17.0" } });
+    check();
+    fireEvent.click(stageButton(t("build.section.options")));
+    await act(async () => { finishes[0]!({ loader_version: "旧版本", artifact_url: "https://meta.fabricmc.net/" }); });
+    await act(async () => { finishes[1]!({ loader_version: "离开后才返回的版本", artifact_url: "https://meta.fabricmc.net/" }); });
+    expandGenerate();
+    expect(screen.queryByText(/旧版本|离开后才返回的版本/)).toBeNull();
+    check();
+    expect(await screen.findByText(t("build.installCheck.error", { detail: "无法连接 NeoForge 官方端点" }))).toBeTruthy();
+    check();
+    expect(await screen.findByText(/官方校验端点可用/)).toBeTruthy();
+  });
+
   it("生成前预检未结束时重复点击只检查一次，失败后能重新点击", async () => {
     let reject!: (reason: Error) => void;
     vi.mocked(api.preflightDependencies).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
@@ -526,7 +649,9 @@ describe("生成服务端异步动作回归", () => {
     fireEvent.click(start);
     fireEvent.click(start);
     await waitFor(() => expect(api.preflightDependencies).toHaveBeenCalledOnce());
+    expect(screen.getByText(t("build.guide.checkingDependencies")).getAttribute("role")).toBe("status");
     await act(async () => { reject(new Error("预检失败")); });
+    expect(screen.getByRole("alert").textContent).toContain("预检失败");
     expect(start.disabled).toBe(false);
     expect(startBuild).not.toHaveBeenCalled();
     fireEvent.click(start);
@@ -563,20 +688,68 @@ describe("生成服务端异步动作回归", () => {
     expect(screen.getByText(count ? t("build.pendingIncluded", { count }) : t("build.pendingNone"))).toBeTruthy();
   });
 
-  it("生成结果挂载逐轮观察并通过安全路径动作打开本轮日志", async () => {
+  it("先呈现交付和失败原因，诊断与逐轮记录可展开，关闭诊断后可重开", async () => {
     const 打开 = vi.fn(async () => true);
     useApp.setState({ openPathSafe: 打开, buildResult: {
       run_id: 1, out_dir: "D:/输出", zip_path: null, copied_mods: 1, copied_configs: 0,
-      warnings: [], launch_verified: false, launch_failed: true, launch_log: null, diagnosis: null,
+      warnings: [], launch_verified: false, launch_failed: true, launch_log: "D:/输出/日志.txt",
+      diagnosis: { kind: "WrongJava", title: "运行时不符", summary: "服务端无法使用该运行时", advice: "核对版本", highlights: [], mods: [], log_text: "完整诊断日志", log_path: "D:/输出/日志.txt" },
       launch_attempts: [{ attempt_id: "本轮启动记录", phase: "verification", duration_ms: 20, exit_code: 1,
         termination_reason: "exited-before-ready", log_truncated: false, observation_path: "D:/输出/本轮.json",
         reached_done: false, eula_generated: true, properties_generated: true, forced_stop: false,
         log_path: "D:/输出/本轮日志.txt", failure: "未就绪退出" }],
     } });
     await renderBuild();
-    expect(screen.getByTestId("逐轮启动观察")).toBeTruthy();
+    const result = screen.getByRole("region", { name: t("build.section.done") });
+    const diagnosisToggle = screen.getByText(t("diag.openDiagnosis"), { selector: "summary" });
+    const attemptsToggle = screen.getByText(t("launchAttempts.title"), { selector: "summary" });
+    expect(result.compareDocumentPosition(diagnosisToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(result.compareDocumentPosition(attemptsToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(result).getByText("服务端无法使用该运行时")).toBeTruthy();
+    expect(within(result).getAllByText("D:/输出/日志.txt")).toHaveLength(1);
+    expect(diagnosisToggle.closest("details")?.open).toBe(false);
+    expect(attemptsToggle.closest("details")?.open).toBe(false);
+    fireEvent.click(diagnosisToggle);
+    fireEvent.click(screen.getByRole("button", { name: t("diag.dismiss") }));
+    expect(document.activeElement).toBe(diagnosisToggle);
+    expect(diagnosisToggle.closest("details")?.open).toBe(false);
+    fireEvent.click(diagnosisToggle);
+    expect(screen.getByRole("heading", { name: t("diag.title") })).toBeTruthy();
+    fireEvent.click(attemptsToggle);
     fireEvent.click(screen.getByRole("button", { name: "本轮启动记录" }));
     expect(打开).toHaveBeenCalledWith("D:/输出/本轮日志.txt");
+  });
+
+  it("旧回执继续显示未验证，当前表单选择验证不会改写本轮结论", async () => {
+    const config = useApp.getState().config!;
+    useApp.setState({ config: { ...config, server: { ...config.server, verify_launch: true } }, buildResult: {
+      run_id: 1, out_dir: "D:/输出", zip_path: null, copied_mods: 1, copied_configs: 0,
+      warnings: [], launch_verified: false, launch_failed: false, launch_log: null, diagnosis: null,
+    } });
+    await renderBuild();
+    fireEvent.click(screen.getByRole("switch", { name: t("build.acceptEula") }));
+    expect(screen.getByRole("switch", { name: t("build.verifyLaunch") }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText(t("build.launchVerifiedSkipped"))).toBeTruthy();
+    expect(screen.queryByText(t("build.launchVerifiedFailed"))).toBeNull();
+  });
+
+  it("正在编辑时新回执不改变焦点和滚动；下一个新回执可落到交付标题", async () => {
+    const receipt = { run_id: 1, out_dir: "D:/输出", zip_path: null, copied_mods: 1, copied_configs: 0,
+      warnings: [], launch_verified: false, launch_failed: false, launch_log: null, diagnosis: null };
+    const workspace = (active: boolean) => <WorkspaceActiveContext.Provider value={active}><Build /></WorkspaceActiveContext.Provider>;
+    const page = render(workspace(true));
+    const focused = screen.getByRole("switch", { name: t("build.acceptEula") });
+    focused.focus();
+    await update({ buildResult: receipt });
+    expect(document.activeElement).toBe(focused);
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+    focused.blur();
+    await update({ buildResult: { ...receipt, run_id: 2 } });
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: t("build.doneTitle") }));
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledOnce();
+    page.rerender(workspace(false));
+    page.rerender(workspace(true));
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledOnce();
   });
 
   it("依赖预检失败显示错误并允许恢复，不留下未处理拒绝", async () => {
@@ -609,6 +782,51 @@ describe("生成服务端异步动作回归", () => {
 });
 
 describe("生成服务端的线性流程", () => {
+  it("生成选项仅有一个继续入口，确认后聚焦生成标题，回看仍保留完成状态", async () => {
+    await renderBuild();
+    const options = stageButton(t("build.section.options"));
+    expect(options.dataset.state).toBe("current");
+    expect(stageButton(t("build.section.generate")).dataset.state).toBe("pending");
+    const next = screen.getAllByRole("button", { name: t("build.nextGenerate") });
+    expect(next).toHaveLength(1);
+    expect(next[0]?.closest("footer")).toBeTruthy();
+    fireEvent.click(next[0]!);
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: t("build.section.generate") }));
+    expect(startBuild).not.toHaveBeenCalled();
+    fireEvent.click(options);
+    expect(options.dataset.state).toBe("done");
+    expect(stageButton(t("build.section.generate")).dataset.state).toBe("current");
+  });
+
+  it("运行中只在进度区提供一个停止入口，取消后等待真实收尾", async () => {
+    const cancelBuild = vi.fn(async () => {});
+    useApp.setState({ cancelBuild, building: true, buildTask: { ...idleTask(), status: "running", stage: "正在核对模组文件", percent: 2 } });
+    await renderBuild();
+    expandGenerate();
+    const stop = screen.getAllByRole("button", { name: t("build.stop") });
+    expect(stop).toHaveLength(1);
+    expect(screen.getByText("正在核对模组文件").closest('[data-task-state="running"]')).toBeTruthy();
+    fireEvent.click(stop[0]!);
+    expect(cancelBuild).toHaveBeenCalledOnce();
+    await update({ buildTask: { ...idleTask(), status: "cancelled" } });
+    expect(screen.getByText(t("build.guide.finishing"))).toBeTruthy();
+    expect(screen.queryByRole("button", { name: t("build.start") })).toBeNull();
+  });
+
+  it("生成进度变化只刷新任务条，不重渲染生成选项", async () => {
+    const running = { ...idleTask(), status: "running" as const, stage: "校验模组", percent: null };
+    useApp.setState({ building: true, buildTask: running });
+    await renderBuild();
+    expect(生成选项渲染).toHaveBeenCalled();
+    生成选项渲染.mockClear();
+    await update({ buildTask: { ...running, stage: "复制模组", progressLabel: "模组复制进度", percent: 50 } });
+    expect(screen.getByRole("progressbar", { name: "模组复制进度" }).getAttribute("aria-valuenow")).toBe("50");
+    expect(生成选项渲染).not.toHaveBeenCalled();
+    const config = useApp.getState().config!;
+    await update({ config: { ...config, ui: { ...config.ui } } });
+    expect(生成选项渲染).not.toHaveBeenCalled();
+  });
+
   it("生成结果的可选路径与操作分组，未运行的验证不会显示为失败", async () => {
     const openPathSafe = vi.fn(async () => true);
     const out_dir = "D:/输出/中文实例";
@@ -623,6 +841,10 @@ describe("生成服务端的线性流程", () => {
     expect(within(result).getByText(t("build.launchVerifiedSkipped"))).toBeTruthy();
     expect(within(result).getByText(out_dir).tagName).toBe("DD");
     expect(within(result).getByText(zip_path).tagName).toBe("DD");
+    const zipAction = within(result).getByRole("button", { name: t("build.openZip") });
+    expect(zipAction.dataset.variant).toBe("primary");
+    expect(zipAction.compareDocumentPosition(within(result).getByText(out_dir)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(result).getByRole("button", { name: t("build.openDir") }).dataset.variant).toBe("secondary");
     fireEvent.click(within(result).getByRole("button", { name: t("build.openZip") }));
     expect(openPathSafe).toHaveBeenCalledExactlyOnceWith(zip_path);
   });
@@ -634,16 +856,16 @@ describe("生成服务端的线性流程", () => {
     first.focus();
     fireEvent.keyDown(first, { key: "End" });
     expect(document.activeElement).toBe(first);
-    await update({ clientInstance: { root: "D:/实例", loader: "fabric", loader_capabilities: { recognized: true, can_classify: true, auto_install: "supported" }, warnings: [], loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [] } });
+    await update({ clientInstance: { root: "D:/实例", loader: "fabric", loader_capabilities: { auto_install: "supported" }, warnings: [], loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [] } });
     fireEvent.keyDown(first, { key: "End" });
     const classify = stageButton(t("build.section.classify"));
     expect(document.activeElement).toBe(classify);
     expect(stageButton(t("build.section.java")).disabled).toBe(true);
     fireEvent.click(first);
     expect(first.getAttribute("aria-current")).toBe("step");
-    expect(first.textContent).toContain(t("build.status.done"));
-    expect(first.textContent).toContain(t("build.steps.viewing"));
-    expect(classify.textContent).toContain(t("build.status.current"));
+    expect(first.getAttribute("aria-label")).toContain(t("build.status.done"));
+    expect(first.getAttribute("aria-label")).toContain(t("build.steps.viewing"));
+    expect(classify.getAttribute("aria-label")).toContain(t("build.status.current"));
     expect(screen.getAllByRole("region")).toHaveLength(1);
     await update({ result: scan(), javaPath: "" });
     fireEvent.keyDown(first, { key: "End" });
@@ -655,6 +877,30 @@ describe("生成服务端的线性流程", () => {
     await renderBuild();
     fireEvent.click(stageButton(t("build.section.options")));
     expect(within(screen.getByRole("region", { name: t("build.section.options") })).getByTestId("服务端配置")).toBeTruthy();
+  });
+
+  it("复制、打包与启动分别归组，许可开关仍明确控制两项实际启动", async () => {
+    await renderBuild();
+    const options = within(screen.getByRole("region", { name: t("build.section.options") }));
+    const copying = within(options.getByRole("group", { name: t("build.options.copyGroup") }));
+    expect(copying.getByRole("button", { name: t("build.dirs.selectAll") })).toBeTruthy();
+    const output = within(options.getByRole("group", { name: t("build.options.outputGroup") }));
+    expect(output.getByRole("switch", { name: t("build.zipOnly") })).toBeTruthy();
+    const launching = within(options.getByRole("group", { name: t("build.options.launchGroup") }));
+    const eula = launching.getByRole("switch", { name: t("build.acceptEula") });
+    const validation = launching.getByRole("switch", { name: t("build.verifyLaunch") }) as HTMLButtonElement;
+    const inspection = launching.getByRole("switch", { name: t("build.checkLaunch") }) as HTMLButtonElement;
+    expect(validation.disabled && inspection.disabled).toBe(true);
+    fireEvent.click(eula);
+    expect(validation.disabled || inspection.disabled).toBe(false);
+    fireEvent.click(validation);
+    fireEvent.click(inspection);
+    fireEvent.click(eula);
+    for (const action of [validation, inspection]) {
+      expect(action.disabled).toBe(true);
+      expect(action.getAttribute("aria-checked")).toBe("false");
+    }
+    expect(startBuild).not.toHaveBeenCalled();
   });
 
   it("分类阶段复用结果视图，切走后卸载表格且不显示重复的生成入口", async () => {
@@ -676,7 +922,7 @@ describe("生成服务端的线性流程", () => {
     await update({ selectedDir: "D:/其他实例/mods" });
     expect(screen.queryByTestId("分类结果表")).toBeNull();
   });
-  it("空实例始终展示五阶段，只允许第一阶段且只有一个实例浏览入口", async () => {
+  it("空实例只开放首步，从浏览目录主操作或折叠的导入入口继续", async () => {
     useApp.setState({ clientInstance: null, result: null });
     await renderBuild();
     const track = screen.getByRole("navigation", { name: t("build.workspace.currentStep") });
@@ -685,26 +931,78 @@ describe("生成服务端的线性流程", () => {
     expect(buttons.map((button) => button.disabled)).toEqual([false, true, true, true, true]);
     expect(track.querySelectorAll('[aria-current="step"]')).toHaveLength(1);
     expect(screen.getAllByRole("region")).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: t("build.workspace.browse") })).toHaveLength(1);
+    const browse = screen.getByRole("button", { name: t("build.workspace.browse") });
+    expect(browse.dataset.variant).toBe("primary");
+    expect(document.getElementById(browse.getAttribute("aria-describedby")!)?.textContent)
+      .toBe(t("build.workspace.chooseHint"));
+    expect(screen.queryByText("选择客户端实例目录（含 mods 的那个）")).toBeNull();
+    expect(screen.queryByText(t("build.section.pickDesc"))).toBeNull();
+    expect(screen.queryByRole("button", { name: t("build.workspace.back") })).toBeNull();
+    const importToggle = screen.getByText(t("packImport.title"), { selector: "summary" });
+    const importDetails = importToggle.closest("details");
+    expect(importDetails?.open).toBe(false);
+    fireEvent.click(importToggle);
+    expect(importDetails?.open).toBe(true);
+    expect(within(importDetails!).queryByRole("heading", { name: t("packImport.title") })).toBeNull();
+    expect(within(importDetails!).getByRole("button", { name: t("packImport.choose") }).dataset.variant).toBe("secondary");
     expect(screen.queryByRole("button", { name: t("build.start") })).toBeNull();
   });
 
-  it("实例选择区以完整路径和无嵌套事实列表呈现当前实例", async () => {
+  it("实例选择区仅显示一次完整路径，并保留关键事实、警告和下一步", async () => {
     const root = "D:\\客户端实例\\中文整合包";
-    useApp.setState({ clientInstance: { ...useApp.getState().clientInstance!, root } });
+    useApp.setState({ clientInstance: { ...useApp.getState().clientInstance!, root, warnings: ["实例需核对"] } });
     const { container } = await renderBuild();
     fireEvent.click(stageButton(t("build.section.pick")));
     const stage = screen.getByRole("region", { name: t("build.section.pick") });
-    expect(stage.querySelector(".build-instance-name")?.textContent).toBe("中文整合包");
-    expect(within(stage).getByLabelText(t("build.workspace.directoryLabel")).textContent).toContain(root);
-    expect(stage.querySelectorAll(".build-workspace-directory")).toHaveLength(1);
-    expect(stage.querySelectorAll(".build-instance-facts > div")).toHaveLength(4);
-    expect(stage.querySelector(".build-instance-facts")?.textContent).toContain("0.16.0");
-    expect(stage.querySelector(".build-instance-facts")?.textContent).toContain("1.20.1");
-    expect(stage.querySelector(".build-instance-facts")?.textContent).toContain("Java 17");
-    expect(stage.querySelector(".build-instance-art")?.getAttribute("aria-hidden")).toBe("true");
-    expect(stage.querySelector(".build-instance-selector .card-module")).toBeNull();
+    expect(within(stage).getByText(t("build.workspace.directoryLabel")).nextElementSibling?.textContent).toBe(root);
+    expect(screen.getAllByText(root)).toHaveLength(1);
+    const facts = stage.querySelector(".build-instance-facts")!;
+    expect(facts.children).toHaveLength(5);
+    expect(facts.textContent).toContain("0.16.0");
+    expect(facts.textContent).toContain("1.20.1");
+    expect(facts.textContent).toContain(t("build.kv.modCountValue", { count: 1 }));
+    expect(facts.textContent).toContain("Java 17");
+    expect(within(stage).getByText("实例需核对")).toBeTruthy();
+    expect(stage.querySelector(".build-instance-art")).toBeNull();
+    expect(within(stage).getByRole("button", { name: t("build.workspace.browse") }).dataset.variant).toBe("secondary");
+    expect((screen.getByRole("button", { name: t("build.workspace.next", { step: t("build.section.classify") }) }) as HTMLButtonElement).disabled).toBe(false);
     expect(container.querySelector(".build-stage-content.divide-y")).toBeNull();
+  });
+
+  it("无法统计模组时显示未知；真实零项仍显示零", async () => {
+    const instance = useApp.getState().clientInstance!;
+    useApp.setState({ clientInstance: { ...instance, mods_count: null, warnings: ["无法完整统计模组目录"] } });
+    await renderBuild();
+    fireEvent.click(stageButton(t("build.section.pick")));
+    const stage = within(screen.getByRole("region", { name: t("build.section.pick") }));
+    expect(stage.getByText(t("build.kv.modCount")).nextElementSibling?.textContent).toBe(t("dependency.unknown"));
+    expect(stage.getByText("无法完整统计模组目录")).toBeTruthy();
+    await update({ clientInstance: { ...instance, mods_count: 0 } });
+    expect(stage.getByText(t("build.kv.modCount")).nextElementSibling?.textContent).toBe(t("build.kv.modCountValue", { count: 0 }));
+  });
+
+  it("在其他步骤导入时显示任务，完成失败后继续展示原因与重试入口", async () => {
+    await renderBuild();
+    const details = screen.getByText(t("packImport.title"), { selector: "summary" }).closest("details")!;
+    expect(details.hidden).toBe(true);
+    const archive = "D:/整合包.zip";
+    await update({ importBusy: true, importArchivePath: archive, importTask: { ...idleTask(), status: "running", stage: "正在校验" } });
+    expect(details.hidden).toBe(false);
+    expect(details.open).toBe(true);
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
+    expect(within(details).getByText("正在校验")).toBeTruthy();
+    await update({ importBusy: false, importTask: { ...idleTask(), status: "failed" },
+      importError: { message: "归档校验失败", retryable: true, cancelled: false, workspace: null, completed: 1, total: 4, reused: 0 } });
+    expect(details.hidden).toBe(false);
+    expect(details.open).toBe(true);
+    expect(within(details).getByText("归档校验失败")).toBeTruthy();
+    expect(within(details).getByRole("button", { name: t("packImport.retry") })).toBeTruthy();
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(false);
+    expect(details.hidden).toBe(false);
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
   });
 
   it("实例浏览选择真实目录后调用probeClient，取消不发探测", async () => {
@@ -718,8 +1016,7 @@ describe("生成服务端的线性流程", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: t("build.workspace.browse") })); });
     expect(open).toHaveBeenLastCalledWith({ directory: true, multiple: false });
     expect(probeClient).toHaveBeenCalledExactlyOnceWith("D:/中文实例", false);
-    const next = screen.getByRole("button", { name: new RegExp(t("build.workspace.next", { step: t("build.section.classify") })) }) as HTMLButtonElement;
-    expect(next.disabled).toBe(true);
+    expect(stageButton(t("build.section.classify")).disabled).toBe(true);
   });
 
   it("仅明确确认后允许探测未知客户端结构", async () => {
@@ -794,13 +1091,61 @@ describe("生成服务端的线性流程", () => {
     await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copyDirs: ["shaderpacks", "自定义目录"] })));
   });
 
+  it.each([false, true])("高级规格可以审阅，取消全部不会回退到旧目录（清空=%s）", async (clear) => {
+    const spec = { source: "配置/子目录", destination: "服务器配置", include: ["toml"], exclude: ["客户端"], recursive: false };
+    useApp.setState({ config: { paths: {}, server: { copy_dirs: ["整目录回退"], copy_specs: [spec] } } as unknown as Config });
+    await renderBuild();
+    fireEvent.click(stageButton(t("build.section.options")));
+    expect(screen.getByRole("checkbox", { name: /配置\/子目录 → 服务器配置/ }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText('包含："toml"；排除："客户端"；仅当前层')).toBeTruthy();
+    if (clear) fireEvent.click(screen.getByRole("button", { name: t("build.dirs.clearAll") }));
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copyDirs: [], copySpecs: clear ? [] : [spec] })));
+  });
+
+  it("本轮明确不复制在旧目录切换为高级规格后仍然有效", async () => {
+    const spec = { source: "配置", destination: "服务器配置", include: [], exclude: [], recursive: true };
+    const config = useApp.getState().config!;
+    await renderBuild();
+    fireEvent.click(stageButton(t("build.section.options")));
+    fireEvent.click(screen.getByRole("button", { name: t("build.dirs.clearAll") }));
+    await update({ config: { ...config, server: { ...config.server, copy_specs: [spec] } } });
+    expect(screen.getByRole("checkbox", { name: /配置 → 服务器配置/ }).getAttribute("aria-checked")).toBe("false");
+    expandGenerate();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copyDirs: [], copySpecs: [] })));
+  });
+
+  it("高级规格保留单存档和托管目录限制，并显示没有执行的原因", async () => {
+    const valid = { source: "配置", destination: "服务器配置", include: ["toml"], exclude: [], recursive: true };
+    const saved = { ...valid, source: "./SaVeS\\旧世界", destination: "配置备份" };
+    const worldTarget = { ...valid, destination: "World/子目录" };
+    const managed = { ...valid, destination: "libraries/配置" };
+    useApp.setState({ config: { paths: {}, server: { copy_dirs: ["旧目录"], copy_specs: [valid, saved, worldTarget, managed] } } as unknown as Config });
+    vi.mocked(listClientWorlds).mockResolvedValueOnce({ names: ["生存"], warnings: [] });
+    await renderBuild();
+    fireEvent.click(stageButton(t("build.section.options")));
+    const select = screen.getByRole("combobox", { name: t("build.world.label") });
+    await within(select).findByRole("option", { name: "生存" });
+    fireEvent.change(select, { target: { value: "1" } });
+    for (const pattern of [/SaVeS/, /World\/子目录/, /libraries\/配置/]) {
+      expect((screen.getByRole("checkbox", { name: pattern }) as HTMLButtonElement).disabled).toBe(true);
+    }
+    const options = screen.getByRole("region");
+    expect(within(options).getAllByText(t("build.copySpecs.worldBlocked"))).toHaveLength(2);
+    expandGenerate();
+    fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ worldName: "生存", copyDirs: [], copySpecs: [valid] })));
+  });
+
   it("按实例能力阻止自动安装，同时展示 PCL 跳过提示", async () => {
     const instance = useApp.getState().clientInstance!;
     const warning = "已跳过 PCL/config.v1.yml：超过 4 MiB 读取上限。";
     useApp.setState({ clientInstance: {
       ...instance,
       loader: "quilt",
-      loader_capabilities: { recognized: true, can_classify: true, auto_install: "unsupported-quilt" },
+      loader_capabilities: { auto_install: "unsupported-quilt" },
       warnings: [warning],
     } });
     await renderBuild();
@@ -864,7 +1209,7 @@ describe("生成服务端的线性流程", () => {
     expandGenerate();
     fireEvent.click(generateButton());
     await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ acceptUnresolved: true, includeOptional: false })));
-    expect(api.preflightDependencies).toHaveBeenCalledWith("D:/实例", true, false);
+    expect(api.preflightDependencies).toHaveBeenCalledWith("D:/实例", true, false, { loader: "fabric", gameVersion: "1.20.1", loaderVersion: "0.16.0" });
   });
 
   it("待确认接受状态不沿用到新一轮或新实例", async () => {
@@ -970,13 +1315,13 @@ describe("生成服务端的线性流程", () => {
   });
   it("预检全部发现必须明确确认后才传后端令牌", async () => {
     vi.mocked(api.preflightDependencies).mockResolvedValueOnce({ token: "后端风险令牌", checked_mods: 1, findings: [
-      { kind: "unknown", severity: "warning", mod_id: "示例", file_name: "示例.jar", dependency_id: "前置", required_version: "特殊约束", actual_version: null, message: "需要人工核对的约束" },
+      { kind: "unknown", severity: "warning", mod_id: "示例", file_name: "示例.jar", dependency_id: "前置", required_version: { kind: "unknown", value: "特殊约束" }, actual_version: null, message: "需要人工核对的约束" },
     ] });
     await renderBuild();
     expandGenerate();
     fireEvent.click(screen.getByRole("button", { name: t("build.start") }));
     await waitFor(() => expect(screen.getByText("需要人工核对的约束")).toBeTruthy());
-    expect(api.preflightDependencies).toHaveBeenCalledWith("D:/实例", false, true);
+    expect(api.preflightDependencies).toHaveBeenCalledWith("D:/实例", false, true, { loader: "fabric", gameVersion: "1.20.1", loaderVersion: "0.16.0" });
     expect(startBuild).not.toHaveBeenCalled();
     expect(checkPath).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("checkbox", { name: t("dependency.confirm") }));
@@ -995,6 +1340,59 @@ describe("生成服务端的线性流程", () => {
     await update({ result: scan(0, { run_id: 99 }) });
     await act(async () => { 返回({ token: "旧令牌", checked_mods: 1, findings: [{ kind: "missing", severity: "error", mod_id: "旧", file_name: "旧.jar", dependency_id: "旧库", required_version: null, actual_version: null, message: "过期问题" }] }); });
     expect(screen.queryByText("过期问题")).toBeNull();
+    expect(startBuild).not.toHaveBeenCalled();
+  });
+
+  it("预检等待时高级规格过滤变化使旧意图作废", async () => {
+    const spec = { source: "配置", destination: "服务器配置", include: ["toml"], exclude: ["客户端"], recursive: true };
+    const config = useApp.getState().config!;
+    useApp.setState({ config: { ...config, server: { ...config.server, copy_specs: [spec] } } });
+    let finish!: (report: Awaited<ReturnType<typeof api.preflightDependencies>>) => void;
+    vi.mocked(api.preflightDependencies).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await renderBuild();
+    expandGenerate();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(finish).toBeDefined());
+    const updated = { ...spec, exclude: ["客户端", "本地备份"] };
+    await update({ config: { ...config, server: { ...config.server, copy_specs: [updated] } } });
+    await act(async () => { finish({ token: "旧意图", checked_mods: 1, findings: [] }); });
+    expect(startBuild).not.toHaveBeenCalled();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(startBuild).toHaveBeenCalledWith(expect.objectContaining({ copySpecs: [updated] })));
+  });
+
+  it("等待预检时可回看设置，返回依赖预检聚焦标题且不提交生成", async () => {
+    let 返回!: (value: Awaited<ReturnType<typeof api.preflightDependencies>>) => void;
+    vi.mocked(api.preflightDependencies).mockImplementationOnce(() => new Promise((resolve) => { 返回 = resolve; }));
+    await renderBuild();
+    expandGenerate();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(返回).toBeDefined());
+    fireEvent.click(stageButton(t("build.section.options")));
+    await act(async () => { 返回({ token: "等待确认", checked_mods: 1, findings: [
+      { kind: "needs-review", severity: "unknown", mod_id: "示例", file_name: "示例.jar", dependency_id: "库", required_version: null, actual_version: null, message: "仍需核对" },
+    ] }); });
+    expect(screen.queryByRole("checkbox", { name: t("dependency.confirm") })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t("dependency.review") }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: t("dependency.title") }));
+    expect(screen.getByRole("checkbox", { name: t("dependency.confirm") }).getAttribute("aria-checked")).toBe("false");
+    expect(startBuild).not.toHaveBeenCalled();
+  });
+
+  it("同一路径的选择版本变更也会作废已经确认的依赖报告", async () => {
+    vi.mocked(api.preflightDependencies).mockResolvedValue({ token: "选定版本令牌", checked_mods: 1, findings: [
+      { kind: "needs-review", severity: "warning", mod_id: "示例", file_name: "示例.jar", dependency_id: "库", required_version: null, actual_version: null, message: "仍需核对" },
+    ] });
+    await renderBuild();
+    expandGenerate();
+    fireEvent.click(generateButton());
+    fireEvent.click(await screen.findByRole("checkbox", { name: t("dependency.confirm") }));
+    const before = useApp.getState().clientInstance!;
+    await update({ clientInstance: { ...before, loader_version: "0.17.0" } });
+    expect(screen.queryByRole("checkbox", { name: t("dependency.confirm") })).toBeNull();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(api.preflightDependencies).toHaveBeenLastCalledWith("D:/实例", false, true, { loader: "fabric", gameVersion: "1.20.1", loaderVersion: "0.17.0" }));
+    expect((await screen.findByRole("checkbox", { name: t("dependency.confirm") })).getAttribute("aria-checked")).toBe("false");
     expect(startBuild).not.toHaveBeenCalled();
   });
 

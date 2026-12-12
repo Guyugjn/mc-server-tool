@@ -16,8 +16,8 @@
  * 占位符同样校验：
  *
  * ```ts
- * t("output.copied")              // ← 错误：缺 count
- * t("output.copied", { count: 3 })  // ← 正确
+ * t("notice.exported")              // ← 错误：缺 count
+ * t("notice.exported", { count: 3 })  // ← 正确
  * ```
  *
  * 这是抽文案时唯一可靠的保障。靠人工核对 500 多条不可能不漏。

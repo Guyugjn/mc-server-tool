@@ -27,6 +27,7 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  FileSearch,
   FolderOpen,
   PenLine,
   RefreshCw,
@@ -38,6 +39,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useDeferredValue,
   useEffect,
   useId,
   useLayoutEffect,
@@ -56,9 +58,8 @@ import {
   KV,
   Textarea,
 } from "./ui";
+import { SIDE_META, loaderLabel } from "../lib/ui-meta";
 import {
-  SIDE_META,
-  loaderLabel,
   needsAttention,
   primaryEvidence,
   type Evidence,
@@ -66,7 +67,8 @@ import {
   type OverrideScope,
   type SideRequirement,
 } from "../lib/types";
-import { filterProfiles, useApp, type SideFilter } from "../store/app";
+import { useApp, type SideFilter } from "../store/app";
+import { filterProfilesByTerms, profileSearchTerms, tallyProfiles } from "../store/selectors";
 import { useVisibleSelection } from "../store/visible-selection";
 import * as api from "../lib/bridge";
 import { IN_TAURI } from "../lib/bridge";
@@ -143,6 +145,7 @@ export function ResultsTable({
   const recheckPending = useApp((s) => s.recheckPending);
 
   const searchId = useId();
+  const searchHintId = useId();
   const filtersId = useId();
   const panelId = useId();
   const filterButtons = useRef<Array<HTMLButtonElement | null>>([]);
@@ -189,7 +192,7 @@ export function ResultsTable({
   //
   // 这里必须 memo：`live.filter(Boolean)` 在渲染体里每渲染一次就是一个
   // 新数组引用，直接塞进下面 `useMemo` 的依赖数组会让它**永远失效**——
-  // 后端每推一条 `scan-row`（几百个模组就是几百次）都会触发全量重算。
+  // 实时档案批量发布后再重算；没有档案或筛选变化时复用结果。
   const completedProfiles = scanning ? undefined : result?.profiles;
   const sourceRows = completedProfiles ?? live;
   const source = useMemo(
@@ -200,37 +203,27 @@ export function ResultsTable({
     () => scanning ? source : [...source].sort(byRequirementThenName),
     [source, scanning],
   );
-  const query = search.trim();
+  const deferredSearch = useDeferredValue(search);
+  const terms = useMemo(() => profileSearchTerms(deferredSearch), [deferredSearch]);
+  const query = terms.length > 0 ? deferredSearch.trim() : "";
+  const canClearSearch = search.length > 0;
 
   // 稳定过滤已排序结果；扫描中按原始索引，查询变化不触发重排。
   const rows = useMemo(() => {
-    const list = filterProfiles(orderedRows, filter, search);
+    const list = filterProfilesByTerms(orderedRows, filter, terms);
     return attentionOnly ? list.filter(needsAttention) : list;
-  }, [orderedRows, filter, search, attentionOnly]);
+  }, [orderedRows, filter, terms, attentionOnly]);
 
   // 统计基于当前列表，而不是最终汇总——扫描中数字也要实时变
   const counts = useMemo(() => {
-    let both = 0;
-    let client = 0;
-    let optional = 0;
-    let unresolved = 0;
-    for (const p of source) {
-      switch (p.verdict.requirement) {
-        case "both-sides":
-          both += 1;
-          break;
-        case "display-only":
-          client += 1;
-          break;
-        case "server-optional":
-          optional += 1;
-          break;
-        case "unresolved":
-          unresolved += 1;
-          break;
-      }
-    }
-    return { all: source.length, "both-sides": both, "display-only": client, "server-optional": optional, unresolved };
+    const tally = tallyProfiles(source);
+    return {
+      all: tally.total,
+      "both-sides": tally.bothSides,
+      "display-only": tally.displayOnly,
+      "server-optional": tally.serverOptional,
+      unresolved: tally.unresolved,
+    };
   }, [source]);
 
   /*
@@ -258,6 +251,13 @@ export function ResultsTable({
     setSearch("");
     setFilter("all");
     onAttentionOnlyChange?.(false);
+    document.getElementById(searchId)?.focus();
+  }
+
+  function clearSearch() {
+    setSearch("");
+    // 清空按钮可能随结果变化卸载，把焦点移到仍存在的搜索框。
+    document.getElementById(searchId)?.focus();
   }
 
   // 扫描刚开始、还没有任何行时不显示「没有匹配」——那时确实什么都还没到
@@ -269,13 +269,16 @@ export function ResultsTable({
   return (
     <div className="results-table flex min-h-0 min-w-0 flex-1 flex-col">
       {!scanning && result?.warnings && result.warnings.length > 0 && (
-        <div role="status" className="shrink-0 px-4 py-2">
+        <div className="classify-scan-warnings shrink-0 text-meta">
+          <p role="status" className="break-words font-medium text-unsure">{result.warnings[0]}</p>
+          {result.warnings.length > 1 && <details>
+          <summary className="cursor-pointer font-medium text-unsure">{t("results.scanWarnings", { count: result.warnings.length - 1 })}</summary>
           <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
-            <p className="font-medium">{t("results.scanWarnings")}</p>
             <ul className="list-inside list-disc break-words">
-              {result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+              {result.warnings.slice(1).map((warning, index) => <li key={index}>{warning}</li>)}
             </ul>
           </Callout>
+          </details>}
         </div>
       )}
       <div className="toolbar-row shrink-0 border-b border-hairline px-4 py-2">
@@ -308,11 +311,6 @@ export function ResultsTable({
                 >
                   {counts[f.id]}
                 </span>
-                {/*
-                  选中态：**只有下划线**，不再有背景块。
-                  原来选中项带 `bg-surface-hover` 实色块 + 下划线，
-                  一行四个 tab 里有一个被涂成灰块，像按下的按钮。
-                */}
                 <span
                   aria-hidden
                   className={clsx(
@@ -344,7 +342,13 @@ export function ResultsTable({
           </Button>
         )}
 
-        <div className="search-field ms-auto shrink-0">
+        <div className={clsx("search-field ms-auto shrink-0", compactEmpty && "classify-table-search")}>
+          {compactEmpty && <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+            <label htmlFor={searchId} className="text-meta font-medium text-ink">{t("table.searchLabel")}</label>
+            <span className="text-meta text-ink-muted tabular-nums" role="status">
+              {query && search === deferredSearch ? t("table.searchMatches", { count: rows.length }) : ""}
+            </span>
+          </div>}
           <Input
             id={searchId}
             dense
@@ -354,22 +358,23 @@ export function ResultsTable({
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t("table.searchPlaceholder")}
             title={t("table.searchHint")}
-            aria-label={t("table.searchPlaceholder")}
+            aria-label={compactEmpty ? undefined : t("table.searchPlaceholder")}
+            aria-describedby={compactEmpty ? searchHintId : undefined}
+            autoComplete="off"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || event.nativeEvent.isComposing || !canClearSearch) return;
+              event.preventDefault();
+              clearSearch();
+            }}
             // 有清除按钮时把右侧内边距让出来，否则长文本会跑到按钮底下
-            className={query.length > 0 ? "pr-9" : undefined}
+            className={canClearSearch ? "pr-9" : undefined}
             trailing={
-              query.length > 0 ? (
+              canClearSearch ? (
                 <button
                   type="button"
                   // 按下时不让焦点离开输入框：鼠标点清除后可以接着打字
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    setSearch("");
-                    // 按钮会随输入清空而卸载，焦点必须显式交回输入框
-                    requestAnimationFrame(() => {
-                      document.getElementById(searchId)?.focus();
-                    });
-                  }}
+                  onClick={clearSearch}
                   aria-label={t("common.clearSearch")}
                   title={t("common.clearSearch")}
                   className="flex size-6 items-center justify-center rounded-[var(--radius-control)] text-ink-faint transition-colors hover:bg-faint hover:text-ink"
@@ -379,6 +384,7 @@ export function ResultsTable({
               ) : undefined
             }
           />
+          {compactEmpty && <div id={searchHintId} className="sr-only">{t("table.searchHint")}</div>}
         </div>
       </div>
 
@@ -397,7 +403,7 @@ export function ResultsTable({
           <thead>
             <tr aria-rowindex={1}>
               {RESULT_COLUMNS.map(([column, label]) => (
-                <th key={column} scope="col">
+                <th key={column} scope="col" className={`results-cell-${column}`}>
                   <span className={column === "expand" ? "sr-only" : undefined}>{t(label)}</span>
                 </th>
               ))}
@@ -412,12 +418,15 @@ export function ResultsTable({
                   ) : source.length === 0 ? (
                     compactEmpty ? (
                       <div className="classify-results-empty">
-                        <p className="text-title font-medium">{t("table.empty.title")}</p>
-                        {(!result || result.cancelled || result.summary.total !== 0) && <p className="text-meta text-ink-muted">{t("table.empty.desc")}</p>}
+                        <span className="classify-empty-marker" aria-hidden="true"><FileSearch size={22} /></span>
+                        <div>
+                          <p className="text-title font-semibold">{t("table.empty.title")}</p>
+                          {(!result || result.cancelled || result.summary.total !== 0) && <p className="mt-1 text-meta text-ink-muted">{t("table.empty.desc")}</p>}
+                        </div>
                       </div>
                     ) : <LauncherEmptyState title={t("table.empty.title")} description={t("table.empty.desc")} />
                   ) : (
-                    <NoMatchState query={query} filtered={filter !== "all" || attentionOnly} filterLabel={filterLabel} onClearSearch={() => setSearch("")} onViewAll={clearAll} />
+                    <NoMatchState query={query} filtered={filter !== "all" || attentionOnly} filterLabel={filterLabel} onClearSearch={clearSearch} onViewAll={clearAll} />
                   )}
                 </td>
               </tr>
@@ -437,6 +446,7 @@ export function ResultsTable({
                 rowPy={rowPy}
                 rowIndex={windowed ? windowed.start + index : index}
                 measureRow={windowed?.measureRow}
+                showShortcuts={!compactEmpty}
               />
             ))}
             {windowed && windowed.padBottom > 0 && (
@@ -715,7 +725,7 @@ function NoMatchState({
       description={description}
       compact
       action={
-        <div className={`mt-1 flex items-center gap-2 ${query.length > 0 ? "button-group-surface" : ""}`}>
+        <div className={`mt-1 flex flex-wrap items-center justify-center gap-2 ${query.length > 0 ? "button-group-surface" : ""}`}>
           {query.length > 0 && (
             <Button size="sm" variant="secondary" onClick={onClearSearch}>
               {t("common.clearSearch")}
@@ -756,6 +766,7 @@ const Row = memo(function Row({
   rowPy,
   rowIndex,
   measureRow,
+  showShortcuts,
 }: {
   profile: ModProfile;
   scanning: boolean;
@@ -764,6 +775,7 @@ const Row = memo(function Row({
   rowPy: string;
   rowIndex: number;
   measureRow?: (element: HTMLTableRowElement | null) => void;
+  showShortcuts: boolean;
 }) {
   const meta = SIDE_META[profile.verdict.requirement];
   const evidence = primaryEvidence(profile);
@@ -859,7 +871,7 @@ const Row = memo(function Row({
               </span>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
+          {showShortcuts && <div className="flex shrink-0 items-center gap-0.5" onClick={(event) => event.stopPropagation()}>
             <button
               type="button"
               disabled={!IN_TAURI}
@@ -880,16 +892,16 @@ const Row = memo(function Row({
             >
               <Search size={14} aria-hidden />
             </button>
-          </div>
+          </div>}
         </div>
       </td>
       <td className={rowPy}>
         <Badge tone={tone} dot className="whitespace-nowrap">{meta.label()}</Badge>
       </td>
-      <td className={rowPy}>
+      <td className={`results-cell-reason ${rowPy}`}>
         <p className="truncate text-ink-muted" title={reason}>{reason}</p>
       </td>
-      <td className={rowPy}>
+      <td className={`results-cell-source ${rowPy}`}>
         {evidence ? (
           <span className="results-source flex min-w-0 items-center gap-1.5">
             <span className="truncate text-ink-muted" title={evidence.provider_label}>{evidence.provider_label}</span>
@@ -1222,17 +1234,18 @@ export function DetailPanel({
         exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
         transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
       >
-        <div className="flex shrink-0 items-start gap-3 border-b border-hairline px-5 py-3.5">
+        <div className="classify-detail-header flex shrink-0 items-start gap-3 border-b border-hairline">
           <div className="min-w-0 flex-1">
             <h2
               id={headingId}
               ref={headingRef}
               tabIndex={-1}
-              className="truncate text-title font-semibold text-ink focus:outline-none"
+              className="classify-detail-name text-title font-semibold text-ink focus:outline-none"
+              title={modDisplayName(profile)}
             >
               {modDisplayName(profile)}
             </h2>
-            <p className="truncate font-mono text-micro text-ink-faint">
+            <p className="truncate font-mono text-micro text-ink-faint" title={profile.file_name}>
               {profile.file_name}
             </p>
           </div>
@@ -1255,12 +1268,12 @@ export function DetailPanel({
          * 它是 flex 子项，少了 `min-h-0` 会被内容撑高、
          * 把 `max-h-full` 顶破，头部的关闭按钮被推出视口。
          */}
-        <div className="detail-modal-body min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="detail-modal-body min-h-0 flex-1 overflow-y-auto">
           <div className="detail-modal-grid">
             {/* ── 左列：结论 + 改判 + 操作 ── */}
             <div className="space-y-4">
               {/* 结论：不带分区标题，它就是正文开头 */}
-              <section className="space-y-2">
+              <section className="classify-detail-decision space-y-2" data-verdict={profile.verdict.requirement}>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={tone} dot>
                     {meta.label()}
@@ -1314,7 +1327,7 @@ export function DetailPanel({
               </select>
               <p className="text-micro leading-relaxed text-ink-faint">{t("detail.overrideScopeHint")}</p>
             </div>
-            <div className="button-group-surface flex w-fit max-w-full flex-wrap gap-1.5">
+            <div className="classify-detail-override button-group-surface flex w-fit max-w-full flex-wrap gap-1.5">
               {(
                 ["both-sides", "display-only", "server-optional", "unresolved"] as SideRequirement[]
               ).map((req) => {
@@ -1389,7 +1402,7 @@ export function DetailPanel({
         {/* ── 3. 快捷操作 ── */}
         {IN_TAURI && (
           <PanelSection icon={<Zap size={12} />} title={t("detail.section.actions")}>
-            <div className="button-group-surface grid grid-cols-2 gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <Button
                 size="sm"
                 variant="secondary"
@@ -1408,6 +1421,16 @@ export function DetailPanel({
               >
                 {copied ? t("notice.copiedFileName") : t("common.copyFileName")}
               </Button>
+              <Button size="sm" variant="ghost" icon={<Copy size={12} aria-hidden />}
+                title={t("table.action.copyName", { name: modDisplayName(profile) })}
+                onClick={() => void useApp.getState().copyText(modDisplayName(profile))}>
+                {t("detail.copyModName")}
+              </Button>
+              <Button size="sm" variant="ghost" icon={<Search size={12} aria-hidden />}
+                title={t("table.action.searchMcmod", { name: modDisplayName(profile) })}
+                onClick={() => void searchMcmod(modDisplayName(profile))}>
+                {t("detail.searchMcmod")}
+              </Button>
             </div>
           </PanelSection>
         )}
@@ -1418,10 +1441,7 @@ export function DetailPanel({
             ⚠ 证据块归右列：它们是最长的文本，右列在 720px 宽度下
             有约 330px，比原来的 336px 窄条**反而更宽**（因为左列只放短控件）。
             这是两列布局相对单列窄条的核心收益。 */}
-        {(profile.verdict.supporting.length > 0 ||
-          profile.verdict.dissenting.length > 0 ||
-          profile.verdict.inconclusive.length > 0) && (
-          <div className="space-y-4">
+          <div className="classify-detail-references space-y-4">
             {profile.verdict.supporting.length > 0 && (
               <PanelSection
                 icon={<Check size={12} />}
@@ -1456,9 +1476,6 @@ export function DetailPanel({
                 ))}
               </PanelSection>
             )}
-          </div>
-        )}
-
         {/* ── 5. 元数据 ── */}
         <PanelSection icon={<FileText size={12} />} title={t("detail.section.meta")}>
           <KV label={t("detail.kv.loader")} value={loaderLabel(profile.loader)} />
@@ -1530,6 +1547,7 @@ export function DetailPanel({
             </div>
           )}
         </PanelSection>
+          </div>
 
         {/* ── 6. 路径 ──
             ⚠ 路径**跨满两列**：它是单行字符串，放进单列会被 `break-all`
@@ -1566,8 +1584,8 @@ function PanelSection({
   children: React.ReactNode;
 }) {
   return (
-    <section className="space-y-1.5">
-      <h3 className="flex items-center gap-1.5 text-micro font-semibold text-ink-faint">
+    <section className="classify-detail-section space-y-1.5">
+      <h3 className="flex items-center gap-1.5 text-meta font-semibold text-ink">
         <span aria-hidden className="flex shrink-0 opacity-80">
           {icon}
         </span>
@@ -1597,11 +1615,11 @@ function EvidenceItem({
     // 与卡片同色，证据块会「融进」详情面板里，看不出是一条独立证据。
     <div
       className={clsx(
-        "rounded-r-[var(--radius-control)] border-l-2 bg-faint py-1.5 pr-2 pl-2.5",
+        "classify-detail-evidence rounded-r-[var(--radius-control)] border-l-2 bg-faint py-1.5 pr-2 pl-2.5",
         border,
       )}
     >
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-meta font-medium text-ink">{evidence.provider_label}</span>
         <ConfidenceTag confidence={evidence.confidence} />
         {evidence.elapsed_ms > 0 && (

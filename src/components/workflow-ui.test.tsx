@@ -39,6 +39,18 @@ describe("流程共享控件", () => {
     expect(进度.firstElementChild?.classList.contains("ui-progress-value")).toBe(true);
   });
 
+  it("生成只显示本阶段百分比，停止中不再展示旧阶段数值", () => {
+    const state: TaskState = { ...任务, status: "running", percent: 100, progressLabel: "安装器下载进度" };
+    const { rerender } = render(<TaskBar task={state} title="生成服务端" stageAsTitle />);
+    expect(screen.getByText("本阶段 100%")).toBeTruthy();
+    const progress = screen.getByRole("progressbar", { name: "安装器下载进度" });
+    expect(progress.getAttribute("aria-valuenow")).toBe("100");
+    rerender(<TaskBar task={{ ...state, status: "cancelling" }} title="生成服务端" stageAsTitle />);
+    expect(screen.getByRole("progressbar", { name: "生成服务端" })).toBe(progress);
+    expect(progress.getAttribute("aria-valuenow")).toBeNull();
+    expect(screen.queryByText("本阶段 100%")).toBeNull();
+  });
+
   it("任务失败原因完整换行显示，重试入口保持可用", () => {
     const 重试 = vi.fn();
     render(<TaskBar task={任务} title="生成服务端" onRetry={重试} />);

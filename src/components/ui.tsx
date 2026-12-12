@@ -15,7 +15,6 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  ChevronRight,
   FileText,
   FolderOpen,
   RotateCcw,
@@ -38,9 +37,8 @@ import type {
 } from "react";
 import { cn } from "../lib/cn";
 import { 淡入, 滑入提示, 选变体 } from "../lib/motion";
-import { 数字跳动 } from "./motion";
 import { t } from "../i18n";
-import { CONFIDENCE_META } from "../lib/types";
+import { CONFIDENCE_META } from "../lib/ui-meta";
 import type { Confidence, Notice, TaskState } from "../lib/types";
 
 /* ───────────────────────── 按钮 ───────────────────────── */
@@ -48,6 +46,7 @@ import type { Confidence, Notice, TaskState } from "../lib/types";
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "soft";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  ref?: Ref<HTMLButtonElement>;
   variant?: ButtonVariant;
   size?: "sm" | "md" | "lg";
   icon?: ReactNode;
@@ -119,10 +118,12 @@ export function Button({
 
   return (
     <button
+      type="button"
       {...rest}
       disabled={isDisabled}
+      aria-busy={loading || rest["aria-busy"]}
       title={showReason ? disabledReason : title}
-      aria-describedby={showReason ? reasonId : rest["aria-describedby"]}
+      aria-describedby={[rest["aria-describedby"], showReason && reasonId].filter(Boolean).join(" ") || undefined}
       data-variant={variant}
       className={cn("ui-button", buttonVariants({ variant, size }), full && "w-full", className)}
     >
@@ -183,6 +184,7 @@ export function IconButton({
 }) {
   return (
     <button
+      type="button"
       {...rest}
       aria-label={label}
       title={label}
@@ -196,16 +198,7 @@ export function IconButton({
       className={cn(
         "ui-icon-button inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)]",
         "transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40",
-        /*
-         * ⚠ 悬停底色改用 `bg-faint` 而不是 `bg-surface-hover`。
-         * `--color-surface-hover` 是一档**实色**（#232326 / #eef1f6），
-         * 压在半透明卡片上会形成一块突兀的深色方块；
-         * `faint` 是白色低透明度，在任何表面色上都是「亮一档」，
-         * 与图标按钮的轻量语义一致。
-         */
-        active
-          ? "bg-brand-solid/15 text-brand-solid"
-          : "text-ink-faint hover:bg-faint-strong hover:text-ink",
+        "text-ink",
         className,
       )}
     >
@@ -379,11 +372,7 @@ export function Textarea({
  * 内部是 Radix Switch：空格/回车切换、Tab 可达、role="switch" 与
  * aria-checked 由原语维护，不需要手工对齐。视觉用 `data-[state=checked]` 驱动。
  *
- * ── 这一版的形态 ──
- * - 轨道**无描边**（原来带 `border border-line-strong`，在深色底上是一圈灰框）；
- * - OFF 态用极淡底色（`bg-faint-strong`）而不是实心灰，避免在设置页里
- *   一列开关看起来像一排小方块；
- * - ON 态用主色实心，Thumb 纯白 + 一点投影——两种状态的亮度差足够一眼分辨。
+ * 关闭时为轮廓轨道；开启时滑钮右移，反色轨道随皮肤着色。
  *
  * ⚠ 热区仍是 38×22 的视觉尺寸，但外层由 `SwitchField` 负责「整行可点」，
  * 不要把这里放大去凑热区（那会让设置页的行高失控）。
@@ -406,15 +395,13 @@ export function Switch({
       disabled={disabled}
       aria-label={label}
       className={cn(
-        "relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors duration-200",
-        "bg-faint-strong",
+        "ui-switch relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors duration-200",
         "disabled:cursor-not-allowed disabled:opacity-45",
-        "data-[state=checked]:bg-brand-solid",
       )}
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          "absolute top-1/2 left-[3px] size-[16px] -translate-y-1/2 rounded-full bg-white",
+          "ui-switch-thumb absolute top-1/2 left-[2px] size-[16px] -translate-y-1/2 rounded-full",
           "transition-transform duration-200 ease-out",
           "data-[state=checked]:translate-x-[16px]",
         )}
@@ -465,14 +452,8 @@ export function Checkbox({
         onCheckedChange={(v) => onChange(v === true)}
         disabled={disabled}
         className={cn(
-          "mt-0.5 flex size-[15px] shrink-0 items-center justify-center rounded-[4px]",
-          "border transition-all duration-150",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-solid/40 focus-visible:ring-offset-1",
-          "disabled:cursor-not-allowed",
-          "data-[state=checked]:border-brand-solid data-[state=checked]:bg-brand-solid data-[state=checked]:text-brand-ink",
-          // 未选中：极淡白底 + 描边。⚠ 不要用 `bg-surface-raised`——
-          // 它在玻璃模式下与卡片同色，勾选框会「陷进」卡片里看不见。
-          "data-[state=unchecked]:border-line-strong data-[state=unchecked]:bg-faint",
+          "ui-checkbox mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px]",
+          "transition-colors duration-150 disabled:cursor-not-allowed",
         )}
       >
         <CheckboxPrimitive.Indicator>
@@ -548,16 +529,13 @@ export function Radio({
       <span
         aria-hidden
         className={cn(
-          "mt-[3px] flex size-[15px] shrink-0 items-center justify-center rounded-full",
-          "border transition-all duration-150",
-          "peer-focus-visible:ring-2 peer-focus-visible:ring-brand-solid/40 peer-focus-visible:ring-offset-1",
-          checked ? "border-brand-solid" : "border-line-strong",
+          "ui-radio-mark mt-[3px] flex size-4 shrink-0 items-center justify-center rounded-full",
         )}
       >
         {/* 内圈用动画放大，点下去有反馈 */}
         <span
           className={cn(
-            "size-[7px] rounded-full bg-brand-solid transition-transform duration-150",
+            "size-2 rounded-full transition-transform duration-150",
             checked ? "scale-100" : "scale-0",
           )}
         />
@@ -994,188 +972,6 @@ export function ProgressBar({
   );
 }
 
-
-/* ───────────────────────── 指标卡 ───────────────────────── */
-
-/**
- * 指标卡。
- *
- * 结果页最重要的四个数字就在这里。
- *
- * ── 这一版重做：从「长条砖块」变成有主次层级的独立模块 ──
- *
- * 旧形态：`h-24`（96px 固定高）的横向砖块，内部三行挤在 96px 里，
- * 数字 22px、标签 11px，四张卡铺满整行——看起来像后台的 KPI 长条。
- *
- * 新形态（纵向三段，主次分明）：
- *   ┌──────────────────┐
- *   │ 总模组数          │  11px / 低透明度标签
- *   │ 128              │  30px / 700 超大数字
- *   │ 用时 12.4 秒       │  11px / 辅助信息
- *   └──────────────────┘
- * 高度不再写死 96px，由内容 + `p-4` 撑开；四张卡在 grid 里等高（`h-full`），
- * 所以「数字位数变化导致卡片高低不齐」这件事由 grid 的 `items-stretch` 兜住，
- * 不再需要「透明占位符」那套补丁。
- *
- * 左侧 2px 状态色条：用 `::before`（`.stat-accent`）而不是 `border-left`——
- * border 会改变内容盒宽度，四张卡里有一张被选中时数字会挪 2px。
- *
- * 强调色的使用边界：**只作用于色条与图标**，不染数字、不染底色。
- * 数字被染色后对比度掉一档，而「读数字」才是这里唯一重要的任务。
- *
- * 可点击时必须是 `<button>`：Enter / Space、焦点环、屏幕阅读器语义都是
- * 原生给的，`div + onClick` 要自己补且总会漏。
- */
-export function Stat({
-  label,
-  value,
-  hint,
-  tone,
-  onClick,
-  active,
-  icon,
-}: {
-  label: string;
-  value: string | number;
-  hint?: string;
-  tone?: Tone;
-  onClick?: () => void;
-  active?: boolean;
-  /** 可选的左上角图标。只表达分类，不承担唯一识别职责 */
-  icon?: ReactNode;
-}) {
-  const toneKey = tone ?? "neutral";
-
-  // 图标色：分类色的低透明度版本，够认出类别又不抢数字
-  const iconTone = {
-    keep: "text-keep/70",
-    drop: "text-drop/70",
-    unsure: "text-unsure/70",
-    danger: "text-danger/70",
-    brand: "text-brand-solid/70",
-    neutral: "text-ink-faint",
-  }[toneKey];
-
-  /*
-   * 选中态：**只让圆点变实、标签变白**，不加底色块。
-   *
-   * 旧实现是「整块提亮 + 左侧色条加粗」，在无框排版里会变成一块
-   * 突兀的灰方块。现在用「圆点实心 / 空心」表达选中——
-   * 这是无框设计里最轻、也最不容易误读的方式。
-   */
-  const dotTone = {
-    keep: "bg-keep",
-    drop: "bg-drop",
-    unsure: "bg-unsure",
-    danger: "bg-danger",
-    brand: "bg-brand-solid",
-    neutral: "bg-ink-faint",
-  }[toneKey];
-
-  /*
-   * 选中态：**整张卡提亮 + 左侧色条**。
-   *
-   * ⚠ 第十三轮把「无底色纯排版」改回「有底色的卡片」。
-   * 上一版把统计卡的底色、边框、圆角全部去掉，理由是「去容器化」。
-   * 但那是**在纯色面板上**看起来还行；一旦面板半透明、下面有壁纸，
-   * 四组数字就直接浮在照片上——没有边界就没有「一组指标」的读法。
-   *
-   * ── 第十七轮：再收一档，目标是「一行放得下四个」 ──
-   * 用户第一次说「太大了」，我把数字 30→22、内边距 14/12→12/8，
-   * 卡高约 100px→70px。他接着说「还是太大了，完全可以一行就放下这 4 个」——
-   * 那句话的真正含义是**排布变成了 2×2**（`.stats-grid` 在 1280 以下
-   * 强制 2 列），不是卡片本身还想再小。
-   *
-   * 所以这一轮做了两件事：
-   * 1. `.stats-grid` 默认 4 列（见 styles.css），这是主因；
-   * 2. 卡片再从 70px 收到约 60px，让四列并排时更紧凑。
-   *
-   * ⚠ 三行结构**一行都不删**：标签行给出「这是什么」，
-   * 数字给出「多少」，辅助行给出「耗时/口径」。少一行就不是指标卡了。
-   */
-  const shared = cn(
-    "group relative flex h-full w-full min-w-0 flex-col overflow-hidden rounded-[var(--radius-card)] px-2.5 py-1.5",
-    "bg-faint transition-colors duration-150",
-    "border border-hairline",
-    onClick && "hover:bg-faint-strong",
-    active && "bg-faint-strong",
-  );
-
-  const body = (
-    <>
-      {/*
-        第一行：状态圆点 + 标签。
-        圆点与左侧色条并存：圆点标识「这一卡是哪一类」，色条标识「当前选中」。
-        ⚠ 色条用 `.stat-accent` 的绝对定位方式（::before 的等价物），
-        不占布局，切换筛选时数字不会横向跳动。
-      */}
-      <span
-        aria-hidden
-        className={cn(
-          "stat-accent transition-opacity duration-150",
-          dotTone,
-          active ? "opacity-100" : "opacity-0",
-        )}
-      />
-      <span className="flex items-center gap-1.5">
-        <span
-          aria-hidden
-          className={cn(
-            "size-1.5 shrink-0 rounded-full transition-opacity duration-150",
-            dotTone,
-            active ? "opacity-100" : "opacity-60",
-          )}
-        />
-        <span className="truncate text-micro leading-none font-medium text-ink-faint">
-          {label}
-        </span>
-        {icon && <span className={cn("ml-auto flex shrink-0", iconTone)}>{icon}</span>}
-      </span>
-
-      {/*
-        第二行：数字。等宽 + 固定行高，位数变化不推动任何东西。
-
-        ── 数字更新时给一点反馈 ──
-        扫描/筛选过程中这些数字会变（选中某个分类时尤其频繁）。
-        原来它只是「文字变了」，用户扫一眼卡片时很难注意到
-        「这个数字刚才是 35，现在是 128」。
-
-        现在变化时做一个 2px 的上浮落定（`key` 换成数值即重新播放）。
-        ⚠ 幅度刻意只有 2px、时长 120ms：这是「提示值更新了」，
-        不是「让数字跳动起来」——后者在数据工具里会被读成「还在变」。
-        ⚠ 不做 0→目标值的计数动画，理由同上：那会让人误读数据。
-      */}
-      <span className="mt-1 font-mono text-stat leading-none font-bold tracking-tight text-ink tabular-nums">
-        <数字跳动 value={value}>{value}</数字跳动>
-      </span>
-
-      {/*
-        第三行：辅助信息。**永远渲染**。
-        缺省时放一个不可见占位符而不是直接不渲染——少一行就是 11px 的高度差。
-        虽然 grid 会等高，但卡片内部的内容基线会跳，四张卡读起来不齐。
-      */}
-      <span className="mt-auto truncate pt-1 text-micro leading-none text-ink-faint">
-        {hint ?? "\u00A0"}
-      </span>
-    </>
-  );
-
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        aria-pressed={Boolean(active)}
-        className={shared}
-      >
-        {body}
-      </button>
-    );
-  }
-
-  return <div className={shared}>{body}</div>;
-}
-
 /* ───────────────────────── 任务状态条 ───────────────────────── */
 
 const TASK_LOOK: Record<TaskState["status"], { dot: string; bar: "brand" | "keep" | "unsure" }> = {
@@ -1212,11 +1008,13 @@ export function TaskBar({
   onOpenDir,
   className,
   progressContent,
+  stageAsTitle = false,
 }: {
   task: TaskState;
   /** 标题，如「扫描」 */
   title: string;
   progressContent?: ReactNode;
+  stageAsTitle?: boolean;
   onCancel?: () => void;
   onRetry?: () => void;
   onViewLog?: () => void;
@@ -1224,13 +1022,15 @@ export function TaskBar({
   className?: string;
 }) {
   const look = TASK_LOOK[task.status];
-  const { status, stage, percent, current, error, done, total } = task;
+  const { status, stage, percent, progressLabel, current, error, done, total } = task;
+  const value = (status === "cancelling" && stageAsTitle) || percent === null || !Number.isFinite(percent)
+    ? null : Math.max(0, Math.min(100, Math.round(percent)));
 
   /* ── 主标题文案：按状态换同一行，不新增行高 ── */
   let headline: string;
   switch (status) {
     case "running":
-      headline = progressContent ? stage || title
+      headline = progressContent || stageAsTitle ? stage || title
         : total > 0 ? t("task.completedCount", { title, done, total }) : title;
       break;
     case "cancelling":
@@ -1240,7 +1040,7 @@ export function TaskBar({
       headline = stage || title;
       break;
     case "cancelled":
-      headline = t("task.cancelled", { count: done });
+      headline = stageAsTitle ? t("task.warning.cancelled") : t("task.cancelled", { count: done });
       break;
     case "failed":
       headline = error ?? t("task.failed", { title });
@@ -1250,7 +1050,7 @@ export function TaskBar({
   }
 
   /* 第二行：阶段 / 当前对象。运行中才显示，其余状态合并进主标题 */
-  const subline = status === "running" ? current ?? stage : null;
+  const subline = status === "running" ? current ?? (stageAsTitle ? null : stage) : null;
 
   const showBar = status === "running" || status === "cancelling";
 
@@ -1281,7 +1081,7 @@ export function TaskBar({
         <p
           className={cn(
             "min-w-0 flex-1 text-meta font-medium",
-            failed ? "whitespace-pre-wrap break-words text-danger" : "truncate text-ink",
+            failed ? "whitespace-pre-wrap break-words text-danger" : stageAsTitle ? "wrap-anywhere text-ink" : "truncate text-ink",
           )}
           title={headline}
         >
@@ -1309,16 +1109,17 @@ export function TaskBar({
 
       {progressContent ?? (
         <>
-          <p className="mt-1 h-4 truncate text-micro leading-4 text-ink-muted">
+          {(!stageAsTitle || subline !== null) && <p className="mt-1 h-4 truncate text-micro leading-4 text-ink-muted">
             {subline ?? "\u00A0"}
-          </p>
+          </p>}
           {showBar && (
             <div className="mt-1.5 flex items-center gap-2.5">
               <div className="min-w-0 flex-1">
-                <ProgressBar value={percent} label={title} tone={look.bar} active={status === "running"} />
+                <ProgressBar value={value} label={progressLabel && status === "running" ? progressLabel : title}
+                  tone={look.bar} height={stageAsTitle ? 9 : undefined} active={status === "running" || (stageAsTitle && status === "cancelling")} />
               </div>
-              <span className="w-9 shrink-0 text-right font-mono text-micro text-ink-faint tabular-nums">
-                {percent === null ? t("common.dash") : t("task.percentValue", { percent: Math.round(percent) })}
+              <span aria-hidden="true" className={cn("shrink-0 text-right font-mono text-micro text-ink-faint tabular-nums", stageAsTitle ? "min-w-[8ch]" : "w-9")}>
+                {value === null ? t("common.dash") : t(progressLabel ? "bstage.phasePercent" : "task.percentValue", { percent: value })}
               </span>
             </div>
           )}
@@ -1668,6 +1469,7 @@ export function SliderField({
             />
           )}
           <Slider
+            label={label}
             value={value}
             min={min}
             max={max}
@@ -1860,6 +1662,7 @@ export function HelpHint({ text }: { text: string }) {
  * 对外仍是受控单值：value / min / max / step / onChange。
  */
 export function Slider({
+  label,
   value,
   min,
   max,
@@ -1867,6 +1670,7 @@ export function Slider({
   onChange,
   disabled,
 }: {
+  label?: string;
   value: number;
   min: number;
   max: number;
@@ -1891,27 +1695,12 @@ export function Slider({
         "data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
       )}
     >
-      {/*
-        轨道：**加粗到 6px**。
-        原来 1.5px（h-1.5）在深色半透明卡片上细得像一条发丝，
-        鼠标要瞄一下才知道往哪拖；加粗之后轨道本身就是一个明确的可操作区。
-      */}
-      <SliderPrimitive.Track className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-faint-strong">
-        <SliderPrimitive.Range className="absolute h-full rounded-full bg-brand-solid" />
+      <SliderPrimitive.Track className="ui-slider-track relative h-1.5 w-full grow overflow-hidden rounded-full">
+        <SliderPrimitive.Range className="ui-slider-range absolute h-full rounded-full" />
       </SliderPrimitive.Track>
-      {/*
-        Thumb：带白边的小圆点。
-        原来是 14px 实心紫块 + 2px 紫描边——在紫色轨道上几乎融成一体。
-        现在：14px 白色圆点 + 2px 主题色描边，深色底上像一颗亮着的小灯，
-        拖到哪一眼可见。
-      */}
       <SliderPrimitive.Thumb
-        className={cn(
-          "block size-3.5 rounded-full border-2 border-brand-solid bg-white",
-          "transition-colors duration-120 hover:border-ink",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-solid/50 focus-visible:ring-offset-1",
-          "disabled:pointer-events-none",
-        )}
+        aria-label={label}
+        className="ui-slider-thumb block size-3.5 rounded-full disabled:pointer-events-none"
       />
     </SliderPrimitive.Root>
   );
@@ -1943,57 +1732,5 @@ export function KV({
         {value}
       </span>
     </div>
-  );
-}
-
-/* ───────────────────────── 折叠区 ───────────────────────── */
-
-/**
- * 折叠区。
- *
- * 展开箭头用 `ChevronRight size={12}`：行内文字旁的图标统一 12 档。
- * 原先是一个手写的 `<svg className="size-2.5">`（10px），
- * 既不在三档尺寸内，也与全站 lucide 图标的线宽对不上。
- */
-export function Collapse({
-  title,
-  children,
-  defaultOpen,
-  badge,
-}: {
-  title: string;
-  children: ReactNode;
-  defaultOpen?: boolean;
-  badge?: ReactNode;
-}) {
-  /*
-   * ⚠ 保持原生 `<details>`，**不换成受控组件 + motion 的 height 动画**。
-   *
-   * 理由：`<details>` 的展开/收起是浏览器的原生行为，它自带
-   * 键盘可达（Enter / Space）、自带 `open` 语义、自带「Ctrl+F 能找到
-   * 折叠里的内容」——换成受控 div 之后这三样都要自己补，且总会漏一样。
-   *
-   * 这里只增强**箭头**：它现在会随展开平滑旋转 90°（CSS transition，
-   * 已有）。内容本身的展开仍然是瞬时的——这是有意的取舍：
-   * 折叠区里放的是「补充信息」，用户点开就是要立刻看，
-   * 让他等 180ms 看一段高度增长反而更慢。
-   */
-  return (
-    <details open={defaultOpen} className="group">
-      <summary
-        className={cn(
-          "flex cursor-pointer list-none items-center gap-1.5 py-1.5",
-          "text-meta font-medium text-ink-muted transition-colors hover:text-ink",
-        )}
-      >
-        <ChevronRight
-          size={12}
-          className="shrink-0 transition-transform duration-200 group-open:rotate-90"
-        />
-        {title}
-        {badge}
-      </summary>
-      <div className="anim-page mt-1.5">{children}</div>
-    </details>
   );
 }

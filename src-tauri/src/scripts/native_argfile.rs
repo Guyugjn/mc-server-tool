@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::diagnostic_names::JVM_ARGS_NAME;
+
 /// 一轮启动独占的系统编码副本；UTF-8 权威文件始终不修改。
 pub(crate) struct NativeArgfile {
     path: PathBuf,
@@ -48,7 +50,7 @@ pub(crate) async fn prepare(java: &Path, directory: &Path) -> Result<NativeArgfi
         path: directory.join(&name),
         name,
     };
-    let source = directory.join("user_jvm_args.txt");
+    let source = directory.join(JVM_ARGS_NAME);
     let text = tokio::fs::read_to_string(&source)
         .await
         .map_err(|error| format!("准备 Java 参数文件失败：无法读取 UTF-8 参数文件：{error}"))?;
@@ -81,7 +83,7 @@ pub(crate) async fn prepare(java: &Path, directory: &Path) -> Result<NativeArgfi
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", &code])
         .env("MCST_JAVA", java)
-        .env("MCST_SOURCE", directory.join("user_jvm_args.txt"))
+        .env("MCST_SOURCE", &source)
         .env("MCST_TARGET", &temporary.path)
         .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())

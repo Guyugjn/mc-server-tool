@@ -13,8 +13,8 @@
 //!    轮询，写日志走 tokio 的文件句柄。不起 std 线程，也不做阻塞读。
 //! 3. **日志有上限。** 服务端进入报错循环能在几秒里刷出几十 MB。到上限就停止
 //!    追加，但**仍然继续读**——不写盘不等于不再观察，判定还要靠后面的行。
-//! 4. **验证与正式监听分离。** 启动前临时换入本机验证属性；确认进程已回收后恢复正式属性。
-//!    这里只限制 Minecraft 自带监听，不限制模组的网络访问。
+//! 4. **验证沿用正式监听。** 使用正式 `server.properties` 的监听地址和端口，不强制本机回环。
+//!    实际可达范围取决于监听配置、防火墙、网络和第三方模组。
 //!
 //! 判定原则是**宁可报失败，不可假报成功**：没看到完成标志就不算起来；进程
 //! 提前退出时把退出码和日志路径一起交出去，而不是猜。
@@ -22,7 +22,7 @@
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -33,10 +33,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, mpsc};
 
+pub(crate) use crate::diagnostic_names::RECOVERY_NAME;
+use crate::diagnostic_names::{
+    EULA_NAME, JVM_ARGS_NAME, OBSERVATION_NAME, SERVER_PROPERTIES_NAME, VALIDATION_LOG_NAME,
+    VARIABLES_NAME,
+};
 use crate::installer::RuntimeLaunch;
+use crate::scan_files::ScanDirectory;
 
-/// 每次验证生成独立日志与观察记录，历史轮次不共享写入额度。
-const LOG_NAME: &str = "启动验证日志";
 static ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 本轮验证的用途，不代表增加启动次数。
@@ -47,7 +51,7 @@ pub enum LaunchPhase {
     Verification,
 }
 
-/// 本轮进程结束的结构化原因。
+/// 本轮尝试在启动前或进程结束时的结构化结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminationReason {
@@ -130,7 +134,7 @@ pub struct LaunchOutcome {
     /// 为 true 时，输出目录里可能有尚未落盘的世界数据。上层应当把它
     /// 写进构建警告里，而不是当成一次干净的验证。
     pub forced_stop: bool,
-    /// 完整启停日志的路径，失败时直接展示给用户
+    /// 完整启停日志；没有可用的游戏输出时为空。
     pub log_path: String,
     /// 服务端业务失败（未就绪退出、超时或无法正常关停）；取消和基础设施错误仍返回 Err。
     pub failure: Option<String>,
@@ -181,15 +185,25 @@ impl From<String> for LaunchError {
 /// `cancel` 与 `progress` 都是同步回调：前者每 250 毫秒问一次，后者每条日志调
 /// 一次。两个都不进后台线程，调用方可以放心传闭包。
 /// 缺省预算用于生产；测试可缩短等待，但不替换进程监督与日志链路。
+pub(crate) struct LaunchVerification<'a> {
+    pub wait_for_done: bool,
+    pub budget: Option<Duration>,
+    pub expected_mods: &'a std::collections::BTreeMap<String, String>,
+}
+
 pub(crate) async fn run_once_with_budget(
     java: &Path,
     out_dir: &Path,
     launch: &RuntimeLaunch,
-    wait_for_done: bool,
     cancel: &(dyn Fn() -> bool + Send + Sync),
     progress: &(dyn Fn(&str) + Send + Sync),
-    budget: Option<Duration>,
+    verification: LaunchVerification<'_>,
 ) -> Result<LaunchOutcome, LaunchError> {
+    let LaunchVerification {
+        wait_for_done,
+        budget,
+        expected_mods,
+    } = verification;
     if !out_dir.is_dir() {
         return Err(LaunchError::Failed(format!(
             "服务端目录不存在：{}。下一步：先完成前面的构建步骤，再重试验证。",
@@ -197,18 +211,6 @@ pub(crate) async fn run_once_with_budget(
         )));
     }
 
-    // 参数先算清楚。找不到 win_args.txt 这类问题应该在拉起进程之前就发现，
-    // 否则用户看到的是「跑两秒就退出」，而真正原因是安装器没跑完。
-    let mut args = launch_args(out_dir, launch)?;
-    let loader_label = launch.loader().label();
-    #[cfg(windows)]
-    let native_args = {
-        let temporary = crate::scripts::native_argfile::prepare(java, out_dir).await?;
-        args[0] = temporary.argument();
-        temporary
-    };
-    #[cfg(not(windows))]
-    let _ = &mut args;
     let paths = RunPaths::new(out_dir);
     let started = Instant::now();
     let phase = if wait_for_done {
@@ -216,9 +218,74 @@ pub(crate) async fn run_once_with_budget(
     } else {
         LaunchPhase::Configuration
     };
+    // 启动验证沿用正式 server.properties 与真实端口；只核验本轮模组身份，
+    // 不临时改写监听设置，也不因模组的代理或端口接管而阻止启动。
+    let verify_root = out_dir.to_path_buf();
+    let expected_mods = expected_mods.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let mut verification = tokio::task::spawn_blocking(move || {
+        verify_expected_mods(&verify_root, &expected_mods, &|| {
+            worker_stop.load(Ordering::Relaxed)
+        })
+    });
+    let verification_result = loop {
+        tokio::select! {
+            result = &mut verification => break result,
+            () = tokio::time::sleep(POLL_INTERVAL) => {
+                if cancel() { stop.store(true, Ordering::Relaxed); }
+            }
+        }
+    };
+    let _verified_mods = match verification_result {
+        _ if cancel() => {
+            return Err(persist_early_failure(
+                &paths,
+                phase,
+                started,
+                LaunchError::Cancelled("已取消启动前的模组身份核验。".into()),
+            )
+            .await);
+        }
+        Ok(Ok(files)) => files,
+        Ok(Err(error)) => {
+            return Err(
+                persist_early_failure(&paths, phase, started, error.to_string().into()).await,
+            );
+        }
+        Err(error) => {
+            return Err(persist_early_failure(
+                &paths,
+                phase,
+                started,
+                format!("核验本轮模组身份失败：{error}").into(),
+            )
+            .await);
+        }
+    };
+
+    // 参数先算清楚。找不到 win_args.txt 这类问题应该在拉起进程之前就发现，
+    // 否则用户看到的是「跑两秒就退出」，而真正原因是安装器没跑完。
+    let mut args = match launch_args(out_dir, launch) {
+        Ok(args) => args,
+        Err(error) => return Err(persist_early_failure(&paths, phase, started, error.into()).await),
+    };
+    let loader_label = launch.loader().label();
+    #[cfg(windows)]
+    let native_args = {
+        let temporary = match crate::scripts::native_argfile::prepare(java, out_dir).await {
+            Ok(temporary) => temporary,
+            Err(error) => {
+                return Err(persist_early_failure(&paths, phase, started, error.into()).await);
+            }
+        };
+        args[0] = temporary.argument();
+        temporary
+    };
+    #[cfg(not(windows))]
+    let _ = &mut args;
     let log_display = paths.log.display().to_string();
 
-    let sink = Arc::new(Mutex::new(LogSink::open(&paths.log).await?));
     let flags = Arc::new(ReadFlags::default());
 
     // 启动前先记下这两个文件是否已经存在。
@@ -250,30 +317,34 @@ pub(crate) async fn run_once_with_budget(
         "开始启动验证"
     );
     progress(&format!(
-        "正在启动 {loader_label} 服务端…本轮仅将 Minecraft 自带监听限制在本机，不隔离模组的网络访问。"
+        "正在启动 {loader_label} 服务端…本轮使用正式监听地址和端口；实际可达范围取决于配置、防火墙、网络和模组。"
     ));
-    let mut validation = match ValidationProperties::install(&paths.properties) {
-        Ok(validation) => validation,
+    let mut formal = match FormalProperties::capture(&paths.properties) {
+        Ok(formal) => formal,
         Err(error) => {
-            let message = format!("无法准备本机启动验证属性：{error}");
-            return Err(persist_early_failure(&paths, phase, started, &message).await?);
+            let message = format!("无法读取正式 server.properties：{error}");
+            return Err(persist_early_failure(&paths, phase, started, message.into()).await);
+        }
+    };
+
+    let sink = match LogSink::open(&paths.log).await {
+        Ok(sink) => Arc::new(Mutex::new(sink)),
+        Err(error) => {
+            return Err(persist_early_failure(&paths, phase, started, error.into()).await);
         }
     };
 
     let mut child = match cmd.spawn() {
         Ok(child) => {
-            validation.safe_to_restore = false;
+            formal.safe_to_restore = false;
             child
         }
         Err(error) => {
-            let mut message = format!(
+            let message = format!(
                 "无法启动 Java（{}）：{error}。下一步：确认这个路径指向可用的 java.exe，且是 64 位版本。",
                 java.display()
             );
-            if let Err(restore) = validation.restore(false) {
-                message.push_str(&format!("；恢复正式属性失败：{restore}"));
-            }
-            return Err(persist_early_failure(&paths, phase, started, &message).await?);
+            return Err(persist_early_failure(&paths, phase, started, message.into()).await);
         }
     };
 
@@ -281,13 +352,13 @@ pub(crate) async fn run_once_with_budget(
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let mut message = "没能接管服务端的输出，无法判断是否启动成功。".to_owned();
         match kill_and_reap(&mut child).await {
-            Ok(()) => validation.safe_to_restore = true,
+            Ok(()) => formal.safe_to_restore = true,
             Err(error) => message.push_str(&format!("；{error}")),
         }
-        if let Err(error) = validation.restore(false) {
+        if let Err(error) = formal.restore(false) {
             message.push_str(&format!("；恢复正式属性失败：{error}"));
         }
-        return Err(persist_early_failure(&paths, phase, started, &message).await?);
+        return Err(persist_early_failure(&paths, phase, started, message.into()).await);
     };
 
     // 读流与判定拆成两件事：写盘要等磁盘，不能让它拖慢对完成标志的观察
@@ -352,26 +423,16 @@ pub(crate) async fn run_once_with_budget(
     );
     #[cfg(windows)]
     if let Err(error) = native_args.cleanup() {
-        result = Err(LaunchError::Failed(error));
+        result = append_launch_limitation(result, error);
     }
     let exit = child.try_wait().ok().flatten();
-    validation.safe_to_restore = exit.is_some();
+    formal.safe_to_restore = exit.is_some();
     let keep_defaults = !wait_for_done
         && result
             .as_ref()
             .is_ok_and(|outcome| outcome.failure.is_none());
-    if let Err(restore) = validation.restore(keep_defaults) {
-        let cancelled = result.as_ref().is_err_and(LaunchError::is_cancelled);
-        let previous = result
-            .as_ref()
-            .err()
-            .map_or_else(String::new, |e| format!("{e}；"));
-        let detail = format!("{previous}无法恢复正式服务端属性：{restore}");
-        result = Err(if cancelled {
-            LaunchError::Cancelled(detail)
-        } else {
-            LaunchError::Failed(detail)
-        });
+    if let Err(restore) = formal.restore(keep_defaults) {
+        result = append_launch_limitation(result, format!("无法恢复正式服务端属性：{restore}"));
     }
     let exit_code = exit.and_then(|status| status.code());
     let mut observation = match &result {
@@ -394,15 +455,8 @@ pub(crate) async fn run_once_with_budget(
     observation.log_truncated = log_truncated;
     observation.log_sha256 = log_sha256;
     observation.observation_path = paths.observation.display().to_string();
-    persist_observation(&paths.observation, &observation).await?;
-    match result {
-        Ok(_) => Ok(observation),
-        Err(e) => Err(LaunchError::Observed {
-            detail: e.to_string(),
-            cancelled: e.is_cancelled(),
-            observation: Box::new(observation),
-        }),
-    }
+    let persisted = persist_observation(&paths.observation, &observation).await;
+    finish_observation(result.err(), observation, persisted)
 }
 
 fn prefer_log_failure(
@@ -411,12 +465,35 @@ fn prefer_log_failure(
     log: &Path,
 ) -> Result<LaunchOutcome, LaunchError> {
     if io_failed {
-        Err(LaunchError::Failed(format!(
-            "读取服务端输出或写入启动验证日志失败，无法完成可靠验证。日志：{}",
-            log.display()
-        )))
+        append_launch_limitation(
+            result,
+            format!(
+                "读取服务端输出或写入启动验证日志失败，无法完成可靠验证。日志：{}",
+                log.display()
+            ),
+        )
     } else {
         result
+    }
+}
+
+fn append_launch_limitation(
+    result: Result<LaunchOutcome, LaunchError>,
+    limitation: String,
+) -> Result<LaunchOutcome, LaunchError> {
+    Err(match result {
+        Err(error) if error.is_cancelled() => {
+            LaunchError::Cancelled(format!("{error}；{limitation}"))
+        }
+        Err(error) => LaunchError::Failed(format!("{error}；{limitation}")),
+        Ok(outcome) => LaunchError::Failed(append_detail(outcome.failure, limitation)),
+    })
+}
+
+fn append_detail(previous: Option<String>, limitation: String) -> String {
+    match previous {
+        Some(previous) => format!("{previous}；{limitation}"),
+        None => limitation,
     }
 }
 
@@ -424,31 +501,90 @@ fn prefer_log_failure(
 
 /// 一行日志是否代表服务端已经就绪。
 ///
-/// 判据取服务端自己的输出，而不是「进程还活着」「端口能连上」这类间接信号：
-/// 那两件事在初始化没做完时同样成立。两种形态都认——
+/// 只接受服务端线程 INFO 日志中的完整就绪消息，不以子任务完成或端口可连作为依据。
 ///
 /// ```text
 /// [12:34:56] [Server thread/INFO]: Done (12.345s)! For help, type "help"
 /// ```
 ///
-/// 前一种是完整标志；后一种是同一条消息被插件或日志格式截断后剩下的尾巴，
-/// 只留 `For help, type "help"` 也足以说明它已经进到主循环。
-///
-/// **必须同时要求「来自服务端主线程」**。只看 `done (` + `)!` 两个子串太宽：
-/// 任何模组在初始化时打印 `Task Done (0.3s)!`、`Recipe loading Done (12 entries)!`
-/// 都会命中，于是启动验证立刻判定成功、发 `stop`、报 `launch_verified = true`——
-/// 而实际上模组冲突、前置缺失、版本不匹配一个都还没暴露。
-/// 「宁可报失败，不可假报成功」这条底线就靠这个线程前缀守住。
 pub fn is_server_ready_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-
-    // 服务端主线程的日志前缀。各版本、各加载器写法略有差异，两种都认。
-    let from_server_thread = lower.contains("server thread") || lower.contains("[server/");
-    if !from_server_thread {
+    let Some((header, message)) = line.trim().split_once("]: ") else {
+        return false;
+    };
+    let Some((prefix, last_field)) = header.rsplit_once('[') else {
+        return false;
+    };
+    let (prefix, thread) = if let Some((prefix, thread)) = prefix
+        .strip_suffix("] ")
+        .and_then(|header| header.rsplit_once('['))
+        && is_dedicated_logger(last_field)
+    {
+        (prefix, thread)
+    } else {
+        (prefix, last_field)
+    };
+    if !(prefix.is_empty() || is_log_timestamp(prefix))
+        || !(thread.eq_ignore_ascii_case("Server thread/INFO")
+            || thread.eq_ignore_ascii_case("Server/INFO"))
+    {
         return false;
     }
+    let Some((start, tail)) = message.split_at_checked("Done (".len()) else {
+        return false;
+    };
+    if !start.eq_ignore_ascii_case("Done (") {
+        return false;
+    }
+    let Some((elapsed, help)) = tail.split_once(")! ") else {
+        return false;
+    };
+    let Some(seconds) = elapsed.strip_suffix(['s', 'S']) else {
+        return false;
+    };
+    let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    digits(whole)
+        && digits(fraction)
+        && (help.eq_ignore_ascii_case(r#"For help, type "help""#)
+            || help.eq_ignore_ascii_case(r#"For help, type "help" or "?""#))
+}
 
-    (lower.contains("done (") && lower.contains(")!")) || lower.contains("for help, type \"help\"")
+fn is_dedicated_logger(name: &str) -> bool {
+    let name = name.trim_end_matches('/');
+    [
+        "minecraft/DedicatedServer",
+        "minecraft/MinecraftServer",
+        "net.minecraft.server.dedicated.DedicatedServer",
+        "net.minecraft.server.MinecraftServer",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn is_log_timestamp(prefix: &str) -> bool {
+    let Some(timestamp) = prefix.strip_prefix('[').and_then(|s| s.strip_suffix("] ")) else {
+        return false;
+    };
+    let (date, time) = timestamp.rsplit_once(' ').unwrap_or(("", timestamp));
+    if !(date.is_empty()
+        || date.len() == 9
+            && date.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+            && date.as_bytes()[2..5].iter().all(u8::is_ascii_alphabetic)
+            && date.as_bytes()[5..].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let (clock, millis) = time.split_once('.').unwrap_or((time, "0"));
+    clock.len() == 8
+        && clock.bytes().enumerate().all(|(i, c)| {
+            if i == 2 || i == 5 {
+                c == b':'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && !millis.is_empty()
+        && millis.bytes().all(|c| c.is_ascii_digit())
 }
 
 /// 一行日志是否在说「EULA 没同意」。
@@ -467,18 +603,166 @@ pub fn is_eula_hint_line(line: &str) -> bool {
 /* ───────────────────────── 服务端属性 ───────────────────────── */
 
 const PROPERTIES_LIMIT: u64 = 2 * 1024 * 1024;
-pub(crate) const RECOVERY_NAME: &str = "启动验证未完成-正式属性恢复";
-const VERIFY_PROPERTIES: [(&str, &str); 6] = [
-    ("server-ip", "127.0.0.1"),
-    ("server-port", "0"),
-    ("enable-query", "false"),
-    ("enable-rcon", "false"),
-    ("enable-jmx-monitoring", "false"),
-    ("management-server-enabled", "false"),
-];
 
 fn plain_path(path: &Path) -> io::Result<()> {
     crate::path_safety::reject_link_ancestors(path).map_err(io::Error::other)
+}
+
+/// 只核验本轮模组是否与分类快照逐一对应；不评判模组是否会接管端口。
+fn verify_expected_mods(
+    root: &Path,
+    expected: &std::collections::BTreeMap<String, String>,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<Option<(ScanDirectory, Vec<std::fs::File>)>> {
+    let mods = root.join("mods");
+    let directory = match ScanDirectory::open(&mods) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && expected.is_empty() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut checked = Vec::new();
+    let probes = triage_archive::default_probes();
+    for entry in directory.entries()? {
+        if cancel() {
+            return Err(io::Error::other("已取消模组身份核验"));
+        }
+        let path = entry?;
+        if path
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("jar"))
+        {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("模组文件缺少名称"))?;
+        let unknown = |reason: &str| {
+            io::Error::other(format!(
+                "启动验证未运行：无法核验模组 {}：{reason}。请重新分类并生成到干净目录；只验证您信任的模组。",
+                name.to_string_lossy()
+            ))
+        };
+        let sha256 = name
+            .to_str()
+            .and_then(|name| expected.get(name))
+            .ok_or_else(|| unknown("不在本轮确认的模组清单中"))?;
+        let mut file = directory.ordinary_file(name)?;
+        let before = file.metadata()?;
+        verify_validation_jar(&mut file, sha256, cancel)
+            .map_err(|error| unknown(&error.to_string()))?;
+        match validation_identity(&mut file, &path, &probes) {
+            ValidationIdentity::KnownProxy | ValidationIdentity::Other => {}
+            ValidationIdentity::Unknown => return Err(unknown("归档缺少可核验的模组标识或版本")),
+        }
+        directory
+            .verify_file(&file, &before, name)
+            .map_err(|error| unknown(&error))?;
+        checked.push(file);
+    }
+    if checked.len() != expected.len() {
+        return Err(io::Error::other(
+            "启动验证未运行：本轮确认的模组文件有缺失，请重新分类并生成。",
+        ));
+    }
+    Ok(Some((directory, checked)))
+}
+
+fn verify_validation_jar(
+    file: &mut std::fs::File,
+    expected: &str,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    const MAX_BYTES: u64 = 512 * 1024 * 1024;
+    let meta = file.metadata()?;
+    if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) || meta.len() > MAX_BYTES {
+        return Err(io::Error::other("不是合限的普通模组文件"));
+    }
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut reader = file.take(meta.len() + 1);
+    loop {
+        if cancel() {
+            return Err(io::Error::other("已取消模组摘要核验"));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    if bytes != meta.len()
+        || !crate::output::digest_hex(&hash.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err(io::Error::other("内容摘要与本轮确认结果不符"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ValidationIdentity {
+    KnownProxy,
+    Other,
+    Unknown,
+}
+
+fn validation_identity(
+    reader: &mut (impl Read + Seek),
+    path: &Path,
+    probes: &[Box<dyn triage_archive::Probe>],
+) -> ValidationIdentity {
+    let mut known = false;
+    let mut uncertain = false;
+    for probe in probes {
+        if reader.rewind().is_err() {
+            return ValidationIdentity::Unknown;
+        }
+        let parsed = triage_archive::read_jar_from(&mut *reader, path, std::slice::from_ref(probe));
+        let Ok(parsed) = parsed else {
+            return ValidationIdentity::Unknown;
+        };
+        let meta = parsed.metadata;
+        // 没有该探测器对应的描述符时，归档只给出文件名回退；不视作身份。
+        if meta.origin.is_none()
+            && parsed.warnings.as_slice() == ["未找到可用的元数据文件，改用文件名推断"]
+        {
+            continue;
+        }
+        for (id, version) in std::iter::once((meta.mod_id.as_str(), meta.version.as_str()))
+            .chain(
+                meta.bundled_mods
+                    .iter()
+                    .map(|item| (item.mod_id.as_str(), item.version.as_str())),
+            )
+            .filter(|(id, _)| !id.is_empty())
+        {
+            let valid_id = id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+            if !valid_id || version.trim().is_empty() {
+                uncertain = true;
+                continue;
+            }
+            // 已确认的接管组件对所有版本执行保守策略，不从文件名或展示名推断。
+            if id.eq_ignore_ascii_case("zstdnet") {
+                return ValidationIdentity::KnownProxy;
+            }
+            known = true;
+        }
+        uncertain |= meta.origin.is_none()
+            || parsed
+                .warnings
+                .iter()
+                .any(|warning| !warning.contains("名称或描述包含损坏字符"));
+    }
+    if known && !uncertain {
+        ValidationIdentity::Other
+    } else {
+        ValidationIdentity::Unknown
+    }
 }
 
 pub(crate) fn read_properties(path: &Path) -> io::Result<Option<String>> {
@@ -505,20 +789,22 @@ pub(crate) fn read_properties(path: &Path) -> io::Result<Option<String>> {
 
 pub(crate) fn write_properties(path: &Path, text: &str, replace: bool) -> io::Result<()> {
     plain_path(path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("属性文件缺少父目录"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(text.as_bytes())?;
-    temporary.as_file().sync_all()?;
+    let mut staged = crate::path_safety::StagedFile::create(path, ".properties")?;
+    staged.write_all(text.as_bytes())?;
     plain_path(path)?;
-    if replace {
-        temporary.persist(path)?;
+    let mode = if replace {
+        crate::path_safety::PublishMode::Replace
     } else {
-        temporary.persist_noclobber(path)?;
-    }
+        crate::path_safety::PublishMode::NoClobber
+    };
+    staged.publish(path, mode)?;
     #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("属性文件缺少父目录"))?;
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -709,7 +995,6 @@ fn with_generated_defaults(mut original: String, generated: &str) -> io::Result<
         let record = record?;
         if let Some(key) = record.key.as_deref()
             && !original_keys.contains(key)
-            && !VERIFY_PROPERTIES.iter().any(|(managed, _)| key == *managed)
         {
             end_before_append(&mut original, continues);
             original.push_str(record.raw);
@@ -731,134 +1016,47 @@ pub(crate) fn ensure_properties_recovered(dir: &Path) -> Result<(), String> {
     }
 }
 
-struct ValidationProperties {
+/// 验证直接沿用正式 `server.properties`，不做任何监听覆盖。
+///
+/// 唯一要处理的是「首次启动让服务端自己补全默认项」：把本轮服务端生成的键
+/// 并回正式配置。因为从不改写正式文件，也就不再需要恢复目录。
+struct FormalProperties {
     path: PathBuf,
-    recovery: PathBuf,
     original: Option<String>,
     safe_to_restore: bool,
-    active: bool,
 }
 
-impl ValidationProperties {
-    fn install(path: &Path) -> io::Result<Self> {
-        let original = read_properties(path)?;
-        let isolated =
-            merge_property_records(original.as_deref().unwrap_or(""), &VERIFY_PROPERTIES)?;
-        let recovery = path.with_file_name(RECOVERY_NAME);
-        std::fs::create_dir(&recovery).map_err(|e| {
-            io::Error::other(format!("无法独占创建 {}：{e}。如留有上次验证恢复资料，请确认 Java 已停止后处理原配置，勿直接启动或交付。", recovery.display()))
-        })?;
-        let prepared = (|| {
-            if let Some(original) = &original {
-                write_properties(&recovery.join("server.properties"), original, false)?;
-            }
-            write_properties(
-                &recovery.join("请先阅读.txt"),
-                if original.is_some() {
-                    "启动验证未完成，此目录不能作为正式服务端交付。确认验证用 Java 已退出后，将本恢复目录内的 server.properties 复制回上一级，再移走恢复目录。\n"
-                } else {
-                    "启动验证未完成，此目录不能作为正式服务端交付。原先没有 server.properties。确认验证用 Java 已退出后，移走上一级的临时 server.properties，再移走恢复目录。\n"
-                },
-                false,
-            )?;
-            #[cfg(unix)]
-            std::fs::File::open(
-                path.parent()
-                    .ok_or_else(|| io::Error::other("属性文件缺少父目录"))?,
-            )?
-            .sync_all()?;
-            if read_properties(path)? != original {
-                return Err(io::Error::other("server.properties 在准备验证时已变化"));
-            }
-            write_properties(path, &isolated, original.is_some())
-        })();
-        // 准备失败时先确认正式属性是否仍等于原值：没改动就把本次创建的恢复目录
-        // 清掉，避免一次磁盘/权限抖动永久阻断后续生成；已改动才保留恢复资料。
-        if let Err(error) = prepared {
-            let unchanged = read_properties(path).ok() == Some(original.clone());
-            if unchanged {
-                let _ = std::fs::remove_dir_all(&recovery);
-                return Err(io::Error::other(format!("{error}")));
-            }
-            return Err(io::Error::other(format!(
-                "{error}；配置恢复目录：{}",
-                recovery.display()
-            )));
-        }
+impl FormalProperties {
+    /// 只记下正式配置原样；不写入、不创建恢复目录。
+    fn capture(path: &Path) -> io::Result<Self> {
         Ok(Self {
             path: path.to_owned(),
-            recovery,
-            original,
+            original: read_properties(path)?,
             safe_to_restore: true,
-            active: true,
         })
     }
 
+    /// 首次启动后把服务端补出的默认项并回正式配置；验证轮次则还原被进程改写的键。
     fn restore(&mut self, keep_defaults: bool) -> io::Result<()> {
-        let result = (|| {
-            if !self.safe_to_restore {
-                return Err(io::Error::other("未确认验证进程退出，不能恢复正式属性"));
-            }
-            let mut generated_error = None;
-            let formal = if keep_defaults {
-                let defaults = read_properties(&self.path).and_then(|text| {
-                    with_generated_defaults(
-                        self.original.clone().unwrap_or_default(),
-                        &text.unwrap_or_default(),
-                    )
-                });
-                match defaults {
-                    Ok(defaults) => Some(defaults),
-                    Err(error) => {
-                        generated_error = Some(error);
-                        self.original.take()
-                    }
-                }
-            } else {
-                self.original.take()
-            };
-            if let Some(text) = &formal {
-                write_properties(&self.path, text, true)?;
-            } else {
-                plain_path(&self.path)?;
-                match std::fs::remove_file(&self.path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            plain_path(&self.recovery)?;
-            std::fs::remove_file(self.recovery.join("请先阅读.txt"))?;
-            if self.recovery.join("server.properties").try_exists()? {
-                std::fs::remove_file(self.recovery.join("server.properties"))?;
-            }
-            std::fs::remove_dir(&self.recovery)?;
-            if let Some(error) = generated_error {
-                return Err(io::Error::other(format!(
-                    "读取本轮默认属性失败，已恢复正式配置：{error}"
-                )));
-            }
-            Ok(())
-        })();
-        self.active = false;
-        result.map_err(|e| {
-            io::Error::other(format!(
-                "{e}；若需要手动恢复，检查 {}",
-                self.recovery.display()
-            ))
-        })
-    }
-}
-
-impl Drop for ValidationProperties {
-    fn drop(&mut self) {
-        if self.active && self.safe_to_restore {
-            if let Err(error) = self.restore(false) {
-                tracing::error!(%error, "未能自动恢复正式服务端属性");
-            }
-        } else if self.active {
-            tracing::warn!(path = %self.recovery.display(), "验证中断，保留正式服务端属性恢复资料");
+        if !self.safe_to_restore {
+            return Err(io::Error::other("未确认验证进程退出，不能恢复正式属性"));
         }
+        let original = self.original.take();
+        let current = read_properties(&self.path)?;
+        if keep_defaults {
+            let merged = with_generated_defaults(
+                original.unwrap_or_default(),
+                current.as_deref().unwrap_or_default(),
+            )?;
+            return write_properties(&self.path, &merged, true);
+        }
+        // 验证轮次不改监听设置；仅当进程自行改写了正式文件时按原文还原。
+        if let Some(text) = original
+            && current.as_deref() != Some(text.as_str())
+        {
+            write_properties(&self.path, &text, true)?;
+        }
+        Ok(())
     }
 }
 
@@ -881,10 +1079,10 @@ impl RunPaths {
         let seq = ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
         let attempt_id = format!("{stamp}-{}-{seq}", std::process::id());
         Self {
-            eula: out_dir.join("eula.txt"),
-            properties: out_dir.join("server.properties"),
-            log: out_dir.join(format!("{LOG_NAME}-{attempt_id}.txt")),
-            observation: out_dir.join(format!("启动验证记录-{attempt_id}.json")),
+            eula: out_dir.join(EULA_NAME),
+            properties: out_dir.join(SERVER_PROPERTIES_NAME),
+            log: out_dir.join(format!("{VALIDATION_LOG_NAME}-{attempt_id}.txt")),
+            observation: out_dir.join(format!("{OBSERVATION_NAME}-{attempt_id}.json")),
             attempt_id,
         }
     }
@@ -895,8 +1093,8 @@ impl RunPaths {
 /// 全部用 `OsString`：路径要原样交给 Windows，不能中途转成 UTF-8 再转回来，
 /// 那会在非 UTF-8 目录上变成问号。
 fn launch_args(out_dir: &Path, launch: &RuntimeLaunch) -> Result<Vec<OsString>, String> {
-    let mut args = vec![OsString::from("@user_jvm_args.txt")];
-    match std::fs::read_to_string(out_dir.join("variables.txt")) {
+    let mut args = vec![OsString::from(format!("@{JVM_ARGS_NAME}"))];
+    match std::fs::read_to_string(out_dir.join(VARIABLES_NAME)) {
         Ok(text) => {
             for (key, flag) in [("XMS", "-Xms"), ("XMX", "-Xmx")] {
                 if let Some(value) = crate::variables::read_key(&text, key)
@@ -1187,6 +1385,11 @@ fn timeout_message(wait_for_done: bool, log_path: &str) -> String {
 
 /* ───────────────────────── 进程监督 ───────────────────────── */
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TIME_OUT_AFTER_LOG: &'static str;
+}
+
 /// 判定循环需要的外部信息。
 struct Watch<'a> {
     wait_for_done: bool,
@@ -1245,12 +1448,22 @@ async fn supervise(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let outcome: Result<LaunchOutcome, LaunchError> = 'supervise: loop {
+        #[cfg(test)]
+        let mut test_timeout_after_log = false;
         tokio::select! {
             biased;
             // 日志要持续读：管道读满会把服务端自己卡住
             line = rx.recv(), if readers_open => {
                 match line {
-                    Some(text) => (watch.progress)(&text),
+                    Some(text) => {
+                        #[cfg(test)]
+                        {
+                            test_timeout_after_log = TIME_OUT_AFTER_LOG
+                                .try_with(|expected| text.contains(expected))
+                                .unwrap_or(false);
+                        }
+                        (watch.progress)(&text);
+                    }
                     None => readers_open = false,
                 }
             }
@@ -1337,7 +1550,10 @@ async fn supervise(
         }
 
         // 4. 超时
-        if Instant::now() >= deadline {
+        let timed_out = Instant::now() >= deadline;
+        #[cfg(test)]
+        let timed_out = timed_out || test_timeout_after_log;
+        if timed_out {
             kill_and_reap(child).await?;
             let mut failure =
                 build_failure(watch, timeout_message(expects_ready, &watch.log_display));
@@ -1560,14 +1776,18 @@ async fn persist_early_failure(
     paths: &RunPaths,
     phase: LaunchPhase,
     started: Instant,
-    message: &str,
-) -> Result<LaunchError, String> {
+    error: LaunchError,
+) -> LaunchError {
     let observation = LaunchOutcome {
         attempt_id: paths.attempt_id.clone(),
         phase,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         exit_code: None,
-        termination_reason: TerminationReason::InfrastructureError,
+        termination_reason: if error.is_cancelled() {
+            TerminationReason::Cancelled
+        } else {
+            TerminationReason::InfrastructureError
+        },
         log_truncated: false,
         log_sha256: String::new(),
         observation_path: paths.observation.display().to_string(),
@@ -1575,15 +1795,56 @@ async fn persist_early_failure(
         eula_generated: paths.eula.is_file(),
         properties_generated: paths.properties.is_file(),
         forced_stop: false,
-        log_path: paths.log.display().to_string(),
-        failure: Some(message.to_owned()),
+        log_path: String::new(),
+        failure: Some(error.to_string()),
     };
-    persist_observation(&paths.observation, &observation).await?;
-    Ok(LaunchError::Observed {
-        detail: message.to_owned(),
-        cancelled: false,
+    let persisted = persist_observation(&paths.observation, &observation).await;
+    observed_error(error, observation, persisted)
+}
+
+fn mark_observation_unavailable(observation: &mut LaunchOutcome, error: String) {
+    observation.observation_path.clear();
+    observation.failure = Some(append_detail(
+        observation.failure.take(),
+        format!("本轮启动验证记录不可用，无法完成可靠验证：{error}"),
+    ));
+    tracing::warn!(%error, "本轮启动验证记录不可用");
+}
+
+fn observed_error(
+    error: LaunchError,
+    mut observation: LaunchOutcome,
+    persisted: Result<(), String>,
+) -> LaunchError {
+    observation.failure = Some(error.to_string());
+    if let Err(error) = persisted {
+        mark_observation_unavailable(&mut observation, error);
+    }
+    LaunchError::Observed {
+        detail: observation
+            .failure
+            .clone()
+            .unwrap_or_else(|| error.to_string()),
+        cancelled: error.is_cancelled(),
         observation: Box::new(observation),
-    })
+    }
+}
+
+fn finish_observation(
+    error: Option<LaunchError>,
+    mut observation: LaunchOutcome,
+    persisted: Result<(), String>,
+) -> Result<LaunchOutcome, LaunchError> {
+    if let Some(error) = error {
+        return Err(observed_error(error, observation, persisted));
+    }
+    if let Err(error) = persisted {
+        if observation.failure.is_none() {
+            observation.termination_reason = TerminationReason::InfrastructureError;
+        }
+        mark_observation_unavailable(&mut observation, error);
+    }
+    Ok(observation)
 }
 
 #[cfg(test)]
@@ -1610,6 +1871,10 @@ fn main() {
     fs::write("runs", count.to_string()).unwrap();
     if let Ok(observed) = fs::read_to_string("server.properties") {
         fs::write(format!("启动前监听配置-{count}.txt"), observed).unwrap();
+    }
+    if mode.trim() == "task_done_only" {
+        println!("[Server thread/INFO]: Recipe loading Done (0.3s)!");
+        return;
     }
     if (mode.trim() == "zero_first" && count == 1) || (mode.trim() == "zero_second" && count == 2) {
         println!("[Server thread/INFO]: startup ended before readiness");
@@ -1684,7 +1949,19 @@ mod tests {
         cancel: &(dyn Fn() -> bool + Send + Sync),
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<LaunchOutcome, LaunchError> {
-        run_once_with_budget(java, out_dir, launch, wait_for_done, cancel, progress, None).await
+        run_once_with_budget(
+            java,
+            out_dir,
+            launch,
+            cancel,
+            progress,
+            LaunchVerification {
+                wait_for_done,
+                budget: None,
+                expected_mods: &std::collections::BTreeMap::new(),
+            },
+        )
+        .await
     }
 
     fn 临时目录(tag: &str) -> PathBuf {
@@ -1703,51 +1980,158 @@ mod tests {
     }
 
     #[test]
-    fn 带文件头与转义监听仍写入独立本机值() {
+    fn 接管监听的代理照常通过身份核验而不再被拦截() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.properties");
-        let original = "\u{feff}server-ip=192.0.2.10\r\nserver-\\\r\n ip=192.0.2.11\r\nserver-p\\u006frt: 25577\r\n";
-        std::fs::write(&path, original).unwrap();
-        let mut validation = ValidationProperties::install(&path).unwrap();
-        let pending = std::fs::read_to_string(&path).unwrap();
-        assert!(pending.starts_with("\u{feff}server-ip=127.0.0.1\r\n"));
-        assert!(pending.contains("\r\nserver-ip=127.0.0.1\r\n"));
-        assert!(pending.contains("\r\nserver-port=0\r\n"));
-        assert!(!pending.contains("192.0.2."));
-        validation.restore(false).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let named = dir.path().join("mods/普通显示名称.jar");
+        let expected = 静态模组档案(&named, "zstdnet");
+        // 没有 config/zstdnet-server.properties 也应通过：验证沿用正式配置，不评判代理。
+        assert!(verify_expected_mods(dir.path(), &expected, &|| false).is_ok());
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config/zstdnet-server.properties"),
+            "enabled=true\nauto_takeover=true\n",
+        )
+        .unwrap();
+        assert!(verify_expected_mods(dir.path(), &expected, &|| false).is_ok());
+    }
+
+    fn 静态模组档案(path: &Path, id: &str) -> std::collections::BTreeMap<String, String> {
+        use std::io::Write;
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let data = serde_json::json!({"schemaVersion":1,"id":id,"version":"1.0","name":"静态样本"});
+        zip.write_all(data.to_string().as_bytes()).unwrap();
+        drop(zip.finish().unwrap());
+        let sha = crate::output::digest_hex(&Sha256::digest(std::fs::read(path).unwrap()));
+        [(path.file_name().unwrap().to_str().unwrap().to_owned(), sha)].into()
     }
 
     #[test]
-    fn 未确认退出保留恢复资料并拒绝再次交换或交付() {
+    fn 无关模组不由名称误判且缺少摘要或身份时停止() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mods/带zstdnet字样.jar");
+        let mut expected = 静态模组档案(&path, "ordinary_mod");
+        assert!(verify_expected_mods(dir.path(), &expected, &|| false).is_ok());
+        assert!(
+            verify_expected_mods(dir.path(), &std::collections::BTreeMap::new(), &|| false)
+                .is_err()
+        );
+        for hash in expected.values_mut() {
+            *hash = "0".repeat(64);
+        }
+        assert!(verify_expected_mods(dir.path(), &expected, &|| false).is_err());
+        let unknown = 静态模组档案(&path, "");
+        assert!(verify_expected_mods(dir.path(), &unknown, &|| false).is_err());
+    }
+
+    #[tokio::test]
+    async fn 观察写入失败保留启动错误和取消类别() {
+        let dir = tempfile::tempdir().unwrap();
+        for initial in [
+            LaunchError::Failed("无法启动 Java：原始错误".into()),
+            LaunchError::Cancelled("用户停止".into()),
+        ] {
+            let detail = initial.to_string();
+            let cancelled = initial.is_cancelled();
+            let paths = RunPaths::new(dir.path());
+            std::fs::create_dir(&paths.observation).unwrap();
+            let error =
+                persist_early_failure(&paths, LaunchPhase::Verification, Instant::now(), initial)
+                    .await;
+            assert_eq!(error.is_cancelled(), cancelled);
+            assert!(error.to_string().contains(&detail));
+            assert!(error.to_string().contains("启动验证记录不可用"));
+            let LaunchError::Observed { observation, .. } = error else {
+                panic!("应保留本轮观察");
+            };
+            assert_eq!(observation.observation_path, "");
+            assert_eq!(observation.log_path, "");
+            assert_eq!(
+                observation.termination_reason,
+                if cancelled {
+                    TerminationReason::Cancelled
+                } else {
+                    TerminationReason::InfrastructureError
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn 已观察就绪但证据写入失败不算可靠验证() {
+        let watch = Watch {
+            wait_for_done: true,
+            cancel: &|| false,
+            progress: &|_| {},
+            eula: PathBuf::new(),
+            properties: PathBuf::new(),
+            eula_preexisting: false,
+            properties_preexisting: false,
+            log_display: "本机日志".into(),
+            budget: None,
+        };
+        let success = build_outcome(true, &watch);
+        let incomplete = finish_observation(None, success, Err("空间不足".into())).unwrap();
+        assert!(incomplete.reached_done);
+        assert_eq!(
+            incomplete.termination_reason,
+            TerminationReason::InfrastructureError
+        );
+        assert_eq!(incomplete.observation_path, "");
+        assert!(incomplete.failure.unwrap().contains("无法完成可靠验证"));
+        let business_failure = build_failure(&watch, "服务端原始错误".into());
+        let incomplete =
+            finish_observation(None, business_failure, Err("空间不足".into())).unwrap();
+        assert_eq!(
+            incomplete.termination_reason,
+            TerminationReason::AbnormalExit
+        );
+        assert!(incomplete.failure.unwrap().contains("服务端原始错误"));
+    }
+
+    #[test]
+    fn 验证沿用正式监听设置并在结束后保持原样() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.properties");
-        let formal = "# 正式配置\r\nserver-port=25577\r\nserver-ip=192.0.2.10\n";
-        std::fs::write(&path, formal).unwrap();
-        let mut validation = ValidationProperties::install(&path).unwrap();
-        validation.safe_to_restore = false;
-        let error = validation.restore(false).unwrap_err();
-        assert!(error.to_string().contains("未确认验证进程退出"));
-        drop(validation);
-        let backup = dir.path().join(RECOVERY_NAME).join("server.properties");
-        assert_eq!(std::fs::read_to_string(backup).unwrap(), formal);
+        let original = "\u{feff}server-ip=192.0.2.10\r\nserver-port=25577\r\nenable-rcon=true\r\n";
+        std::fs::write(&path, original).unwrap();
+        let mut formal = FormalProperties::capture(&path).unwrap();
+        // 捕获阶段完全不改写正式文件，验证期就是正式端口。
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        formal.safe_to_restore = false;
         assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("server-ip=127.0.0.1")
-        );
-        assert!(
-            ValidationProperties::install(&path)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("恢复资料")
-        );
-        assert!(
-            ensure_properties_recovered(dir.path())
+            formal
+                .restore(false)
                 .unwrap_err()
-                .contains("不能启动、打包或交付")
+                .to_string()
+                .contains("未确认验证进程退出")
         );
+        formal.safe_to_restore = true;
+        formal.restore(false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!dir.path().join(RECOVERY_NAME).exists());
+    }
+
+    #[test]
+    fn 首启只把服务端新补的默认项并回正式配置() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.properties");
+        std::fs::write(&path, "server-port=25577\n").unwrap();
+        let mut formal = FormalProperties::capture(&path).unwrap();
+        std::fs::write(
+            &path,
+            "server-port=25577\nmotd=A Minecraft Server\nmax-players=20\n",
+        )
+        .unwrap();
+        formal.restore(true).unwrap();
+        let merged = std::fs::read_to_string(&path).unwrap();
+        assert!(merged.contains("server-port=25577"));
+        assert!(merged.contains("motd=A Minecraft Server"));
+        assert!(merged.contains("max-players=20"));
     }
 
     #[tokio::test]
@@ -1829,7 +2213,7 @@ mod tests {
                 .is_cancelled()
         );
         assert!(
-            !prefer_log_failure(cancel(), true, Path::new("日志"))
+            prefer_log_failure(cancel(), true, Path::new("日志"))
                 .unwrap_err()
                 .is_cancelled()
         );
@@ -1902,10 +2286,13 @@ mod tests {
             controlled_process::java(),
             &dir,
             &fabric_launch(),
-            true,
             &|| false,
             &|_| {},
-            Some(Duration::ZERO),
+            LaunchVerification {
+                wait_for_done: true,
+                budget: Some(Duration::ZERO),
+                expected_mods: &std::collections::BTreeMap::new(),
+            },
         )
         .await
         .unwrap();
@@ -2057,10 +2444,13 @@ mod tests {
             controlled_process::java(),
             &dir,
             &fabric_launch(),
-            true,
             &|| false,
             &|_| {},
-            Some(Duration::from_millis(100)),
+            LaunchVerification {
+                wait_for_done: true,
+                budget: Some(Duration::from_millis(100)),
+                expected_mods: &std::collections::BTreeMap::new(),
+            },
         )
         .await
         .unwrap();
@@ -2123,18 +2513,29 @@ mod tests {
 
     #[test]
     fn 完成标志_标准行算就绪() {
-        let line = r#"[12:34:56] [Server thread/INFO]: Done (12.345s)! For help, type "help""#;
-        assert!(is_server_ready_line(line));
+        for line in [
+            r#"[12:34:56] [Server thread/INFO]: Done (12.345s)! For help, type "help""#,
+            r#"[Server/INFO]: Done (12s)! For help, type "help" or "?""#,
+            r#"[12:34:56.321] [Server thread/INFO] [minecraft/DedicatedServer]: Done (12.345s)! For help, type "help""#,
+            r#"[09Dec2026 01:14:11.221] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (12.345s)! For help, type "help""#,
+        ] {
+            assert!(is_server_ready_line(line), "不能识别：{line}");
+        }
     }
 
     #[test]
-    fn 完成标志_只有_for_help_也算就绪() {
-        assert!(is_server_ready_line(
-            r#"[Server thread/INFO]: For help, type "help""#
-        ));
-        assert!(is_server_ready_line(
-            r#"[12:34:56] [Server thread/INFO]: For help, type "help" or "?""#
-        ));
+    fn 完成标志_仅帮助文案和子任务完成不能证明整服就绪() {
+        for line in [
+            r#"[Server thread/INFO]: For help, type "help""#,
+            "[Server thread/INFO]: Recipe loading Done (0.3s)!",
+            r#"[Server thread/INFO]: Done (12 entries)! For help, type "help""#,
+            "[Server thread/INFO]: Done (0.1s)! Recipe loading finished",
+            r#"[Server thread/INFO]: Done (0.1s)! For help, type "help" after recipes load"#,
+            r#"[Server thread/INFO] [example/RecipeLoader]: Done (0.1s)! For help, type "help""#,
+            r#"[main/INFO]: [Server thread/INFO]: Done (0.1s)! For help, type "help""#,
+        ] {
+            assert!(!is_server_ready_line(line), "不该判成就绪：{line}");
+        }
     }
 
     #[test]
@@ -2469,7 +2870,7 @@ mod tests {
         );
         assert!(!outcome.reached_done);
         assert!(!outcome.forced_stop, "没走强制结束路径时不该标记");
-        assert!(outcome.log_path.contains(LOG_NAME));
+        assert!(outcome.log_path.contains(VALIDATION_LOG_NAME));
         assert!(
             Path::new(&outcome.log_path)
                 .extension()

@@ -250,7 +250,7 @@ fn sanitize(s: &str) -> String {
         .take(60)
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '.' => '_',
-            c if c.is_control() => '_',
+            c if is_line_control(c) => '_',
             c => c,
         })
         .collect()
@@ -258,21 +258,20 @@ fn sanitize(s: &str) -> String {
 
 /// CSV 字段转义。
 ///
-/// 规则：含逗号、引号、换行时整体加引号，内部引号翻倍。
-/// 这是 RFC 4180 的做法，Excel 与 LibreOffice 都认。
+/// 单元格内的控制字符转为空格，含逗号或引号时整体加引号、内部引号翻倍。
 fn esc(s: &str) -> String {
+    let text = one_line(s);
     // 单元格引号不能阻止电子表格执行公式，须先把危险前缀转成文本。
-    let protected;
-    let value = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        protected = format!("'{s}");
-        protected.as_str()
-    } else {
-        s
-    };
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+    let value =
+        if text.trim_start().starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r']) {
+            format!("'{text}")
+        } else {
+            text
+        };
+    if value.contains([',', '"']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 
@@ -392,12 +391,14 @@ pub fn build_json(
                 })
             })
             .collect();
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
-            "report_schema": 3,
-            "mode": "share",
-            "summary": summary,
-            "profiles": profiles,
-        }))?);
+        return Ok(escape_json_controls(serde_json::to_string_pretty(
+            &serde_json::json!({
+                "report_schema": 3,
+                "mode": "share",
+                "summary": summary,
+                "profiles": profiles,
+            }),
+        )?));
     };
     // JSON 里把备注单独放一层 `overrides`，不塞进 profiles：
     // profiles 是扫描产物的原样快照，备注是用户配置。混在一起的话，
@@ -425,7 +426,9 @@ pub fn build_json(
         "profiles": profiles,
         "overrides": overrides,
     });
-    Ok(serde_json::to_string_pretty(&payload)?)
+    Ok(escape_json_controls(serde_json::to_string_pretty(
+        &payload,
+    )?))
 }
 
 pub fn build_summary(
@@ -470,20 +473,20 @@ pub fn build_summary(
 
         out.push_str(&format!("【{}】{} 个\n", label(req), list.len()));
         for p in list {
-            out.push_str(&format!("  - {}", file_name(p, notes.is_some())));
+            out.push_str(&format!("  - {}", one_line(file_name(p, notes.is_some()))));
             if notes.is_some() && !p.display_name.is_empty() && p.display_name != p.file_name {
-                out.push_str(&format!("　({})", p.display_name));
+                out.push_str(&format!("　({})", one_line(&p.display_name)));
             }
             out.push('\n');
             if notes.is_some() {
-                out.push_str(&format!("    {}\n", primary_reason(p)));
+                out.push_str(&format!("    {}\n", one_line(&primary_reason(p))));
             }
 
             // 改判备注单独一行：它是人写的依据，比程序找的理由更该被看到。
             // 摘要 TXT 的用途是「贴到群里给人看」，备注正是最值得贴的部分。
             let note = note_of(p, notes);
             if !note.is_empty() {
-                out.push_str(&format!("    备注：{note}\n"));
+                out.push_str(&format!("    备注：{}\n", one_line(note)));
             }
         }
         out.push('\n');
@@ -494,7 +497,8 @@ pub fn build_summary(
 
 /// HTML 转义。
 fn h(s: &str) -> String {
-    s.replace('&', "&amp;")
+    one_line(s)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -646,17 +650,33 @@ code {{ font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; }}
     )
 }
 
-/// 单行显示不可信字段，避免自由文本改变报告层级。
-fn one_line(s: &str) -> String {
+fn is_line_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// 单行显示不可信字段；换行由输出格式自身生成。
+pub(crate) fn one_line(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_line_control(c) { ' ' } else { c })
         .collect()
+}
+
+/// JSON 序列化已经转义 C0；继续转义其余控制字符，不改变解析后的字段值。
+pub(crate) fn escape_json_controls(json: String) -> String {
+    use std::fmt::Write as _;
+    let needs_escape = |c: char| matches!(c, '\u{007f}'..='\u{009f}' | '\u{2028}' | '\u{2029}');
+    if !json.contains(needs_escape) {
+        return json;
+    }
+    let mut escaped = String::with_capacity(json.len());
+    for c in json.chars() {
+        if needs_escape(c) {
+            write!(&mut escaped, "\\u{:04x}", u32::from(c)).expect("写入字符串不会失败");
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 /// 普通正文用字符引用保留标点，不让 Markdown 将标点解释为语法。
@@ -757,40 +777,13 @@ pub fn build_markdown(
     out
 }
 
-/// 导出时的默认文件名时间戳。
+/// 导出时的默认文件名时间戳，采用系统时区并保留秒精度。
 pub fn timestamp_for_filename() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    // 转成本地时间需要时区信息，标准库给不了。这里用 UTC 加 8 小时
-    // 近似出北京时间——只用于文件名，差一小时无伤大雅。
-    let local = secs + 8 * 3600;
-    let days = local / 86_400;
-    let rem = local % 86_400;
-
-    let (y, mo, d) = civil_from_days(days as i64);
-    let h = rem / 3600;
-    let mi = (rem % 3600) / 60;
-    let s = rem % 60;
-
-    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+    format_filename_time(&jiff::Zoned::now())
 }
 
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+fn format_filename_time(time: &jiff::Zoned) -> String {
+    time.strftime("%Y%m%d-%H%M%S").to_string()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -971,6 +964,41 @@ mod tests {
         assert!(text.contains("仅客户端"));
         assert!(text.contains("待确认"));
         assert!(text.contains("jei.jar"));
+    }
+
+    #[test]
+    fn 人读报告的字段保持单行且分享不输出诊断信息() {
+        let mut p = profile("demo", SideRequirement::BothSides);
+        p.file_name = "中文\r\n示例.jar".into();
+        p.display_name = "模组\u{001f}名称".into();
+        p.verdict.supporting[0].rationale = "来源\u{0085}依据".into();
+        p.overridden = true;
+        let mut notes = empty_notes();
+        notes.insert(备注记录("demo", "人工\u{2028}备注"));
+        let items = [p];
+        let summary = ScanSummary::tally(&items, 0);
+        let diagnostic = build_summary(&items, &summary, Some(&notes));
+        assert!(diagnostic.contains("  - 中文  示例.jar　(模组 名称)\n"));
+        assert!(diagnostic.contains("    来源 依据（麦块）\n    备注：人工 备注\n"));
+        let renderers = [build_summary, build_markdown, build_html];
+        for render in renderers {
+            let share = render(&items, &summary, None);
+            assert!(share.contains("中文  示例.jar"));
+            assert!(!share.contains("模组 名称"));
+            assert!(!share.contains("来源 依据"));
+            assert!(!share.contains("人工 备注"));
+            for text in [share, render(&items, &summary, Some(&notes))] {
+                assert!(!text.chars().any(|c| c != '\n' && is_line_control(c)));
+            }
+        }
+        let csv = build_csv(&items, Some(&notes));
+        assert_eq!(csv.lines().count(), 2);
+        assert!(csv.contains("人工 备注"));
+        assert!(!csv.chars().any(|c| c != '\n' && is_line_control(c)));
+        let json = build_json(&items, &summary, Some(&notes)).unwrap();
+        assert!(!json.chars().any(|c| c != '\n' && is_line_control(c)));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["profiles"][0]["file_name"], items[0].file_name);
     }
 
     #[test]
@@ -1276,6 +1304,15 @@ mod tests {
         let ts = timestamp_for_filename();
         assert_eq!(ts.len(), 15, "形如 20261030-213050，实际 {ts}");
         assert!(ts.contains('-'));
+    }
+
+    #[test]
+    fn 文件名按指定时区跨日而不使用固定偏移() {
+        let time: jiff::Timestamp = "2024-02-29T23:34:56Z".parse().unwrap();
+        let shanghai = time.in_tz("Asia/Shanghai").unwrap();
+        let new_york = time.in_tz("America/New_York").unwrap();
+        assert_eq!(format_filename_time(&shanghai), "20240301-073456");
+        assert_eq!(format_filename_time(&new_york), "20240229-183456");
     }
 
     #[test]

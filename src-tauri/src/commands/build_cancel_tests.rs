@@ -29,6 +29,71 @@ fn controlled_install(request: crate::installer::InstallRequest<'_>) -> InstallF
 }
 
 #[tokio::test]
+async fn 无效安装版本在准备目录和复制存档前失败() {
+    for (game, loader_version, field) in [
+        ("无效 版本", "fixture", "Minecraft 版本"),
+        ("1.20.1", "无效 版本", "加载器版本"),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let client = fixture.path().join("客户端");
+        let world = client.join("saves/测试存档");
+        let output = fixture.path().join("服务端");
+        std::fs::create_dir_all(client.join("mods")).unwrap();
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"controlled world").unwrap();
+        let mut request: BuildRequest = serde_json::from_value(serde_json::json!({
+            "client_root": client,
+            "world_name": "测试存档",
+            "loader": triage_core::Loader::Fabric,
+            "game_version": game,
+            "loader_version": loader_version,
+            "java_path": crate::launch::controlled_process::java(),
+            "copy_dirs_resolved": true,
+            "jvm": triage_config::JvmConfig::default(),
+            "properties": triage_config::ServerPropertiesDefaults::default(),
+        }))
+        .unwrap();
+        request.out_dir = output.display().to_string();
+        let events = Mutex::new(Vec::new());
+        let result = build_server_inner_with_services(
+            request,
+            |stage| events.lock().unwrap().push(stage),
+            Arc::new(|_| {}),
+            11,
+            Arc::new(|| false),
+            None,
+            BuildServices {
+                install: controlled_install,
+                launch_budget: None,
+                record_launch_failure: None,
+            },
+        )
+        .await;
+        assert!(
+            !output.exists(),
+            "本地版本错误不应创建输出或复制存档：{field}"
+        );
+        let Err(error) = result else {
+            panic!("应拒绝无效的{field}");
+        };
+        assert!(
+            error.contains(field) && error.contains("含有不允许的字符"),
+            "{error}"
+        );
+        let events = events.into_inner().unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [BuildStage::Precheck { .. }, BuildStage::Failed { stage_label, cancelled: false, .. }]
+                if stage_label == "预检查"
+        ));
+        assert_eq!(
+            std::fs::read(world.join("level.dat")).unwrap(),
+            b"controlled world"
+        );
+    }
+}
+
+#[tokio::test]
 async fn 生产构建取消事件覆盖安装配置复制启动和打包() {
     for (case, stop_stage, cancelled) in [
         ("cancel", None, true),
@@ -92,6 +157,7 @@ async fn 生产构建取消事件覆盖安装配置复制启动和打包() {
             BuildServices {
                 install: controlled_install,
                 launch_budget: Some(std::time::Duration::from_secs(5)),
+                record_launch_failure: None,
             },
         )
         .await;
@@ -133,6 +199,50 @@ fn 失败事件取消字段只由明确类别决定() {
     assert_eq!(events[1]["cancelled"], true);
     assert_eq!(events[0]["error"], "普通错误详情含取消两字");
     assert_eq!(events[0]["retryable"], true);
+}
+
+#[tokio::test]
+async fn 启动错误映射保留本轮观察和取消口径() {
+    let fixture = tempfile::tempdir().unwrap();
+    let captured = Mutex::new(None);
+    let record = |value: &crate::launch::LaunchOutcome| {
+        *captured.lock().unwrap() = Some(value.clone());
+    };
+    let services = BuildServices {
+        install: controlled_install,
+        launch_budget: None,
+        record_launch_failure: Some(&record),
+    };
+    let original = "本机启动失败夹具";
+    let events = Mutex::new(Vec::new());
+    let emit = |stage| events.lock().unwrap().push(stage);
+    let runtime = crate::installer::RuntimeLaunch::FabricJar(fixture.path().join("服务端.jar"));
+    let error = crate::launch::run_once_with_budget(
+        std::path::Path::new(original),
+        fixture.path(),
+        &runtime,
+        &|| true,
+        &|_| {},
+        crate::launch::LaunchVerification {
+            wait_for_done: false,
+            budget: None,
+            expected_mods: &std::collections::BTreeMap::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    let detail = launch_stage_failure(&emit, &services, 91, "首次启动", error);
+    assert!(detail.contains("已取消"));
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [BuildStage::Failed {
+            cancelled: true,
+            ..
+        }]
+    ));
+    let receipt = captured.lock().unwrap().take().unwrap();
+    assert_eq!(receipt.log_path, "");
+    assert!(std::path::Path::new(&receipt.observation_path).is_file());
 }
 
 #[test]
@@ -213,19 +323,16 @@ async fn 生产预检保留真实探测阻断和风险确认() {
     }))
     .unwrap();
     request.out_dir = output.display().to_string();
-    let runtime_thread = std::thread::current().id();
-    let cancel: crate::scanner::CancelFn = Arc::new(move || {
-        assert_ne!(std::thread::current().id(), runtime_thread);
-        false
-    });
-    let error = preflight_zip_only(&request, cancel).await.unwrap_err();
+    let error = preflight_zip_only(&request, Arc::new(|| false))
+        .await
+        .unwrap_err();
     assert!(error.contains("需要 Java 21"), "{error}");
+    let error = preflight_zip_only(&request, Arc::new(|| true))
+        .await
+        .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
     request.accept_java_risk = true;
-    let preflight_cancel: crate::scanner::CancelFn = Arc::new(move || {
-        assert_eq!(std::thread::current().id(), runtime_thread);
-        false
-    });
-    preflight_zip_only(&request, preflight_cancel)
+    preflight_zip_only(&request, Arc::new(|| false))
         .await
         .unwrap();
     assert!(!output.exists());
@@ -245,6 +352,7 @@ async fn 生产预检保留真实探测阻断和风险确认() {
         BuildServices {
             install: controlled_install,
             launch_budget: None,
+            record_launch_failure: None,
         },
     )
     .await

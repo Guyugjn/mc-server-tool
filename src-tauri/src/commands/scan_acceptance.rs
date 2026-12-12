@@ -70,7 +70,7 @@ async fn 实包扫描对照() {
         assert!(!outcome.cancelled);
         assert_eq!(
             snapshot,
-            crate::scanner::jar_snapshot(&directory, cancel.as_ref()).unwrap()
+            crate::scan_files::jar_snapshot(&directory, cancel.as_ref()).unwrap()
         );
         let s = outcome.summary;
         assert_eq!(

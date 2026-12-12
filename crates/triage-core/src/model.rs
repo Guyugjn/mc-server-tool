@@ -37,17 +37,6 @@ impl Loader {
             Loader::Unknown => "未知",
         }
     }
-
-    /// 元数据文件名，用于「为什么判定成这个加载器」的展示。
-    pub fn metadata_file(self) -> Option<&'static str> {
-        match self {
-            Loader::Fabric => Some("fabric.mod.json"),
-            Loader::Quilt => Some("quilt.mod.json"),
-            Loader::Forge => Some("META-INF/mods.toml"),
-            Loader::NeoForge => Some("META-INF/neoforge.mods.toml"),
-            Loader::Unknown => None,
-        }
-    }
 }
 
 /// 模组在服务端的存在必要性。
@@ -70,6 +59,10 @@ pub enum SideRequirement {
 
 impl SideRequirement {
     /// 用户界面上显示的分类名。
+    ///
+    /// **这是导出报告用的稳定文案**；界面侧同义文案的权威来源是
+    /// `src/i18n/zh-CN.ts` 的 `side.*`。改任何一个都要同时改另一侧，
+    /// 否则会出现「界面说 A、报告说 B」。
     pub fn label(self) -> &'static str {
         match self {
             SideRequirement::BothSides => "两端都需要",
@@ -77,27 +70,6 @@ impl SideRequirement {
             SideRequirement::ServerOptional => "服务端可选",
             SideRequirement::Unresolved => "待确认",
         }
-    }
-
-    /// 一句话说明这个分类对用户意味着什么。
-    pub fn advice(self) -> &'static str {
-        match self {
-            SideRequirement::BothSides => "复制到服务端，缺失会导致联机异常",
-            SideRequirement::DisplayOnly => "服务端无需装配，可移出",
-            SideRequirement::ServerOptional => "默认保留；没有服务端模组依赖时可不装",
-            SideRequirement::Unresolved => "尚未查清，建议人工确认后再处理",
-        }
-    }
-
-    /// 默认是否勾选「复制到服务端」。
-    ///
-    /// 保守取值：必需与明确可选默认保留。
-    /// 待确认默认不勾选，但不会从界面上消失——留给用户复核。
-    pub fn default_checked(self) -> bool {
-        matches!(
-            self,
-            SideRequirement::BothSides | SideRequirement::ServerOptional
-        )
     }
 }
 
@@ -541,14 +513,5 @@ impl ScanSummary {
             }
         }
         s
-    }
-}
-
-/// 把分类聚合结论映射成可读的一行说明，供报告与导出使用。
-pub fn describe_verdict(v: &Verdict) -> String {
-    match v.primary_evidence() {
-        Some(e) => format!("{}（{}）", e.rationale, e.provider_label),
-        None if v.requirement == SideRequirement::Unresolved => "所有来源都没有给出可用结论".into(),
-        None => v.requirement.label().into(),
     }
 }

@@ -1,5 +1,5 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { FileText, FolderInput, FolderOpen, RotateCw, Square, Trash2 } from "lucide-react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronRight, FileText, FolderInput, FolderOpen, RotateCw, Square, Trash2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../i18n";
 import { formatUserError, IN_TAURI } from "../lib/bridge";
@@ -14,6 +14,7 @@ import { ClassifyLogPanel } from "./ClassifyLogPanel";
 import { ScanPlay } from "./ScanPlay";
 import { ScanProgress } from "./ScanProgress";
 import { WorkspaceActiveContext, WorkspaceHost } from "./WorkspaceHost";
+import { WorkspaceEntry } from "./WorkspaceEntry";
 import { Button, Callout, IconButton } from "./ui";
 import "./classify-workbench.css";
 
@@ -35,6 +36,7 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
   const matchingResult = result && hasDirectory && normalizeDirPath(result.directory) === normalizeDirPath(selectedDir) ? result : null;
   const scanBusy = scanning || scanStatus === "running" || scanStatus === "cancelling";
   const hasCompleteScan = !scanBusy && scanStatus !== "failed" && scanStatus !== "cancelled" && !!matchingResult && !matchingResult.cancelled;
+  const emptyScan = hasCompleteScan && matchingResult?.summary?.total === 0;
   const canReview = !!matchingResult || (!scanBusy && hasDirectory && !result && hasLive);
   const reachableStep = canReview ? 3 : hasDirectory ? 2 : 1;
   const requestedStep = FLOWS.classify.steps.findIndex((step) => step.classifyTab === tab) + 1;
@@ -46,6 +48,8 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
   const reviewStage = useRef<HTMLElement>(null);
   const focusNext = useRef<number | null>(null);
   const { picking, pickDirectory } = useDirectoryPicker(active);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const logId = useId();
 
   useEffect(() => {
     if (!completedBatch || lastCompletion.current === completedBatch) return;
@@ -79,6 +83,12 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
     await pickDirectory(() => { if (activeStep !== 2) focusNext.current = 2; });
   }
 
+  function goToStep(step: 2 | 3) {
+    if (step > reachableStep) return;
+    focusNext.current = step;
+    selectStep(step);
+  }
+
   function selectStep(step: number) {
     const route = FLOWS.classify.steps[step - 1]?.classifyTab;
     if (route && step <= reachableStep) setTab(route);
@@ -101,25 +111,34 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
     >
       <WorkspaceHost active={activeStep === 1}>
         <section id={`${stagePrefix}-1`} aria-labelledby={`${stagePrefix}-directory-heading`} className="build-workspace-scroll classify-directory-stage">
-          <DirectoryStep picking={picking} onPick={chooseDirectory} disabledReason={browseDisabled} />
+          <DirectoryStep picking={picking} onPick={chooseDirectory} disabledReason={browseDisabled} onContinue={() => goToStep(2)} />
         </section>
       </WorkspaceHost>
       <WorkspaceHost active={activeStep === 2}>
         <section ref={scanStage} tabIndex={-1} id={`${stagePrefix}-2`} aria-label={titles[1]} className="classify-scan-stage">
-          <ScanControls canStart={hasDirectory} />
-          <section aria-label={t("classify.tab.logs")} className="classify-log-stage">
-            <ClassifyLogPanel standalone />
-          </section>
+          <ScanControls canStart={hasDirectory} onReview={hasCompleteScan ? () => goToStep(3) : undefined}
+            onPick={chooseDirectory} picking={picking} browseDisabled={browseDisabled} />
+          <Button className="classify-log-toggle" size="sm" variant="secondary" icon={<FileText size={14} aria-hidden />}
+            trailing={<ChevronDown className="classify-log-chevron" size={14} aria-hidden />} aria-expanded={logsOpen} aria-controls={logId}
+            onClick={() => setLogsOpen((open) => !open)}>{t("classify.tab.logs")}</Button>
+          <div id={logId} className="classify-log-stage" hidden={!logsOpen}>
+            <WorkspaceHost active={logsOpen}><ClassifyLogPanel standalone /></WorkspaceHost>
+          </div>
         </section>
       </WorkspaceHost>
       <WorkspaceHost active={activeStep === 3}>
         <section ref={reviewStage} tabIndex={-1} id={`${stagePrefix}-3`} aria-label={titles[2]} className="classify-review-stage flex min-h-0 flex-1 flex-col">
           {scanBusy && <ScanControls canStart={false} />}
           {!scanBusy && !hasCompleteScan && <Callout tone="warning">{t("classify.steps.readOnly")}</Callout>}
-          {children ?? <Results viewOnly={!hasCompleteScan || otherTasksActive} classification actions={!scanBusy && hasDirectory ? <>
-            <Button size="sm" variant="ghost" icon={<RotateCw size={13} aria-hidden />}
-              disabled={Boolean(scanDisabled) || picking} disabledReason={scanDisabled} onClick={startFromResult}>{t("build.classify.rerun")}</Button>
-            <Button size="sm" variant="ghost" icon={<FolderInput size={13} aria-hidden />} loading={picking}
+          {children ?? <Results viewOnly={!hasCompleteScan || otherTasksActive} incompleteClassification={!hasCompleteScan} classification
+            secondaryActions={hasDirectory && hasCompleteScan && !emptyScan ?
+              <Button size="sm" variant="ghost" icon={<RotateCw size={13} aria-hidden />}
+                disabled={Boolean(scanDisabled) || picking} disabledReason={scanDisabled} onClick={startFromResult}>{t("build.classify.rerun")}</Button> : undefined}
+            actions={!scanBusy && hasDirectory ? <>
+            {(!hasCompleteScan || emptyScan) && (
+            <Button size="sm" variant={hasCompleteScan ? "ghost" : "primary"} icon={<RotateCw size={13} aria-hidden />}
+              disabled={Boolean(scanDisabled) || picking} disabledReason={scanDisabled} onClick={startFromResult}>{t("build.classify.rerun")}</Button>)}
+            <Button size="sm" variant={emptyScan ? "primary" : "ghost"} icon={<FolderInput size={13} aria-hidden />} loading={picking}
               disabled={Boolean(browseDisabled)} disabledReason={browseDisabled} onClick={() => void chooseDirectory()}>{t("results.changeDirectory")}</Button>
           </> : undefined} />}
         </section>
@@ -128,10 +147,10 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
   );
 }
 
-type ClassifyTaskSnapshot = Pick<ReturnType<typeof useApp.getState>, "importBusy" | "building" | "applyTask">;
+type ClassifyTaskSnapshot = Pick<ReturnType<typeof useApp.getState>, "importBusy" | "building">;
 
 function otherTasksBusy(state: ClassifyTaskSnapshot): boolean {
-  return state.importBusy || state.building || state.applyTask.status === "running" || state.applyTask.status === "cancelling";
+  return state.importBusy || state.building;
 }
 
 function useDirectoryPicker(active: boolean) {
@@ -188,36 +207,49 @@ function useDirectoryPicker(active: boolean) {
   return { picking, pickDirectory };
 }
 
-function DirectoryStep({ picking, onPick, disabledReason }: {
-  picking: boolean; onPick: () => Promise<void>; disabledReason?: string;
+function DirectoryStep({ picking, onPick, disabledReason, onContinue }: {
+  picking: boolean; onPick: () => Promise<void>; disabledReason?: string; onContinue: () => void;
 }) {
   const selectedDir = useApp((s) => s.selectedDir);
   const result = useApp((s) => s.result);
   const clearResult = useApp((s) => s.clearResult);
   return (
-    <>
-      <header className="classify-directory-heading">
-        <h2 id={`${stagePrefix}-directory-heading`} className="text-title font-semibold">{titles[0]}</h2>
-        <p className="text-meta text-ink-muted">{t("classify.steps.pickHint")}</p>
+    <WorkspaceEntry empty={!selectedDir}>
+      <header className="classify-stage-heading">
+        <h2 id={`${stagePrefix}-directory-heading`} className={selectedDir ? "classify-stage-title" : "workspace-entry-title"}>{titles[0]}</h2>
+        {!selectedDir && <p id={`${stagePrefix}-directory-hint`} className="text-body text-ink-muted">{t("classify.steps.pickHint")}</p>}
       </header>
       <div className="classify-directory-row">
-        <p className="classify-directory-path" title={selectedDir || undefined}>
-          <FolderOpen size={18} aria-hidden />
-          <span className={selectedDir ? "selectable" : undefined}>{selectedDir || t("classify.dirPlaceholder")}</span>
-        </p>
+        {selectedDir && <DirectoryPath path={selectedDir} />}
         <div className="classify-directory-actions">
-          <Button variant={selectedDir ? "secondary" : "primary"} icon={<FolderInput size={14} aria-hidden />} loading={picking}
-            disabled={Boolean(disabledReason)} disabledReason={disabledReason}
+          <Button variant={selectedDir ? "secondary" : "primary"} size={selectedDir ? "md" : "lg"} icon={<FolderInput size={16} aria-hidden />} loading={picking}
+            disabled={Boolean(disabledReason)} disabledReason={disabledReason} aria-describedby={selectedDir ? undefined : `${stagePrefix}-directory-hint`}
             onClick={() => void onPick()}>{t("build.workspace.browse")}</Button>
           {result && <IconButton icon={<Trash2 size={14} aria-hidden />} label={t("classify.clearResult")} disabled={Boolean(disabledReason) || picking}
-            onClick={() => void clearResult()} />}
+             onClick={() => void clearResult()} />}
+          {selectedDir && <Button variant="primary" trailing={<ChevronRight size={14} aria-hidden />}
+             disabled={picking} onClick={onContinue}>{t("classify.steps.goScan")}</Button>}
         </div>
       </div>
-    </>
+    </WorkspaceEntry>
   );
 }
 
-function ScanControls({ canStart }: { canStart: boolean }) {
+function DirectoryPath({ path }: { path: string }) {
+  return (
+    <div className="classify-directory-path">
+      <div className="classify-directory-path-mark" aria-hidden="true"><FolderOpen size={18} /></div>
+      <dl className="classify-directory-path-copy">
+        <dt>{t("classify.directory.current")}</dt>
+        <dd><span className="selectable" title={path}>{path}</span></dd>
+      </dl>
+    </div>
+  );
+}
+
+function ScanControls({ canStart, onReview, onPick, picking, browseDisabled }: {
+  canStart: boolean; onReview?: () => void; onPick?: () => Promise<void>; picking?: boolean; browseDisabled?: string;
+}) {
   const selectedDir = useApp((s) => s.selectedDir);
   const runScan = useApp((s) => s.runScan);
   const cancel = useApp((s) => s.cancel);
@@ -231,6 +263,7 @@ function ScanControls({ canStart }: { canStart: boolean }) {
   const busy = useApp(otherTasksBusy);
   const setTab = useApp((s) => s.setClassifyTab);
   const openPathSafe = useApp((s) => s.openPathSafe);
+  const hintId = useId();
   const failed = scanTask.status === "failed";
   const cancelling = scanTask.status === "cancelling";
   const started = scanning || cancelling || scanTask.status === "running";
@@ -241,20 +274,39 @@ function ScanControls({ canStart }: { canStart: boolean }) {
   const statusText = copying ? t("stage.copyingOutput") : cancelling ? t("task.cancelling")
     : started ? (stage?.kind === "finalizing" ? t("classify.steps.saving") : scanTask.stage || t("classify.preparing"))
     : failed ? scanTask.error || t("task.failed", { title: t("task.scanTitle") })
-    : scanTask.status === "success" || scanTask.status === "cancelled" ? scanTask.stage
     : restored && result && isCompleteScanFor(result, selectedDir) ? t("classify.restoredHint", { when: formatWhen(result.finished_at) })
-    : selectedDir || t("classify.steps.needDirectory");
+    : (scanTask.status === "success" || scanTask.status === "cancelled") && scanTask.stage ? scanTask.stage
+    : selectedDir ? t("classify.steps.ready") : t("classify.steps.needDirectory");
+  const guidance = copying ? actionDisabledReason
+    : actionDisabledReason && !started && !onReview ? actionDisabledReason
+    : started ? undefined
+    : failed ? t("classify.steps.retryNext")
+    : undefined;
 
   return (
-    <div className="classify-scan-controls" data-scan-busy={started}>
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <p className={`selectable classify-task-line min-w-0 flex-1 basis-52 text-meta text-ink-muted ${failed ? "break-all" : "truncate"}`} title={statusText} role="status" aria-live={failed ? "assertive" : "polite"} aria-atomic="true" data-status={scanTask.status}>{statusText}</p>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+    <div className="classify-scan-controls" data-scan-busy={started} data-status={scanTask.status}>
+      <div className="classify-scan-header">
+        {canStart && <h2 className="classify-stage-title">{titles[1]}</h2>}
+        {canStart && selectedDir && <DirectoryPath path={selectedDir} />}
+      </div>
+      <div className="classify-scan-command">
+        <div className="classify-scan-status">
+          <div className="classify-task-mark" aria-hidden="true">
+            {failed ? <FileText size={17} /> : !started && scanTask.status === "success" ? <Check size={17} /> : <ScanPlay size={17} />}
+          </div>
+          <div className="min-w-0">
+            <p className="selectable classify-task-line text-meta" role="status" aria-live={failed ? "assertive" : "polite"} aria-atomic="true" data-status={scanTask.status}>{statusText}</p>
+            {guidance && <p id={hintId} className="classify-scan-guidance text-meta text-ink-muted">{guidance}</p>}
+          </div>
+        </div>
+        <div className="classify-scan-actions">
           {failed && scanTask.logPath && <IconButton icon={<FileText size={14} />} label={t("task.viewLog")} onClick={() => void openPathSafe(scanTask.logPath!)} />}
           {failed && selectedDir && <IconButton icon={<FolderOpen size={14} />} label={t("task.openDir")} onClick={() => void openPathSafe(selectedDir)} />}
-          <Button variant={started && !copying ? "danger" : scanTask.status === "success" ? "ghost" : "primary"}
+          {!started && onPick && <Button variant="ghost" loading={picking} disabled={Boolean(browseDisabled)} disabledReason={browseDisabled}
+            onClick={() => void onPick()}>{t("results.changeDirectory")}</Button>}
+          <Button variant={started && !copying ? "danger" : onReview ? "ghost" : "primary"}
             icon={copying ? <FolderOpen size={14} aria-hidden /> : started ? <Square size={14} aria-hidden /> : <ScanPlay size={14} aria-hidden />}
-            disabled={Boolean(actionDisabledReason)} disabledReason={actionDisabledReason}
+            disabled={Boolean(actionDisabledReason) || (!started && picking)} disabledReason={guidance ? undefined : actionDisabledReason} aria-describedby={guidance ? hintId : undefined}
             onClick={() => {
               if (started) { void cancel(); return; }
               setTab("scan");
@@ -262,9 +314,11 @@ function ScanControls({ canStart }: { canStart: boolean }) {
             }}>
             {copying ? t("classify.steps.copying") : cancelling ? t("classify.stopping") : started ? t("classify.stop") : failed && scanTask.retryable ? t("task.retry") : isCompleteScanFor(result, selectedDir) ? t("build.classify.rerun") : t("classify.startScan")}
           </Button>
+          {onReview && <Button variant="primary" trailing={<ChevronRight size={14} aria-hidden />}
+            onClick={onReview}>{t("classify.steps.goResults")}</Button>}
         </div>
       </div>
-      <ScanProgress />
+      <ScanProgress className="classify-scan-progress" />
     </div>
   );
 }

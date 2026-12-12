@@ -24,11 +24,12 @@
  */
 
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import * as geometry from "../lib/indicator-geometry";
 import { useApp } from "../store/app";
 import { Sidebar } from "./Sidebar";
 import type { Config } from "../lib/types";
+import { t } from "../i18n";
 
 /** 最小可用的配置：侧栏要读 theme 与 overrides */
 function makeConfig(): Config {
@@ -76,6 +77,8 @@ beforeEach(() => {
   useApp.setState({
     module: "classify",
     settingsTab: "sources",
+    settingsTarget: null,
+    settingsReturnModule: "classify",
     config: makeConfig(),
     result: null,
     live: [],
@@ -120,7 +123,9 @@ describe("侧栏：选中态语义", () => {
     render(<Sidebar />);
     expect(screen.queryByRole("button", { name: "切换到深色" })).toBeNull();
     expect(screen.queryByRole("button", { name: "切换到浅色" })).toBeNull();
-    expect(screen.getByRole("button", { name: "外观设置" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "外观设置" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.getByRole("button", { name: "外观" })).toBeTruthy();
   });
 
   it("主导航不显示本地导入入口", () => {
@@ -158,7 +163,7 @@ describe("侧栏：选中态语义", () => {
 
     expect(screen.queryByText("导入整合包")).toBeNull();
     // 设置导航项在
-    expect(screen.getByText("常规设置")).toBeTruthy();
+    expect(screen.getByText(t("settings.tab.paths"))).toBeTruthy();
   });
 
   it("主导航里的指示器容器只渲染一次（不是每项各挂一条）", () => {

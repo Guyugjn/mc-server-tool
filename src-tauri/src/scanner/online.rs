@@ -20,16 +20,6 @@ const QUERY_CHUNK: usize = 64;
 const BATCH_WAIT: Duration = Duration::from_secs(1);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 
-fn fixed_source_order(id: &str) -> usize {
-    match id {
-        "minekuai" => 0,
-        "modrinth" => 1,
-        "mcmod" => 2,
-        "curseforge" => 3,
-        _ => 4,
-    }
-}
-
 fn is_real_side(item: &Evidence) -> bool {
     item.kind == EvidenceKind::Data
         && item.confidence > Confidence::Hint
@@ -141,7 +131,9 @@ impl<'a> OnlineQuery<'a> {
         context: ProbeContext,
     ) -> Self {
         let mut sources = req.sources.to_vec();
-        sources.sort_by_key(|source| fixed_source_order(source.id()));
+        sources.sort_by_key(|source| {
+            crate::source_catalog::scan_order(source.id()).unwrap_or(usize::MAX)
+        });
         let mut queued: Vec<_> = sources
             .iter()
             .map(|source| SourceQueue::new(http.site_concurrency(source.id())))

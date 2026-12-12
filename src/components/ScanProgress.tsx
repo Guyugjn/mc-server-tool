@@ -65,7 +65,8 @@ export function ScanProgress({ className }: { className?: string }) {
   if (status !== "running" && status !== "cancelling" && status !== "success") return null;
 
   const copying = status === "running" && stage?.kind === "copying-output";
-  const value = status === "success" ? 100 : copying ? null
+  const finalizing = status === "running" && (stage?.kind === "finished" || stage?.kind === "finalizing");
+  const value = status === "success" ? 100 : copying || finalizing ? null
     : percent === null || !Number.isFinite(percent) ? null
     : Math.max(0, Math.min(99, Math.round(percent)));
   return (

@@ -6,7 +6,7 @@ import type { Config, ModProfile, ScanResult, SideRequirement } from "../lib/typ
 
 vi.mock("../lib/bridge", () => ({
   IN_TAURI: false,
-  onScanProgress: vi.fn(async () => vi.fn()), onScanRow: vi.fn(async () => vi.fn()),
+  onScanProgress: vi.fn(async () => vi.fn()), onScanRows: vi.fn(async () => vi.fn()),
   onClassifyLog: vi.fn(async () => vi.fn()), readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0, total: 0 })),
   startScan: vi.fn(), clearOverride: vi.fn(), clearAllOverrides: vi.fn(),
   getAppInfo: vi.fn(async () => ({})), loadConfig: vi.fn(), loadLastResult: vi.fn(), formatUserError: String,

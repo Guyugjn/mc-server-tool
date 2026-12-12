@@ -1,212 +1,193 @@
-/**
- * 首次启动引导。
- *
- * 三步：选目录 → 扫描 → 看结果。加上环境自检。
- *
- * 设计上不强制用户看完才能用——右上角随时能关。
- * 引导的价值是让第一次打开的人知道该干什么，
- * 不是拦住他。完成状态会记住，之后不再自动弹出。
- */
+/** 首次启动时帮助用户选定分类目录，不启动分类或环境自检。 */
 
-import { useState } from "react";
-import {
-  ArrowRight,
-  CheckCircle2,
-  FolderOpen,
-  Funnel,
-  X,
-  XCircle,
-} from "lucide-react";
-import clsx from "clsx";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { FolderOpen } from "lucide-react";
 import { motion, useReducedMotion } from "motion/react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Button, Callout, ProgressBar } from "./ui";
+import { Button, Callout } from "./ui";
 import { useApp } from "../store/app";
-import { IN_TAURI } from "../lib/bridge";
-import { checkPath } from "../lib/path-check";
+import { formatUserError, IN_TAURI } from "../lib/bridge";
+import { checkPath, getPathPrompt, invalidatePathCheck } from "../lib/path-check";
 import { t } from "../i18n";
 import { AppMark } from "./AppMark";
-import { ScanPlay } from "./ScanPlay";
 import { 时长, 缓动 } from "../lib/motion";
 
-const STEPS = [
-  {
-    icon: FolderOpen,
-    title: t("wizard.step1.title"),
-    desc: t("wizard.step1.desc"),
-  },
-  {
-    icon: ScanPlay,
-    title: t("wizard.step2.title"),
-    desc: t("wizard.step2.desc"),
-  },
-  {
-    icon: Funnel,
-    title: t("wizard.step3.title"),
-    desc: t("wizard.step3.desc"),
-  },
-];
+const PICK_SCOPE = "wizard-directory-picker";
+const HIGHER_MODAL = '[role="alertdialog"][aria-modal="true"], [data-close-guard]';
+type State = ReturnType<typeof useApp.getState>;
+type PickPhase = "native" | "checking";
+type PickRequest = { stale: boolean; phase: PickPhase };
+type LeaveTarget = "skipped" | "directory" | "environment";
+
+function pickerBlocked(state: State) {
+  return state.scanning || state.clearingResult || state.building || state.importBusy;
+}
+
+function higherModalOpen() {
+  return Boolean(getPathPrompt() || document.querySelector(HIGHER_MODAL));
+}
+
+function invalidateSelection(request: PickRequest | null) {
+  if (!request || request.stale) return;
+  request.stale = true;
+  invalidatePathCheck(PICK_SCOPE);
+}
 
 export function Wizard() {
-  const dismiss = useApp((s) => s.dismissWizard);
-  const setSelectedDir = useApp((s) => s.setSelectedDir);
-  const selfCheck = useApp((s) => s.selfCheck);
-  const runSelfCheck = useApp((s) => s.runSelfCheck);
+  const blocked = useApp(pickerBlocked);
   const reduce = useReducedMotion();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const originalFocus = useRef<Element | null>(null);
+  const selection = useRef<PickRequest | null>(null);
+  const dismissed = useRef<LeaveTarget | null>(null);
+  const [picking, setPicking] = useState<PickPhase | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const [checked, setChecked] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const leave = useCallback((target: LeaveTarget) => {
+    if (dismissed.current) return;
+    dismissed.current = target;
+    invalidateSelection(selection.current);
+    const state = useApp.getState();
+    if (target === "environment") {
+      state.setModule("settings");
+      state.goToSettingsSection("environment");
+    }
+    void state.dismissWizard();
+  }, []);
 
-  async function doCheck() {
-    setChecking(true);
-    await runSelfCheck();
-    setChecking(false);
-    setChecked(true);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    if (!dialog.contains(document.activeElement)) originalFocus.current = document.activeElement;
+    const buttons = () => Array.from(dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const focusFirst = () => (buttons()[0] ?? dialog).focus();
+    if (!higherModalOpen()) focusFirst();
+
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || higherModalOpen()) return;
+      if (event.key === "Escape") {
+        // 原生选择器尚未返回时，Escape 只用于取消系统选择。
+        if (selection.current?.phase === "native") return;
+        event.preventDefault();
+        leave("skipped");
+      } else if (event.key === "Tab") {
+        const controls = buttons();
+        const next = event.shiftKey ? controls.at(-1) : controls[0];
+        const edge = event.shiftKey ? controls[0] : controls.at(-1);
+        const index = controls.indexOf(document.activeElement as HTMLButtonElement);
+        if (index < 0 || document.activeElement === edge) {
+          event.preventDefault();
+          (next ?? dialog).focus();
+        }
+      }
+    }
+
+    function onFocus(event: FocusEvent) {
+      if (!higherModalOpen() && !dialog.contains(event.target as Node)) focusFirst();
+    }
+
+    const unsubscribe = useApp.subscribe((next, previous) => {
+      if (pickerBlocked(next) || next.selectedDir !== previous.selectedDir || next.module !== previous.module
+        || next.classifyTab !== previous.classifyTab || (previous.showWizard && !next.showWizard)) {
+        invalidateSelection(selection.current);
+      }
+    });
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("focusin", onFocus, true);
+    return () => {
+      unsubscribe();
+      invalidateSelection(selection.current);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("focusin", onFocus, true);
+      queueMicrotask(() => {
+        if (dialog.isConnected || higherModalOpen() || document.querySelector('[aria-modal="true"]') || document.activeElement !== document.body) return;
+        const previous = originalFocus.current;
+        const scanStage = dismissed.current === "directory" ? document.getElementById("classify-stage-2") : null;
+        const target = [scanStage, previous, document.querySelector('nav [data-nav-active="true"]')].find((element) => (
+          element instanceof HTMLElement && element !== document.body && element.isConnected && !element.closest("[hidden], [inert]")
+        ));
+        if (target instanceof HTMLElement) target.focus();
+      });
+    };
+  }, [leave]);
+
+  async function chooseDirectory() {
+    if (!IN_TAURI || selection.current || dismissed.current || pickerBlocked(useApp.getState())) return;
+    const request: PickRequest = { stale: false, phase: "native" };
+    selection.current = request;
+    setError(null);
+    setPicking("native");
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string" || request.stale) return;
+      request.phase = "checking";
+      setPicking("checking");
+      if (!await checkPath(picked, "mods", { scope: PICK_SCOPE }) || request.stale) return;
+      selection.current = null;
+      const state = useApp.getState();
+      state.setSelectedDir(picked);
+      state.setClassifyTab("scan");
+      leave("directory");
+    } catch (error) {
+      if (!request.stale) {
+        const detail = formatUserError(error);
+        setError(request.phase === "native" ? t("wizard.pickFailed", { detail }) : detail);
+      }
+    } finally {
+      selection.current = null;
+      if (!dismissed.current && dialogRef.current) setPicking(null);
+    }
   }
 
-  const failing = selfCheck?.items.filter((i) => !i.ok) ?? [];
+  const disabledReason = !IN_TAURI ? t("error.browserPreview") : blocked ? t("classify.steps.busy") : undefined;
 
   return (
     <motion.div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-canvas/85 p-6 backdrop-blur-sm"
-      initial={{ opacity: 0 }}
+      className="ui-dialog-overlay absolute inset-0 z-50"
+      initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
+      transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
     >
-      <motion.div
-        className="surface-card w-full max-w-[540px] overflow-hidden rounded-[var(--radius-panel)] shadow-2xl"
-        /*
-         * 与其它模态同一套进出场（0.96 → 1 缩放 + 淡入）。
-         * ⚠ 原来挂的是 `.anim-pop`（CSS `scale-in`）：只有进入、没有退出，
-         * 且进入动画跑完后不留任何样式——关闭时面板直接消失。
-         */
-        initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-        animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-        exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-        transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.进入 }}
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="wizard-title"
+        aria-describedby="wizard-intro"
+        tabIndex={-1}
+        className="surface-card ui-dialog-panel"
+        data-dialog-size="compact"
       >
-        {/* 头部 */}
-        <div className="relative px-6 pt-6 pb-5">
-          <button
-            onClick={() => void dismiss()}
-            className="absolute top-4 right-4 rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-faint hover:text-ink"
-            aria-label={t("wizard.skip")}
-          >
-            <X size={14} aria-hidden />
-          </button>
-
-          <div className="flex items-center gap-2.5">
-            <AppMark size={32} />
-            <div>
-              <h1 className="text-title font-semibold text-ink">{t("wizard.title")}</h1>
-              <p className="text-meta text-ink-muted">
-                {t("wizard.subtitle")}
-              </p>
-            </div>
-          </div>
+        <div className="flex items-center gap-3">
+          <AppMark size={32} />
+          <h2 id="wizard-title" className="text-page font-semibold text-ink">{t("wizard.title")}</h2>
         </div>
-
-        {/* 步骤：编号圆点 + 竖线连成一条路径，与「生成服务端」页同一套语言 */}
-        <div className="space-y-1 px-6 pb-4">
-          {STEPS.map((s, i) => {
-            const Icon = s.icon;
-            return (
-              <div key={s.title} className="flex gap-3 py-2.5">
-                <div className="relative flex shrink-0 flex-col items-center">
-                  <div className="flex size-7 items-center justify-center rounded-full bg-brand-soft text-brand">
-                    <Icon size={14} aria-hidden />
-                  </div>
-                  {i < STEPS.length - 1 && (
-                    <div className="mt-1 w-px flex-1 bg-hairline-strong" />
-                  )}
-                </div>
-                <div className="min-w-0 pt-0.5">
-                  <p className="text-body font-medium text-ink">{s.title}</p>
-                  <p className="mt-0.5 text-meta leading-relaxed text-ink-muted">
-                    {s.desc}
-                  </p>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* 环境自检 */}
-        <div className="border-t border-hairline px-6 py-4">
-          {!checked && !checking && (
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-meta text-ink-muted">
-                {t("wizard.checkPrompt")}
-              </p>
-              <Button size="sm" onClick={doCheck}>
-                {t("wizard.checkButton")}
-              </Button>
-            </div>
-          )}
-
-          {checking && (
-            <div className="space-y-1.5">
-              <ProgressBar value={60} active />
-              <p className="text-meta text-ink-muted">{t("wizard.checking")}</p>
-            </div>
-          )}
-
-          {checked && selfCheck && (
-            <div className="space-y-1.5">
-              {selfCheck.items.map((item) => (
-                <div key={item.id} className="flex items-start gap-2">
-                  {item.ok ? (
-                    <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-keep" />
-                  ) : (
-                    <XCircle size={12} className="mt-0.5 shrink-0 text-danger" />
-                  )}
-                  <span
-                    className={clsx(
-                      "text-meta leading-relaxed",
-                      item.ok ? "text-ink-muted" : "text-danger",
-                    )}
-                  >
-                    {item.label}
-                    {!item.ok && item.detail && `：${item.detail}`}
-                  </span>
-                </div>
-              ))}
-
-              {failing.length > 0 && (
-                <Callout tone="warning" className="mt-2">
-                  {t("wizard.checkFailed", { count: failing.length })}
-                </Callout>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 底部按钮 */}
-        <div className="flex items-center gap-2 border-t border-hairline bg-faint px-6 py-3.5">
-          <Button size="sm" variant="ghost" onClick={() => void dismiss()}>
-            {t("wizard.later")}
-          </Button>
-          <div className="flex-1" />
+        <p id="wizard-intro" className="mt-3 text-body leading-relaxed text-ink-muted">{t("wizard.subtitle")}</p>
+        <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button
+            type="button"
             variant="primary"
-            trailing={<ArrowRight size={12} aria-hidden />}
-            disabled={!IN_TAURI}
-            onClick={async () => {
-              const picked = await open({ directory: true, multiple: false });
-              if (typeof picked === "string") {
-                if (!await checkPath(picked, "mods", { scope: "mods-choice" })) return;
-                setSelectedDir(picked);
-              }
-              await dismiss();
-            }}
+            size="lg"
+            icon={<FolderOpen size={14} aria-hidden />}
+            disabled={Boolean(disabledReason)}
+            disabledReason={disabledReason}
+            aria-disabled={picking ? true : undefined}
+            className="aria-disabled:cursor-wait aria-disabled:opacity-65"
+            onClick={() => void chooseDirectory()}
           >
             {t("wizard.start")}
           </Button>
+          <Button type="button" variant="ghost" onClick={() => leave("skipped")}>{t("wizard.skip")}</Button>
         </div>
-      </motion.div>
+        <div role="status" className="text-meta text-ink-muted">
+          {picking === "checking" && <p className="mt-2">{t("wizard.validating")}</p>}
+        </div>
+        {error && <Callout tone="danger" className="mt-3 break-words"><span role="alert">{error}</span></Callout>}
+        <div className="ui-dialog-actions">
+          <Button type="button" size="sm" variant="ghost" onClick={() => leave("environment")}>
+            {t("wizard.environment")}
+          </Button>
+        </div>
+      </div>
     </motion.div>
   );
 }
-
-/** 供外部复用 */

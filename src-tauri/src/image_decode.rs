@@ -4,7 +4,7 @@
 //! 所有缓存调用都应放在阻塞线程池内，同步互斥用于合并并发的首次解码。
 
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use image::{DynamicImage, ImageReader, Limits};
@@ -94,29 +94,47 @@ pub fn decode_sample(bytes: &[u8]) -> Option<DecodedImage> {
     })
 }
 
-/// 为旧版已安装、尚无缩略图的壁纸补一份 256px 侧车；失败只影响下次启动再解码。
-fn write_thumbnail(path: &Path, sample: &DecodedImage) {
-    let thumb = path.with_extension("thumb.png");
-    let Some(image) = image::RgbImage::from_raw(
-        u32::from(sample.width),
-        u32::from(sample.height),
-        sample.pixels.clone(),
-    ) else {
-        return;
-    };
-    let _ = image.save(thumb);
+/// 侧车同时绑定完整原文件名和文件版本；无法确认修改时间时不使用磁盘缓存。
+fn thumbnail_path(source: &Path, key: &CacheKey) -> Option<PathBuf> {
+    if key.modified_ns == 0 {
+        return None;
+    }
+    let mut name = source.file_name()?.to_os_string();
+    name.push(format!(".v2-{:x}-{:x}.thumb.png", key.len, key.modified_ns));
+    Some(source.with_file_name(name))
 }
 
-fn thumbnail_is_fresh(source: &Path) -> bool {
-    let thumb = source.with_extension("thumb.png");
-    let (Ok(source_meta), Ok(thumb_meta)) = (std::fs::metadata(source), std::fs::metadata(&thumb))
-    else {
-        return false;
-    };
-    match (source_meta.modified(), thumb_meta.modified()) {
-        (Ok(source_time), Ok(thumb_time)) => thumb_time >= source_time,
-        _ => false,
+#[cfg(test)]
+pub(crate) fn thumbnail_for_source(source: &Path) -> Option<PathBuf> {
+    thumbnail_path(source, &CacheKey::from_path(source)?)
+}
+
+/// 写入独占的同目录临时文件；发布失败只丢弃本次生成的临时文件。
+fn write_thumbnail(
+    path: &Path,
+    key: &CacheKey,
+    target: &Path,
+    sample: &DecodedImage,
+) -> Option<()> {
+    use image::ImageEncoder;
+
+    let mut staged = crate::path_safety::StagedFile::create(target, ".thumbnail").ok()?;
+    image::codecs::png::PngEncoder::new(staged.file())
+        .write_image(
+            &sample.pixels,
+            u32::from(sample.width),
+            u32::from(sample.height),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    staged.sync().ok()?;
+    if CacheKey::from_path(path).as_ref() != Some(key) {
+        return None;
     }
+    staged
+        .publish(target, crate::path_safety::PublishMode::Replace)
+        .ok()?;
+    Some(())
 }
 
 #[derive(Default)]
@@ -144,43 +162,91 @@ impl WallpaperCache {
 static WALLPAPER: LazyLock<Mutex<WallpaperCache>> =
     LazyLock::new(|| Mutex::new(WallpaperCache::default()));
 
-fn wallpaper_from(path: &Path, sample_path: &Path) -> Option<Arc<DecodedImage>> {
+fn wallpaper_from(
+    path: &Path,
+    expected_key: Option<&CacheKey>,
+    verified_bytes: Option<&[u8]>,
+) -> Option<Arc<DecodedImage>> {
     let mut cache = WALLPAPER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = CacheKey::from_path(path)?;
-    cache.get_or_load(key.clone(), || {
-        let bytes = read_bounded(sample_path).ok()?;
-        let image = decode_sample(&bytes)?;
-        // 从原图回退时顺手补一份缩略图，下一次启动直接读小图。
-        if sample_path == path {
-            write_thumbnail(path, &image);
+    if expected_key.is_some_and(|expected| *expected != key) {
+        return None;
+    }
+    let image = cache.get_or_load(key.clone(), || {
+        load_wallpaper_sample(path, &key, verified_bytes)
+    });
+    // 命中旧缓存时也不能向正在更换原图的请求发布旧版本。
+    (CacheKey::from_path(path)? == key)
+        .then_some(image)
+        .flatten()
+}
+
+fn load_wallpaper_sample(
+    path: &Path,
+    key: &CacheKey,
+    verified_bytes: Option<&[u8]>,
+) -> Option<DecodedImage> {
+    let target = thumbnail_path(path, key);
+    if let Some(target) = &target
+        && let Ok(metadata) = std::fs::symlink_metadata(target)
+        && metadata.is_file()
+        && !crate::path_safety::is_link_or_reparse(&metadata)
+    {
+        if let Some(sample) = read_bounded(target)
+            .ok()
+            .and_then(|bytes| decode_sample(&bytes))
+        {
+            return (CacheKey::from_path(path).as_ref() == Some(key)).then_some(sample);
         }
-        // 读取期间被替换时不发布与键不对应的像素。
-        (CacheKey::from_path(path)? == key).then_some(image)
-    })
+        tracing::warn!(tag = %key.short_tag(), "壁纸缩略图不可读或已损坏，回退原图");
+    }
+
+    let sample = match verified_bytes {
+        Some(bytes) => decode_sample(bytes),
+        None => decode_sample(&read_bounded(path).ok()?),
+    }?;
+    if CacheKey::from_path(path).as_ref() != Some(key) {
+        return None;
+    }
+    if let Some(target) = &target
+        && write_thumbnail(path, key, target, &sample).is_none()
+    {
+        tracing::debug!(tag = %key.short_tag(), "壁纸缩略图未写入，继续使用原图样本");
+    }
+    Some(sample)
 }
 
-/// 配色、标题栏、正文和诊断共享同一份缩略 RGB；失败同样缓存。
-#[cfg(test)]
-pub fn wallpaper(path: &Path) -> Option<Arc<DecodedImage>> {
-    wallpaper_from(path, path)
-}
-
-/// 背景图专用：优先读安装时生成的 256px 缩略图，避免为小样本解码整张原图。
+/// 配色、标题栏与正文共享缩略样本；优先读取当前版本的 256px 缩略图。
 pub fn wallpaper_optimized(path: &Path) -> Option<Arc<DecodedImage>> {
-    let sample_path = if thumbnail_is_fresh(path) {
-        path.with_extension("thumb.png")
-    } else {
-        path.to_owned()
-    };
-    wallpaper_from(path, &sample_path)
+    wallpaper_from(path, None, None)
+}
+
+pub(crate) fn wallpaper_for_key(path: &Path, key: &CacheKey) -> Option<Arc<DecodedImage>> {
+    wallpaper_from(path, Some(key), None)
+}
+
+/// 安装流程已核对副本字节。键不再匹配时，不为另一版图片发布这个样本。
+pub(crate) fn wallpaper_from_verified_bytes(path: &Path, key: &CacheKey, bytes: &[u8]) {
+    let _ = wallpaper_from(path, Some(key), Some(bytes));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 全局壁纸缓存只有一个槽位；并行跑测试时几条用到它的用例会互相顶掉，
+    /// 造成「同一路径连续两次调用拿到的不是同一份像素」这种假失败。
+    /// 这里只让用到全局缓存的用例彼此串行，不改变生产代码。
+    static 壁纸测试锁: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn 持壁纸锁() -> std::sync::MutexGuard<'static, ()> {
+        壁纸测试锁
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn key(path: &str, len: u64, modified_ns: u128) -> CacheKey {
         CacheKey {
@@ -302,6 +368,7 @@ mod tests {
 
     #[test]
     fn 文件缓存复用像素且文件修改或删除后失效() {
+        let _guard = 持壁纸锁();
         let dir = std::env::temp_dir().join(format!(
             "modtriage_image_cache_{}_{}",
             std::process::id(),
@@ -315,8 +382,8 @@ mod tests {
         image::RgbImage::from_pixel(2, 2, image::Rgb([200, 100, 50]))
             .save(&path)
             .unwrap();
-        let first = wallpaper(&path).unwrap();
-        let second = wallpaper(&path).unwrap();
+        let first = wallpaper_optimized(&path).unwrap();
+        let second = wallpaper_optimized(&path).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         image::RgbImage::from_pixel(2, 2, image::Rgb([50, 100, 200]))
             .save(&path)
@@ -328,12 +395,68 @@ mod tests {
         )
         .unwrap();
         drop(file);
-        let changed = wallpaper(&path).unwrap();
+        let changed = wallpaper_optimized(&path).unwrap();
         assert!(!Arc::ptr_eq(&first, &changed));
         assert_eq!(&changed.pixels[..3], &[50, 100, 200]);
         std::fs::remove_file(&path).unwrap();
-        assert!(wallpaper(&path).is_none());
+        assert!(wallpaper_optimized(&path).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn 损坏的缩略图回退原图并在正确键下重建() {
+        let _guard = 持壁纸锁();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("壁纸.png");
+        let other = dir.path().join("壁纸.bmp");
+        image::RgbImage::from_pixel(3, 2, image::Rgb([70, 110, 150]))
+            .save(&source)
+            .unwrap();
+        image::RgbImage::from_pixel(3, 2, image::Rgb([5, 12, 17]))
+            .save(&other)
+            .unwrap();
+        let legacy = source.with_extension("thumb.png");
+        std::fs::write(&legacy, b"\x89PNG").unwrap();
+        let thumb = thumbnail_for_source(&source).unwrap();
+        let other_thumb = thumbnail_for_source(&other).unwrap();
+        std::fs::write(&thumb, b"\x89PNG").unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let other_image = wallpaper_optimized(&other).unwrap();
+        let other_bytes = std::fs::read(&other_thumb).unwrap();
+
+        let restored = wallpaper_optimized(&source).unwrap();
+        let decoded = decode_sample(&std::fs::read(&thumb).unwrap()).unwrap();
+        assert_eq!(restored.pixels, decoded.pixels);
+        assert_eq!(&restored.pixels[..3], &[70, 110, 150]);
+        assert_eq!(&other_image.pixels[..3], &[5, 12, 17]);
+        assert_eq!(std::fs::read(&other_thumb).unwrap(), other_bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"\x89PNG");
+    }
+
+    #[test]
+    fn 原图变更后不以旧键发布或覆盖新一版缩略图() {
+        let _guard = 持壁纸锁();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("壁纸.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([70, 110, 150]))
+            .save(&source)
+            .unwrap();
+        let old_key = CacheKey::from_path(&source).unwrap();
+        let old_thumb = thumbnail_path(&source, &old_key).unwrap();
+        image::RgbImage::from_pixel(20, 15, image::Rgb([21, 22, 33]))
+            .save(&source)
+            .unwrap();
+        let new_thumb = thumbnail_for_source(&source).unwrap();
+        assert_ne!(old_thumb, new_thumb);
+        let current = wallpaper_optimized(&source).unwrap();
+        let new_bytes = std::fs::read(&new_thumb).unwrap();
+        assert!(wallpaper_for_key(&source, &old_key).is_none());
+        wallpaper_from_verified_bytes(&source, &old_key, "不再适用的旧数据".as_bytes());
+        assert!(write_thumbnail(&source, &old_key, &old_thumb, &pixel()).is_none());
+        assert!(!old_thumb.exists());
+        assert_eq!(std::fs::read(&new_thumb).unwrap(), new_bytes);
+        assert_eq!(&current.pixels[..3], &[21, 22, 33]);
     }
 
     #[test]

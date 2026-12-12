@@ -36,6 +36,38 @@ pub struct Manifest {
     /// 此次初始生成中，经用户确认纳入服务端的待确认文件数。旧账本不推测。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub included_unresolved: Option<usize>,
+    /// 非空时清单不完整；相对路径下的一个文件或整个目录未能核验。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<UnverifiedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UnverifiedItem {
+    pub path: String,
+    pub reason: UnverifiedReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnverifiedReason {
+    DirectoryRead,
+    DirectoryEntry,
+    FileMetadata,
+    FileFingerprint,
+    PathEncoding,
+}
+
+impl UnverifiedItem {
+    pub(crate) fn at(root: &Path, path: &Path, reason: UnverifiedReason) -> Self {
+        let relative = path.strip_prefix(root).ok();
+        let text = relative.map_or_else(String::new, |path| {
+            path.to_string_lossy().replace('\\', "/")
+        });
+        Self {
+            path: if text.is_empty() { ".".into() } else { text },
+            reason,
+        }
+    }
 }
 
 impl Manifest {
@@ -52,8 +84,9 @@ impl Manifest {
             loader: loader.to_string(),
             loader_version: loader_version.map(str::to_string),
             files,
-            generated_at: now_rfc3339(),
+            generated_at: triage_config::now_iso8601(),
             included_unresolved: None,
+            unverified: Vec::new(),
         }
     }
 
@@ -62,7 +95,12 @@ impl Manifest {
         let path = out_dir.join(MANIFEST_NAME);
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)
+        // 账本是「这些文件被改过吗」的唯一依据：写到一半中断会让读取侧
+        // 把半个文件当成「没有账本」，所以按同仓其它持久化路径的做法
+        // 先写唯一暂存文件、落盘、再改名发布。
+        let mut staged = crate::path_safety::StagedFile::create(&path, ".writing")?;
+        staged.write_all(text.as_bytes())?;
+        staged.publish(&path, crate::path_safety::PublishMode::Replace)
     }
 
     /// 从服务端目录读账本。
@@ -156,7 +194,7 @@ pub fn user_modified(previous: &Manifest, out_dir: &Path) -> Vec<String> {
             continue;
         }
         // 与 `fingerprint_files` 走同一条读取路径，两处才会得到可比的指纹
-        let Some(new_hash) = fingerprint_one(&path) else {
+        let Ok(new_hash) = fingerprint_one(&path) else {
             continue;
         };
         if &new_hash != old_hash {
@@ -167,22 +205,27 @@ pub fn user_modified(previous: &Manifest, out_dir: &Path) -> Vec<String> {
     out
 }
 
-/// 只读文件头部算指纹。返回 `None` 表示读不到（权限、占用、不是普通文件）。
+/// 只读文件头部算指纹，明确返回读取失败。
 ///
 /// ⚠ 抽出来的理由不只是复用：`user_modified` 原来也用
 /// `std::fs::read(&path)` 读整个文件，与 `fingerprint_files` 是同一个
 /// 「读整个文件只为算头部指纹」的问题。统一入口可避免重复实现偏离。
-fn fingerprint_one(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
+fn fingerprint_one(path: &Path) -> std::io::Result<String> {
+    crate::path_safety::reject_link_ancestors(path).map_err(std::io::Error::other)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) {
+        return Err(std::io::Error::other("不是普通文件"));
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || crate::path_safety::is_link_or_reparse(&meta) {
+        return Err(std::io::Error::other("不是普通文件"));
+    }
     let mut head = Vec::with_capacity(HASH_HEAD_BYTES);
     // 文件不足 4KB 时 `take` 自然读到 EOF
     let mut reader = std::io::Read::take(file, HASH_HEAD_BYTES as u64);
-    std::io::Read::read_to_end(&mut reader, &mut head).ok()?;
-    Some(hash_bytes(&head, meta.len()))
+    std::io::Read::read_to_end(&mut reader, &mut head)?;
+    Ok(hash_bytes(&head, meta.len()))
 }
 
 /// 给一组文件算内容指纹。
@@ -201,19 +244,33 @@ fn fingerprint_one(path: &Path) -> Option<String> {
 /// 现在用 `File::open` + `Read::take(4096)`，读盘量从「文件总大小」
 /// 降到「每个文件 4 KB」。长度仍然取 `metadata().len()`，
 /// 所以「前 4 KB 相同但被截断」的文件依然能被区分（见 `hash_bytes`）。
-pub fn fingerprint_files(out_dir: &Path, rels: &[PathBuf]) -> BTreeMap<String, String> {
+pub fn fingerprint_files(
+    out_dir: &Path,
+    rels: &[PathBuf],
+) -> (BTreeMap<String, String>, Vec<UnverifiedItem>) {
     let mut map = BTreeMap::new();
+    let mut unverified = Vec::new();
     for rel in rels {
-        let Ok(relative) = rel.strip_prefix(out_dir) else {
+        let Some(relative) = rel.strip_prefix(out_dir).ok().and_then(Path::to_str) else {
+            unverified.push(UnverifiedItem::at(
+                out_dir,
+                rel,
+                UnverifiedReason::PathEncoding,
+            ));
             continue;
         };
-        let Some(hash) = fingerprint_one(rel) else {
-            continue;
-        };
-        let key = relative.to_string_lossy().replace('\\', "/");
-        map.insert(key, hash);
+        match fingerprint_one(rel) {
+            Ok(hash) => {
+                map.insert(relative.replace('\\', "/"), hash);
+            }
+            Err(_) => unverified.push(UnverifiedItem::at(
+                out_dir,
+                rel,
+                UnverifiedReason::FileFingerprint,
+            )),
+        }
     }
-    map
+    (map, unverified)
 }
 
 /// 指纹只看文件头部多少字节。
@@ -234,39 +291,8 @@ fn hash_bytes(head: &[u8], total_len: u64) -> String {
     format!("{hash:016x}-{total_len}")
 }
 
-/// 当前时间，RFC 3339。不引 chrono 只为这一个字段。
-fn now_rfc3339() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    // 只做 UTC 的时/分/秒换算。日期用「自 1970 的天数」直算，
-    // 不做月份与闰年——账本里的时间戳只用于展示「什么时候生成的」。
-    let days = secs / 86_400;
-    let time = secs % 86_400;
-    let (y, m, d) = civil_from_days(days as i64);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        time / 3600,
-        (time % 3600) / 60,
-        time % 60
-    )
-}
-
-/// 从「1970-01-01 起的天数」还原年月日（Howard Hinnant 的 civil_from_days）。
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> String {
+    hash_bytes(bytes, bytes.len() as u64)
 }
 
 #[cfg(test)]
@@ -340,7 +366,7 @@ mod tests {
         std::fs::write(&a, b"hello world").unwrap();
         std::fs::write(&b, b"hello world").unwrap();
 
-        assert_eq!(fingerprint_one(&a), fingerprint_one(&b));
+        assert_eq!(fingerprint_one(&a).unwrap(), fingerprint_one(&b).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -354,18 +380,18 @@ mod tests {
         std::fs::write(&a, b"aaaa").unwrap();
         std::fs::write(&b, b"bbbb").unwrap();
 
-        assert_ne!(fingerprint_one(&a), fingerprint_one(&b));
+        assert_ne!(fingerprint_one(&a).unwrap(), fingerprint_one(&b).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 目录与不存在的路径都返回 `None`，不 panic。
+    /// 目录与不存在的路径都返回错误。
     #[test]
-    fn 非普通文件返回none() {
+    fn 非普通文件返回错误() {
         let dir = temp_dir("fingerprint_none");
-        assert!(fingerprint_one(&dir).is_none(), "目录不该算出指纹");
+        assert!(fingerprint_one(&dir).is_err(), "目录不该算出指纹");
         assert!(
-            fingerprint_one(&dir.join("不存在.txt")).is_none(),
+            fingerprint_one(&dir.join("不存在.txt")).is_err(),
             "不存在的文件不该算出指纹"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -469,7 +495,8 @@ mod tests {
             fingerprint_files(
                 &dir,
                 &[dir.join("mods/keep.jar"), dir.join("mods/changed.jar")],
-            ),
+            )
+            .0,
         );
 
         // 用户改了一个
@@ -489,7 +516,7 @@ mod tests {
         std::fs::write(dir.join("mods/b.jar"), b"bbbb").unwrap();
         std::fs::write(dir.join("mods/c.jar"), b"aaaa-longer").unwrap();
 
-        let map = fingerprint_files(
+        let (map, failures) = fingerprint_files(
             &dir,
             &[
                 dir.join("mods/a.jar"),
@@ -497,6 +524,7 @@ mod tests {
                 dir.join("mods/c.jar"),
             ],
         );
+        assert_eq!(failures, Vec::<UnverifiedItem>::new());
         let a = map.get("mods/a.jar").unwrap();
         let b = map.get("mods/b.jar").unwrap();
         let c = map.get("mods/c.jar").unwrap();
@@ -513,7 +541,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("mods")).unwrap();
         std::fs::write(dir.join("mods/a.jar"), b"x").unwrap();
 
-        let map = fingerprint_files(&dir, &[dir.join("mods/a.jar")]);
+        let (map, failures) = fingerprint_files(&dir, &[dir.join("mods/a.jar")]);
+        assert_eq!(failures, Vec::<UnverifiedItem>::new());
         assert!(
             map.contains_key("mods/a.jar"),
             "账本要能跨机器搬，路径不能带反斜杠：{:?}",
@@ -524,12 +553,26 @@ mod tests {
     }
 
     #[test]
-    fn 时间戳换算正确() {
-        // 1970-01-01 是第 0 天
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        // 2026-11-02 距 1970-01-01 是 20759 天（用日期减法核过，不是估算）
-        assert_eq!(civil_from_days(20_759), (2026, 11, 2));
-        // 闰日附近：2024-02-29 是第 19782 天
-        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    fn 文件无法读取时仍保留正常清单项与相对缺项() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = dir.path().join("server.properties");
+        let unverified = dir.path().join("辅助配置.txt");
+        std::fs::write(&available, b"motd=demo").unwrap();
+        std::fs::write(&unverified, b"demo").unwrap();
+        // 模拟枚举后、打开前文件已被外部移除。
+        std::fs::remove_file(&unverified).unwrap();
+        let (files, missing) = fingerprint_files(dir.path(), &[available, unverified]);
+        let mut manifest = Manifest::new("1.21.1", "NeoForge", None, files);
+        manifest.unverified = missing;
+        manifest.write_to(dir.path()).unwrap();
+        let saved = Manifest::read_from(dir.path()).unwrap();
+        assert!(saved.files.contains_key("server.properties"));
+        assert_eq!(
+            saved.unverified,
+            &[UnverifiedItem {
+                path: "辅助配置.txt".into(),
+                reason: UnverifiedReason::FileFingerprint
+            }]
+        );
     }
 }

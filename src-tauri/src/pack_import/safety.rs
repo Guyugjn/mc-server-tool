@@ -311,13 +311,7 @@ pub(super) fn hash_reader<D: Digest + Default>(
         }
         hasher.update(&buffer[..got]);
     }
-    use std::fmt::Write as _;
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(&mut encoded, "{byte:02x}").map_err(|_| "无法编码文件摘要")?;
-    }
-    Ok(encoded)
+    Ok(triage_core::digest_hex(&hasher.finalize()))
 }
 
 pub(super) fn verified(

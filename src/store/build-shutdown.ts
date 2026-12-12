@@ -1,7 +1,13 @@
-import { useApp } from "../store/app";
+import { useApp } from "./app";
 import { t } from "../i18n";
 
-/** 以构建请求真正结束为准，不把收到失败进度当成子进程已收尾。 */
+/**
+ * 等待构建请求真正收尾。
+ *
+ * 这段逻辑直接读全局 store 的 `building` / `buildTask` / `launchRepair`，
+ * 属于状态派生物，放在 `src/store/` 下；`src/lib/` 只保留不依赖 store
+ * 的纯逻辑（见 `src/lib/*.test.ts` 里那些能在 node 环境直接跑的模块）。
+ */
 export function waitForBuildShutdown(timeoutMs = 60000, cancellation?: Promise<void>): Promise<void> {
   return new Promise((resolve, reject) => {
     let unsubscribe: (() => void) | undefined;

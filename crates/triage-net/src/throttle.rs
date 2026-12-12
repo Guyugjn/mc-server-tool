@@ -752,26 +752,27 @@ mod tests {
         drop(permit);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn 不同站点互不阻塞() {
         let limiter = SiteLimiter::new(ThrottleConfig {
             concurrency: 1,
             min_interval: Duration::from_millis(200),
         });
 
-        let start = Instant::now();
-        // 两个不同站点应能并行，总耗时接近单个的等待时间
-        let (a, b) = tokio::join!(
-            async {
-                let _p = limiter.acquire("site-a").await;
-            },
-            async {
-                let _p = limiter.acquire("site-b").await;
-            }
+        let first = limiter.acquire("site-a").await;
+        let mut same = std::pin::pin!(limiter.acquire("site-a"));
+        let mut other = std::pin::pin!(limiter.acquire("site-b"));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(same.as_mut().poll(cx).is_pending()))
+                .await
         );
-        let _ = (a, b);
-        // 同站点串行才会累加；不同站点应该远小于 400ms
-        assert!(start.elapsed() < Duration::from_millis(380));
+        let second =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(other.as_mut().poll(cx))).await;
+        assert!(
+            second.is_ready(),
+            "站点 A 持有唯一许可时，站点 B 仍可同时取得许可"
+        );
+        drop((first, second));
     }
 
     #[tokio::test]

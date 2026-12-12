@@ -99,7 +99,7 @@
      ⚠ 改这两个值必须重跑 `npm run check:contrast`。 */
   --color-ink-muted: var(--app-ink-muted, #a8a8c0);
   /* ⚠ 这一档专用于 11px 的最小字号（TopBar 标签、Sidebar 说明文字、
-     Stat 的 hint、表格次要列），属于正文级文字，必须达到 AA 的 4.5:1。
+     表格次要列），属于正文级文字，必须达到 AA 的 4.5:1。
      历史值 #63637a 只有 3.0–3.4:1，读起来是一片发虚的灰。
      明色侧同理必须是 #66707f；任何「浅一点更好看」的念头都先跑
      `npm run check:contrast`，肉眼判断不出 3.9 和 4.5 的差别。
@@ -579,6 +579,7 @@ html[data-material="frosted"] {
 /* 石墨 */
 html[data-skin="graphite"] {
   color-scheme: dark;
+  --control-primary-base: #c1c6c9;
   --surface-rgb: 34 34 34;
   --color-canvas: #111111;
   --color-surface: #222222;
@@ -627,6 +628,7 @@ html[data-skin="graphite"] {
 /* 纸白 */
 html[data-skin="paper"] {
   color-scheme: light;
+  --control-primary-base: #22262a;
   --surface-rgb: 250 250 250;
   --color-canvas: #eeeeee;
   --color-surface: #fafafa;
@@ -675,6 +677,7 @@ html[data-skin="paper"] {
 /* 深海 */
 html[data-skin="harbor"] {
   color-scheme: dark;
+  --control-primary-base: #90d1e5;
   --surface-rgb: 17 45 66;
   --color-canvas: #071724;
   --color-surface: #112d42;
@@ -723,6 +726,7 @@ html[data-skin="harbor"] {
 /* 冰湾 */
 html[data-skin="frost"] {
   color-scheme: light;
+  --control-primary-base: #11364b;
   --surface-rgb: 239 248 255;
   --color-canvas: #deedf7;
   --color-surface: #eff8ff;
@@ -771,6 +775,7 @@ html[data-skin="frost"] {
 /* 夜苔 */
 html[data-skin="moss"] {
   color-scheme: dark;
+  --control-primary-base: #afce93;
   --surface-rgb: 34 51 38;
   --color-canvas: #111b13;
   --color-surface: #223326;
@@ -819,6 +824,7 @@ html[data-skin="moss"] {
 /* 晨苔 */
 html[data-skin="blush"] {
   color-scheme: light;
+  --control-primary-base: #253b27;
   --surface-rgb: 243 247 235;
   --color-canvas: #e7edde;
   --color-surface: #f3f7eb;
@@ -867,6 +873,7 @@ html[data-skin="blush"] {
 /* 赤陶 */
 html[data-skin="clay"] {
   color-scheme: dark;
+  --control-primary-base: #eeb18e;
   --surface-rgb: 59 41 33;
   --color-canvas: #231612;
   --color-surface: #3b2921;
@@ -915,6 +922,7 @@ html[data-skin="clay"] {
 /* 砂岩 */
 html[data-skin="cream"] {
   color-scheme: light;
+  --control-primary-base: #4d3022;
   --surface-rgb: 250 241 227;
   --color-canvas: #eee3d3;
   --color-surface: #faf1e3;
@@ -963,6 +971,7 @@ html[data-skin="cream"] {
 /* 紫晶 */
 html[data-skin="carbon"] {
   color-scheme: dark;
+  --control-primary-base: #d0b5ea;
   --surface-rgb: 48 35 63;
   --color-canvas: #171025;
   --color-surface: #30233f;
@@ -1011,6 +1020,7 @@ html[data-skin="carbon"] {
 /* 浅晶 */
 html[data-skin="lavender"] {
   color-scheme: light;
+  --control-primary-base: #3e2c55;
   --surface-rgb: 248 241 255;
   --color-canvas: #ece3f6;
   --color-surface: #f8f1ff;
@@ -1076,18 +1086,11 @@ html[data-skin="lavender"] {
   }
 
   html.has-bg .bg-layer {
-    /* 图片自身的不透明度在这里生效。
-       ⚠ 默认 85%：这一版的口径是「背景铺满、卡片半透明」，
-       壁纸要真的看得见。可读性由 `--app-card-opacity`（卡片浓度）承担，
-       不再靠压低图片存在感。
-       ⚠ 0 仍然是合法值（等于关掉背景），滑块允许拖到 0。 */
-    opacity: var(--app-bg-opacity, 0.85);
-    background-image: var(--bg-image-dim), var(--app-bg-image, none);
-    background-size: 100% 100%, var(--app-bg-size, cover);
-    background-repeat: no-repeat, var(--app-bg-repeat, no-repeat);
+    /* 图片和压暗先合成；不透明度只应用一次，0 时显示皮肤底色。 */
+    opacity: var(--app-bg-opacity, 1);
   }
 
-  /* 明色下压暗色保持画布同色系，底图与模糊副本共用同一层渐变。 */
+  /* 明色下的渐变与后端明暗采样使用同一组近白色。 */
   html.light .bg-layer {
     --bg-image-dim: linear-gradient(
       to bottom,
@@ -1908,8 +1911,7 @@ html[data-skin="lavender"] {
   }
 
   /* 明色主题 */
-  html.light .titlebar,
-  html.light .titlebar.on-dark {
+  html.light .titlebar:not(.on-dark) {
     --window-btn-hover: rgb(0 0 0 / 0.10);
     --window-btn-active: rgb(0 0 0 / 0.18);
   }
@@ -1992,28 +1994,6 @@ html[data-skin="lavender"] {
       var(--color-brand-dim) 100%
     );
     flex-shrink: 0;
-  }
-
-  /* 统计卡左侧的状态色条。
-     ⚠ 用 ::before 而不是 border-left：border 会改变内容盒宽度，
-     四张卡里有一张被选中时，里面的数字会跟着挪 2px——切换筛选时整排数字跳动。
-     绝对定位不占布局，数字纹丝不动。
-
-     颜色取 `currentColor`，由组件按分类色挂一个 `text-*` 类提供——
-     这样不必在 CSS 里为六种 tone 各写一条规则。
-
-     ⚠ 宽度 3px（选中态）与 2px（常态）之间的差异用 `opacity` 表达，
-     不改 width：改宽度会让色条在选中/取消之间「长出来一截」，
-     在快速点选时很跳。 */
-  .stat-accent {
-    position: absolute;
-    top: 10px;
-    bottom: 10px;
-    left: 0;
-    width: 3px;
-    border-radius: 0 999px 999px 0;
-    background: currentColor;
-    transition: opacity 0.18s ease;
   }
 
   /* ── 结果页顶部工具区 ──
@@ -2121,26 +2101,7 @@ html[data-skin="lavender"] {
     background: rgb(10 10 12 / 0.03);
   }
 
-  /* ── 背景图系统：**只有图片和一层压暗**（第十四轮）──
-     结构自下而上只有三层：
-
-       z-0  .bg-layer        背景图本体（不透明度 / 自身模糊）
-       z-0  .bg-layer::before 图上压暗（用户可调的 `--app-bg-dim`）
-       z-1  .app-frame       主面板（压在以上之上）
-
-     ⚠⚠ 这一轮删掉了三样东西，它们都是「不需要其他遮罩」的直接落点： ⚠⚠
-     1. `.bg-layer::after` 的**边缘径向渐隐**——四周淡出到画布色。
-        它的存在前提是「面板比窗口小一圈」，用户看到的那圈壁纸之所以
-        「像被烟熏过」，就是它叠出来的。面板现在铺满，它失去作用对象，
-        却会把窗口四边压暗成一条边——正是要去掉的东西。
-     2. `.bg-mask` 独立遮罩层——已停用两轮（opacity 0），直接删掉 DOM。
-     3. `.bg-noise` 噪点层——同上，留着只会多一次离屏合成。
-
-     ⚠ 为什么不再「全局调透明度」（历史结论，仍然有效）：
-     把整层 opacity 调低会让**所有东西一起变淡**——背景变淡的同时，
-     压暗也跟着变淡，最后文字坐在一张灰蒙蒙的图上，既看不清又没质感。
-
-     背景图定位盒与视口一致，原图托住模糊副本的透明采样边缘。 */
+  /* 桌面隔离底 → 图片及可选滤镜 → 明暗渐变 → 前景；图片和渐变共用一个透明度。 */
   .bg-layer {
     --bg-image-dim: linear-gradient(
       to bottom,
@@ -2153,33 +2114,11 @@ html[data-skin="lavender"] {
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.22s ease;
-    /* 背景图本体。⚠ 现在它只是**弥散光之上的一层**：
-       没有壁纸时这一层为空，弥散光仍然可见。 */
-    background-image: var(--app-bg-image, none);
-    background-size: var(--app-bg-size, cover);
-    background-position: center;
-    background-repeat: var(--app-bg-repeat, no-repeat);
-    /* 原图不滤镜，模糊只应用于同位置的背景副本。 */
-    filter: none;
     /* 壁纸与桌面隔离层共用同一条窗口圆弧，不改变图片的定位和缩放。 */
     clip-path: inset(0 round var(--window-radius));
   }
 
-  /* ── 弥散光底（皮肤自带）──
-     这是「高级感」的第一层，也是**不选壁纸时的默认背景**。
-
-     ── 为什么单独一层而不是直接铺在 `.bg-layer` 上 ──
-     `.bg-layer` 会跟随用户的「背景模糊 / 不透明度」一起变化：
-     壁纸调到 0% 时整层都不可见。弥散光是皮肤的一部分，
-     它**不该**被壁纸参数连坐——用户关掉壁纸只是想看干净的底色，
-     不是想看到一块死板的纯色。
-
-     所以这里用 `.bg-layer::after`：它画在壁纸**之上**（视觉上是
-     背景的一部分），但只受皮肤控制，不受壁纸参数影响。
-
-     ⚠ `z-index: -1` 让它落到壁纸下面、画布上面。
-     `.bg-layer` 自身是 `z-index: 0` 且建立了定位上下文，
-     所以这里的负值只在它内部生效，不会跑到 `body` 后面去。 */
+  /* 无图时沿用皮肤底；选图后同一伪元素改为压暗，不重复叠光。 */
   .bg-layer::after {
     content: "";
     position: absolute;
@@ -2192,30 +2131,20 @@ html[data-skin="lavender"] {
 
   /* 图片模式不叠加弥散光，避免遮挡或改变图片颜色。 */
   html.has-bg .bg-layer::after {
-    opacity: 0;
-  }
-
-  /* 压暗遮罩（**唯一的遮罩**）。
-     ⚠⚠ 默认压暗接近 0（`--app-bg-dim` 默认 0.05）。
-     用户反馈「背景图显得脏」——压暗正是「脏」的来源之一：
-     一层深色盖在彩色照片上，色彩被拉灰，观感像蒙了层土。
-
-     现在的口径：**背景图要还原它本来的亮度与色彩**。
-     压暗退化成「用户嫌壁纸太亮时的可调项」，默认几乎不生效。
-
-     ⚠ 压暗色用偏中性黑而不是蓝黑：面板改成中性灰之后，
-     用蓝黑压暗会在暖色壁纸上留下冷调脏感。 */
-  .bg-layer::before {
-    content: "";
-    position: absolute;
-    inset: 0;
+    z-index: 1;
     background: var(--bg-image-dim);
   }
 
-  /* 副本与底图先各自合成同一压暗渐变，再由父层统一应用图片不透明度。 */
+  /* 单次绘制保留原图透明通道；模糊为零时不建立滤镜。 */
   html.has-bg .bg-layer::before {
-    background: inherit;
-    filter: blur(var(--app-bg-blur, 0px));
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: var(--app-bg-image, none);
+    background-size: var(--app-bg-size, cover);
+    background-position: var(--app-bg-position, center);
+    background-repeat: var(--app-bg-repeat, no-repeat);
+    filter: var(--app-bg-filter, none);
   }
 
 
@@ -3213,12 +3142,8 @@ html.light:not([data-skin]) {
 
   html.panel-glass.has-bg .card-module,
   html.panel-glass.has-bg .surface-data {
-    backdrop-filter: blur(var(--glass-base-blur))
-      saturate(var(--glass-saturate)) brightness(var(--glass-brightness));
-    box-shadow: inset 0 0 0 1px var(--color-hairline-strong),
-      inset 0 1px 0 var(--glass-edge),
-      inset 0 -1px 0 var(--glass-inner-edge),
-      inset 0 8px 16px -16px var(--glass-sheen);
+    backdrop-filter: none;
+    box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
   }
 
   html.panel-glass:not(.has-bg) .app-shell {
@@ -3472,7 +3397,7 @@ html.panel-glass.has-bg .button-group-surface {
   background-color: var(--control-hover);
 }
 
-.button-group-surface > :is(button, li > button):not([data-variant="primary"]) {
+.button-group-surface > :is(button, li > button):where(:not([data-variant="primary"], [data-variant="secondary"], [data-variant="danger"])) {
   border-block-end: 1px solid transparent;
 }
 .button-group-surface > :is(button, li > button):not([data-variant="primary"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current="page"], [aria-current="step"]) {
@@ -3497,41 +3422,33 @@ html.panel-glass.has-bg .button-group-surface {
   padding: 2px;
 }
 
-.appearance-shortcut {
-  background-color: transparent;
-}
-
-.appearance-shortcut:not(:disabled):hover {
-  background-color: var(--color-faint-strong);
-}
-
 html { --global-text-ink: #fff; }
 html.light:not([data-global-ink]) { --global-text-ink: #000; }
 html[data-global-ink="black"] { --global-text-ink: #000; }
 html[data-global-ink="white"] { --global-text-ink: #fff; }
 
-/* 控件跟随最终黑白字色；壁纸取色与手选色只改变着色，不决定明暗。 */
-html,
-html[data-global-ink="white"] {
+/* 页面与实心操作使用相反的黑白墨色；壁纸改变读字方向时同步切换基底。 */
+html {
   --control-paper: #000;
-  --control-primary-base: #292929;
-  --control-primary-hover-base: #383838;
-  --control-primary-active-base: #111111;
+  --control-primary-base: #bdc8ce;
 }
+html[data-global-ink="white"] { --control-primary-base: #bdc8ce; }
+html[data-global-ink="black"],
+html.light:not([data-skin]) { --control-primary-base: #263239; }
 
 html.light:not([data-global-ink]),
 html[data-global-ink="black"] {
   --control-paper: #fff;
-  --control-primary-base: #d4d4d4;
-  --control-primary-hover-base: #b4b4b4;
-  --control-primary-active-base: #efefef;
 }
 
 html {
   --control-primary: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-base));
-  --control-primary-hover: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-hover-base));
-  --control-primary-active: color-mix(in srgb, var(--color-brand) 30%, var(--control-primary-active-base));
-  --control-edge: color-mix(in srgb, var(--global-text-ink) 78%, var(--color-brand));
+  --control-primary-hover: color-mix(in srgb, var(--control-primary) 84%, var(--global-text-ink));
+  --control-primary-active: color-mix(in srgb, var(--control-primary) 66%, var(--global-text-ink));
+  --control-primary-ink: var(--control-paper);
+  --control-primary-edge: color-mix(in srgb, var(--control-primary-ink) 90%, var(--control-primary));
+  --control-edge: color-mix(in srgb, var(--global-text-ink) 64%, var(--control-paper));
+  --control-field-fill: color-mix(in srgb, var(--global-text-ink) 3%, var(--control-paper));
   --control-focus-edge: var(--global-text-ink);
   --control-focus-back: var(--control-paper);
   --control-hover: color-mix(in srgb, var(--global-text-ink) 10%, transparent);
@@ -3544,6 +3461,11 @@ html {
 @media (forced-colors: active) {
   html {
     --control-edge: ButtonText;
+    --control-primary: Highlight;
+    --control-primary-hover: Highlight;
+    --control-primary-active: Highlight;
+    --control-primary-ink: HighlightText;
+    --control-primary-edge: ButtonText;
     --control-focus-edge: Highlight;
     --control-focus-back: Canvas;
   }
@@ -3561,3 +3483,59 @@ html body *::placeholder {
 
 html body *::placeholder { opacity: 1; }
 
+/* 壁纸只绘制在窗底。阅读面与最终黑白字色配对，保留组间留白；浮层使用同色实底，
+   挂到 body 的弹窗也能取到根令牌。未校准或校准失败时沿用皮肤的明暗兜底。 */
+html.has-bg {
+  --wallpaper-floating-surface: color-mix(in srgb, var(--control-paper) 84%, var(--bg-card-solid));
+  --wallpaper-reading-surface: color-mix(in srgb, var(--wallpaper-floating-surface) 82%, transparent);
+}
+
+html.has-bg.panel-glass .app-shell { --card-tint: var(--wallpaper-reading-surface); }
+
+html.has-bg .app-shell :is(.titlebar-brand, .surface-chrome, .classify-scan-controls,
+    .classify-log-toggle, .classify-log-card, .ui-callout, .ui-task-strip,
+    .settings-sections > .settings-disclosure) {
+  background-color: var(--wallpaper-reading-surface);
+}
+
+html.has-bg :is(.surface-card, .ui-toast, [role="tooltip"], [role="listbox"]) {
+  background-color: var(--wallpaper-floating-surface);
+}
+
+/* 内容面局部承托文字，工作区背景始终由同一张壁纸绘制。 */
+html.has-bg.panel-glass .app-shell > div > [data-workspace-module] > :is(.app-page-header, main) {
+  --wallpaper-reading-surface: color-mix(in srgb, var(--wallpaper-floating-surface) var(--wallpaper-content-opacity, 80%), transparent);
+  --surface-line: color-mix(in srgb, var(--global-text-ink) 17%, transparent);
+  --card-tint: var(--wallpaper-reading-surface);
+  border-block-end-color: transparent;
+  background: transparent;
+}
+
+html.has-bg.panel-glass .app-page-header :is(.workspace-page-name, .page-section-name) {
+  border-radius: var(--radius-control);
+  background-color: var(--wallpaper-floating-surface);
+}
+
+html.has-bg.panel-glass .app-page-header .workspace-page-name {
+  padding: 2px 7px;
+}
+
+.titlebar.on-dark .titlebar-controls { --global-text-ink: #fff; }
+.titlebar.on-light .titlebar-controls { --global-text-ink: #000; }
+.titlebar-controls .window-btn-danger:is(:hover, :active) { --global-text-ink: #fff; }
+
+html.has-bg.panel-glass .build-steps-title {
+  border-radius: var(--radius-control);
+  padding: 2px 5px;
+  background-color: var(--wallpaper-floating-surface);
+}
+
+@media (forced-colors: active) {
+  html.has-bg { --wallpaper-reading-surface: Canvas; --wallpaper-floating-surface: Canvas; }
+  html.has-bg .bg-layer { visibility: hidden; }
+  html.has-bg.panel-glass .app-shell :is(.app-page-header, main, [data-workspace-module]) {
+    --wallpaper-reading-surface: Canvas;
+    --surface-line: GrayText;
+    background: Canvas !important;
+  }
+}

@@ -4,6 +4,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { AppMark } from "./AppMark";
 import { Wizard } from "./Wizard";
 import { About } from "../pages/About";
+import { t } from "../i18n";
 
 vi.mock("../lib/bridge", () => ({
   IN_TAURI: true,
@@ -37,11 +38,10 @@ describe("图标与工作区衔接", () => {
     expect(container.querySelector("button,a,[tabindex]")).toBeNull();
   });
   it("首次引导保留应用标记，设置内的判定说明不再重复应用品牌", async () => {
-    // 引导面板：渲染后确实带应用标记，并且是真正的引导（有「选择目录并开始」）
     const 引导 = render(<Wizard />);
     const 引导标记 = 引导.container.querySelector("img");
     expect(引导标记?.getAttribute("src")).toContain("app-icon.png");
-    expect(引导.getByRole("button", { name: "选择目录并开始" })).toBeTruthy();
+    expect(引导.getByRole("button", { name: t("wizard.start") })).toBeTruthy();
     expect(引导.container.querySelector("svg.lucide-sparkles")).toBeNull();
     引导.unmount();
 
@@ -54,14 +54,21 @@ describe("图标与工作区衔接", () => {
     expect(说明.container.querySelector("svg.lucide-boxes")).toBeNull();
     expect(说明.getByText("判定流程")).toBeTruthy();
   });
-  it("生成主区与导航共享画布，底部动作不再铺托盘或跨栏边线", () => {
+  it("三个工作区都不叠满页渐变，各自只保留局部阅读面", () => {
     const 样式 = readFileSync("src/components/build-steps.css", "utf8");
-    const 主区 = 样式.match(/\.build-workspace-root\.build-launcher-workspace \.build-workspace-main \{([^}]+)\}/)?.[1] ?? "";
-    const 底部 = 样式.match(/\.build-workspace-root\.build-launcher-workspace \.build-workspace-footer \{([^}]+)\}/)?.[1] ?? "";
-    expect(主区).toContain("background: transparent");
-    expect(主区).toContain("box-shadow: none");
-    expect(底部).toContain("border-block-start: 0");
-    expect(底部).toContain("background: transparent");
+    const 全局样式 = readFileSync("src/styles.css", "utf8");
+    const 生成样式 = readFileSync("src/pages/workbench-pages.css", "utf8");
+    expect(样式).toMatch(/\.build-workspace-root\.build-launcher-workspace \.build-workspace-main \{[^}]+background: transparent/);
+    expect(样式).toContain("background: var(--guide-surface, var(--workflow-surface))");
+    expect(样式).toMatch(/html\.has-bg\.panel-glass \.build-launcher-workspace\[data-workspace-layout="guide"\] \{[^}]+--guide-surface: var\(--wallpaper-reading-surface\)/);
+    expect(全局样式).not.toMatch(/\[data-workspace-module(?:="[^"]+")?\][^{]*\{[^}]*background:\s*linear-gradient/);
+    expect(全局样式).toMatch(/\[data-workspace-module\] > :is\(\.app-page-header, main\) \{[^}]+background: transparent/);
+    expect(生成样式).toMatch(/html:not\(\.has-bg\.panel-glass\)[^\n]*\.build-workspace-main:has[^\n]+\n\s*background-image: linear-gradient/);
+    expect(readFileSync("src/components/workspace-entry.css", "utf8")).toContain("background-color: var(--workflow-surface)");
+    expect(readFileSync("src/components/workspace-entry.css", "utf8")).toMatch(/\[data-workspace-layout="fill"\] \.workspace-entry \{[^}]+var\(--wallpaper-reading-surface\)/);
+    expect(全局样式).not.toMatch(/text-shadow:\s*0 0|drop-shadow\(0 0 2px var\(--control-paper\)/);
+    expect(全局样式).not.toMatch(/html\.has-bg \.app-shell :is\(\.titlebar,/);
+    expect(样式).not.toContain("backdrop-filter:");
     expect(readFileSync("src/components/BuildWorkspace.tsx", "utf8")).not.toContain("border-t border-hairline pt-4");
     expect(readFileSync("src/components/Sidebar.tsx", "utf8")).not.toContain("launcher-sidebar-status");
   });

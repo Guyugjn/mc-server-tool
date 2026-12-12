@@ -8,7 +8,7 @@ import { t } from "../i18n";
 import { Button, Callout, Section, TaskBar } from "./ui";
 
 /** 导入状态由全局任务保存；切换页面不会丢失进度或重复订阅。 */
-export function PackImportPanel() {
+export function PackImportPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const busy = useApp((s) => s.importBusy);
   const task = useApp((s) => s.importTask);
   const result = useApp((s) => s.importResult);
@@ -23,11 +23,10 @@ export function PackImportPanel() {
   const openPathSafe = useApp((s) => s.openPathSafe);
   const scanning = useApp((s) => s.scanning);
   const building = useApp((s) => s.building);
-  const applying = useApp((s) => s.applyTask.status === "running" || s.applyTask.status === "cancelling");
   const [picking, setPicking] = useState(false);
   const sequence = useRef(0);
   const mounted = useRef(true);
-  const locked = busy || scanning || building || applying;
+  const locked = busy || scanning || building;
 
   useEffect(() => {
     mounted.current = true;
@@ -40,7 +39,7 @@ export function PackImportPanel() {
 
   async function chooseArchive() {
     const current = useApp.getState();
-    if (!IN_TAURI || picking || current.importBusy || current.scanning || current.building || (current.applyTask.status === "running" || current.applyTask.status === "cancelling")) return;
+    if (!IN_TAURI || picking || current.importBusy || current.scanning || current.building) return;
     const request = ++sequence.current;
     setPicking(true);
     try {
@@ -50,7 +49,7 @@ export function PackImportPanel() {
       });
       const latest = useApp.getState();
       if (typeof path !== "string" || !mounted.current || request !== sequence.current ||
-          latest.importBusy || latest.scanning || latest.building || (latest.applyTask.status === "running" || latest.applyTask.status === "cancelling")) return;
+          latest.importBusy || latest.scanning || latest.building) return;
       await importPack(path);
     } catch (reason) {
       reportError(reason);
@@ -61,7 +60,7 @@ export function PackImportPanel() {
 
   async function retry() {
     const latest = useApp.getState();
-    if (!archive || !error?.retryable || locked || latest.importBusy || latest.scanning || latest.building || (latest.applyTask.status === "running" || latest.applyTask.status === "cancelling")) return;
+    if (!archive || !error?.retryable || locked || latest.importBusy || latest.scanning || latest.building) return;
     try { await importPack(archive); } catch (reason) { reportError(reason); }
   }
 
@@ -73,8 +72,7 @@ export function PackImportPanel() {
   const isCurrentInstance = importInstance.status === "loaded" && instanceRoot !== undefined
     && normalizeDirPath(instanceRoot) === normalizeDirPath(importInstance.root);
 
-  return (
-    <Section title={t("packImport.title")} description={t("packImport.description")} panel={false}>
+  const controls = (
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -139,6 +137,20 @@ export function PackImportPanel() {
           </div>
         )}
       </div>
+  );
+
+  if (embedded) {
+    return (
+      <div className="space-y-2">
+        <p className="text-meta leading-relaxed text-ink-muted">{t("packImport.description")}</p>
+        {controls}
+      </div>
+    );
+  }
+
+  return (
+    <Section title={t("packImport.title")} description={t("packImport.description")} panel={false}>
+      {controls}
     </Section>
   );
 }

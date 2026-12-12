@@ -15,8 +15,8 @@ const patch = vi.fn();
 const realPatch = useApp.getState().patchConfig;
 const realToggle = useApp.getState().toggleSource;
 const sources = [
-  { id: "minekuai", label: "麦块", enabled: true, order: 1, concurrency: 3, note: "公开中文来源", default_enabled: true, local: false, verdict_priority: "curated" as const, proxy_may_be_needed: false, may_require_verification: false },
-  { id: "modrinth", label: "Modrinth", enabled: true, order: 2, concurrency: 4, note: "文件身份来源", default_enabled: true, local: false, verdict_priority: "verified" as const, proxy_may_be_needed: false, may_require_verification: false },
+  { id: "minekuai", label: "麦块", enabled: true, order: 1, concurrency: 3, concurrency_min: 1, concurrency_max: 12, note: "公开中文来源", default_enabled: true, local: false, verdict_priority: "curated" as const, proxy_may_be_needed: false, may_require_verification: false },
+  { id: "modrinth", label: "Modrinth", enabled: true, order: 2, concurrency: 4, concurrency_min: 1, concurrency_max: 12, note: "文件身份来源", default_enabled: true, local: false, verdict_priority: "verified" as const, proxy_may_be_needed: false, may_require_verification: false },
 ];
 
 beforeEach(() => {
@@ -139,6 +139,27 @@ describe("数据源并发", () => {
     useApp.setState({ config: { sources: [{ id: "minekuai", enabled: true, order: 1, concurrency: 99 }] } as never });
     render(<SourcesSettings />);
     expect((screen.getByRole("spinbutton", { name: "麦块 并发数" }) as HTMLInputElement).value).toBe("12");
+  });
+
+  it("输入有效范围、历史值和提示跟随后端视图而非前端常量", async () => {
+    useApp.setState({
+      sources: [{ ...sources[0]!, concurrency_min: 2, concurrency_max: 5 }],
+      config: { sources: [{ id: "minekuai", enabled: true, order: 1, concurrency: 99 }] } as never,
+    });
+    render(<SourcesSettings />);
+    const input = screen.getByRole<HTMLInputElement>("spinbutton", { name: "麦块 并发数" });
+    expect([input.min, input.max, input.value]).toEqual(["2", "5", "5"]);
+    for (const value of ["1", "6"]) {
+      fireEvent.change(input, { target: { value } });
+      await act(async () => { fireEvent.blur(input); });
+      expect(screen.getByRole("alert").textContent).toBe("请输入 2 至 5 的整数。");
+    }
+    expect(patch).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "2" } });
+    await act(async () => { fireEvent.blur(input); });
+    const config = structuredClone(useApp.getState().config!);
+    patch.mock.calls[0]![0](config);
+    expect(config.sources[0]?.concurrency).toBe(2);
   });
 
   it("允许暂时清空，失焦时提示而不保存", async () => {

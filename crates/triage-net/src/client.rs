@@ -5,7 +5,10 @@
 //! 内容不存在这三种情况的后续处理完全不同，混成一个错误会让上层没法
 //! 决定该重试还是该放弃。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use reqwest::{StatusCode, Url, header};
 use serde::de::DeserializeOwned;
@@ -74,7 +77,17 @@ enum ResponseOutcome {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_QUEUE_BUDGET: Duration = Duration::from_secs(8);
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 const MAX_REDIRECTS: usize = 5;
+
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let deadline = httpdate::parse_http_date(value).ok()?;
+    Some(deadline.duration_since(now).unwrap_or(Duration::ZERO))
+}
 
 /// 单个响应的体积上限。
 ///
@@ -428,17 +441,13 @@ impl HttpClient {
                     | StatusCode::PERMANENT_REDIRECT
             ) {
                 if status == StatusCode::TOO_MANY_REQUESTS {
-                    // 在释放许可前发布退避。没有有效秒数时保留原有保守默认值。
+                    // 在释放许可前发布退避。无效字段沿用保守默认值。
                     let delay = response
                         .headers()
                         .get(header::RETRY_AFTER)
                         .and_then(|value| value.to_str().ok())
-                        .and_then(|value| {
-                            let value = value.trim();
-                            (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-                                .then(|| Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
-                        })
-                        .unwrap_or(Duration::from_secs(5));
+                        .and_then(|value| parse_retry_after(value, SystemTime::now()))
+                        .unwrap_or(DEFAULT_RETRY_AFTER);
                     self.limiter.defer(site, delay);
                 }
                 return Ok(ResponseOutcome::Received(response, inflight, site_permit));
@@ -1041,13 +1050,127 @@ mod tests {
         );
         let no_request = tokio::time::timeout(REQUEST_QUEUE_BUDGET, listener.accept()).await;
         assert!(no_request.is_err(), "仍处于站点退避时不得连接");
-        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::time::advance(Duration::from_hours(1)).await;
         assert!(
             client
                 .acquire_request("mcmod", &client.inflight.ticket())
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn 重试日期以指定时钟处理未来边界及过期() {
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+        assert_eq!(parse_retry_after(date, now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(date, now - Duration::from_millis(500)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_retry_after(date, now + Duration::from_secs(1)),
+            Some(Duration::ZERO)
+        );
+        for invalid in ["", "-10", "+10", "未指定", "Sun, 06 Nov 1994 88:49:37 GMT"] {
+            assert_eq!(parse_retry_after(invalid, now), None);
+        }
+        assert_eq!(
+            parse_retry_after(" 15 ", now),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_retry_after("18446744073709551616", now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 一小时后的日期退避到期前不发送且到期后恢复请求() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_hours(1));
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {date}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+        let client = 本机客户端();
+        let (first, ()) = tokio::join!(client.get_text("mcmod", "测试", &url), server);
+        let FetchOutcome::RateLimited {
+            retry_after: Some(delay),
+        } = first.unwrap()
+        else {
+            panic!("应报告日期型退避");
+        };
+        assert!(delay > Duration::from_secs(3590));
+        assert!(
+            rate_limit_reason(Some(delay))
+                .contains(&format!("{} 秒", delay.as_secs_f64().ceil() as u64))
+        );
+        let (second, unexpected) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let second = client.get_text("mcmod", "测试", &url).await;
+                assert!(started.elapsed() < REQUEST_QUEUE_BUDGET);
+                second
+            },
+            tokio::time::timeout(REQUEST_QUEUE_BUDGET, listener.accept()),
+        );
+        assert!(unexpected.is_err(), "日期型退避到期前不能发送请求");
+        assert!(matches!(second.unwrap(), FetchOutcome::RateLimited { .. }));
+        assert_eq!(client.inflight.available_permits(), 2);
+
+        tokio::time::advance(Duration::from_hours(1)).await;
+        let success = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        };
+        let ((ok, _), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(client.check_endpoint("mcmod", &url), success)
+        })
+        .await
+        .expect("退避结束后应收到新的自检请求");
+        assert!(ok);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 过期日期没有额外等待且无效日期沿用默认退避() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (date, expected) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", Duration::ZERO),
+            ("not-a-date", DEFAULT_RETRY_AFTER),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {date}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let client = 本机客户端();
+            let (result, ()) = tokio::join!(client.get_text("mcmod", "测试", &url), server);
+            assert!(matches!(
+                result.unwrap(),
+                FetchOutcome::RateLimited { retry_after: Some(delay) } if delay == expected
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]

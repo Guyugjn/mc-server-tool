@@ -160,6 +160,32 @@ it("没有任何窗口或页面事件时一秒检查发现原生隐藏并在恢�
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it("合并查询时只发一条 IPC，且照样发现原生隐藏", async () => {
+  vi.useFakeTimers();
+  可见性(false);
+  let visible = true;
+  const queryState = vi.fn(async (): Promise<[boolean, boolean]> => [visible, false]);
+  const native = {
+    isVisible: vi.fn(async () => true),
+    isMinimized: vi.fn(async () => false),
+    onResized: async () => () => {},
+    onFocusChanged: async () => () => {},
+  };
+  const stop = startVisualLifecycle({ getWindow: async () => native, queryState });
+  disposers.push(stop);
+  await 完成微任务();
+  expect(queryState).toHaveBeenCalledTimes(1);
+  expect(native.isVisible).not.toHaveBeenCalled();
+  expect(native.isMinimized).not.toHaveBeenCalled();
+  visible = false;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(isVisualPaused()).toBe(true);
+  visible = true;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(isVisualPaused()).toBe(false);
+  stop(); disposers.pop();
+});
+
 it("慢查询不叠加且在途事件只合并一次复查，卸载不遗留检查", async () => {
   vi.useFakeTimers();
   可见性(false);

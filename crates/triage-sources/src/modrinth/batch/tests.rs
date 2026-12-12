@@ -1,12 +1,11 @@
+use super::super::test_fixture::{Server, client, source};
 use super::*;
 use crate::{RemoteSource, modrinth::file_identity};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Duration;
 use triage_core::SideRequirement;
 use triage_net::{Cache, SiteLimiter, ThrottleConfig};
 
@@ -65,7 +64,16 @@ async fn 双端批量确证缺项直接名称查询且热查零新增请求() {
             (500, json!({}))
         }
     });
-    let official = Server::new(|_, _| (200, json!({})));
+    let official = Server::new(|path, _| {
+        if path.starts_with("GET /project/fixture ") {
+            (
+                200,
+                json!({"slug":"fixture","title":"Fixture","environment":["client_or_server"]}),
+            )
+        } else {
+            (200, json!({}))
+        }
+    });
     let source = source(&mirror, &official);
     let http = client();
     let context = crate::ProbeContext::new(&http, Arc::new(|| false));
@@ -89,8 +97,8 @@ async fn 双端批量确证缺项直接名称查询且热查零新增请求() {
         assert_eq!(e[1].confidence, triage_core::Confidence::Probable);
         assert_eq!(
             (mirror.count(), official.count()),
-            (2, 1),
-            "两次批量、一条项目请求、零次逐文件哈希请求"
+            (2, 2),
+            "两个端点各一次批量和一次项目查询，零次逐文件哈希请求"
         );
     }
     assert_eq!(context.reads.load(Ordering::SeqCst), 1);
@@ -118,7 +126,14 @@ async fn 部分失败不完整或错配均不能证明双端缺项() {
                 (200, version.clone())
             }
         });
-        let official = Server::new(|_, _| (200, json!({})));
+        let official_version = fixture.version();
+        let official = Server::new(move |method, _| {
+            if method.starts_with("GET /version_file/") {
+                (200, official_version.clone())
+            } else {
+                (200, json!({}))
+            }
+        });
         let src = source(&mirror, &official);
         let http = client();
         let ctx = crate::ProbeContext::new(&http, Arc::new(|| false));
@@ -131,16 +146,7 @@ async fn 部分失败不完整或错配均不能证明双端缺项() {
         assert!(!ctx.modrinth_missing(&fixture.hash));
         let e = src.probe_with_context(&profile, &http, &ctx).await;
         assert_eq!(e[0].supports, Some(SideRequirement::DisplayOnly));
-        assert_eq!(
-            mirror
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(path, _)| path.starts_with("GET /version_file/"))
-                .count(),
-            1
-        );
+        assert_eq!(mirror.count_with_prefix("GET /version_file/"), 1);
     }
 }
 
@@ -152,14 +158,15 @@ async fn 同批坏记录不证明其他文件缺项且保留有效命中() {
         let omitted = Fixture::new(23);
         let valid_record = json!({valid.hash.clone(): valid.version()});
         let bad_record = json!({incomplete.hash.clone(): {"id":"不完整"}});
-        let mut mirror_records = valid_record;
-        let official_records = if bad_from_official {
-            bad_record
+        let mut mirror_records = valid_record.clone();
+        let mut official_records = valid_record;
+        if bad_from_official {
+            official_records[&incomplete.hash] = bad_record[&incomplete.hash].clone();
         } else {
             mirror_records[&incomplete.hash] = bad_record[&incomplete.hash].clone();
-            json!({})
-        };
+        }
         let single = omitted.version();
+        let official_single = single.clone();
         let mirror = Server::new(move |path, _| {
             if path.starts_with("POST /version_files ") {
                 (200, mirror_records.clone())
@@ -169,7 +176,13 @@ async fn 同批坏记录不证明其他文件缺项且保留有效命中() {
                 (500, json!({}))
             }
         });
-        let official = Server::new(move |_, _| (200, official_records.clone()));
+        let official = Server::new(move |path, _| {
+            if path.starts_with("GET /version_file/") {
+                (200, official_single.clone())
+            } else {
+                (200, official_records.clone())
+            }
+        });
         let source = source(&mirror, &official);
         let http = client();
         let context = crate::ProbeContext::new(&http, Arc::new(|| false));
@@ -189,16 +202,7 @@ async fn 同批坏记录不证明其他文件缺项且保留有效命中() {
             .await;
         assert_eq!(evidence[0].supports, Some(SideRequirement::DisplayOnly));
         assert_eq!(evidence[0].confidence, triage_core::Confidence::Verified);
-        assert_eq!(
-            mirror
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(path, _)| path.starts_with("GET /version_file/"))
-                .count(),
-            1,
-        );
+        assert_eq!(mirror.count_with_prefix("GET /version_file/"), 1,);
     }
 }
 
@@ -232,14 +236,14 @@ async fn 三种可选环境按当前文件高可信输出并保留安装建议()
         let mut version = fixture.version();
         version["environment"] = json!(environment);
         let records = json!({fixture.hash.clone():version.clone()});
-        let mirror = Server::new(move |method, _| {
+        let mirror = Server::new(|_, _| (404, json!({})));
+        let official = Server::new(move |method, _| {
             if method.starts_with("POST ") {
                 (200, records.clone())
             } else {
                 (200, version.clone())
             }
         });
-        let official = Server::new(|_, _| panic!("不需回退"));
         let src = source(&mirror, &official);
         let http = client();
         let profile = fixture.profile();
@@ -347,116 +351,6 @@ impl Drop for Fixture {
     }
 }
 
-struct Server {
-    base: String,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl Server {
-    fn new(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let records = Arc::clone(&requests);
-        let stopping = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut bytes = Vec::new();
-                        let (header_end, body_len) = loop {
-                            let mut buffer = [0; 2048];
-                            let count = stream.read(&mut buffer).unwrap_or(0);
-                            if count == 0 {
-                                break (bytes.len(), 0);
-                            }
-                            bytes.extend_from_slice(&buffer[..count]);
-                            assert!(bytes.len() < 128 * 1024);
-                            if let Some(start) =
-                                bytes.windows(4).position(|part| part == b"\r\n\r\n")
-                            {
-                                let header_end = start + 4;
-                                let header = String::from_utf8_lossy(&bytes[..header_end]);
-                                let length = header
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (key, value) = line.split_once(':')?;
-                                        key.eq_ignore_ascii_case("content-length")
-                                            .then(|| value.trim().parse::<usize>().unwrap())
-                                    })
-                                    .unwrap_or(0);
-                                break (header_end, length);
-                            }
-                        };
-                        while bytes.len() < header_end + body_len {
-                            let mut buffer = [0; 2048];
-                            let count = stream.read(&mut buffer).unwrap_or(0);
-                            if count == 0 {
-                                break;
-                            }
-                            bytes.extend_from_slice(&buffer[..count]);
-                        }
-                        let header = String::from_utf8_lossy(&bytes[..header_end]);
-                        let first = header.lines().next().unwrap_or("").to_owned();
-                        let body =
-                            serde_json::from_slice(&bytes[header_end..]).unwrap_or(Value::Null);
-                        records.lock().unwrap().push((first.clone(), body.clone()));
-                        let (status, value) = reply(&first, &body);
-                        let body = value.to_string();
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            base,
-            requests,
-            stop,
-            thread: Some(thread),
-        }
-    }
-    fn count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
-}
-fn client() -> HttpClient {
-    HttpClient::new_loopback_fixture(
-        SiteLimiter::new(ThrottleConfig {
-            concurrency: 3,
-            min_interval: Duration::ZERO,
-        }),
-        Cache::with_default_ttl(),
-    )
-    .unwrap()
-}
-fn source(mirror: &Server, official: &Server) -> ModrinthSource {
-    ModrinthSource {
-        bases: [mirror.base.clone(), official.base.clone()],
-    }
-}
 fn all_records(fixtures: &[Fixture]) -> Value {
     Value::Object(
         fixtures
@@ -467,9 +361,29 @@ fn all_records(fixtures: &[Fixture]) -> Value {
 }
 
 #[tokio::test]
-async fn 离线基线六十四文件单请求与热缓存零请求() {
+async fn 批量镜像与官方侧别冲突只输出一条无结论证据() {
+    let fixture = Fixture::new(65);
+    let mirror_records = json!({fixture.hash.clone():fixture.version()});
+    let mut version = fixture.version();
+    version["environment"] = json!("server_only");
+    let official_records = json!({fixture.hash.clone(): version});
+    let mirror = Server::new(move |_, _| (200, mirror_records.clone()));
+    let official = Server::new(move |_, _| (200, official_records.clone()));
+    let result = source(&mirror, &official)
+        .probe_batch(&[fixture.profile()], &client())
+        .await;
+    let evidence = result[0].as_ref().unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(evidence[0].supports.is_none());
+    assert!(evidence[0].rationale.contains("不一致"));
+    assert_eq!((mirror.count(), official.count()), (1, 1));
+}
+
+#[tokio::test]
+async fn 离线基线六十四文件每端点单次批查且热缓存零请求() {
     let fixtures: Vec<_> = (0..64).map(Fixture::new).collect();
     let records = all_records(&fixtures);
+    let official_records = records.clone();
     let mirror = Server::new(move |method, body| {
         if method.starts_with("GET /version_file/") {
             let hash = method
@@ -484,7 +398,19 @@ async fn 离线基线六十四文件单请求与热缓存零请求() {
         assert_eq!(body["hashes"].as_array().unwrap().len(), 64);
         (200, records.clone())
     });
-    let official = Server::new(|_, _| panic!("完整镜像不应访问官方"));
+    let official = Server::new(move |method, body| {
+        if method.starts_with("GET /version_file/") {
+            let hash = method
+                .trim_start_matches("GET /version_file/")
+                .split('?')
+                .next()
+                .unwrap();
+            return (200, official_records[hash].clone());
+        }
+        assert_eq!(method, "POST /version_files HTTP/1.1");
+        assert_eq!(body["hashes"].as_array().unwrap().len(), 64);
+        (200, official_records.clone())
+    });
     let profiles: Vec<_> = fixtures.iter().map(Fixture::profile).collect();
     let http = client();
     let source = source(&mirror, &official);
@@ -520,7 +446,7 @@ async fn 离线基线六十四文件单请求与热缓存零请求() {
         65,
         "逐文件冷64次，冷批量增加1次，热缓存增加0次"
     );
-    assert_eq!(official.count(), 0);
+    assert_eq!(official.count(), 65);
 }
 
 #[tokio::test]
@@ -534,8 +460,8 @@ async fn 缺项与坏项仅官方补查且其他项保留() {
     let records = all_records(&fixtures);
     let official = Server::new(move |_, body| {
         let requested = body["hashes"].as_array().unwrap();
-        assert_eq!(requested.len(), 2);
-        assert!(!requested.contains(&json!(first_hash)));
+        assert_eq!(requested.len(), 3);
+        assert!(requested.contains(&json!(first_hash)));
         (200, records.clone())
     });
     let result = source(&mirror, &official)
@@ -550,7 +476,7 @@ async fn 缺项与坏项仅官方补查且其他项保留() {
             .reference
             .as_ref()
             .unwrap()
-            .starts_with(&mirror.base)
+            .starts_with(&official.base)
     );
     assert!(
         result[1].as_ref().unwrap()[0]
@@ -598,8 +524,8 @@ async fn 可选未知及新旧环境冲突不得被名称回退升级() {
         version["environment"] = json!(environment);
         version["server_side"] = json!("required");
         let records = json!({fixture.hash.clone():version});
-        let mirror = Server::new(move |_, _| (200, records.clone()));
-        let official = Server::new(|_, _| panic!("完整环境无需回退"));
+        let mirror = Server::new(|_, _| (404, json!({})));
+        let official = Server::new(move |_, _| (200, records.clone()));
         let result = source(&mirror, &official)
             .probe_batch(&[fixture.profile()], &client())
             .await;
@@ -611,11 +537,15 @@ async fn 可选未知及新旧环境冲突不得被名称回退升级() {
 async fn 空输入和取消均零网络且重复哈希只发一次() {
     let fixture = Fixture::new(0);
     let records = json!({fixture.hash.clone():fixture.version()});
+    let official_records = records.clone();
     let mirror = Server::new(move |_, body| {
         assert_eq!(body["hashes"].as_array().unwrap().len(), 1);
         (200, records.clone())
     });
-    let official = Server::new(|_, _| panic!("不应访问官方"));
+    let official = Server::new(move |_, body| {
+        assert_eq!(body["hashes"].as_array().unwrap().len(), 1);
+        (200, official_records.clone())
+    });
     let source = source(&mirror, &official);
     let http = client();
     assert!(source.probe_batch(&[], &http).await.is_empty());
@@ -623,12 +553,14 @@ async fn 空输入和取消均零网络且重复哈希只发一次() {
     let cancelled = source.probe_batch(&[fixture.profile()], &http).await;
     assert!(cancelled[0].is_some());
     assert_eq!(mirror.count(), 0);
+    assert_eq!(official.count(), 0);
     http.inflight().rebuild_if_closed();
     let result = source
         .probe_batch(&[fixture.profile(), fixture.profile()], &http)
         .await;
     assert!(result.iter().all(Option::is_some));
     assert_eq!(mirror.count(), 1);
+    assert_eq!(official.count(), 1);
 }
 
 #[tokio::test]
@@ -642,7 +574,14 @@ async fn 批量失败不掩盖逐文件回退() {
             (200, version.clone())
         }
     });
-    let official = Server::new(|_, _| (404, json!({})));
+    let version = fixture.version();
+    let official = Server::new(move |method, _| {
+        if method.starts_with("GET /version_file/") {
+            (200, version.clone())
+        } else {
+            (404, json!({}))
+        }
+    });
     let source = source(&mirror, &official);
     let http = client();
     assert!(source.probe_batch(&[fixture.profile()], &http).await[0].is_none());
@@ -654,11 +593,27 @@ async fn 批量失败不掩盖逐文件回退() {
 async fn 六十五文件分块且未请求返回项不参与裁决() {
     let fixtures: Vec<_> = (0..65).map(Fixture::new).collect();
     let records = all_records(&fixtures);
+    let official_records = records.clone();
     let mirror = Server::new(move |_, body| {
         assert!(body["hashes"].as_array().unwrap().len() <= 64);
         (200, records.clone())
     });
-    let official = Server::new(|_, _| panic!("完整镜像不应访问官方"));
+    let official = Server::new(move |_, body| {
+        let requested = body["hashes"].as_array().unwrap();
+        assert!(requested.len() <= 64);
+        (
+            200,
+            Value::Object(
+                requested
+                    .iter()
+                    .map(|hash| {
+                        let hash = hash.as_str().unwrap();
+                        (hash.to_owned(), official_records[hash].clone())
+                    })
+                    .collect(),
+            ),
+        )
+    });
     let http = client();
     let context = crate::ProbeContext::new(&http, Arc::new(|| false));
     let result = source(&mirror, &official)
@@ -671,6 +626,7 @@ async fn 六十五文件分块且未请求返回项不参与裁决() {
     assert_eq!(result.len(), 65);
     assert!(result.iter().all(Option::is_some));
     assert_eq!(mirror.count(), 2);
+    assert_eq!(official.count(), 2);
     assert_eq!(context.sha512_jobs.load(Ordering::SeqCst), 2);
 }
 
@@ -698,10 +654,11 @@ async fn 在途取消跨重建不访问官方或新块() {
 async fn 未完成条目退回单条且成功项不丢失() {
     let fixtures: Vec<_> = (0..2).map(Fixture::new).collect();
     let records = json!({fixtures[0].hash.clone():fixtures[0].version()});
+    let official_records = records.clone();
     let mirror = Server::new(move |_, _| (200, records.clone()));
-    let official = Server::new(|_, body| {
-        assert_eq!(body["hashes"].as_array().unwrap().len(), 1);
-        (200, json!({}))
+    let official = Server::new(move |_, body| {
+        assert_eq!(body["hashes"].as_array().unwrap().len(), 2);
+        (200, official_records.clone())
     });
     let result = source(&mirror, &official)
         .probe_batch(

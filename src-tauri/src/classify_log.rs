@@ -254,6 +254,8 @@ impl LogSnapshot {
     /// 用固定宽度的分列而不是 JSON：用户要的是「扫一眼看出哪个模组没查到」，
     /// JSON 得先去格式化。需要结构化分析时另有 JSONL 版本（见 `to_jsonl`）。
     pub fn to_text(&self, mode: crate::report::ExportMode) -> String {
+        use crate::report::one_line;
+
         let mut out = String::with_capacity(self.entries.len() * 96);
         out.push_str("# 分类过程日志\n");
         out.push_str(&format!("# 共 {} 条", self.total));
@@ -287,14 +289,14 @@ impl LogSnapshot {
             }
             out.push_str(&format!("[{:>8}ms] {level} ", e.elapsed_ms));
             if !e.mod_id.is_empty() {
-                out.push_str(&format!("[{}] ", e.mod_id));
+                out.push_str(&format!("[{}] ", one_line(&e.mod_id)));
             }
             if !e.source.is_empty() {
-                out.push_str(&format!("<{}> ", e.source));
+                out.push_str(&format!("<{}> ", one_line(&e.source)));
             }
-            out.push_str(&e.message);
+            out.push_str(&one_line(&e.message));
             if !e.file_name.is_empty() && !e.message.contains(&e.file_name) {
-                out.push_str(&format!("　（{}）", e.file_name));
+                out.push_str(&format!("　（{}）", one_line(&e.file_name)));
             }
             out.push('\n');
         }
@@ -326,7 +328,7 @@ impl LogSnapshot {
             out.push_str(&line);
             out.push('\n');
         }
-        Ok(out)
+        Ok(crate::report::escape_json_controls(out))
     }
 }
 
@@ -344,6 +346,39 @@ fn clip(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 纯文本日志只保留结构换行并维持分享脱敏() {
+        let log = ClassifyLog::new();
+        log.reset(1);
+        log.push(
+            1,
+            LogLevel::Info,
+            LogCategory::Local,
+            "模\u{001f}组",
+            "文\u{0085}件.jar",
+            "来\u{2028}源",
+            "中文\r\n说明\u{0007}结束",
+        )
+        .unwrap();
+        let snapshot = log.snapshot();
+        let diagnostic = snapshot.to_text(crate::report::ExportMode::Diagnostic);
+        assert!(diagnostic.contains("[模 组] <来 源> 中文  说明 结束　（文 件.jar）\n"));
+        assert!(diagnostic.contains("# 时间 = 相对扫描开始的毫秒数\n\n"));
+        let share = snapshot.to_text(crate::report::ExportMode::Share);
+        assert!(share.contains("信息 本地判定\n"));
+        for hidden in ["模 组", "来 源", "说明", "文 件"] {
+            assert!(!share.contains(hidden));
+        }
+        let jsonl = snapshot
+            .to_jsonl(crate::report::ExportMode::Diagnostic)
+            .unwrap();
+        assert!(jsonl.contains("\\u0085"));
+        assert!(jsonl.contains("\\u2028"));
+        assert_eq!(jsonl.lines().count(), 2);
+        let entry: ClassifyLogEntry = serde_json::from_str(jsonl.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(entry.file_name, snapshot.entries[0].file_name);
+    }
 
     #[test]
     fn 追加后能按序号增量读取() {

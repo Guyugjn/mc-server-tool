@@ -148,8 +148,6 @@ mod tests {
         evidence.push(vote("丁", DisplayOnly));
         evidence.push(vote("丁", ServerOptional));
         assert_eq!(adjudicate(evidence).requirement, Unresolved);
-        assert!(ServerOptional.default_checked());
-        assert!(!Unresolved.default_checked());
     }
 
     #[test]

@@ -4,13 +4,17 @@ use super::{RUN_SEQ, app::known_source_ids};
 use crate::{
     AppState,
     output::{AutomaticOutput, OutputReport},
+    scan_files,
     scanner::ScanRequest,
     store::{EffectiveSavedResult, PartialBaseline, SavedResult},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use triage_config::BUILTIN_CLIENT_LIST_SOURCE_ID;
 
 #[derive(Default)]
@@ -105,7 +109,7 @@ pub struct ProgressPayload {
     pub stage: ScanStage,
 }
 
-/// 单条结果就绪事件。
+/// 批量结果事件中的单条档案。
 #[derive(Serialize, Clone)]
 pub struct ScanRow {
     pub run_id: u64,
@@ -114,10 +118,86 @@ pub struct ScanRow {
     pub profile: triage_core::ModProfile,
 }
 
+const SCAN_ROWS_LIMIT: usize = 32;
+const SCAN_ROWS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 只有扫描编排 future 调用 `push`：本地阻塞池与联网 worker 返回结果，不执行回调。
+/// 同一 future 的 `drive` 与阶段回调负责 `flush`，因此解锁后同步发出的批次不会互相越过。
+struct LiveScanRows {
+    run_id: u64,
+    pending: Mutex<BTreeMap<usize, ScanRow>>,
+    emit: Box<dyn Fn(Vec<ScanRow>) + Send + Sync>,
+}
+
+impl LiveScanRows {
+    fn new(run_id: u64, emit: impl Fn(Vec<ScanRow>) + Send + Sync + 'static) -> Self {
+        Self {
+            run_id,
+            pending: Mutex::default(),
+            emit: Box::new(emit),
+        }
+    }
+
+    fn push(&self, index: usize, total: usize, profile: triage_core::ModProfile) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return;
+        };
+        pending.insert(
+            index,
+            ScanRow {
+                run_id: self.run_id,
+                index,
+                total,
+                profile,
+            },
+        );
+        if pending.len() >= SCAN_ROWS_LIMIT {
+            let batch = std::mem::take(&mut *pending);
+            drop(pending);
+            self.publish(batch);
+        }
+    }
+
+    fn flush(&self) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return;
+        };
+        let batch = std::mem::take(&mut *pending);
+        drop(pending);
+        self.publish(batch);
+    }
+
+    fn publish(&self, batch: BTreeMap<usize, ScanRow>) {
+        if !batch.is_empty() {
+            (self.emit)(batch.into_values().collect());
+        }
+    }
+
+    /// 扫描回调和定时刷批都随本命令同步轮询，不另起任务，返回或丢弃命令后不会迟发。
+    async fn drive<T>(&self, scan: impl Future<Output = T>) -> T {
+        let mut scan = std::pin::pin!(scan);
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + SCAN_ROWS_INTERVAL,
+            SCAN_ROWS_INTERVAL,
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = timer.tick() => self.flush(),
+                outcome = &mut scan => {
+                    self.flush();
+                    return outcome;
+                }
+            }
+        }
+    }
+}
+
 /// 启动扫描。
 ///
 /// 这是唯一耗时较长的命令。用 `async` 让 Tauri 把它放到自己的运行时里，
-/// 不阻塞 UI 线程；进度通过事件推送，前端监听 `scan-progress` 与 `scan-row`。
+/// 不阻塞 UI 线程；前端监听 `scan-progress` 与批量结果 `scan-rows`。
 pub(super) fn scan_task_concurrency(
     config: &triage_config::Config,
     source_ids: &[String],
@@ -334,24 +414,21 @@ pub async fn start_scan(
         tracing::info!("本次扫描开始前重建了在途信号量（上次取消遗留）");
     }
 
+    let app_row = app.clone();
+    let live_rows = Arc::new(LiveScanRows::new(run_id, move |batch| {
+        let _ = app_row.emit("scan-rows", batch);
+    }));
     let app_progress = app.clone();
-    let progress: crate::scanner::ProgressFn = std::sync::Arc::new(move |stage: ScanStage| {
+    let rows_before_progress = Arc::clone(&live_rows);
+    let progress: crate::scanner::ProgressFn = Arc::new(move |stage: ScanStage| {
+        if matches!(stage, ScanStage::Finished { .. }) {
+            rows_before_progress.flush();
+        }
         let _ = app_progress.emit("scan-progress", ProgressPayload { run_id, stage });
     });
-
-    let app_row = app.clone();
+    let rows_from_scan = Arc::clone(&live_rows);
     let on_row: crate::scanner::RowFn =
-        std::sync::Arc::new(move |index: usize, total: usize, profile| {
-            let _ = app_row.emit(
-                "scan-row",
-                ScanRow {
-                    run_id,
-                    index,
-                    total,
-                    profile,
-                },
-            );
-        });
+        Arc::new(move |index, total, profile| rows_from_scan.push(index, total, profile));
 
     let cancel_flag = std::sync::Arc::clone(state.scan_cancel());
     let cancel: crate::scanner::CancelFn = std::sync::Arc::new(move || cancel_flag.cancelled());
@@ -423,7 +500,7 @@ pub async fn start_scan(
     let before = tokio::task::spawn_blocking(move || {
         if let Some(targets) = before_targets.as_deref() {
             check_partial_names(&before_dir, before_names.as_ref())?;
-            crate::scanner::target_jar_snapshot(&before_dir, targets, |path| {
+            scan_files::target_jar_snapshot(&before_dir, targets, |path| {
                 crate::scanner::snapshot_context_digest(path, &before_context, include_sha512)
             })
         } else {
@@ -470,8 +547,8 @@ pub async fn start_scan(
     let scanner = crate::scanner::Scanner::new((*http).clone())
         .with_digest_context(digest_context)
         .with_decision_memory(memory.clone());
-    let outcome = scanner
-        .run(request, progress.clone(), on_row, cancel.clone(), on_log)
+    let outcome = live_rows
+        .drive(scanner.run(request, progress.clone(), on_row, cancel.clone(), on_log))
         .await
         .map_err(|e| e.to_string())?;
     if !outcome.cancelled && !cancel() {
@@ -487,13 +564,13 @@ pub async fn start_scan(
         let after_cancel = cancel.clone();
         let after = tokio::task::spawn_blocking(move || {
             let Some(targets) = identity_targets.as_deref() else {
-                return crate::scanner::jar_snapshot(&snapshot_dir, after_cancel.as_ref());
+                return scan_files::jar_snapshot(&snapshot_dir, after_cancel.as_ref());
             };
-            let targets = crate::scanner::target_jar_snapshot(&snapshot_dir, targets, |path| {
+            let targets = scan_files::target_jar_snapshot(&snapshot_dir, targets, |path| {
                 let size = std::fs::symlink_metadata(path)
                     .map_err(|error| error.to_string())?
                     .len();
-                crate::scanner::checked_file_digest(path, size, after_cancel.as_ref())
+                scan_files::checked_file_digest(path, size, after_cancel.as_ref())
             })?;
             check_partial_names(&snapshot_dir, expected_names.as_ref())?;
             Ok(targets)
@@ -548,30 +625,12 @@ pub async fn start_scan(
     let finished_at = triage_config::now_iso8601();
     let directory = params.directory.clone();
 
-    // ── 命中过的改判：这一轮一次性回写 last_used_at ──
-    //
-    // 这里刻意**不在扫描过程中逐条写盘**：几百个模组里命中几十条改判，
-    // 每条都 `mutate_config` 就是几十次整份配置序列化 + 落盘，
-    // 而配置是整份覆盖写的（见 `AppState::update_config`）。
-    // 收集到扫描结束后批量更新一次，行为等价、代价低两个数量级。
-    //
-    // 在任何 return 之前做，因为用户点取消也希望「用过就算用过」。
-    record_override_usage(&state, &outcome.profiles);
-
-    let (cancelled, output_at) = finish_scan(
-        state.scan_cancel(),
-        outcome.cancelled,
-        params.auto_output,
-        partial,
-        outcome.profiles.len(),
-    );
-    let mut automatic_snapshot = None;
-    let mut result = ScanResult {
+    let result = ScanResult {
         run_id,
         processed: outcome.profiles.len(),
         profiles: outcome.profiles,
         summary: outcome.summary,
-        cancelled,
+        cancelled: false,
         partial,
         finished_at: finished_at.clone(),
         directory: directory.clone(),
@@ -579,79 +638,94 @@ pub async fn start_scan(
             .into_iter()
             .chain(client_list_warning)
             .chain(memory_warning)
+            .chain(outcome.warnings)
             .collect(),
         output_report: None,
         output_error: None,
         output_directory: None,
     };
 
-    // 存下来，下次打开软件能直接看到。
-    //
-    // **取消的结果不覆盖已有结果**：用户扫 300 个模组、读到第 50 个时点取消，
-    // `profiles` 只有 50 条、`summary.total` 也变成 50。直接存下去的话，
-    // 下次打开软件会显示「共 50 个模组」，而实际有 300 个——用户会以为
-    // 程序漏扫了 250 个。保存的应当是「一次完整扫描」的结果快照。
-    if result.cancelled {
-        tracing::info!("扫描被取消，本次结果不写入上次结果文件");
-    } else {
-        let memory = memory.filter(|_| identity.is_some() && !outcome.fresh_local_facts.is_empty());
-        let saved = SavedResult {
-            run_id,
-            profiles: result.profiles.clone(),
-            summary: result.summary.clone(),
-            cancelled: false,
-            finished_at,
-            directory: directory.clone(),
-            jar_digests: identity,
-        };
-        if let Some(baseline) = baseline {
-            let merged = state
-                .store()
-                .commit_partial(
-                    baseline,
-                    saved,
-                    outcome.automatic_profiles,
-                    &config.overrides,
-                )
-                .map_err(partial_retry)?;
-            result.summary = merged.summary;
-            result.profiles = merged.profiles;
-        } else {
-            if output_at.is_some() {
-                automatic_snapshot = Some(saved.clone());
-            }
-            if let Err(e) = state.store().save_scan(saved, outcome.automatic_profiles) {
-                record_scan_save_failure(&mut result, &e);
-            }
-        }
-        if let Some(memory) = memory
-            && !cancel()
-        {
-            let dir = state.cache_dir();
-            if let Err(error) =
-                tokio::task::spawn_blocking(move || memory.commit(&dir, outcome.fresh_local_facts))
-                    .await
-                    .map_err(std::io::Error::other)
-                    .and_then(|result| result)
+    let memory = memory.filter(|_| identity.is_some() && !outcome.fresh_local_facts.is_empty());
+    let (mut result, automatic_snapshot, output_at, scan_running) =
+        tokio::task::spawn_blocking(move || {
+            let state = app.state::<AppState>();
+            let mut result = result;
+            // 改判使用时间仍在确认取消/提交前批量记录，取消也保留实际命中记录。
+            record_override_usage(&state, &result.profiles);
+            let (cancelled, output_at) = finish_scan(
+                state.scan_cancel(),
+                outcome.cancelled,
+                params.auto_output,
+                partial,
+                result.processed,
+            );
+            result.cancelled = cancelled;
+            // 已取消的行仅用于当前界面，不得覆盖上一次有效结果。
+            let automatic_snapshot = if cancelled {
+                tracing::info!("扫描被取消，本次结果不写入上次结果文件");
+                None
+            } else {
+                let saved = SavedResult {
+                    run_id,
+                    profiles: result.profiles.clone(),
+                    summary: result.summary.clone(),
+                    cancelled: false,
+                    finished_at,
+                    directory: result.directory.clone(),
+                    jar_digests: identity,
+                };
+                if let Some(baseline) = baseline {
+                    let merged = state
+                        .store()
+                        .commit_partial(
+                            baseline,
+                            saved,
+                            outcome.automatic_profiles,
+                            &config.overrides,
+                        )
+                        .map_err(partial_retry)?;
+                    result.summary = merged.summary;
+                    result.profiles = merged.profiles;
+                    None
+                } else {
+                    let automatic_snapshot = output_at.is_some().then(|| saved.clone());
+                    if let Err(error) = state.store().save_scan(saved, outcome.automatic_profiles) {
+                        record_scan_save_failure(&mut result, &error);
+                    }
+                    automatic_snapshot
+                }
+            };
+
+            if !cancelled
+                && let Some(memory) = memory
+                && !cancel()
+                && let Err(error) = memory.commit(&state.cache_dir(), outcome.fresh_local_facts)
             {
                 result
                     .warnings
                     .push(format!("本轮分类已完成，但本地判定记忆未更新：{error}"));
             }
-        }
-    }
 
-    // 记住这个目录，下次打开自动填上
-    state.mutate_config(|c| {
-        c.paths.last_mods_dir = Some(directory);
-    });
+            state.mutate_config(|c| {
+                c.paths.last_mods_dir = Some(directory);
+            });
+            // 阻塞任务始终持有整轮守卫；成功后交还给副本阶段继续持有。
+            Ok::<_, String>((result, automatic_snapshot, output_at, scan_running))
+        })
+        .await
+        .map_err(|error| format!("保存分类结果的后台任务未完成：{error}"))??;
 
     if let (Some(snapshot), Some(output_at)) = (automatic_snapshot, output_at) {
         let data = state.data_dir().to_path_buf();
         progress(ScanStage::CopyingOutput);
         let output = tokio::task::spawn_blocking(move || {
             let _scan_running = scan_running;
-            crate::output::copy_automatically(&data, &snapshot, current_scan_run_id(), output_at)
+            crate::output::copy_automatically(
+                &data,
+                super::output::copy_snapshot(&snapshot),
+                current_scan_run_id(),
+                output_at,
+            )
         })
         .await
         .map_err(|error| format!("副本任务异常结束：{error}"))
@@ -725,7 +799,7 @@ fn check_partial_names(
     dir: &std::path::Path,
     expected: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(), String> {
-    if expected != Some(&crate::scanner::jar_file_names(dir)?) {
+    if expected != Some(&scan_files::jar_file_names(dir)?) {
         return Err("模组目录新增或移除了 JAR 文件".into());
     }
     Ok(())
@@ -918,6 +992,120 @@ mod tests {
                 inconclusive: vec![],
             },
         }
+    }
+
+    #[test]
+    fn 千五档案按固定上限批量发送且同下标只保留最新() {
+        const TOTAL: usize = 1500;
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&batches);
+        let rows = LiveScanRows::new(42, move |batch| received.lock().unwrap().push(batch));
+        let profile = 快照档案(SideRequirement::BothSides, false, false);
+        let mut old = profile.clone();
+        old.version = "旧档案".into();
+
+        let chunks = (0..TOTAL).step_by(SCAN_ROWS_LIMIT);
+        for start in chunks {
+            let end = (start + SCAN_ROWS_LIMIT).min(TOTAL);
+            // 倒序到达，且同一个下标在达到批量上限前收到多份更新。
+            for index in (start..end).rev() {
+                // 满批即发：为达到容量的最后一项只生成最终版本。
+                if index != start {
+                    for _ in 0..4 {
+                        rows.push(index, TOTAL, old.clone());
+                    }
+                }
+                rows.push(index, TOTAL, profile.clone());
+            }
+        }
+        rows.flush();
+        rows.flush();
+
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), TOTAL.div_ceil(SCAN_ROWS_LIMIT));
+        assert!(batches.iter().all(|batch| batch.len() <= SCAN_ROWS_LIMIT));
+        let output: Vec<_> = batches.iter().flatten().collect();
+        assert_eq!(output.len(), TOTAL);
+        assert!(output.iter().enumerate().all(|(index, row)| {
+            row.run_id == 42
+                && row.total == TOTAL
+                && row.index == index
+                && row.profile.version == profile.version
+        }));
+        let legacy_bytes: usize = (0..TOTAL)
+            .map(|index| {
+                let sizes = [&old, &profile].map(|profile| {
+                    serde_json::to_vec(&ScanRow {
+                        run_id: 42,
+                        index,
+                        total: TOTAL,
+                        profile: profile.clone(),
+                    })
+                    .unwrap()
+                    .len()
+                });
+                sizes[0]
+                    * if index.is_multiple_of(SCAN_ROWS_LIMIT) {
+                        0
+                    } else {
+                        4
+                    }
+                    + sizes[1]
+            })
+            .sum();
+        let batch_bytes: usize = batches
+            .iter()
+            .map(|batch| serde_json::to_vec(batch).unwrap().len())
+            .sum();
+        assert!(
+            batch_bytes < legacy_bytes / 4,
+            "批量 JSON：{batch_bytes}，逐行 JSON：{legacy_bytes}"
+        );
+        println!(
+            "合成更新 {} 次；事件 {} 条，批量 JSON {} 字节，逐行 JSON {} 字节",
+            TOTAL + (TOTAL - batches.len()) * 4,
+            batches.len(),
+            batch_bytes,
+            legacy_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn 行事件空闲到时发送且失败或取消在命令返回前刷尾() {
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let rows = LiveScanRows::new(77, move |batch| sent.send(batch).unwrap());
+        let profile = 快照档案(SideRequirement::BothSides, false, false);
+        let failed = tokio::time::timeout(
+            Duration::from_secs(10),
+            rows.drive(async {
+                rows.push(4, 8, profile.clone());
+                // 扫描暂停，没有 on_row 或进度消息；定时器必须独立刷新这一条。
+                let batch = received.recv().await.unwrap();
+                assert_eq!((batch[0].run_id, batch[0].index), (77, 4));
+                rows.push(7, 8, profile.clone());
+                rows.push(6, 8, profile.clone());
+                Err::<(), _>("读取任务失败")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed, Err("读取任务失败"));
+        let batch = received.try_recv().unwrap();
+        assert_eq!(
+            batch.iter().map(|row| row.index).collect::<Vec<_>>(),
+            [6, 7]
+        );
+
+        let cancelled = rows
+            .drive(async {
+                rows.push(1, 8, profile);
+                true
+            })
+            .await;
+        assert!(cancelled);
+        assert_eq!(received.try_recv().unwrap()[0].index, 1);
+        rows.flush();
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
@@ -1173,7 +1361,7 @@ mod tests {
                 flag.store(true, Ordering::SeqCst);
                 cancelled_tx.send(()).unwrap();
             });
-            let outcome = crate::scanner::jar_snapshot(&dir, &|| {
+            let outcome = scan_files::jar_snapshot(&dir, &|| {
                 let check = checks.fetch_add(1, Ordering::SeqCst) + 1;
                 if check == 3 {
                     reading_tx.send(()).unwrap();
@@ -1207,34 +1395,34 @@ mod tests {
         let other = dir.join("其他.jar");
         std::fs::write(&target, b"abc").unwrap();
         std::fs::write(&other, b"xyz").unwrap();
-        let all = crate::scanner::jar_snapshot(&dir, &|| false).unwrap();
-        let names = crate::scanner::jar_file_names(&dir).unwrap();
+        let all = scan_files::jar_snapshot(&dir, &|| false).unwrap();
+        let names = scan_files::jar_file_names(&dir).unwrap();
         let selected = vec!["待确认.jar".to_owned()];
         let mut reads = 0;
-        let before = crate::scanner::target_jar_snapshot(&dir, &selected, |path| {
+        let before = scan_files::target_jar_snapshot(&dir, &selected, |path| {
             reads += 1;
             assert_eq!(path, target);
-            crate::scanner::digest_file(path, &|| false)
+            scan_files::digest_file(path, &|| false)
         })
         .unwrap();
         assert_eq!(before.len(), 1);
         assert_eq!(reads, 1);
         std::fs::write(&other, b"123").unwrap();
-        assert_eq!(crate::scanner::jar_file_names(&dir).unwrap(), names);
-        assert_ne!(crate::scanner::jar_snapshot(&dir, &|| false).unwrap(), all);
+        assert_eq!(scan_files::jar_file_names(&dir).unwrap(), names);
+        assert_ne!(scan_files::jar_snapshot(&dir, &|| false).unwrap(), all);
         std::fs::write(&target, b"def").unwrap();
-        let after = crate::scanner::target_jar_snapshot(&dir, &selected, |path| {
-            crate::scanner::digest_file(path, &|| false)
+        let after = scan_files::target_jar_snapshot(&dir, &selected, |path| {
+            scan_files::digest_file(path, &|| false)
         })
         .unwrap();
         assert_ne!(before, after);
         std::fs::remove_file(&other).unwrap();
-        assert_ne!(crate::scanner::jar_file_names(&dir).unwrap(), names);
+        assert_ne!(scan_files::jar_file_names(&dir).unwrap(), names);
         std::fs::write(dir.join("新文件.jar"), b"xyz").unwrap();
-        assert_ne!(crate::scanner::jar_file_names(&dir).unwrap(), names);
+        assert_ne!(scan_files::jar_file_names(&dir).unwrap(), names);
         assert!(
-            crate::scanner::target_jar_snapshot(&dir, &selected, |path| {
-                crate::scanner::digest_file(path, &|| true)
+            scan_files::target_jar_snapshot(&dir, &selected, |path| {
+                scan_files::digest_file(path, &|| true)
             })
             .is_err()
         );
@@ -1243,18 +1431,11 @@ mod tests {
 
     #[test]
     fn 显式来源只可收窄已启用集合且故障配置拒绝来源() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../.tmp-test/logi-fixes-20261118/backend")
-            .join(format!(
-                "故障显式扫描-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        std::fs::create_dir_all(&root).unwrap();
-        let state = crate::config_test_state(&root);
+        let root = tempfile::Builder::new()
+            .prefix("故障显式扫描-")
+            .tempdir()
+            .unwrap();
+        let state = crate::config_test_state(root.path());
         let mut config = state.config();
         for source in &mut config.sources {
             source.enabled = false;
@@ -1290,7 +1471,7 @@ mod tests {
             .unwrap(),
             ["modrinth"]
         );
-        let path = root.join("config.json");
+        let path = root.path().join("config.json");
         std::fs::write(&path, b"{broken").unwrap();
         assert!(state.config.try_load().is_err());
         let snapshot = state.config();
@@ -1306,7 +1487,6 @@ mod tests {
             scan_source_ids(&state, &state.config(), Some(vec!["modrinth".into()])).unwrap(),
             vec!["modrinth"]
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

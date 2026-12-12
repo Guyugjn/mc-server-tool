@@ -16,7 +16,6 @@ import type {
   Config,
   Density,
   ModProfile,
-  Notice,
   ScanResult,
   ScanStage,
   ScanSummary,
@@ -25,22 +24,24 @@ import type {
   TaskState,
   Theme,
   PaletteTokens,
+  WallpaperAppearance,
   UiConfig,
   PackImportFailure,
   PackImportResult,
-  RequestedProfile,
+  LaunchAttempt,
 } from "../lib/types";
 import { idleTask } from "../lib/types";
 import * as api from "../lib/bridge";
 import { formatUserError } from "../lib/bridge";
 import { modsDirOfInstanceRoot, normalizeDirPath } from "../lib/paths";
 import { isLightSkin } from "../lib/skins";
-import { ClassifyLogBuffer } from "./classify-log";
+import { ClassifyLogBuffer, EMPTY_CLASSIFY_LOG } from "./classify-log";
 import { createScanRowBatch } from "../lib/scan-row-batch";
 import { createScanProgressBatch } from "../lib/scan-progress-batch";
 import { createScanProgress } from "../lib/scan-progress";
-import { createStoreRuntime, resetStoreRuntime } from "./runtime";
-export { filterProfiles, summaryStats } from "./selectors";
+import { createNavigationActions } from "./navigation-actions";
+import { createNoticeActions } from "./notice-actions";
+import { createStoreRuntime } from "./runtime";
 import type { AppState, PackImportRun, RepairSession } from "./app-types";
 export type { ClassifyTab, Module, SettingsTab, SideFilter } from "./app-types";
 import { overrideRecordKey } from "../lib/override-scope";
@@ -52,38 +53,25 @@ import { applyCompactLayout, applyUiScale, DEFAULT_UI_SCALE, normalizeUiScale } 
 
 const runtime = createStoreRuntime();
 
-/** 测试夹具用：复位在途请求、序号与计时器，避免跨用例顺序污染。 */
-export function resetStoreRuntimeForTests() {
-  resetStoreRuntime(runtime);
-}
-
-/** 初始配置读取合并，避免 StrictMode 或重试入口并发恢复两份视图。 */
-
 async function applyTrackedUiScale(percent: unknown): Promise<void> {
   const pending = applyUiScale(percent);
-  runtime.scaleApplications.add(pending);
-  try { await pending; } finally { runtime.scaleApplications.delete(pending); }
+  runtime.appearance.scaleApplications.add(pending);
+  try { await pending; } finally { runtime.appearance.scaleApplications.delete(pending); }
 }
 
 /** 选图和重置先完成，再处理期间提交的背景参数。 */
 async function runBackgroundFileOperation(action: () => Promise<void>): Promise<void> {
-  while (runtime.backgroundFileFlight) await runtime.backgroundFileFlight.catch(() => {});
+  while (runtime.appearance.backgroundFileFlight) await runtime.appearance.backgroundFileFlight.catch(() => {});
   const flight = action();
-  runtime.backgroundFileFlight = flight;
+  runtime.appearance.backgroundFileFlight = flight;
   try {
     await flight;
   } finally {
-    if (runtime.backgroundFileFlight === flight) runtime.backgroundFileFlight = null;
+    if (runtime.appearance.backgroundFileFlight === flight) runtime.appearance.backgroundFileFlight = null;
   }
 }
 
-/** 通知同时最多显示几条。超出挤掉最旧的 */
-const NOTICE_LIMIT = 3;
-
 const CLASSIFY_LOG_BATCH_MS = 50;
-
-/** 成功通知的自动消失时长。错误通知**不会**自动消失 */
-const NOTICE_SUCCESS_MS = 3000;
 
 /** 配置写盘的合并窗口与待写内容 */
 const CONFIG_SAVE_DEBOUNCE_MS = 300;
@@ -166,8 +154,12 @@ function resolveScheduled(): void {
 
 /** 把待写的配置真正落盘。页面卸载前、以及关闭窗口前都会调它。 */
 async function flushConfigSave(): Promise<void> {
-  if (runtime.scaleApplications.size) {
-    await Promise.allSettled([...runtime.scaleApplications]);
+  if (runtime.appearance.scaleApplications.size) {
+    await Promise.allSettled([...runtime.appearance.scaleApplications]);
+    return flushConfigSave();
+  }
+  if (runtime.appearance.paletteCalculations.size) {
+    await Promise.allSettled([...runtime.appearance.paletteCalculations]);
     return flushConfigSave();
   }
   if (runtime.configSaveTimer !== null) {
@@ -175,21 +167,25 @@ async function flushConfigSave(): Promise<void> {
     runtime.configSaveTimer = null;
   }
   // 选图与背景参数也会写配置，整份配置保存必须等它们结束。
-  if (runtime.backgroundFileFlight) {
-    await runtime.backgroundFileFlight.catch(() => {});
+  if (runtime.appearance.backgroundFileFlight) {
+    await runtime.appearance.backgroundFileFlight.catch(() => {});
     return flushConfigSave();
   }
-  if (runtime.backgroundWaiting.size) {
-    await Promise.all([...runtime.backgroundWaiting]);
+  if (runtime.appearance.backgroundWaiting.size) {
+    // 后台外观动作（选图、取色）失败只影响那一项：它们的失败已由
+    // `backgroundFileFlight` 的 catch 记录并提示，不能拦住整份配置落盘，
+    // 也不能把 reject 抛出——否则后面的 `resolveScheduled()` 不会执行，
+    // `await patchConfig(...)` 的调用方会永久挂起。
+    await Promise.allSettled([...runtime.appearance.backgroundWaiting]);
     return flushConfigSave();
   }
-  if (runtime.backgroundSaveFlight) {
-    await runtime.backgroundSaveFlight;
+  if (runtime.appearance.backgroundSaveFlight) {
+    await runtime.appearance.backgroundSaveFlight.catch(() => {});
     return flushConfigSave();
   }
   // 即使排队内容已被取走，写盘仍可能在途；不能把它当成已保存。
   if (runtime.configSaveFlight) {
-    await runtime.configSaveFlight;
+    await runtime.configSaveFlight.catch(() => {});
     return flushConfigSave();
   }
   // 没有排队的写入就什么都不做。
@@ -236,13 +232,25 @@ async function flushConfigSave(): Promise<void> {
   // 那时不能拿 null 去覆盖写盘，否则会把后端的配置写成空——
   // 这种情况直接放弃本次落盘：既然配置尚未载入，就不存在「用户刚改的内容」
   // 需要抢救，等 init 完成后新的改动会重新排队。
-  const latest = useApp.getState().config;
-  if (!latest) {
+  // 到这里为止还没取走等待方：任何异常都必须自己唤醒它们，否则
+  // `await patchConfig(...)` 的调用方会一直等一个永远不会来的通知。
+  let latest: Config;
+  let toSave: Config;
+  try {
+    const current = useApp.getState().config;
+    if (!current) {
+      resolveScheduled();
+      return;
+    }
+    latest = current;
+    toSave = structuredClone(current);
+    toSave.ui = normalizeAppearance(toSave.ui);
+  } catch (error) {
+    const detail = markConfigSaveError(error);
+    useApp.setState({ configError: detail });
     resolveScheduled();
     return;
   }
-  const toSave: Config = structuredClone(latest);
-  toSave.ui = normalizeAppearance(toSave.ui);
 
   // 每批只唤醒自己的调用方，不能提前结束下一批的 await。
   const resolvers = runtime.scheduledResolvers.splice(0);
@@ -294,7 +302,7 @@ async function flushConfigSave(): Promise<void> {
  * 导出成函数而不是让 App 直接读模块变量，是为了让「判断依据」只有一处。
  */
 export function pendingSaveState(): { hasPending: boolean; error: string | null } {
-  return { hasPending: runtime.scaleApplications.size > 0 || runtime.pendingConfig !== null || runtime.configSaveFlight !== null || runtime.backgroundSaveFlight !== null || runtime.backgroundFileFlight !== null || runtime.backgroundWaiting.size > 0, error: runtime.lastConfigSaveError };
+  return { hasPending: runtime.appearance.scaleApplications.size > 0 || runtime.appearance.paletteCalculations.size > 0 || runtime.pendingConfig !== null || runtime.configSaveFlight !== null || runtime.appearance.backgroundSaveFlight !== null || runtime.appearance.backgroundFileFlight !== null || runtime.appearance.backgroundWaiting.size > 0, error: runtime.lastConfigSaveError };
 }
 
 /** 清掉失败记录。用户明确选择「不保存直接关」时调 */
@@ -313,51 +321,6 @@ if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
     void flushConfigSave();
   });
-}
-
-/**
- * 推一条通知。
- *
- * 三条规则集中在这里，调用点不必各自判断：
- * 1. 超过上限就挤掉最旧的（用户刚看到的那几条保留）；
- * 2. 成功通知 3 秒自动消失，**错误不自动消失**；
- * 3. 同样的文案不重复堆叠——连续点十次「打开目录」失败，
- *    不该刷出十条一模一样的提示，那会把界面变成公告板。
- */
-function pushNotice(
-  set: (fn: (s: AppState) => Partial<AppState>) => void,
-  input: Omit<Notice, "id">,
-) {
-  const id = ++runtime.noticeSeq;
-
-  set((s) => {
-    // 同文案同级别已经在显示：只保留新的那条（相当于「刷新」）
-    const deduped = s.notices.filter((n) => n.message !== input.message);
-    const next = [...deduped, { ...input, id }];
-
-    /*
-     * 裁剪时**优先保错误**。
-     *
-     * 原来是纯 FIFO：连点三次「打开目录」成功（三条成功通知各 3 秒消失），
-     * 期间一条「打开失败」的错误会被挤出屏幕——而错误恰恰是唯一
-     * 「不自动消失、需要用户反复看」的那一档。不自动消失≠不会被挤掉。
-     *
-     * 规则：超限时先从 success / warning 里淘汰最旧的；
-     * 只有它们都没了（全是 error）才动最旧的 error。
-     */
-    let trimmed = next;
-    while (trimmed.length > NOTICE_LIMIT) {
-      const victim = trimmed.findIndex((n) => n.level !== "error");
-      trimmed = trimmed.filter((_, i) => i !== (victim === -1 ? 0 : victim));
-    }
-    return { notices: trimmed };
-  });
-
-  if (input.level === "success") {
-    setTimeout(() => {
-      useApp.getState().dismissNotice(id);
-    }, NOTICE_SUCCESS_MS);
-  }
 }
 
 /**
@@ -469,6 +432,12 @@ function normalizeAppearance(ui: UiConfig): UiConfig {
   return { ...ui, material: "frosted", glass: true, lightweight: false, background: normalizeBackground(ui.background) };
 }
 
+function applyWallpaperAppearance(preferences?: WallpaperAppearance) {
+  const style = document.documentElement.style;
+  style.setProperty("--app-bg-position", preferences?.position ?? "center");
+  style.setProperty("--wallpaper-content-opacity", `${Math.min(100, Math.max(70, preferences?.content_opacity ?? 80))}%`);
+}
+
 function applyDensity(_density: Density) {
   const root = document.documentElement;
   root.classList.remove("density-comfortable", "density-compact");
@@ -556,6 +525,30 @@ function applyPalette(tokens: PaletteTokens | null) {
   }
 }
 
+async function refreshPalette(ui: UiConfig, wallpaperUrl = useApp.getState().backgroundUrl) {
+  const sequence = ++runtime.appearance.paletteSeq;
+  const mode = ui.palette_mode ?? "auto";
+  const hex = ui.custom_palette_hex ?? null;
+  const state = useApp.getState();
+  const custom = mode === "custom" && hex !== null;
+  const fromImage = mode === "auto" && ui.background.enabled && ui.background.opacity !== 0 && wallpaperUrl !== null;
+  if (custom && state.paletteSource === "custom" && state.customPaletteHex === hex) {
+    useApp.setState({ paletteMode: mode });
+    return;
+  }
+  applyPalette(null);
+  useApp.setState({ paletteMode: mode, palette: null, paletteSource: "default", customPaletteHex: hex });
+  if (!custom && !fromImage) return;
+  try {
+    const palette = custom ? await api.paletteFromAccent(hex) : await api.getAdaptivePalette();
+    if (sequence !== runtime.appearance.paletteSeq || (fromImage && isVisualPaused()) || !palette) return;
+    applyPalette(palette);
+    useApp.setState({ palette, paletteSource: custom ? "custom" : "image" });
+  } catch {
+    // 配色计算失败时使用当前皮肤配色。
+  }
+}
+
 /**
  * 把 `#RRGGBB` 转成 `rgb(r g b / <alpha>)`。
  *
@@ -631,6 +624,21 @@ function applyAdaptiveText(t: api.AdaptiveText | null) {
   root.classList.toggle("ink-contrast-low", !t.meetsAa);
 }
 
+/** 按已有的外观世代提交采样；失败时仅当前世代回落到静态令牌。 */
+async function sampleAdaptiveText(sequence: number, publish: (ink: api.AdaptiveText | null) => void) {
+  const current = () => sequence === runtime.appearance.bgSeq && !isVisualPaused();
+  if (!current()) return;
+  let ink: api.AdaptiveText | null;
+  try {
+    ink = await api.getAdaptiveText();
+  } catch {
+    ink = null;
+  }
+  if (!current()) return;
+  applyAdaptiveText(ink);
+  publish(ink);
+}
+
 /**
  * 应用背景图到 DOM。
  *
@@ -659,9 +667,10 @@ function applyBackground(
   root.style.setProperty("--app-card-opacity", "0.62");
   root.style.setProperty("--user-blur", "2.40px");
 
-  if (!url) {
+  if (!url || !bg?.enabled || bg.opacity === 0) {
     root.classList.remove("has-bg");
     root.style.removeProperty("--app-bg-image");
+    applyAdaptiveText(null);
     return;
   }
 
@@ -696,6 +705,7 @@ function applyBackground(
   // 再高在 4K 壁纸上会明显拖慢首帧，观感也不再提升。
   const backdropBlur = clamp01(bg?.backdrop_blur, 0);
   root.style.setProperty("--app-bg-blur", `${Math.round(backdropBlur * 40)}px`);
+  root.style.setProperty("--app-bg-filter", Math.round(backdropBlur * 40) > 0 ? "blur(var(--app-bg-blur))" : "none");
 }
 
 function cancelledPackBeforeStart(): PackImportFailure {
@@ -722,7 +732,7 @@ async function loadImportedInstance(result: PackImportResult): Promise<void> {
 }
 
 /** 两种扫描共用订阅、轮次隔离、早到取消与收尾，结果发布由调用方决定。 */
-function createScanSession(token: number, recheck: boolean, onRow?: (index: number, profile: ModProfile) => void, onDispose?: () => void) {
+function createScanSession(token: number, recheck: boolean, onRows?: (rows: ReadonlyMap<number, ModProfile>) => void, onDispose?: () => void) {
   let progress: ReturnType<typeof createScanProgress>;
   let run = 0;
   const previousRun = useApp.getState().scanEventRunId;
@@ -802,9 +812,9 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
       // 后端从持久配置读取来源和扫描设置；刚调整后立即扫描时，先等待防抖写入完成。
       if (pendingSaveState().hasPending) {
         await flushConfigSave();
-        if (!current()) return false;
-        if (runtime.lastConfigSaveError) throw new Error(t("error.saveFailed", { detail: runtime.lastConfigSaveError }));
       }
+      if (!current()) return false;
+      if (runtime.lastConfigSaveError) throw new Error(t("error.saveFailed", { detail: runtime.lastConfigSaveError }));
       const mayGoOnline = useApp.getState().config?.sources?.some((source) => source.enabled && source.id !== "builtin-client-list") ?? true;
       progress = createScanProgress(mayGoOnline, recheck && mayGoOnline);
       await register(api.onScanProgress((p) => {
@@ -816,19 +826,22 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
         progressBatch.push({ stage: p.stage, next, text: api.describeStage(next.description) });
       }));
       if (!current()) return false;
-      await register(api.onScanRow((p) => {
-        if (!accepts(p.run_id)) return;
-        ready();
-        if (Number.isSafeInteger(p.index) && p.index >= 0 && p.index < p.total) {
+      await register(api.onScanRows((batch) => {
+        const updates = new Map<number, ModProfile>();
+        for (const p of batch) {
+          if (!Number.isSafeInteger(p.index) || p.index < 0 || p.index >= p.total || !accepts(p.run_id)) continue;
           const unresolved = p.profile.verdict.requirement === "unresolved";
           const previous = readRows.get(p.index);
           if (previous !== unresolved) {
             pending += Number(unresolved) - Number(previous === true);
             readRows.set(p.index, unresolved);
-            if (useApp.getState().scanPending !== pending) useApp.setState({ scanPending: pending });
           }
+          updates.set(p.index, p.profile);
         }
-        onRow?.(p.index, p.profile);
+        if (updates.size === 0 || !current()) return;
+        ready();
+        if (useApp.getState().scanPending !== pending) useApp.setState({ scanPending: pending });
+        if (current()) onRows?.(updates);
       }));
       if (!current()) return false;
       if (useApp.getState().scanTask.status === "cancelling") {
@@ -857,48 +870,16 @@ function createScanSession(token: number, recheck: boolean, onRow?: (index: numb
   };
 }
 
-export const useApp = create<AppState>((set, get) => ({
+export const useApp = create<AppState>((set, get, store) => ({
   appInfo: null,
   config: null,
   sources: [],
   loadingConfig: true,
   configError: null,
 
-  notices: [],
-  notify: {
-    // 三个级别只在「是否自动消失」与配色上不同。
-    // 错误不自动消失是刻意的：用户需要一个能反复看的原因，
-    // 尤其是「打开文件夹失败」「复制失败」这种要照做的提示。
-    success: (message, action) =>
-      pushNotice(set, { level: "success", message, action }),
-    warning: (message, action) =>
-      pushNotice(set, { level: "warning", message, action }),
-    error: (message, action) =>
-      pushNotice(set, { level: "error", message, action }),
-  },
-  dismissNotice: (id) =>
-    set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),
-
-  taskWarnings: [],
-  taskWarningSeen: [],
-  taskWarningDetails: {},
-  warnTask: (key, kind, detail, outcome = "failed") => set((s) => {
-    const previous = s.taskWarningDetails[key];
-    if (previous === detail) return {};
-    const existing = s.taskWarnings.find((warning) => warning.key === key);
-    const updated = existing
-      ? s.taskWarnings.map((warning) => warning.key === key ? { ...warning, detail, outcome } : warning)
-      : [...s.taskWarnings, { key, kind, detail, outcome }];
-    return {
-      taskWarningSeen: s.taskWarningSeen.includes(key) ? s.taskWarningSeen : [...s.taskWarningSeen, key],
-      taskWarningDetails: { ...s.taskWarningDetails, [key]: detail },
-      taskWarnings: updated,
-    };
-  }),
-  acknowledgeTaskWarning: () => set((s) => ({ taskWarnings: s.taskWarnings.slice(1) })),
+  ...createNoticeActions(() => ++runtime.noticeSeq)(set, get, store),
   scanTask: idleTask(),
   buildTask: idleTask(),
-  applyTask: idleTask(),
 
   scanning: false,
   clearingResult: false,
@@ -916,11 +897,9 @@ export const useApp = create<AppState>((set, get) => ({
   restored: false,
   baselineProfiles: [],
 
-  outputPreview: null,
-  outputReport: null,
-  lastApplyTargets: null,
 
-  classifyLog: [],
+  classifyLog: EMPTY_CLASSIFY_LOG,
+  classifyLogProblems: 0,
   classifyLogDropped: 0,
   classifyLogDroppedAtLeast: false,
 
@@ -944,6 +923,7 @@ export const useApp = create<AppState>((set, get) => ({
   buildResult: null,
   buildError: null,
   buildFailureDir: null,
+  buildFailureAttempt: null,
   launchRepair: null,
 
   selfCheck: null,
@@ -955,12 +935,7 @@ export const useApp = create<AppState>((set, get) => ({
   customPaletteHex: null,
   adaptiveText: null,
 
-  module: "classify",
-  classifyTab: "flow",
-  settingsTab: "sources",
-  filter: "all",
-  search: "",
-  inspectingId: null,
+  ...createNavigationActions(set, get, store),
   showWizard: false,
 
   async init() {
@@ -982,6 +957,7 @@ export const useApp = create<AppState>((set, get) => ({
         applyDensity(view.config.ui.density);
         applyCompactLayout(view.config.ui.compact_layout ?? true);
         applyAppearance(view.config.ui.skin);
+        applyWallpaperAppearance(view.config.ui.wallpaper_appearance);
         try {
           await applyTrackedUiScale(view.config.ui.scale_percent);
         } catch (error) {
@@ -1001,6 +977,7 @@ export const useApp = create<AppState>((set, get) => ({
           showWizard: !view.config.ui.first_run_done,
           loadingConfig: false,
         });
+        if (!api.IN_TAURI || view.config.ui.palette_mode === "custom") void refreshPalette(view.config.ui, null);
         if (restoreDir && history) void history.then(({ last, error }) => {
           const current = get();
           if (token !== runtime.scanToken || current.selectedDir !== selectedDir || current.scanning ||
@@ -1040,12 +1017,6 @@ export const useApp = create<AppState>((set, get) => ({
       if (runtime.initFlight === flight) runtime.initFlight = null;
     }
   },
-
-  setModule: (module) => set({ module }),
-  setClassifyTab: (classifyTab) => set({ classifyTab }),
-  setSettingsTab: (settingsTab) => set({ settingsTab }),
-  setFilter: (filter) => set({ filter }),
-  setSearch: (search) => set({ search }),
 
   setSelectedDir: (selectedDir) => {
     if (get().scanning) {
@@ -1099,9 +1070,6 @@ export const useApp = create<AppState>((set, get) => ({
       baselineProfiles: [],
       restored: false,
       inspectingId: null,
-      outputPreview: null,
-      outputReport: null,
-      lastApplyTargets: null,
       scanError: null,
       // 在途的那一轮已经作废：界面不能继续显示「正在扫描」，
       // 否则它会永远停在那个状态（token 变了，没人再把它设回 false）
@@ -1120,7 +1088,6 @@ export const useApp = create<AppState>((set, get) => ({
     runtime.javaSelectionSeq += 1;
     set({ javaPath });
   },
-  inspect: (inspectingId) => set({ inspectingId }),
   dismissClientSwitched: () => set({ clientSwitched: false }),
 
   async dismissWizard() {
@@ -1152,30 +1119,18 @@ export const useApp = create<AppState>((set, get) => ({
      * 自增之后，每次调用都是一轮新世代，在途的旧请求会被自己那句
      * `seq !== bgSeq` 挡掉。
      */
-    const seq = ++runtime.bgSeq;
+    const seq = ++runtime.appearance.bgSeq;
     if (!get().config?.ui.glass) {
       applyAdaptiveText(null);
       set({ adaptiveText: null });
       return;
     }
-    try {
-      if (isVisualPaused()) return;
-      const ink = await api.getAdaptiveText();
-      if (seq !== runtime.bgSeq || isVisualPaused()) return;
-      applyAdaptiveText(ink);
-      set({ adaptiveText: ink });
-    } catch {
-      // 取不到结论就回落静态令牌——这是正常路径，不是错误
-      if (seq === runtime.bgSeq && !isVisualPaused()) {
-        applyAdaptiveText(null);
-        set({ adaptiveText: null });
-      }
-    }
+    await sampleAdaptiveText(seq, (adaptiveText) => set({ adaptiveText }));
   },
 
   async setDensity(_density) {
     const density: Density = "compact";
-    runtime.appearanceEditSeq.density += 1;
+    runtime.appearance.appearanceEditSeq.density += 1;
     applyDensity(density);
     set((s) => ({
       config: s.config ? { ...s.config, ui: { ...s.config.ui, density } } : null,
@@ -1186,10 +1141,9 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async setSkin(skin) {
-    runtime.appearanceEditSeq.skin += 1;
-    runtime.appearanceEditSeq.theme += 1;
-    const cur = get().config;
-    if (!cur) return;
+    if (!get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    runtime.appearance.appearanceEditSeq.skin += 1;
+    runtime.appearance.appearanceEditSeq.theme += 1;
     /*
      * 皮肤自带明暗归属，切皮肤时把主题一起拨过去。
      *
@@ -1204,13 +1158,13 @@ export const useApp = create<AppState>((set, get) => ({
      */
     const light = isLightSkin(skin);
     const nextTheme: Theme = light ? "light" : "dark";
-    const seq = ++runtime.bgSeq;
+    const seq = ++runtime.appearance.bgSeq;
 
     applyTheme(nextTheme);
     applyAppearance(skin);
     const automaticPalette = get().paletteMode === "auto";
     if (automaticPalette) {
-      ++runtime.paletteSeq;
+      ++runtime.appearance.paletteSeq;
       applyPalette(null);
     }
     applyAdaptiveText(null);
@@ -1232,37 +1186,45 @@ export const useApp = create<AppState>((set, get) => ({
       c.ui.skin = skin;
       c.ui.theme = nextTheme;
     });
-    if (seq !== runtime.bgSeq || isVisualPaused()) return;
+    if (seq !== runtime.appearance.bgSeq || isVisualPaused()) return;
 
     // 保存失败可能回滚配置，DOM 必须跟随实际留下的值
     const kept = get().config?.ui;
     applyTheme(kept?.theme ?? nextTheme);
     applyAppearance(kept?.skin ?? skin);
+    if (automaticPalette && kept && get().paletteMode === "auto") void refreshPalette(kept);
     await get().refreshAdaptiveTextOnly();
   },
 
   async setCompactLayout(compact) {
-    await get().setUiScale(DEFAULT_UI_SCALE, compact);
+    if (!get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    runtime.appearance.appearanceEditSeq.layout += 1;
+    const revision = runtime.appearance.appearanceEditSeq.layout;
+    const saved = get().patchConfig((c) => { c.ui.compact_layout = compact; });
+    applyCompactLayout(compact);
+    await saved;
+    const config = get().config;
+    if (revision === runtime.appearance.appearanceEditSeq.layout && config?.ui.compact_layout !== compact) {
+      applyCompactLayout(config?.ui.compact_layout ?? true);
+    }
   },
 
-  async setUiScale(percent, compactLayout) {
-    if (!get().config) return;
-    const version = ++runtime.appearanceEditSeq.scale;
+  async setUiScale(percent) {
+    if (!get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    const version = ++runtime.appearance.appearanceEditSeq.scale;
     const next = normalizeUiScale(percent);
     // 原生拒绝或失败时不保存尚未生效的选择。
     try {
       await applyTrackedUiScale(next);
     } catch (error) {
-      if (version === runtime.appearanceEditSeq.scale) {
+      if (version === runtime.appearance.appearanceEditSeq.scale) {
         await applyTrackedUiScale(get().config?.ui.scale_percent).catch(() => {});
       }
       throw error;
     }
-    if (version !== runtime.appearanceEditSeq.scale) return;
-    if (compactLayout !== undefined) applyCompactLayout(compactLayout);
+    if (version !== runtime.appearance.appearanceEditSeq.scale) return;
     await get().patchConfig((c) => {
       c.ui.scale_percent = next;
-      if (compactLayout !== undefined) c.ui.compact_layout = compactLayout;
     });
     // 布局同步只读取最新配置；即使缩放请求过期，也要同步配置回滚后的排版。
     applyCompactLayout(get().config?.ui.compact_layout ?? true);
@@ -1279,8 +1241,9 @@ export const useApp = create<AppState>((set, get) => ({
    */
   async resetAppearance() {
     if (runtime.configRecovering || runtime.configRecoveryBlocked) return;
-    const versions = { ...runtime.appearanceEditSeq };
-    const oldPaletteRequest = ++runtime.paletteSeq;
+    const resetRevision = ++runtime.appearance.appearanceEditSeq.reset;
+    runtime.appearance.backgroundFileRevision += 1;
+    const versions = { ...runtime.appearance.appearanceEditSeq };
     let preservationSave: Promise<void> | undefined;
     await get().flushConfig();
     await runBackgroundFileOperation(async () => {
@@ -1299,40 +1262,47 @@ export const useApp = create<AppState>((set, get) => ({
       if (!current) return;
       // 在途期间用户可能更改了其他外观项；这些修改优先于较早的重置。
       const latest = current.ui;
-      const ui = {
+      const keepPalette = runtime.appearance.appearanceEditSeq.palette !== versions.palette;
+      const scaleIsNewer = runtime.appearance.appearanceEditSeq.scale !== versions.scale;
+      const layoutIsNewer = runtime.appearance.appearanceEditSeq.layout !== versions.layout;
+      const wallpaperIsNewer = runtime.appearance.appearanceEditSeq.wallpaper !== versions.wallpaper;
+      const skinIsNewer = runtime.appearance.appearanceEditSeq.skin !== versions.skin;
+      const themeIsNewer = runtime.appearance.appearanceEditSeq.theme !== versions.theme;
+      const ui: UiConfig = {
         ...latest,
-        theme: runtime.appearanceEditSeq.theme === versions.theme && latest.theme === before.theme ? saved.theme : latest.theme,
-        density: runtime.appearanceEditSeq.density === versions.density && latest.density === before.density ? saved.density : latest.density,
-        skin: runtime.appearanceEditSeq.skin === versions.skin && latest.skin === before.skin ? saved.skin : latest.skin,
+        theme: !themeIsNewer && latest.theme === before.theme ? saved.theme : latest.theme,
+        density: runtime.appearance.appearanceEditSeq.density === versions.density && latest.density === before.density ? saved.density : latest.density,
+        skin: !skinIsNewer && latest.skin === before.skin ? saved.skin : latest.skin,
         material: "frosted" as const,
         glass: true,
         lightweight: false,
-        scale_percent: runtime.appearanceEditSeq.scale === versions.scale && latest.scale_percent === before.scale_percent ? normalizeUiScale(saved.scale_percent) : normalizeUiScale(latest.scale_percent),
-        compact_layout: runtime.appearanceEditSeq.scale === versions.scale && latest.compact_layout === before.compact_layout ? (saved.compact_layout ?? true) : (latest.compact_layout ?? true),
+        scale_percent: !scaleIsNewer && latest.scale_percent === before.scale_percent ? normalizeUiScale(saved.scale_percent) : normalizeUiScale(latest.scale_percent),
+        compact_layout: !layoutIsNewer && latest.compact_layout === before.compact_layout ? (saved.compact_layout ?? true) : (latest.compact_layout ?? true),
         background: saved.background,
+        wallpaper_appearance: !wallpaperIsNewer ? saved.wallpaper_appearance : latest.wallpaper_appearance,
+        palette_mode: keepPalette ? latest.palette_mode : saved.palette_mode,
+        custom_palette_hex: keepPalette ? latest.custom_palette_hex : saved.custom_palette_hex,
       };
+      if (resetRevision !== runtime.appearance.appearanceEditSeq.reset) return;
       if (runtime.failedConfig) runtime.failedConfig.desired = { ...runtime.failedConfig.desired, ui };
-      ++runtime.bgSeq;
+      ++runtime.appearance.bgSeq;
       applyTheme(ui.theme);
       applyDensity(ui.density);
       applyAppearance(ui.skin);
       applyCompactLayout(ui.compact_layout);
       applyBackground(null, undefined);
-      const resetPalette = oldPaletteRequest === runtime.paletteSeq || get().paletteMode === "auto";
-      if (resetPalette) {
-        ++runtime.paletteSeq;
-        applyPalette(null);
-      }
+      applyWallpaperAppearance(ui.wallpaper_appearance);
       applyAdaptiveText(null);
       set({
         config: { ...current, ui },
         backgroundUrl: null,
-        ...(resetPalette ? { palette: null, paletteMode: "auto", paletteSource: "default", customPaletteHex: null } as const : {}),
         adaptiveText: null,
       });
+      if (!keepPalette || get().paletteMode !== "custom") void refreshPalette(ui, null);
       await applyTrackedUiScale(ui.scale_percent);
       if (ui.theme !== saved.theme || ui.density !== saved.density || ui.skin !== saved.skin ||
-          ui.material !== saved.material || ui.glass !== saved.glass || ui.lightweight !== (saved.lightweight ?? false) || ui.scale_percent !== normalizeUiScale(saved.scale_percent) || ui.compact_layout !== (saved.compact_layout ?? true)) {
+          ui.scale_percent !== normalizeUiScale(saved.scale_percent) || ui.compact_layout !== (saved.compact_layout ?? true) ||
+          ui.wallpaper_appearance !== saved.wallpaper_appearance || ui.palette_mode !== saved.palette_mode || ui.custom_palette_hex !== saved.custom_palette_hex) {
         preservationSave = get().patchConfig(() => {});
       }
       get().notify.success(t("notice.configSaved"));
@@ -1340,51 +1310,84 @@ export const useApp = create<AppState>((set, get) => ({
     if (preservationSave) await preservationSave;
   },
 
-  setPaletteMode(mode) {
-    if (get().paletteMode === mode) return;
-    ++runtime.paletteSeq;
-    if (mode === "custom") {
-      set({ paletteMode: mode });
-      return;
+  async setPaletteMode(mode) {
+    if (!get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    if (get().paletteMode === mode && !runtime.appearance.backgroundFileFlight) return;
+    const version = ++runtime.appearance.appearanceEditSeq.palette;
+    const saved = get().patchConfig((c) => { c.ui.palette_mode = mode; });
+    const ui = get().config?.ui;
+    if (ui) void refreshPalette(ui);
+    await saved;
+    const kept = get().config?.ui;
+    if (kept && version === runtime.appearance.appearanceEditSeq.palette && kept.palette_mode !== mode) {
+      void refreshPalette(kept);
+      const error = get().configError;
+      if (error) throw new Error(error);
     }
-    applyPalette(null);
-    set({ paletteMode: mode, palette: null, paletteSource: "default", customPaletteHex: null });
-    void get().refreshBackground();
   },
 
   async setCustomPalette(hex) {
-    if (get().paletteMode !== "custom") return false;
-    const input = hex.trim();
-    const seq = ++runtime.paletteSeq;
-    const current = () => seq === runtime.paletteSeq && get().paletteMode === "custom";
+    if (get().paletteMode !== "custom" || !get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return false;
+    const input = hex.trim().toUpperCase();
+    const version = ++runtime.appearance.appearanceEditSeq.palette;
+    const seq = ++runtime.appearance.paletteSeq;
+    const current = () => seq === runtime.appearance.paletteSeq && get().paletteMode === "custom";
     let tokens: PaletteTokens | null;
+    const calculation = api.paletteFromAccent(input);
+    runtime.appearance.paletteCalculations.add(calculation);
     try {
-      tokens = await api.paletteFromAccent(input);
+      tokens = await calculation;
     } catch (error) {
       if (!current()) return false;
       throw error;
+    } finally {
+      runtime.appearance.paletteCalculations.delete(calculation);
     }
     if (!current()) return false;
     if (!tokens) throw new Error(t("ap.palette.applyFailed"));
+    const saved = get().patchConfig((c) => { c.ui.custom_palette_hex = input; });
     applyPalette(tokens);
     set({ palette: tokens, paletteSource: "custom", customPaletteHex: input });
-    return true;
+    await saved;
+    const kept = get().config?.ui;
+    if (!kept || version !== runtime.appearance.appearanceEditSeq.palette) return false;
+    if (kept.palette_mode === "custom" && kept.custom_palette_hex === input) return true;
+    void refreshPalette(kept);
+    const error = get().configError;
+    if (error) throw new Error(error);
+    return false;
+  },
+
+  async updateWallpaperAppearance(patch) {
+    if (!get().config || runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    runtime.appearance.appearanceEditSeq.wallpaper += 1;
+    const revision = runtime.appearance.appearanceEditSeq.wallpaper;
+    const saved = get().patchConfig((c) => {
+      c.ui.wallpaper_appearance = { position: "center", content_opacity: 80, ...c.ui.wallpaper_appearance, ...patch };
+    });
+    const current = get().config?.ui.wallpaper_appearance;
+    if (current) applyWallpaperAppearance(current);
+    await saved;
+    const retained = get().config?.ui.wallpaper_appearance;
+    if (retained && revision === runtime.appearance.appearanceEditSeq.wallpaper) applyWallpaperAppearance(retained);
+    const error = get().configError;
+    if (error) throw new Error(error);
   },
 
   async refreshBackground() {
     if (!api.IN_TAURI || isVisualPaused()) return;
     // 记住这次请求的序号：用户快速连点两下「选图」时，
     // 先发出去的那次可能后返回，把新的覆盖掉。
-    const seq = ++runtime.bgSeq;
+    const seq = ++runtime.appearance.bgSeq;
     try {
       const url = await api.backgroundUrl();
-      if (seq !== runtime.bgSeq || isVisualPaused()) return;
+      if (seq !== runtime.appearance.bgSeq || isVisualPaused()) return;
       const bg = get().config?.ui.background;
       applyBackground(url, bg);
       set({ backgroundUrl: url });
     } catch {
       // 读背景失败不该打扰用户：回落到底色即可
-      if (seq === runtime.bgSeq && !isVisualPaused()) {
+      if (seq === runtime.appearance.bgSeq && !isVisualPaused()) {
         applyBackground(null, undefined);
         set({ backgroundUrl: null });
       }
@@ -1401,22 +1404,9 @@ export const useApp = create<AppState>((set, get) => ({
      * 期间如果旧配色还挂着，用户会看到「新背景 + 旧品牌色」的中间态，
      * 那比直接闪回默认色更别扭。
      */
-    if (seq !== runtime.bgSeq || isVisualPaused()) return;
-    if (get().paletteMode === "auto") {
-      const request = ++runtime.paletteSeq;
-      const current = () => request === runtime.paletteSeq && seq === runtime.bgSeq && get().paletteMode === "auto" && !isVisualPaused();
-      applyPalette(null);
-      set({ palette: null, paletteSource: "default" });
-      try {
-        const tokens = await api.getAdaptivePalette();
-        if (current()) {
-          applyPalette(tokens);
-          set({ palette: tokens, paletteSource: tokens ? "image" : "default" });
-        }
-      } catch {
-        // 自动取色失败时保留已应用的静态令牌。
-      }
-    }
+    if (seq !== runtime.appearance.bgSeq || isVisualPaused()) return;
+    const ui = get().config?.ui;
+    if (ui && ui.palette_mode !== "custom") void refreshPalette(ui);
 
     /*
      * 自适应文字色。
@@ -1429,23 +1419,16 @@ export const useApp = create<AppState>((set, get) => ({
      * 两条链路各自读同一份配置，所以顺序无关；放在这里只是因为它
      * 同样只在「背景变了」时需要重算。
      */
-    try {
-      if (seq !== runtime.bgSeq || isVisualPaused()) return;
-      const ink = await api.getAdaptiveText();
-      if (seq !== runtime.bgSeq || isVisualPaused()) return;
-      applyAdaptiveText(ink);
-      set({ adaptiveText: ink });
-    } catch {
-      // 浏览器预览 / 命令未注册 / 无背景图：回落到静态令牌，不打扰用户
-      if (seq === runtime.bgSeq && !isVisualPaused()) {
-        applyAdaptiveText(null);
-        set({ adaptiveText: null });
-      }
+    if (ui?.background.enabled && ui.background.opacity !== 0 && get().backgroundUrl) {
+      await sampleAdaptiveText(seq, (adaptiveText) => set({ adaptiveText }));
+    } else {
+      set({ adaptiveText: null });
     }
   },
 
   async chooseBackground(path) {
     if (runtime.configRecovering || runtime.configRecoveryBlocked) return;
+    runtime.appearance.backgroundFileRevision += 1;
     await get().flushConfig();
     await runBackgroundFileOperation(async () => {
       const bg = normalizeBackground(await api.setBackground(path));
@@ -1460,33 +1443,33 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async updateBackground(patch) {
-    if (runtime.backgroundFileFlight) {
-      const waiting = runtime.backgroundFileFlight.catch(() => {}).then(() => get().updateBackground(patch));
-      runtime.backgroundWaiting.add(waiting);
+    if (runtime.appearance.backgroundFileFlight) {
+      const waiting = runtime.appearance.backgroundFileFlight.catch(() => {}).then(() => get().updateBackground(patch));
+      runtime.appearance.backgroundWaiting.add(waiting);
       try {
         await waiting;
       } finally {
-        runtime.backgroundWaiting.delete(waiting);
+        runtime.appearance.backgroundWaiting.delete(waiting);
       }
       return;
     }
     const originalConfig = get().config;
     const cur = originalConfig?.ui.background;
     if (!cur || runtime.configRecovering || runtime.configRecoveryBlocked) return;
-    if (!runtime.backgroundSaveFlight) runtime.backgroundSaved = normalizeBackground(cur);
+    if (!runtime.appearance.backgroundSaveFlight) runtime.appearance.backgroundSaved = normalizeBackground(cur);
     const retryBackground = runtime.failedConfig
       ? (replayConfigChanges(runtime.failedConfig.before, runtime.failedConfig.desired, originalConfig) as Config).ui.background
       : cur;
     const next = normalizeBackground({ ...retryBackground, ...patch });
     if (runtime.failedConfig) runtime.failedConfig.desired = { ...runtime.failedConfig.desired, ui: { ...runtime.failedConfig.desired.ui, background: next } };
-    const seq = ++runtime.backgroundEditSeq;
-    ++runtime.bgSeq;
+    const seq = ++runtime.appearance.backgroundEditSeq;
+    ++runtime.appearance.bgSeq;
     set((s) => ({
       config: s.config ? { ...s.config, ui: { ...s.config.ui, background: next } } : null,
     }));
     applyBackground(next.enabled ? get().backgroundUrl : null, next);
 
-    const previous = runtime.backgroundSaveFlight;
+    const previous = runtime.appearance.backgroundSaveFlight;
     const flight = (async () => {
       if (previous) await previous;
       // 整份配置写入已经开始时，必须等它结束再发送背景参数。
@@ -1501,20 +1484,27 @@ export const useApp = create<AppState>((set, get) => ({
           backdrop_blur: next.backdrop_blur,
           card_opacity: next.card_opacity,
         }));
-        runtime.backgroundSaved = saved;
-        if (seq !== runtime.backgroundEditSeq) return;
+        const wasVisible = runtime.appearance.backgroundSaved?.opacity !== 0;
+        runtime.appearance.backgroundSaved = saved;
+        if (seq !== runtime.appearance.backgroundEditSeq) return;
         set((s) => ({
           config: s.config ? { ...s.config, ui: { ...s.config.ui, background: saved } } : null,
         }));
+        const requestedFile = runtime.appearance.backgroundFileRevision;
         if (patch.enabled !== undefined || (saved.enabled && !get().backgroundUrl)) {
           await get().refreshBackground();
         } else {
           applyBackground(saved.enabled ? get().backgroundUrl : null, saved);
+          if (requestedFile === runtime.appearance.backgroundFileRevision &&
+              (wasVisible !== (saved.opacity !== 0) || (!saved.opacity && get().paletteSource === "image"))) {
+            const ui = get().config?.ui;
+            if (ui && get().paletteMode === "auto") void refreshPalette(ui);
+          }
           await get().refreshAdaptiveTextOnly();
         }
       } catch (error) {
-        if (seq !== runtime.backgroundEditSeq) return;
-        const saved = runtime.backgroundSaved;
+        if (seq !== runtime.appearance.backgroundEditSeq) return;
+        const saved = runtime.appearance.backgroundSaved;
         const desired = get().config;
         if (desired && originalConfig) retainFailedConfig(desired, {
           ...originalConfig, ui: { ...originalConfig.ui, background: saved ?? originalConfig.ui.background },
@@ -1531,13 +1521,13 @@ export const useApp = create<AppState>((set, get) => ({
         await get().refreshAdaptiveTextOnly();
       }
     })();
-    runtime.backgroundSaveFlight = flight;
+    runtime.appearance.backgroundSaveFlight = flight;
     try {
       await flight;
     } finally {
-      if (runtime.backgroundSaveFlight === flight) {
-        runtime.backgroundSaveFlight = null;
-        runtime.backgroundSaved = null;
+      if (runtime.appearance.backgroundSaveFlight === flight) {
+        runtime.appearance.backgroundSaveFlight = null;
+        runtime.appearance.backgroundSaved = null;
       }
     }
   },
@@ -1593,8 +1583,10 @@ export const useApp = create<AppState>((set, get) => ({
     applyTheme(ui.theme);
     applyDensity(ui.density);
     applyAppearance(ui.skin);
+    applyWallpaperAppearance(ui.wallpaper_appearance);
     applyCompactLayout(ui.compact_layout ?? true);
     applyBackground(ui.background.enabled ? get().backgroundUrl : null, ui.background);
+    void refreshPalette(ui);
     await applyTrackedUiScale(ui.scale_percent);
   },
 
@@ -1689,8 +1681,6 @@ export const useApp = create<AppState>((set, get) => ({
       baselineProfiles: [],
       restored: false,
       inspectingId: null,
-      outputPreview: null,
-      outputReport: null,
       scanTask: {
         status: "running",
         stage: t("classify.preparing"),
@@ -1718,7 +1708,7 @@ export const useApp = create<AppState>((set, get) => ({
         return { live };
       });
     });
-    const session = createScanSession(myToken, config.recheck.enabled, (index, profile) => rows.push(index, profile), () => rows.dispose());
+    const session = createScanSession(myToken, config.recheck.enabled, (updates) => rows.pushBatch(updates), () => rows.dispose());
 
     try {
       if (!await session.subscribe()) return;
@@ -1813,7 +1803,6 @@ export const useApp = create<AppState>((set, get) => ({
       scanPending: null,
       scanEta: null,
       inspectingId: null,
-      outputPreview: null,
       scanTask: {
         status: "running",
         stage: t("classify.preparing"),
@@ -1849,11 +1838,11 @@ export const useApp = create<AppState>((set, get) => ({
       set(() => {
         if (fresh.cancelled) {
           return { scanning: false, progressPercent: null, progressText, scanRead: read, scanEta: null,
-            scanTask: taskCancelled(read, progress.fileCount ?? read, progressText), outputPreview: null };
+            scanTask: taskCancelled(read, progress.fileCount ?? read, progressText) };
         }
         return { result: fresh, live: fresh.profiles, baselineProfiles: automaticBaselines(fresh.profiles),
           scanning: false, progressPercent: 100, progressText, scanRead: read, scanPending: fresh.summary.unresolved, scanEta: null,
-          scanTask: taskSuccess(read, read, progressText), outputPreview: null, outputReport: null, lastApplyTargets: null };
+          scanTask: taskSuccess(read, read, progressText) };
       });
 
       for (const warning of fresh.warnings ?? []) get().notify.warning(warning);
@@ -1947,10 +1936,7 @@ export const useApp = create<AppState>((set, get) => ({
           scanEta: null,
           scanError: null,
           restored: false,
-          outputPreview: null,
-          outputReport: null,
           baselineProfiles: [],
-          lastApplyTargets: null,
           scanTask: idleTask(),
         });
       }
@@ -1967,7 +1953,6 @@ export const useApp = create<AppState>((set, get) => ({
     const token = runtime.scanToken;
     const { entry, result } = await api.setOverride(modId, requirement, note, context);
     const key = overrideRecordKey(entry);
-    get().invalidateOutputPreview();
     set((s) => ({
       config: s.config ? { ...s.config, overrides: [entry, ...s.config.overrides.filter((record) => overrideRecordKey(record) !== key)] } : null,
       ...acceptOverrideResult(s, result, token),
@@ -1980,7 +1965,6 @@ export const useApp = create<AppState>((set, get) => ({
     const token = runtime.scanToken;
     try {
       const result = await api.clearOverride(modId, recordKey);
-      get().invalidateOutputPreview();
       set((s) => ({
         config: s.config ? { ...s.config, overrides: s.config.overrides.filter((entry) => entry.mod_id !== modId ||
           (recordKey !== undefined && overrideRecordKey(entry) !== recordKey)) } : null,
@@ -1997,7 +1981,6 @@ export const useApp = create<AppState>((set, get) => ({
     const token = runtime.scanToken;
     try {
       const result = await api.clearAllOverrides();
-      get().invalidateOutputPreview();
       set((s) => ({
         config: s.config ? { ...s.config, overrides: [] } : null,
         ...acceptOverrideResult(s, result, token),
@@ -2009,12 +1992,6 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  invalidateOutputPreview() {
-    runtime.outputPreviewSeq += 1;
-    runtime.outputSnapshot = null;
-    set({ outputPreview: null });
-  },
-
   /** 清空旧代日志并按短批次发布；完成扫描后再补拉，避免读到后端重置前的旧快照。 */
   async resetClassifyLog() {
     const generation = ++runtime.classifyLogGeneration;
@@ -2024,7 +2001,7 @@ export const useApp = create<AppState>((set, get) => ({
     runtime.classifyLogTimer = null;
     runtime.classifyLogRun = null;
     runtime.classifyLogBuffer = new ClassifyLogBuffer();
-    set({ classifyLog: [], classifyLogDropped: 0, classifyLogDroppedAtLeast: false });
+    set({ classifyLog: EMPTY_CLASSIFY_LOG, classifyLogProblems: 0, classifyLogDropped: 0, classifyLogDroppedAtLeast: false });
     const unlisten = await api.onClassifyLog((entry) => {
       if (generation !== runtime.classifyLogGeneration || entry.run_id === null || entry.run_id <= runtime.lastClassifyLogRun) return;
       if (runtime.classifyLogRun !== null && entry.run_id < runtime.classifyLogRun) return;
@@ -2087,186 +2064,18 @@ export const useApp = create<AppState>((set, get) => ({
     return api.exportClassifyLog(mode, runId);
   },
 
-  async previewOutput(overwrite) {
-    get().invalidateOutputPreview();
-    const { config, selectedDir, live, result, applyTask } = get();
-    if (!config || applyTask.status === "running" || applyTask.status === "cancelling") return;
-
-    const seq = runtime.outputPreviewSeq;
-    const plan = { mods_dir: selectedDir, overwrite };
-    // 预览与落地只需要身份、大小、摘要和分类结论；传投影而不是整份档案，
-    // 避免 structuredClone + IPC 对几千条档案各复制一份。
-    const profiles: RequestedProfile[] = (result?.profiles ?? live)
-      .filter(Boolean)
-      .map((profile) => ({
-        id: profile.id,
-        file_name: profile.file_name,
-        file_size: profile.file_size,
-        file_sha256: profile.file_sha256 ?? null,
-        verdict: { requirement: profile.verdict.requirement },
-      }));
-    try {
-      const preview = await api.previewOutput(plan, profiles);
-      if (seq !== runtime.outputPreviewSeq) return;
-      runtime.outputSnapshot = { plan, profiles };
-      set({ outputPreview: preview, outputReport: null, lastApplyTargets: preview.targets });
-    } catch (e) {
-      if (seq !== runtime.outputPreviewSeq) return;
-      /*
-       * ⚠ 预览失败只发通知，**不写 `scanError`**。
-       *
-       * `scanError` 是全局红条（渲染在 `<main>` 顶部），语义是「扫描失败」。
-       * 往里写落地预览的错误，会让这条红条跟着用户切到任何页面，
-       * 一直挂到下次扫描。预览失败没有任务条可承载，所以走通知。
-       */
-      get().notify.error(
-        t("task.applyTitle") + "：" + formatUserError(e),
-      );
-    }
-  },
-
-  async applyOutput(overwrite) {
-    if (get().importBusy) { get().notify.warning(t("packImport.locked")); return false; }
-    const { config, outputPreview } = get();
-    const snapshot = runtime.outputSnapshot;
-    if (!config || !outputPreview || !snapshot || snapshot.plan.overwrite !== overwrite) return false;
-
-    // 上一轮正在跑就不许再发一次：重复点击会并发复制同一批文件，
-    // 而 copy + rename 的临时文件名不带序号，两个任务会互相覆盖。
-    if (get().applyTask.status === "running" || get().applyTask.status === "cancelling") {
-      return false;
-    }
-
-    const plan = snapshot.plan;
-    const profiles = snapshot.profiles;
-    runtime.outputPreviewSeq += 1;
-    runtime.outputSnapshot = null;
-
-    set({
-      outputPreview: null,
-      applyTask: {
-        status: "running",
-        stage: t("task.applyTitle"),
-        percent: null,
-        current: null,
-        error: null,
-        retryable: false,
-        logPath: null,
-        done: 0,
-        total: profiles.length,
-      },
-      outputReport: null,
-    });
-
-    try {
-      const report = await api.applyOutput(plan, profiles);
-      set({
-        outputReport: report,
-        applyTask: report.cancelled
-          ? taskCancelled(report.copied.length, profiles.length, t("output.interrupted"))
-          : report.failed.length > 0
-            ? taskFailed(t("task.applyTitle"), t("output.failed", { count: report.failed.length }), {
-                retryable: false,
-                done: report.copied.length,
-                total: profiles.length,
-              })
-            : taskSuccess(report.copied.length, profiles.length, t("output.copied", { count: report.copied.length })),
-        outputPreview: null,
-      });
-
-      // 部分失败要主动说，不能只靠用户往下滚动看徽章
-      if (report.failed.length > 0) {
-        get().notify.warning(t("output.failed", { count: report.failed.length }));
-      } else if (!report.cancelled) {
-        get().notify.success(t("output.copied", { count: report.copied.length }));
-      }
-
-      /*
-       * 返回值必须如实反映「有没有真的复制到东西」。
-       *
-       * 原来这里是 `Promise<void>`，调用方 `await` 之后无条件点亮
-       * 「已复制」——整批失败时会出现「红色失败条 + 按钮写着已复制 0」，
-       * 而代码注释里明明写着「失败时按钮不该假装成功」。
-       * 空成功（0 个文件）也不算成功：用户没得到任何东西。
-       */
-      return !report.cancelled && report.failed.length === 0 && report.copied.length > 0;
-    } catch (e) {
-      const detail = formatUserError(e);
-      /*
-       * ⚠ **不写 `scanError`。**
-       *
-       * `scanError` 的语义是「扫描错误」，它渲染在 `<main>` 顶部，
-       * 是一条**全局**红条。往里面写落地失败，会让这条红条跟着用户
-       * 切到设置页、下载页、生成服务端页——一直挂着，直到下次扫描。
-       *
-       * 落地失败的信息已经由 `applyTask`（页面内任务条）承载，
-       * 再叠一条全局红条只是重复，而且位置错了。
-       */
-      set((s) => ({
-        applyTask: taskFailed(t("task.applyTitle"), detail, {
-          retryable: true,
-          done: s.applyTask.done,
-          total: s.applyTask.total,
-        }),
-      }));
-      return false;
-    }
-  },
-
-  async cancelApply() {
-    // 先切状态再发命令：取消要等后端走到下一个文件边界，
-    // 立刻给用户「点了有反应」的反馈。按钮随即禁用，避免重复点。
-    set((s) =>
-      s.applyTask.status === "running"
-        ? {
-            applyTask: {
-              ...s.applyTask,
-              status: "cancelling",
-              stage: t("task.cancelling"),
-            },
-          }
-        : {},
-    );
-
-    try {
-      await api.cancelApply();
-    } catch (e) {
-      // 命令失败（后端未注册 / IPC 拒绝）要把状态退回去，
-      // 否则界面永远停在「取消中」，用户以为程序卡住了。
-      //
-      // ⚠ `stage` 也必须一起退回。只回 `status` 的话，状态栏会出现
-      // 自相矛盾的一行：headline 说「正在进行」，subline 还留着
-      // 「正在停止，等待当前请求结束」——三句话互相打脸。
-      set((s) =>
-        s.applyTask.status === "cancelling"
-          ? {
-              applyTask: {
-                ...s.applyTask,
-                status: "running",
-                stage: t("task.applyTitle"),
-              },
-            }
-          : {},
-      );
-      get().notify.warning(
-        t("error.withNextStep", { detail: formatUserError(e) }),
-      );
-    }
-  },
-
   async importPack(archivePath) {
     const current = get();
-    if (!archivePath || current.importBusy || current.scanning || current.building
-      || current.applyTask.status === "running" || current.applyTask.status === "cancelling") {
+    if (!archivePath || current.importBusy || current.scanning || current.building) {
       current.notify.warning(t("packImport.locked"));
       return;
     }
-    const previousRun = runtime.lastImportRun;
+    const previousRun = runtime.packImport.lastImportRun;
     const run: PackImportRun = {
       id: 0, started: false, finished: false, stage: t("packImport.phase.preparing"),
       cancel: "idle", cancelInFlight: false,
     };
-    runtime.activePackImport = run;
+    runtime.packImport.activePackImport = run;
     let unlisten: (() => void) | undefined;
     let result: PackImportResult;
     set({ importBusy: true, importArchivePath: archivePath, importResult: null, importError: null,
@@ -2274,10 +2083,10 @@ export const useApp = create<AppState>((set, get) => ({
       importTask: { ...idleTask(), status: "running", stage: run.stage } });
     try {
       unlisten = await api.onPackImportProgress((progress) => {
-        if (runtime.activePackImport !== run || !run.started || progress.run_id <= previousRun
+        if (runtime.packImport.activePackImport !== run || !run.started || progress.run_id <= previousRun
           || (run.id !== 0 && progress.run_id !== run.id)) return;
         run.id = progress.run_id;
-        runtime.lastImportRun = Math.max(runtime.lastImportRun, run.id);
+        runtime.packImport.lastImportRun = Math.max(runtime.packImport.lastImportRun, run.id);
         const labels = {
           preparing: t("packImport.phase.preparing"), extracting: t("packImport.phase.extracting"),
           resolving: t("packImport.phase.resolving"), downloading: t("packImport.phase.downloading"),
@@ -2296,10 +2105,10 @@ export const useApp = create<AppState>((set, get) => ({
       if (run.cancel !== "idle") throw cancelledPackBeforeStart();
       run.started = true;
       result = await api.importPack(archivePath);
-      if (runtime.activePackImport !== run) return;
-      runtime.lastImportRun = Math.max(runtime.lastImportRun, result.run_id);
+      if (runtime.packImport.activePackImport !== run) return;
+      runtime.packImport.lastImportRun = Math.max(runtime.packImport.lastImportRun, result.run_id);
     } catch (error: unknown) {
-      if (runtime.activePackImport !== run) return;
+      if (runtime.packImport.activePackImport !== run) return;
       const object = !run.started && run.cancel !== "idle" ? cancelledPackBeforeStart()
         : error !== null && typeof error === "object" ? error as Partial<PackImportFailure> : {};
       const failure: PackImportFailure = {
@@ -2310,7 +2119,7 @@ export const useApp = create<AppState>((set, get) => ({
         total: typeof object.total === "number" ? object.total : get().importTask.total,
         reused: typeof object.reused === "number" ? object.reused : 0,
       };
-      runtime.activePackImport = null;
+      runtime.packImport.activePackImport = null;
       set({ importBusy: false, importError: failure, importCancelError: null,
         importTask: { ...get().importTask, status: failure.cancelled ? "cancelled" : "failed",
           stage: t(failure.cancelled ? "packImport.cancelled" : "packImport.failed"),
@@ -2318,7 +2127,7 @@ export const useApp = create<AppState>((set, get) => ({
       get().notify.error(failure.message);
       return;
     } finally {
-      if (runtime.activePackImport === run) runtime.activePackImport = null;
+      if (runtime.packImport.activePackImport === run) runtime.packImport.activePackImport = null;
       unlisten?.();
     }
     if (run.cancel !== "idle") get().notify.warning(t("task.warning.cancelTooLate"));
@@ -2328,7 +2137,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async cancelPackImport() {
-    const run = runtime.activePackImport;
+    const run = runtime.packImport.activePackImport;
     if (!run || run.cancelInFlight || run.cancel === "accepted" || run.finished) return;
     run.cancel = "requested";
     set((state) => ({ importCancelError: null,
@@ -2341,7 +2150,7 @@ export const useApp = create<AppState>((set, get) => ({
     let error: string | null = null;
     try { accepted = await api.cancelPackImport(); }
     catch (reason) { error = formatUserError(reason); }
-    if (runtime.activePackImport !== run) return;
+    if (runtime.packImport.activePackImport !== run) return;
     run.cancelInFlight = false;
     if (accepted && ready) {
       run.cancel = "accepted";
@@ -2362,8 +2171,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   async retryImportedInstance() {
     const current = get();
-    if (!current.importResult || current.importInstance.status !== "failed" || current.importBusy || current.scanning || current.building
-      || current.applyTask.status === "running" || current.applyTask.status === "cancelling") return;
+    if (!current.importResult || current.importInstance.status !== "failed" || current.importBusy || current.scanning || current.building) return;
     set({ importBusy: true, importInstance: { status: "loading" } });
     await loadImportedInstance(current.importResult);
   },
@@ -2417,6 +2225,7 @@ export const useApp = create<AppState>((set, get) => ({
         launchRepair: null,
         buildResult: null,
         buildFailureDir: null,
+        buildFailureAttempt: null,
         buildError: null,
         buildTask: idleTask(),
         ...(imported ? { importBusy: false, importInstance: { status: "loaded", root: inst.root } as const } : {}),
@@ -2489,7 +2298,30 @@ export const useApp = create<AppState>((set, get) => ({
     set({ javaLoading: true, buildError: null });
     try {
       const list = await api.findJavaRuntimes(force);
-      set({ javaRuntimes: list, javaScanned: true, javaLoading: false });
+      const previous = get();
+      const selection = runtime.javaSelectionSeq;
+      const selected = previous.javaRuntimes.find((candidate) => candidate.path === previous.javaPath);
+      let verified = selected;
+      let invalid: string | null = null;
+      if (force && selected && !list.some((candidate) => candidate.path === selected.path)) {
+        try {
+          verified = await api.inspectJava(selected.path);
+          if (verified.path !== selected.path) throw new Error("Java 文件路径已变化，请重新选择。");
+        } catch (error) {
+          invalid = formatUserError(error);
+        }
+      }
+      set((state) => {
+        const same = selection === runtime.javaSelectionSeq && state.javaPath === previous.javaPath;
+        const current = same ? verified : state.javaRuntimes.find((candidate) => candidate.path === state.javaPath);
+        if (same && invalid !== null) {
+          return { javaRuntimes: list, javaPath: "", buildError: invalid, javaScanned: true, javaLoading: false };
+        }
+        const merged = current && !list.some((candidate) => candidate.path === current.path)
+          ? [current, ...list]
+          : list;
+        return { javaRuntimes: merged, javaScanned: true, javaLoading: false };
+      });
     } catch (e) {
       set({
         javaLoading: false,
@@ -2512,6 +2344,7 @@ export const useApp = create<AppState>((set, get) => ({
       set((s) => ({
         javaRuntimes: [rt, ...s.javaRuntimes.filter((j) => j.path !== rt.path)],
         buildFailureDir: null,
+        buildFailureAttempt: null,
         buildError: null,
       }));
       return true;
@@ -2550,15 +2383,16 @@ export const useApp = create<AppState>((set, get) => ({
     set({
       building: true,
       buildFailureDir: null,
+      buildFailureAttempt: null,
       buildError: null,
       launchRepair: null,
       buildResult: null,
       buildStageText: t("build.preparing"),
-      buildPercent: 0,
+      buildPercent: null,
       buildTask: {
         status: "running",
         stage: t("build.preparing"),
-        percent: 0,
+        percent: null,
         current: null,
         error: null,
         retryable: false,
@@ -2575,11 +2409,12 @@ export const useApp = create<AppState>((set, get) => ({
     const previousRun = runtime.lastBuildRun;
     let active = true;
     let terminalCancelled = false;
+    let terminalProgress = false;
     let unlisten: (() => void) | undefined;
 
     try {
       unlisten = await api.onBuildProgress((p: BuildProgressPayload) => {
-        if (!active || runtime.buildStarting || p.run_id <= previousRun || (myRun !== 0 && p.run_id !== myRun)) return;
+        if (!active || terminalProgress || runtime.buildStarting || p.run_id <= previousRun || (myRun !== 0 && p.run_id !== myRun)) return;
         myRun = p.run_id;
         runtime.buildReady = true;
         if (get().buildTask.status === "cancelling") void get().dispatchBuildCancel();
@@ -2589,17 +2424,20 @@ export const useApp = create<AppState>((set, get) => ({
           get().warnTask(`build-${warningRun}`, "build", p.stage.error, terminalCancelled ? "cancelled" : "failed");
         } else if (p.stage.kind === "advisory") {
           get().notify.warning(p.stage.message);
+          return;
         }
-        const { text, percent } = api.describeBuildStage(p.stage);
+        terminalProgress = p.stage.kind === "done" || p.stage.kind === "failed";
+        const { text, percent, progressLabel } = api.describeBuildStage(p.stage);
         set((s) => ({
           buildStageText: text,
-          buildPercent: percent ?? undefined,
+          buildPercent: percent,
           buildTask: {
             ...s.buildTask,
             // 取消中不被进度事件推回运行中，理由同 runScan
             status: s.buildTask.status === "cancelling" ? "cancelling" : "running",
             stage: text,
-            percent,
+            percent: s.buildTask.status === "cancelling" ? null : percent,
+            progressLabel: s.buildTask.status === "cancelling" ? undefined : progressLabel,
             // 失败阶段本身就带着可展示的原因，直接落到任务状态里，
             // 不用等命令返回——Forge 安装失败时命令可能还要几十秒才返回
             ...(p.stage.kind === "failed"
@@ -2626,13 +2464,12 @@ export const useApp = create<AppState>((set, get) => ({
         client_root: params.clientRoot,
         world_name: params.worldName ?? null,
         loader: clientInstance.loader,
-        loader_version: clientInstance.loader_version,
-        game_version: clientInstance.game_version,
+        loader_version: clientInstance.loader_version?.trim() || null,
+        game_version: clientInstance.game_version?.trim() || null,
         java_path: params.javaPath,
         copy_dirs: params.copyDirs,
         copy_dirs_resolved: true,
-        // 由后端把目录名转成等价规格；空选择保持为空。
-        copy_specs: [],
+        copy_specs: params.copySpecs ?? [],
         jvm: config.server.jvm,
         properties: config.server.properties,
         verify_launch: params.verifyLaunch,
@@ -2663,7 +2500,7 @@ export const useApp = create<AppState>((set, get) => ({
       set({
         buildResult: result,
         building: false,
-        buildPercent: 100,
+        buildPercent: launchFailure ? null : 100,
         buildStageText: launchFailure ? t("build.launchVerifiedFailed") : t("build.done"),
         buildTask: launchFailure
           ? taskFailed(t("build.launchVerifiedFailed"), launchFailure, {
@@ -2685,11 +2522,17 @@ export const useApp = create<AppState>((set, get) => ({
       const detail = typeof error.message === "string" ? error.message : formatUserError(e);
       const outDir = typeof error.out_dir === "string" ? error.out_dir : null;
       const installLog = typeof error.install_log === "string" ? error.install_log : null;
+      const observation = error.launch_attempt as Partial<LaunchAttempt> | null | undefined;
+      const launchAttempt = observation && typeof observation.attempt_id === "string" &&
+        typeof observation.log_path === "string" && typeof observation.observation_path === "string" &&
+        typeof observation.duration_ms === "number" ? observation as LaunchAttempt : null;
       get().warnTask(`build-${warningRun}`, "build", detail, terminalCancelled ? "cancelled" : "failed");
       set((s) => ({
         building: false,
         buildError: detail,
+        buildPercent: null,
         buildFailureDir: outDir,
+        buildFailureAttempt: launchAttempt,
         // 失败摘要留在任务状态里，页面顶部能直接看到；
         // buildError 保留给「预检查就失败」这类没有阶段事件的场景。
         buildTask:
@@ -2725,7 +2568,7 @@ export const useApp = create<AppState>((set, get) => ({
     const previous = before.launchRepair?.runId === runId ? before.launchRepair : null;
     const view = previous?.view ?? null;
     if (isAppClosing() || !api.IN_TAURI || before.building || before.importBusy || before.scanning ||
-        ["running", "cancelling"].includes(before.applyTask.status) || previous?.busy ||
+        previous?.busy ||
         !result?.repair_available || result.run_id !== runId ||
         (view?.attempt_id ?? result.launch_attempts?.at(-1)?.attempt_id) !== attemptId) return;
     if (operation === "apply" && (!planId || view?.action?.plan_id !== planId || view.stop_reason || view.round > view.max_rounds)) return;
@@ -2915,18 +2758,6 @@ export const useApp = create<AppState>((set, get) => ({
   },
 }));
 
-// 扫描目录或分类快照变化时，旧预览失效。
-useApp.subscribe((state, previous) => {
-  if (
-    state.selectedDir !== previous.selectedDir ||
-    state.live !== previous.live ||
-    state.result !== previous.result ||
-    state.scanning !== previous.scanning
-  ) {
-    state.invalidateOutputPreview();
-  }
-});
-
 /** 把一侧需求转成显示名。通知文案要用，不给参数就退化成原值 */
 function sideLabel(req: SideRequirement): string {
   switch (req) {
@@ -3011,7 +2842,7 @@ function recountAll(profiles: ModProfile[], base: ScanSummary): ScanSummary {
 // 视觉暂停不改扫描、下载、生成和日志订阅；只隔离已经发出的视觉请求。
 subscribeVisualPaused(() => {
   if (isVisualPaused()) {
-    ++runtime.bgSeq;
+    ++runtime.appearance.bgSeq;
     return;
   }
   // 隐藏期间保存失败可能回滚配置；恢复时先按最终配置同步外观，再恢复采样。

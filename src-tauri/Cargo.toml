@@ -51,7 +51,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # ⚠ 不依赖 `dirs`：数据目录现在由 `std::env::current_exe()` 推导
 # （exe 同目录的 `data\`），自有代码里零调用。详见根 Cargo.toml 的说明。
-async-trait = { workspace = true }
 # 并行读 jar（见 scanner.rs 的「并行读元数据」一节）。
 rayon = { workspace = true }
 # 自适应配色：从背景图提取主色，推导可读的界面令牌。
@@ -60,6 +59,9 @@ okmain = { workspace = true }
 image = { workspace = true }
 tempfile = "3.27"
 jiff = "0.2"
+
+[dev-dependencies]
+async-trait = { workspace = true }
 
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
@@ -71,3 +73,6 @@ keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
 fs_at = { version = "0.2.1", default-features = false }
 winapi-util = "0.1.11"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

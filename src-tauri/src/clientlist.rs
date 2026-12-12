@@ -1,13 +1,18 @@
 //! 内置客户端名单：仅内置条目精确命中模组 ID 或 `provides` 别名可参与裁决。
 //! 文件名、显示名、子串命中与个人学习只作提示，标记为例外的条目不参与匹配。
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 /// 名单文件名，放在数据目录下。
 pub const LIST_FILE_NAME: &str = "client-mods.json";
+
+const VERIFIED_CLIENT_FILES: &[(&str, &str, &str)] = &[(
+    "toadlib",
+    "117fb312b170b5b38f1cd24ca51630737a9846412d3d14e69c2381b7c68b22dd",
+    "该 NeoForge 文件在专用服务端构造 ToadLib 时加载客户端配置类，导致启动失败",
+)];
 
 /// 一条名单条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +100,31 @@ pub(crate) struct EffectiveClientList {
 }
 
 impl ClientModList {
+    pub(crate) fn verified_client_file(
+        &self,
+        profile: &triage_core::ModProfile,
+    ) -> Option<&'static str> {
+        if !self.enabled
+            || !profile.readable
+            || !profile.descriptor_read
+            || !profile.warnings.is_empty()
+            || profile.loader != triage_core::Loader::NeoForge
+            || profile.nested_jars != 0
+            || !profile.bundled_mods.is_empty()
+            || self.entries.iter().any(|entry| {
+                entry.excepted && entry.key.trim().eq_ignore_ascii_case(&profile.mod_id)
+            })
+        {
+            return None;
+        }
+        let digest = profile.file_sha256.as_deref()?;
+        VERIFIED_CLIENT_FILES
+            .iter()
+            .find_map(|(id, expected, reason)| {
+                (profile.mod_id == *id && digest.eq_ignore_ascii_case(expected)).then_some(*reason)
+            })
+    }
+
     fn load(data_dir: &Path) -> std::io::Result<Option<Self>> {
         let bytes = match std::fs::read(data_dir.join(LIST_FILE_NAME)) {
             Ok(bytes) => bytes,
@@ -160,17 +190,9 @@ impl ClientModList {
         let path = data_dir.join(LIST_FILE_NAME);
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let (temporary_path, mut file) = crate::output::open_unique_temp(&path)?;
-        let result = (|| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary_path, &path)
-        })();
-        if let Err(error) = result {
-            let _ = std::fs::remove_file(&temporary_path);
-            return Err(error);
-        }
+        let mut staged = crate::path_safety::StagedFile::create(&path, ".writing")?;
+        staged.write_all(text.as_bytes())?;
+        staged.publish(&path, crate::path_safety::PublishMode::Replace)?;
         Ok(path)
     }
 
@@ -338,6 +360,7 @@ impl ClientModList {
     }
 
     /// 按关键词去重合并，只添加本名单没有的条目，不改动说明和例外。
+    #[cfg(test)]
     pub fn merge_missing(&mut self, other: &ClientModList) -> usize {
         let mut existing: std::collections::BTreeSet<String> =
             self.entries.iter().map(|e| e.key.clone()).collect();
@@ -690,9 +713,9 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
         for attempt in 0..100 {
             let suffix = if attempt == 0 {
-                ".copying".into()
+                ".writing".into()
             } else {
-                format!(".copying{attempt}")
+                format!(".writing{attempt}")
             };
             std::fs::write(dir.join(format!("{LIST_FILE_NAME}{suffix}")), b"occupied").unwrap();
         }

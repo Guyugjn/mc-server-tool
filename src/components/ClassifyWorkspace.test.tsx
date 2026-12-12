@@ -35,13 +35,20 @@ const 快照: ScanResult = {
 const 测试配置 = { ui: {}, overrides: [] } as unknown as NonNullable<ReturnType<typeof useApp.getState>["config"]>;
 const 导航 = () => screen.getByRole("navigation", { name: "分类步骤" });
 const 步骤 = (name: string) => within(导航()).getByRole<HTMLButtonElement>("button", { name: new RegExp(`^${name} ·`) });
+const 日志开关 = () => screen.getByRole("button", { name: t("classify.tab.logs") });
+
+function 更多操作() {
+  const summary = screen.getByText(t("results.moreActions"));
+  if (!summary.parentElement?.hasAttribute("open")) fireEvent.click(summary);
+  return summary;
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
   useApp.setState({
     module: "classify", classifyTab: "flow", selectedDir: "", config: 测试配置,
     result: null, live: [], scanning: false, restored: false, inspectingId: null, building: false, importBusy: false,
-    search: "", filter: "all", scanTask: idleTask(), applyTask: idleTask(), scanRead: 0, scanPending: null, scanEta: null, stage: null,
+    search: "", filter: "all", scanTask: idleTask(), scanRead: 0, scanPending: null, scanEta: null, stage: null,
     classifyLog: [日志], classifyLogDropped: 0, notify: { error: vi.fn() } as never, cancel: vi.fn(), openPathSafe: vi.fn(),
     runScan: vi.fn(async () => { useApp.setState({ scanning: true, scanTask: { ...idleTask(), status: "running" } }); }),
   });
@@ -72,13 +79,16 @@ it("三步轨道不重复显示前后按钮，选目录进入扫描，成功后�
   const 目录标题 = within(目录区).getByRole("heading", { level: 2, name: "选择目录" });
   expect(目录区.getAttribute("aria-labelledby")).toBe(目录标题.id);
   expect(within(目录区).getByText(t("classify.steps.pickHint"))).toBeTruthy();
-  expect(within(目录区).getByText(t("classify.dirPlaceholder"))).toBeTruthy();
   expect(screen.getAllByRole("button", { name: "浏览目录" })).toHaveLength(1);
+  expect(within(目录区).getAllByRole("button")).toHaveLength(1);
   await act(async () => { fireEvent.click(within(目录区).getByRole("button", { name: "浏览目录" })); });
   expect(useApp.getState().selectedDir).toBe(目录);
   expect(within(目录区).getByText(目录).classList.contains("selectable")).toBe(true);
   expect(screen.getAllByRole("button", { name: "开始分类" })).toHaveLength(1);
-  const 内嵌日志 = within(screen.getByRole("region", { name: "扫描模组" })).getByRole("region", { name: "分类日志" });
+  expect(日志开关().getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("textbox", { name: t("log.searchPlaceholder") })).toBeNull();
+  fireEvent.click(日志开关());
+  const 内嵌日志 = document.getElementById(日志开关().getAttribute("aria-controls")!)!;
   expect(within(内嵌日志).getByRole("button", { name: "全部（1）", pressed: true })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "开始分类" }));
   expect(useApp.getState().runScan).toHaveBeenCalledExactlyOnceWith({ autoOutput: true });
@@ -89,6 +99,20 @@ it("三步轨道不重复显示前后按钮，选目录进入扫描，成功后�
   expect(步骤("分类结果").getAttribute("aria-current")).toBe("step");
   expect(步骤("分类结果").getAttribute("data-state")).toBe("done");
   expect(screen.queryByRole("button", { name: /下一步/ })).toBeNull();
+});
+
+it("回到已选择的目录可前往扫描，回到已完成的扫描可直接看结果，两者均不启动扫描", () => {
+  useApp.setState({ selectedDir: 目录, classifyTab: "pick", result: 快照 });
+  render(<页面 />);
+  const 继续 = screen.getByRole("button", { name: t("classify.steps.goScan") });
+  expect(继续.getAttribute("data-variant")).toBe("primary");
+  fireEvent.click(继续);
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.steps.scan") }));
+  const 回看 = screen.getByRole("button", { name: t("classify.steps.goResults") });
+  expect(回看.getAttribute("data-variant")).toBe("primary");
+  fireEvent.click(回看);
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.tab.results") }));
+  expect(useApp.getState().runScan).not.toHaveBeenCalled();
 });
 
 it("选择目录失败可重试；在途双击与离开模块后的迟到回执均不提交目录", async () => {
@@ -134,7 +158,7 @@ it("默认步骤收到迟到的历史快照时，把扫描区焦点移到结果�
   expect(document.activeElement).toBe(screen.getByRole("region", { name: t("classify.tab.results") }));
 });
 
-it("扫描日志直接显示，结果及日志的筛选和滚动在两步骤往返中保持", () => {
+it("日志默认折叠，结果及日志的筛选和滚动在两步骤往返中保持", () => {
   useApp.setState({ selectedDir: 目录, result: 快照 });
   const { container } = render(<页面 draft />);
   const 结果输入 = screen.getByRole<HTMLInputElement>("textbox", { name: "结果筛选草稿" });
@@ -145,13 +169,17 @@ it("扫描日志直接显示，结果及日志的筛选和滚动在两步骤往�
   expect(screen.queryByRole("textbox", { name: "结果筛选草稿" })).toBeNull();
   expect(结果输入.closest("[data-workspace-host]")?.hasAttribute("inert")).toBe(true);
   expect(useApp.getState().classifyTab).toBe("scan");
-  expect(screen.queryByRole("button", { name: /分类日志/ })).toBeNull();
+  expect(日志开关().getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(日志开关());
   const 日志输入 = screen.getByRole<HTMLInputElement>("textbox", { name: t("log.searchPlaceholder") });
   fireEvent.change(日志输入, { target: { value: "中文" } });
   const 日志滚动 = container.querySelector<HTMLElement>(".classify-log-scroll")!;
   日志滚动.scrollTop = 250;
   expect(日志滚动.tabIndex).toBe(0);
   expect(screen.getByText(/中文分类记录/)).toBeTruthy();
+  fireEvent.click(日志开关());
+  expect(screen.queryByRole("textbox", { name: t("log.searchPlaceholder") })).toBeNull();
+  fireEvent.click(日志开关());
   fireEvent.click(步骤("分类结果"));
   expect(screen.getByRole("textbox", { name: "结果筛选草稿" })).toBe(结果输入);
   expect(结果输入.value).toBe("仅看前置库");
@@ -184,7 +212,8 @@ it("恢复快照自动打开分类结果，改判记录的旧 results 路由可�
 it("失败时留在扫描步骤并可继续浏览日志", async () => {
   useApp.setState({ selectedDir: 目录, classifyTab: "scan", config: null, scanTask: { ...idleTask(), status: "failed", error: "扫描失败" } });
   render(<页面 />);
-  expect(screen.getByRole("region", { name: "分类日志" })).toBeTruthy();
+  expect(screen.getByText("扫描失败")).toBeTruthy();
+  fireEvent.click(日志开关());
   act(() => useApp.setState({ classifyLog: [日志, { ...日志, seq: 2, message: "新的错误记录" }] }));
   expect(screen.getByText(/新的错误记录/)).toBeTruthy();
 });
@@ -196,9 +225,11 @@ it.each([
   useApp.setState({ selectedDir: 目录, classifyTab: "results", result, scanTask: { ...idleTask(), status }, inspectingId: 模组.id });
   render(<页面 />);
   expect(screen.getByText(t("classify.steps.readOnly"))).toBeTruthy();
+  if (status === "failed") expect(screen.getByText(t("results.status.previousBatch", { total: 1 }))).toBeTruthy();
   const 对话框 = screen.getByRole("dialog", { name: "测试模组" });
   expect(within(对话框).queryByText(t("detail.override"))).toBeNull();
   expect(screen.queryByRole("button", { name: t("results.export") })).toBeNull();
+  expect(screen.getByRole("button", { name: t("build.classify.rerun") }).getAttribute("data-variant")).toBe("primary");
 });
 
 it("空扫描进入结果但不显示输出入口，更换目录后不再展示旧结果", () => {
@@ -206,6 +237,8 @@ it("空扫描进入结果但不显示输出入口，更换目录后不再展示�
   render(<页面 />);
   expect(步骤("分类结果").getAttribute("aria-current")).toBe("step");
   expect(screen.getByText(t("results.noMods"))).toBeTruthy();
+  expect(screen.getByText(t("results.next.empty"))).toBeTruthy();
+  expect(screen.getByRole("button", { name: t("results.changeDirectory") }).getAttribute("data-variant")).toBe("primary");
   expect(screen.getByText(t("table.empty.title")).closest(".classify-results-empty")).toBeTruthy();
   expect(screen.queryByText(t("table.empty.desc"))).toBeNull();
   expect(screen.queryByRole("button", { name: t("results.openAutoOutput") })).toBeNull();
@@ -221,6 +254,7 @@ it("自动输出部分失败保留结果及本轮目录，且能展开失败文�
   render(<页面 />);
   expect(screen.getByRole("heading", { level: 2, name: t("classify.tab.results") })).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toContain("无法写入目标");
+  expect(screen.getByText(t("results.next.archiveError"))).toBeTruthy();
   expect(screen.getByText("测试.jar：无权限")).toBeTruthy();
   const 本次输出 = screen.getByRole("button", { name: t("results.openAutoOutput") });
   expect(本次输出.parentElement?.classList.contains("button-group-surface")).toBe(false);
@@ -228,9 +262,31 @@ it("自动输出部分失败保留结果及本轮目录，且能展开失败文�
   expect(useApp.getState().openPathSafe).toHaveBeenCalledWith(output_directory);
 });
 
+it("成功自动归档用后端本批目录；取消后不显示归档入口", () => {
+  const output_directory = "D:/工具/data/输出/分类模组/本批";
+  const archived = { ...快照, output_directory, output_report: {
+    copied: [{ file_name: "测试.jar", file_size: 4, from: `${目录}/测试.jar`, to: `${output_directory}/服务端/测试.jar`, requirement: "both-sides" as const }],
+    skipped: [], failed: [], total_bytes: 4, cancelled: false,
+  } };
+  useApp.setState({ selectedDir: 目录, classifyTab: "results", result: archived });
+  render(<页面 />);
+  fireEvent.click(screen.getByRole("button", { name: t("results.openAutoOutput") }));
+  expect(useApp.getState().openPathSafe).toHaveBeenCalledExactlyOnceWith(output_directory);
+  expect(useApp.getState().config).toBe(测试配置);
+  act(() => useApp.setState({ result: { ...archived, cancelled: true }, scanTask: { ...idleTask(), status: "cancelled" } }));
+  expect(screen.queryByRole("button", { name: t("results.openAutoOutput") })).toBeNull();
+});
+
 it("结果可直接重扫，扫描完成后焦点回到结果区", () => {
   useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results" });
   render(<页面 />);
+  const 更多 = 更多操作();
+  expect(更多.parentElement?.hasAttribute("open")).toBe(true);
+  expect(screen.getByRole("button", { name: t("results.export") })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("button", { name: t("results.export") }), { key: "Escape" });
+  expect(更多.parentElement?.hasAttribute("open")).toBe(false);
+  expect(document.activeElement).toBe(更多);
+  更多操作();
   const 重扫 = screen.getByRole("button", { name: t("build.classify.rerun") });
   重扫.focus();
   fireEvent.click(重扫);
@@ -261,6 +317,7 @@ it("核验、复制各有独立文案，复制已提交时不暴露可用停止�
   expect(screen.getByRole<HTMLButtonElement>("button", { name: t("classify.stop") }).disabled).toBe(false);
   act(() => useApp.setState({ stage: { kind: "copying-output" } }));
   expect(screen.getByText(t("stage.copyingOutput"))).toBeTruthy();
+  expect(screen.getByText(t("classify.steps.copyingLocked"))).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("classify.stop") })).toBeNull();
   const 复制 = screen.getByRole<HTMLButtonElement>("button", { name: t("classify.steps.copying") });
   expect(复制.disabled).toBe(true);
@@ -280,14 +337,15 @@ it("局部重扫留在结果，隐藏的文本输入不抢日志快捷键", () =
   expect(useApp.getState().cancel).toHaveBeenCalledOnce();
   act(() => useApp.setState({ scanning: false, result: { ...快照, run_id: 2, partial: true }, scanTask: { ...idleTask(), status: "success" } }));
   act(() => useApp.getState().setClassifyTab("scan"));
+  fireEvent.click(日志开关());
   const 输入 = screen.getByRole("textbox", { name: t("log.searchPlaceholder") });
   输入.focus();
   fireEvent.keyDown(输入, { key: "f", ctrlKey: true });
   expect(document.activeElement).toBe(输入);
 });
 
-it("其他任务占用时不能扫描、选目录或改判", () => {
-  useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results", applyTask: { ...idleTask(), status: "running" } });
+it.each(["building", "importBusy"] as const)("其他任务 %s 占用时不能扫描、选目录或改判", (忙碌字段) => {
+  useApp.setState({ selectedDir: 目录, result: 快照, classifyTab: "results", [忙碌字段]: true });
   render(<页面 />);
   fireEvent.click(步骤("选择目录"));
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "浏览目录" }).disabled).toBe(true);
@@ -320,6 +378,21 @@ it("扫描动作状态保留节点，失败后重试和原生日志、目录入�
   expect(useApp.getState().openPathSafe).toHaveBeenNthCalledWith(2, 目录);
   fireEvent.click(screen.getByRole("button", { name: "重试" }));
   expect(useApp.getState().runScan).toHaveBeenCalledOnce();
+});
+
+it("将中文长目录留在独立可选字段，不在每次阶段变更时重复播报", () => {
+  const 路径 = `D:/实例/${"中文超长目录-".repeat(30)}/mods`;
+  useApp.setState({ selectedDir: 路径, classifyTab: "scan" });
+  render(<页面 />);
+  const 扫描区 = screen.getByRole("region", { name: "扫描模组" });
+  const 原路径 = within(扫描区).getByTitle(路径);
+  expect(原路径.textContent).toBe(路径);
+  expect(原路径.classList.contains("selectable")).toBe(true);
+  expect(within(扫描区).getByText(t("classify.directory.current"))).toBeTruthy();
+  expect(within(扫描区).getByRole("status").textContent).toBe(t("classify.steps.ready"));
+  act(() => useApp.setState({ scanning: true, scanTask: { ...idleTask(), status: "running", stage: "联网核查", percent: 54 } }));
+  expect(within(扫描区).getByTitle(路径)).toBe(原路径);
+  expect(within(扫描区).getByRole("status").textContent).toBe("联网核查");
 });
 
 it("阶段失效显式提示并保持 ETA 槽位", () => {

@@ -23,20 +23,15 @@ import type {
   ClientInstance,
   Config,
   ConfigView,
-  CopyItem,
   JavaRuntime,
   ModProfile,
-  OutputRequest,
-  OutputPreview,
-  OutputReport,
-  RequestedProfile,
   OverrideEntry,
   ClientListStatus,
   PaletteTokens,
   ProgressPayload,
   RuleSetView,
   ScanResult,
-  ScanRowEvent,
+  ScanRow,
   ScanSummary,
   SelfCheckReport,
   SideRequirement,
@@ -45,9 +40,12 @@ import type {
   PackImportProgress,
   PackImportResult,
   DependencyPreflightReport,
+  InstallNetworkCheck,
+  Loader,
   CredentialStatus,
 } from "./types";
 import { t } from "../i18n";
+import { formatSize } from "./units";
 
 /** 是否运行在 Tauri 容器里。浏览器直接打开时为 false */
 export const IN_TAURI =
@@ -101,6 +99,19 @@ export function reportFrontendReady(msSinceStart: number): Promise<void> {
   return call<void>("report_frontend_ready", { msSinceStart });
 }
 
+/** 用户已通过关闭保护后，请后端复核任务互斥并执行正式窗口销毁。 */
+export function finishWindowClose(): Promise<void> {
+  return call<void>("finish_window_close");
+}
+
+export type FrontendErrorSource = "window_error" | "unhandled_rejection" | "root_boundary" | "workspace_boundary";
+export type FrontendErrorKind = "error" | "type_error" | "reference_error" | "range_error" | "syntax_error" | "unknown";
+export type FrontendErrorContext = "startup" | "root" | "classification" | "generation" | "settings";
+
+export function reportFrontendError(source: FrontendErrorSource, kind: FrontendErrorKind, context?: FrontendErrorContext): Promise<void> {
+  return call<void>("report_frontend_error", context ? { source, kind, context } : { source, kind });
+}
+
 /**
  * 后台初始化的失败状态。
  *
@@ -123,6 +134,9 @@ export interface InitStatus {
   at: string | null;
   /** 网络客户端当前是否可用 */
   http_ready: boolean;
+  /** 仅显式准备中才需要继续查询。 */
+  cache_pending?: boolean;
+  cache_warning?: { stage: string; detail: string; at: string } | null;
 }
 
 /** 查询后台初始化是否失败 */
@@ -199,12 +213,12 @@ export async function onScanProgress(
   return listen<ProgressPayload>("scan-progress", (e) => handler(e.payload));
 }
 
-/** 订阅单条结果就绪（逐行填充） */
-export async function onScanRow(
-  handler: (payload: ScanRowEvent) => void,
+/** 订阅一批实时档案；完整扫描结果仍以命令回执为准。 */
+export async function onScanRows(
+  handler: (payload: ScanRow[]) => void,
 ): Promise<UnlistenFn> {
   if (!IN_TAURI) return () => {};
-  return listen<ScanRowEvent>("scan-row", (e) => handler(e.payload));
+  return listen<ScanRow[]>("scan-rows", (e) => handler(e.payload));
 }
 
 export function importPack(archivePath: string): Promise<PackImportResult> {
@@ -220,8 +234,17 @@ export async function onPackImportProgress(handler: (payload: PackImportProgress
   return listen<PackImportProgress>("pack-import-progress", (event) => handler(event.payload));
 }
 
-export function preflightDependencies(clientRoot: string, includeUnresolved: boolean, includeOptional = true): Promise<DependencyPreflightReport> {
-  return call<DependencyPreflightReport>("preflight_dependencies", { clientRoot, includeUnresolved, includeOptional });
+export function preflightDependencies(
+  clientRoot: string,
+  includeUnresolved: boolean,
+  includeOptional = true,
+  platform?: { loader: Loader; gameVersion: string; loaderVersion: string | null },
+): Promise<DependencyPreflightReport> {
+  return call<DependencyPreflightReport>("preflight_dependencies", { clientRoot, includeUnresolved, includeOptional, ...platform });
+}
+
+export function checkInstallNetwork(loader: Loader, gameVersion: string, loaderVersion: string | null): Promise<InstallNetworkCheck> {
+  return call<InstallNetworkCheck>("check_install_network", { loader, gameVersion, loaderVersion });
 }
 
 export function getCurseForgeCredentialStatus(): Promise<CredentialStatus> {
@@ -274,8 +297,9 @@ export function clearAllOverrides(): Promise<ScanResult | null> {
 export interface DirEntryInfo {
   name: string;
   isDir: boolean;
-  /** 文件字节数；目录为 0 */
+  /** 已统计字节数；不完整时为下界。 */
   size: number;
+  sizeIncomplete: boolean;
 }
 
 /**
@@ -300,6 +324,8 @@ export interface DirReport {
   dataDirExisted: boolean;
   /** data 目录总占用字节 */
   totalBytes: number;
+  totalBytesIncomplete: boolean;
+  dataEntriesIncomplete: boolean;
 }
 
 export function probeDataDir(): Promise<DirReport> {
@@ -323,28 +349,9 @@ export function clientListStatus(): Promise<ClientListStatus> {
   return call<ClientListStatus>("client_list_status");
 }
 
-/**
- * 把这个模组标为「名单误伤了它」，从此不再命中。
- *
- * 这是误伤的唯一出口。没有它，一次误判会让用户永久不信这份名单。
- */
-export function exceptClientMod(modId: string): Promise<void> {
-  return call<void>("except_client_mod", { modId });
-}
-
 /** 恢复内置名单：把学习记录与例外全清掉，回到出厂状态 */
 export function resetClientList(): Promise<void> {
   return call<void>("reset_client_list");
-}
-
-/* ───────────────────────── 分类落地 ───────────────────────── */
-
-export function previewOutput(request: OutputRequest, profiles: RequestedProfile[]): Promise<OutputPreview> {
-  return call<OutputPreview>("preview_output", { request, profiles });
-}
-
-export function applyOutput(request: OutputRequest, profiles: RequestedProfile[]): Promise<OutputReport> {
-  return call<OutputReport>("apply_output", { request, profiles });
 }
 
 export function openOutputRoot(): Promise<void> {
@@ -649,20 +656,6 @@ export function cancelBuild(): Promise<boolean> {
   return call<boolean>("cancel_build");
 }
 
-/**
- * 取消「分类落地」的复制。
- *
- * 与 `cancelScan` / `cancelBuild` 是**三个独立的标志**：共用会让
- * 「扫描在跑时点落地」把用户刚点的「取消扫描」撤销掉。
- *
- * 真正的停止发生在后端复制的**下一个文件边界**——已开始的单个文件
- * 会写完（半截文件比不写更糟）。所以点完之后界面进入 `cancelling`
- * 是正常态，不是「没生效」。
- */
-export function cancelApply(): Promise<boolean> {
-  return call<boolean>("cancel_apply");
-}
-
 export async function onBuildProgress(
   handler: (payload: BuildProgressPayload) => void,
 ): Promise<UnlistenFn> {
@@ -736,6 +729,11 @@ export function copyToClipboard(text: string): Promise<void> {
   return call<void>("copy_to_clipboard", { text });
 }
 
+/** 一次 IPC 取回窗口可见与最小化状态（视觉生命周期的兜底检查）。 */
+export function windowVisualState(): Promise<[boolean, boolean]> {
+  return call<[boolean, boolean]>("window_visual_state");
+}
+
 /* ───────────────────────── 进度文案 ───────────────────────── */
 
 /** 把扫描进度事件转成一句人话 */
@@ -782,32 +780,36 @@ export function describeStage(p: ProgressPayload["stage"]): string {
   }
 }
 
-/** 把构建进度事件转成一句人话与百分比 */
+/** 仅在事件携带实际总量时提供本阶段百分比，不推算整个生成任务。 */
 export function describeBuildStage(
   p: BuildProgressPayload["stage"],
-): { text: string; percent: number | null } {
-  switch (p.kind) {    case "precheck":
-      return { text: t("bstage.precheck", { message: p.message }), percent: 2 };
+): { text: string; percent: number | null; progressLabel?: string } {
+  const measured = (done: number, total: number) =>
+    Number.isFinite(done) && Number.isFinite(total) && total > 0
+      ? Math.floor(100 * (Math.max(0, Math.min(done, total)) / total)) : null;
+  switch (p.kind) {
+    case "precheck":
+      return { text: t("bstage.precheck", { message: p.message }), percent: null };
     case "advisory":
-      return { text: p.message, percent: 2 };
+      return { text: p.message, percent: null };
     case "resolve-loader":
-      return { text: t("bstage.resolveLoader"), percent: 8 };
+      return { text: t("bstage.resolveLoader"), percent: null };
     case "download-installer":
       return {
-        text: t("bstage.download", {
-          percent: p.total > 0 ? Math.round((p.done / p.total) * 100) : 0,
-        }),
-        percent: p.total > 0 ? 8 + (p.done / p.total) * 22 : 15,
+        text: t("bstage.download", { size: formatSize(p.done) }),
+        percent: measured(p.done, p.total),
+        progressLabel: t("bstage.progress.download"),
       };
     case "install-server":
       return {
         text: t("bstage.install", { message: p.message }),
-        percent: 38,
+        percent: null,
       };
     case "copy-mods":
       return {
         text: t("bstage.copyMods", { done: p.done, total: p.total }),
-        percent: p.total > 0 ? 42 + (p.done / p.total) * 28 : 45,
+        percent: measured(p.done, p.total),
+        progressLabel: t("bstage.progress.mods"),
       };
     case "copy-configs":
       return {
@@ -816,24 +818,25 @@ export function describeBuildStage(
           total: p.total,
           current: p.current,
         }),
-        percent: p.total > 0 ? 70 + (p.done / p.total) * 15 : 72,
+        percent: measured(p.done, p.total),
+        progressLabel: t("bstage.progress.configs"),
       };
     case "write-scripts":
-      return { text: t("bstage.writeScripts"), percent: 88 };
+      return { text: t("bstage.writeScripts"), percent: null };
     case "first-launch":
       return {
         text: t("bstage.firstLaunch", { message: p.message }),
-        percent: 90,
+        percent: null,
       };
     case "verify-launch":
       return {
         text: t("bstage.verifyLaunch", { message: p.message }),
-        percent: 94,
+        percent: null,
       };
     case "packaging":
-      return { text: t("bstage.packaging", { message: p.message }), percent: 97 };
+      return { text: t("bstage.packaging", { message: p.message }), percent: null };
     case "done":
-      return { text: t("bstage.done"), percent: 100 };
+      return { text: t("build.guide.finishing"), percent: null };
     case "failed":
       return {
         text: t("bstage.failed", { stage: p.stage_label, error: p.error }),
@@ -848,8 +851,6 @@ export function describeBuildStage(
     }
   }
 }
-
-export type { CopyItem, OutputRequest };
 
 /* ───────────────────────── 错误归一化 ───────────────────────── */
 
@@ -882,24 +883,4 @@ export function formatUserError(e: unknown): string {
   }
 
   return String(e);
-}
-
-/**
- * 用户操作失败的统一收口。
- *
- * 历史 bug：`void revealInExplorer(path).catch(() => {})` —— 用户点了
- * 「打开所在文件夹」，文件被删了，程序什么也没说。这类空 catch 在本项目里
- * 出现过多次，表现为「点了没反应」，而代码里连一条日志都没有。
- *
- * 现在所有用户触发的动作都走这里：失败必有原因，且原因里带着用户能照做的下一步。
- */
-export function reportActionError(
-  scope: string,
-  e: unknown,
-  notify: (msg: string) => void,
-): void {
-  const detail = formatUserError(e);
-  notify(`${scope}：${detail}`);
-  // 同时留一条控制台痕迹，开发时能直接看到堆栈
-  console.error(`[${scope}]`, e);
 }

@@ -3,6 +3,7 @@
 use serde_json::json;
 use std::io::{Cursor, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use triage_archive::{ParsedJar, default_probes, read_jar};
 use triage_core::dependency::DependencyRelation;
 
@@ -26,19 +27,53 @@ fn index(paths: &[&str]) -> Vec<u8> {
     serde_json::to_vec(&json!({"jars": paths.iter().enumerate().map(|(i,path)|json!({"path":path,"identifier":{"group":"","artifact":format!("coordinate-{i}")},"version":{"range":"[1,)","artifactVersion":"1"}})).collect::<Vec<_>>() })).unwrap()
 }
 
+/// 进程内单调递增的临时文件序号。
+///
+/// 不能用时钟做唯一性：Windows 上 `SystemTime::now()` 的实际粒度只有毫秒级，
+/// 同一测试二进制里的并发用例会撞名，进而互相覆盖夹具（曾导致
+/// `外层描述符优先` 读到另一条用例的 `modId='outer'`）。
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// 独占创建的临时 jar；离开作用域即删除，断言失败也不留残留。
+struct TempJar(std::path::PathBuf);
+
+impl TempJar {
+    fn create(data: &[u8]) -> Self {
+        for _ in 0..64 {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("jarjar-{}-{seq}.jar", std::process::id()));
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("创建临时 jar 失败：{error}"),
+            };
+            file.write_all(data).unwrap();
+            // Windows 下文件未关闭时无法被读取，先落盘再放句柄。
+            drop(file);
+            return Self(path);
+        }
+        panic!("临时 jar 文件名冲突过多，请清理系统临时目录后重试");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempJar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn parse(data: &[u8]) -> ParsedJar {
-    let temp = std::env::temp_dir().join(format!(
-        "jarjar-{}-{}.jar",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(&temp, data).unwrap();
-    let parsed = read_jar(&temp, &default_probes()).unwrap();
-    std::fs::remove_file(temp).unwrap();
-    parsed
+    let temp = TempJar::create(data);
+    read_jar(temp.path(), &default_probes()).unwrap()
 }
 
 #[test]

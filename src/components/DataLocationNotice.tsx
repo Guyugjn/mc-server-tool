@@ -1,29 +1,6 @@
-/**
- * 首次启动时告知数据放在哪。
- *
- * ── 为什么需要这个弹窗 ──
- *
- * 数据目录从 `%APPDATA%` 改成了 **exe 旁边的 `data\`**。这是个好消息
- * （拷走 exe + data 就是完整迁移），但用户不知道这件事就会困惑：
- * 「我的整合包下到哪儿了」「为什么桌面上多了个 data 文件夹」。
- *
- * 所以首次启动弹一次，把三件事说清楚：
- *
- * 1. 数据在哪儿（完整路径，可复制）
- * 2. 这个目录里已经有什么（是空的，还是已有旧数据）
- * 3. exe 周围还有些别的什么东西（用户常常把 exe 丢在桌面/下载夹，
- *    如实报告能避免「是不是它把我别的东西弄乱了」这种怀疑）
- *
- * ── 为什么只弹一次 ──
- *
- * 每次启动都弹会变成纯粹的骚扰。用后端的一个标记文件记住「弹过了」，
- * 之后不再弹；设置页里永远留着入口。
- *
- * ⚠ 标记用**独立文件**而不是配置项：配置可能被用户手工编辑或因为损坏重建，
- * 标记在配置里就会导致「配置一重建就重新弹」。
- */
+/** 首次启动时提示便携数据目录。 */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { FolderOpen, Info, X } from "lucide-react";
 
@@ -40,6 +17,10 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
   const openPathSafe = useApp((s) => s.openPathSafe);
   const [report, setReport] = useState<api.DirReport | null>(null);
   const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const acknowledge = useRef<HTMLButtonElement>(null);
+  const dismissed = useRef(false);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const reduce = useReducedMotion();
 
   useEffect(() => {
@@ -80,11 +61,46 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
    * 等到点打开才写标记，会导致下次启动又弹一次。
    */
   const dismiss = useCallback(() => {
+    if (dismissed.current) return;
+    dismissed.current = true;
     setOpen(false);
     void api.markDataLocationSeen().catch(() => {
       // 写失败最多下次再弹一次，不该报错打扰用户
     });
   }, []);
+
+  useLayoutEffect(() => {
+    const host = dialog.current;
+    if (!open || !host) return;
+    if (!host.contains(document.activeElement)) {
+      returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    acknowledge.current?.focus();
+    function handleKey(event: KeyboardEvent) {
+      if (!host || event.defaultPrevented || event.isComposing || document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        dismiss();
+      } else if (event.key === "Tab") {
+        const controls = [...host.querySelectorAll<HTMLElement>("button:not(:disabled), summary")];
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (!host.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [open, dismiss]);
+
+  function finishExit() {
+    const previous = returnFocus.current;
+    if (document.activeElement === document.body && previous?.isConnected && !previous.closest("[inert], [hidden]") &&
+        !document.querySelector('[aria-modal="true"]')) previous.focus();
+    onSettled?.();
+  }
 
   /*
    * ⚠ 这里**只判 `report`，不判 `open`**。
@@ -100,13 +116,13 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
   if (!report) return null;
 
   const hasKnown = report.known.length > 0;
-  const siblingCount = report.sibling.length;
 
   return (
-    <AnimatePresence onExitComplete={onSettled}>
+    <AnimatePresence onExitComplete={finishExit}>
       {open && (
     <motion.div
       key="data-location"
+      ref={dialog}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6"
       role="dialog"
       aria-modal="true"
@@ -168,8 +184,8 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                 {t("dataLoc.openDir")}
               </Button>
               <span className="text-micro text-ink-faint">
-                {report.dataDirExisted
-                  ? t("dataLoc.sizeExisting", {
+                {report.dataDirExisted || report.totalBytesIncomplete
+                  ? t(report.totalBytesIncomplete ? "dataLoc.sizeIncomplete" : "dataLoc.sizeExisting", {
                       n: formatSize(report.totalBytes),
                     })
                   : t("dataLoc.firstRun")}
@@ -177,10 +193,10 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
             </div>
           </div>
 
-          {/* 已经有数据时，列出是什么 */}
-          {hasKnown && (
-            <div className="space-y-1">
-              <div className="text-micro text-ink-faint">{t("dataLoc.hasData")}</div>
+          {(hasKnown || report.dataEntriesIncomplete) && (
+            <details className="text-meta text-ink-muted">
+              <summary className="cursor-pointer">{t("dataLoc.details")}</summary>
+              {report.dataEntriesIncomplete && <p className="mt-1">{t("dataLoc.entriesIncomplete")}</p>}
               <div className="flex flex-wrap gap-1">
                 {report.known.map((e) => (
                   <span
@@ -188,11 +204,12 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                     className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
                   >
                     {e.name}
-                    {!e.isDir && e.size > 0 ? ` · ${formatSize(e.size)}` : ""}
+                    {(!e.isDir && e.size > 0 || e.sizeIncomplete)
+                      ? ` · ${e.sizeIncomplete ? t("dataLoc.entrySizeIncomplete", { n: formatSize(e.size) }) : formatSize(e.size)}` : ""}
                   </span>
                 ))}
               </div>
-            </div>
+            </details>
           )}
 
           {/* 数据目录里有用户自己放的东西 */}
@@ -207,52 +224,18 @@ export function DataLocationNotice({ onSettled }: { onSettled?: () => void } = {
                     className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro"
                   >
                     {e.name}
+                    {e.sizeIncomplete ? ` · ${t("dataLoc.entrySizeIncomplete", { n: formatSize(e.size) })}` : ""}
                   </span>
                 ))}
               </div>
             </Callout>
           )}
 
-          {/* exe 周围还有什么 */}
-          <div className="space-y-1">
-            <div className="text-micro text-ink-faint">{t("dataLoc.siblingTitle")}</div>
-            <p className="text-micro text-ink-muted">
-              {t("dataLoc.siblingBody", { dir: report.exeDir })}
-            </p>
-            {siblingCount === 0 ? (
-              <p className="text-micro text-ink-faint">{t("dataLoc.siblingEmpty")}</p>
-            ) : (
-              <div className="flex flex-wrap gap-1">
-                {report.sibling.map((e) => (
-                  <span
-                    key={e.name}
-                    className="rounded-[var(--radius-control)] bg-faint px-1.5 py-0.5 font-mono text-micro text-ink-muted"
-                    title={e.isDir ? t("dataLoc.isDir") : formatSize(e.size)}
-                  >
-                    {e.name}
-                    {e.isDir ? "/" : ""}
-                  </span>
-                ))}
-                {report.siblingTruncated && (
-                  <span className="text-micro text-ink-faint">
-                    {t("dataLoc.siblingMore")}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-
-          <Callout tone="info">
-            <p>{t("dataLoc.portableHint")}</p>
-          </Callout>
         </div>
 
         {/* 底部 */}
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-hairline px-4 py-3">
-          <span className="mr-auto text-micro text-ink-faint">
-            {t("dataLoc.onlyOnce")}
-          </span>
-          <Button size="sm" onClick={dismiss}>
+          <Button ref={acknowledge} size="sm" variant="primary" onClick={dismiss}>
             {t("dataLoc.gotIt")}
           </Button>
         </div>

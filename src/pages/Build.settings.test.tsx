@@ -29,7 +29,7 @@ it("生成选项中的真实服务端配置可修改 JVM 内存", async () => {
   const patchConfig = vi.fn(async (change: (value: Config) => void) => { change(config); });
   useApp.setState({
     config, patchConfig: patchConfig as never,
-    clientInstance: { root: "D:/实例", loader: "fabric", loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [], warnings: [], loader_capabilities: { recognized: true, can_classify: true, auto_install: "supported" } },
+    clientInstance: { root: "D:/实例", loader: "fabric", loader_version: "0.16.0", game_version: "1.20.1", required_java: 17, mods_count: 1, dirs: [], warnings: [], loader_capabilities: { auto_install: "supported" } },
     selectedDir: result.directory, result, live: result.profiles, scanning: false,
     javaPath: "C:/Java/bin/java.exe", javaRuntimes: [{ path: "C:/Java/bin/java.exe", major: 17, version: "17", arch: "64", vendor: "测试", source: "registry" }],
     javaLoading: false, javaScanned: true, findJava: vi.fn(), building: false,

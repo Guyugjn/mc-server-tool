@@ -14,8 +14,7 @@ export function PackDropHint() {
     const show = (names: readonly string[]) => {
       const current = useApp.getState();
       if (disposed || !allow || current.module !== "build" || !names.some(isPack)) return;
-      const locked = current.building || current.scanning || current.importBusy ||
-        current.applyTask.status === "running" || current.applyTask.status === "cancelling";
+      const locked = current.building || current.scanning || current.importBusy;
       notify.warning(t(locked ? "packImport.locked" : "packImport.browserDrop"));
     };
     const dragOver = (event: DragEvent) => {

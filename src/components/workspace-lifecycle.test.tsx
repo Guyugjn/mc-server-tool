@@ -56,7 +56,7 @@ describe("工作台生命周期", () => {
     expect(源码).toContain('<ClassifyWorkspace tab={classifyTab} />');
     expect(分类工作区).toContain('<Results viewOnly=');
     expect(分类工作区).not.toMatch(/<Results\b[^>]*\bkey=/);
-    expect(源码).toContain('<ViewFade viewKey={`${module}:${settingsTab}`}>');
+    expect(源码).toContain('<ViewFade viewKey={`settings:${settingsTab}`}>');
     expect(源码.match(/viewKey=/g)).toHaveLength(1);
     expect(源码).not.toContain('结果标识');
     expect(源码).not.toContain('<AnimatePresence mode="wait" initial={false}>');

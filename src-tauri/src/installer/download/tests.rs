@@ -7,11 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+// 内容校验用例不测网络耗时；固定截止时间仅用于回收异常夹具。
+const FIXTURE_TIMEOUT: Duration = Duration::from_mins(1);
+
 fn client() -> Client {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
+        .timeout(FIXTURE_TIMEOUT)
         .build()
         .unwrap()
 }
@@ -29,6 +32,26 @@ fn request_for<'a>(url: &'a str, expected: &'a ExpectedDigest) -> Download<'a> {
 }
 fn digest(bytes: &[u8]) -> ExpectedDigest {
     ExpectedDigest::Sha256(crate::installer::digest_hex(&sha2::Sha256::digest(bytes)))
+}
+
+fn weak_digest(bytes: &[u8]) -> ExpectedDigest {
+    ExpectedDigest::Sha1(crate::installer::digest_hex(&sha1::Sha1::digest(bytes)))
+}
+
+// 用同一测试任务响应回环请求，不另起需要竞争调度的线程。
+async fn fixture_response(listener: tokio::net::TcpListener, response: &[u8]) {
+    use tokio::io::AsyncBufReadExt as _;
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = tokio::io::BufReader::new(stream);
+    let mut request = String::new();
+    loop {
+        request.clear();
+        assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+        if request == "\r\n" {
+            break;
+        }
+    }
+    stream.write_all(response).await.unwrap();
 }
 
 #[test]
@@ -100,77 +123,103 @@ async fn 镜像内容错误或跳转必须回官方重新完整校验() {
 }
 
 #[tokio::test]
-async fn 运行资源拒绝镜像跳转和错长度_再按官方大小与摘要发布() {
+async fn 安装器只有弱摘要时即使提供镜像也只访问官方() {
     let good = simulated_jar();
-    let expected = digest(&good);
-    for response in [
-        b"HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:1/untrusted\r\n\r\n".to_vec(),
-        http_response("200 OK", &good[..good.len() - 1]),
-        http_response("200 OK", &vec![b'x'; good.len()]),
+    let expected = weak_digest(&good);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let official = format!("http://{}/official", listener.local_addr().unwrap());
+    let mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+    mirror.set_nonblocking(true).unwrap();
+    let mirror_url = format!("http://{}/mirror", mirror.local_addr().unwrap());
+    let dir = TestDirectory::new();
+    let destination = dir.0.join("installer.jar");
+    let client = client();
+    let download = request_for(&official, &expected);
+    let response = http_response("200 OK", &good);
+    let (result, ()) = tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        tokio::join!(
+            download_sources(&client, &download, &destination, Some(&mirror_url)),
+            fixture_response(listener, &response),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), good.len() as u64);
+    assert_eq!(
+        mirror.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read(destination).unwrap(), good);
+}
+
+#[tokio::test]
+async fn 运行资源拒绝跳转与不符内容并仅发布核验通过的官方文件() {
+    let good = simulated_jar();
+    let expected = weak_digest(&good);
+    let dir = TestDirectory::new();
+    let destination = dir.0.join("server.jar");
+    let client = client();
+    for (response, rejection) in [
+        (
+            b"HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\n\r\n".to_vec(),
+            Some("不跟随跳转"),
+        ),
+        (
+            http_response("200 OK", &good[..good.len() - 1]),
+            Some("实际文件大小与官方元数据不一致"),
+        ),
+        (
+            http_response("200 OK", &vec![b'x'; good.len()]),
+            Some("与官方文件摘要不一致"),
+        ),
+        (http_response("200 OK", &good), None),
     ] {
-        let (mirror, mirror_server) = simulate_http(vec![response]);
-        let (official, official_server) = simulate_http(vec![http_response("200 OK", &good)]);
-        let dir = TestDirectory::new();
-        let destination = dir.0.join("server.jar");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let official = format!("http://{}/official", listener.local_addr().unwrap());
+        let messages = std::sync::Mutex::new(Vec::new());
+        let log = |line: &str| messages.lock().unwrap().push(line.to_owned());
         let asset = RuntimeDownload {
             url: &official,
-            mirror: &mirror,
             expected: &expected,
             size: good.len() as u64,
             label: "服务端本体",
             cancel: &|| false,
-            progress: &|_| {},
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            progress: &log,
+            deadline: tokio::time::Instant::now() + FIXTURE_TIMEOUT,
+        };
+        let cancelled = RuntimeDownload {
+            cancel: &|| true,
+            ..asset
         };
         assert!(
-            download_runtime(&client(), &asset, &destination)
+            download_runtime(&client, &cancelled, &destination)
                 .await
-                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
         );
-        mirror_server.join().unwrap();
-        official_server.join().unwrap();
-        assert_eq!(std::fs::read(destination).unwrap(), good);
-        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        let (result, ()) = tokio::time::timeout(FIXTURE_TIMEOUT, async {
+            tokio::join!(
+                download_runtime(&client, &asset, &destination),
+                fixture_response(listener, &response),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), rejection.is_none());
+        let log = messages.into_inner().unwrap();
+        assert!(
+            log.iter()
+                .any(|line| line.contains("不能独立证明文件真实性")),
+            "{log:?}"
+        );
+        if let Some(rejection) = rejection {
+            assert!(log.iter().any(|line| line.contains(rejection)), "{log:?}");
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        } else {
+            assert_eq!(std::fs::read(&destination).unwrap(), good);
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
     }
-}
-
-#[tokio::test]
-async fn 运行资源失败与取消不会发布残片() {
-    let good = simulated_jar();
-    let expected = digest(&good);
-    let (mirror, mirror_server) = simulate_http(vec![http_response("403 Forbidden", b"challenge")]);
-    let (official, official_server) =
-        simulate_http(vec![http_response("200 OK", &vec![b'x'; good.len()])]);
-    let dir = TestDirectory::new();
-    let asset = RuntimeDownload {
-        url: &official,
-        mirror: &mirror,
-        expected: &expected,
-        size: good.len() as u64,
-        label: "服务端本体",
-        cancel: &|| false,
-        progress: &|_| {},
-        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-    };
-    let destination = dir.0.join("server.jar");
-    assert!(
-        !download_runtime(&client(), &asset, &destination)
-            .await
-            .unwrap()
-    );
-    mirror_server.join().unwrap();
-    official_server.join().unwrap();
-    let cancelled = RuntimeDownload {
-        cancel: &|| true,
-        ..asset
-    };
-    assert!(
-        download_runtime(&client(), &cancelled, &destination)
-            .await
-            .unwrap_err()
-            .is_cancelled()
-    );
-    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
 #[tokio::test]

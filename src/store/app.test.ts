@@ -15,7 +15,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { filterProfiles, summaryStats } from "../store/app";
+import { filterProfiles, summaryStats } from "../store/selectors";
 import type { ModProfile, ScanSummary } from "../lib/types";
 
 /** 造一个够用的假档案。只填测试真正会用到的字段，其余给安全默认值 */

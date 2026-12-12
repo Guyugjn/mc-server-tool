@@ -1,8 +1,9 @@
 /** 生成服务端：实例、分类、Java、生成选项与执行。 */
 
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
 import { BuildWorkspace } from "../components/BuildWorkspace";
-import { LauncherScene } from "../components/LauncherScene";
+import { WorkspaceActiveContext } from "../components/WorkspaceHost";
+import { WorkspaceEntry } from "../components/WorkspaceEntry";
 import { Results } from "./Results";
 import { ServerSettings } from "./settings/Server";
 import "./workbench-pages.css";
@@ -12,6 +13,7 @@ import { DependencyPreflightPanel } from "../components/DependencyPreflightPanel
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   FileText,
   FolderOpen,
   Info,
@@ -19,7 +21,6 @@ import {
   Package,
   RotateCcw,
   Server,
-  Square,
   X,
   XCircle,
 } from "lucide-react";
@@ -39,11 +40,14 @@ import { ScanPlay } from "../components/ScanPlay";
 import { ScanProgress } from "../components/ScanProgress";
 import { 条件区块 } from "../components/motion";
 import { useApp } from "../store/app";
-import { IN_TAURI, listClientWorlds, preflightDependencies } from "../lib/bridge";
+import { checkInstallNetwork, formatUserError, IN_TAURI, listClientWorlds, preflightDependencies } from "../lib/bridge";
 import { LaunchDiagnosisPanel } from "../components/LaunchDiagnosisPanel";
 import { LaunchAttemptsPanel } from "../components/LaunchAttemptsPanel";
 import { LaunchRepairPanel } from "../components/LaunchRepairPanel";
-import { loaderLabel, type BuildResult, type DependencyPreflightReport } from "../lib/types";
+import type { BuildResult, CopySpec, DependencyPreflightReport, LaunchDiagnosis, Loader } from "../lib/types";
+import { loaderLabel } from "../lib/ui-meta";
+import { isModsDir, resolveBuildCopyPlan } from "../lib/build-copy-plan";
+import { buildEnvironmentBlockers, buildJavaAssessment, canStartBuild } from "../lib/build-gates";
 import { t } from "../i18n";
 import { formatSize } from "../lib/units";
 import { JAVA_TABLE, requiredJavaFor } from "../lib/java";
@@ -53,7 +57,6 @@ import {
   FLOWS,
   canGenerate,
   isCompleteScanFor,
-  stepStates,
   type FlowInput,
 } from "../lib/flow";
 
@@ -61,10 +64,19 @@ const CLIENT_DIRS = new Set([
   "assets", "resourcepacks", "shaderpacks", "screenshots",
   "logs", "crash-reports", "pcl", "webcache", "saves",
 ]);
-const isModsDir = (name: string) => name.toLowerCase() === "mods";
 
 function SummaryLine({ children }: { children: React.ReactNode }) {
   return <p className="build-stage-summary">{children}</p>;
+}
+
+function BuildOptionGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  const id = useId();
+  return (
+    <div role="group" aria-labelledby={id} className="build-option-group">
+      <h3 id={id} className="build-group-title">{title}</h3>
+      {children}
+    </div>
+  );
 }
 
 /**
@@ -81,17 +93,15 @@ function SummaryLine({ children }: { children: React.ReactNode }) {
  * 以为选了更高的版本反而会出错。
  */
 function JavaVersionTable({
-  gameVersion,
+  required,
   selectedMajor,
 }: {
-  gameVersion: string | null;
+  required: number | null;
   selectedMajor: number | null;
 }) {
-  const required = gameVersion ? requiredJavaFor(gameVersion) : null;
-
   return (
-    <div className="px-4 py-2.5">
-      <p className="text-meta font-medium text-ink">{t("build.javaTable.title")}</p>
+    <details className="build-inline-details text-meta">
+      <summary className="font-medium text-ink">{t("build.javaTable.title")}</summary>
       <p className="mt-0.5 text-micro leading-relaxed text-ink-faint">
         {required === null
           ? t("build.javaTable.noInstance")
@@ -157,16 +167,7 @@ function JavaVersionTable({
         </tbody>
       </table>
 
-      {required !== null && (
-        <p className="mt-2 text-micro leading-relaxed text-ink-muted">
-          <span className="font-medium text-ink">
-            {t("build.javaRecommended", { major: required })}
-          </span>
-          {" · "}
-          {t("build.javaRecommendedHint", { version: gameVersion ?? "" })}
-        </p>
-      )}
-    </div>
+    </details>
   );
 }
 
@@ -186,20 +187,21 @@ function StepShell({ n, title, state, isOpen, summary, lockedReason, children }:
   const stateLabel = state === "done" ? t("build.status.done")
     : state === "current" ? t("build.status.current") : t("build.status.locked");
   const headingId = `build-stage-${n}-heading`;
+  const intro = n === 1 && state === "current";
   return (
-    <section id={`build-stage-${n}`} hidden={!isOpen} aria-labelledby={headingId} className="build-workspace-stage">
+    <section id={`build-stage-${n}`} hidden={!isOpen} aria-labelledby={headingId} className="build-workspace-stage" data-intro={intro || undefined}>
       <header className="build-stage-heading build-phase-heading">
         <div className="build-phase-heading-main">
-          <h2 id={headingId} className="font-semibold text-ink">{title}</h2>
+          <h2 id={headingId} tabIndex={-1} className={intro ? "workspace-entry-title" : "font-semibold text-ink"}>{title}</h2>
           {summary ?? (state === "pending" && lockedReason && <SummaryLine>{lockedReason}</SummaryLine>)}
         </div>
-        <span className="build-phase-state" data-state={state}>
+        {!intro && <span className="build-phase-state" data-state={state}>
           {state === "done" ? <CheckCircle2 size={14} aria-hidden /> :
             state === "pending" ? <Lock size={14} aria-hidden /> : null}
           {stateLabel}
-        </span>
+        </span>}
       </header>
-      <div className="build-stage-content">{children}</div>
+      <div className={clsx("build-stage-content", n > 1 && "build-stage-workflow")}>{children}</div>
     </section>
   );
 }
@@ -222,7 +224,84 @@ function BuildScanTask({ onRetry }: { onRetry?: () => void }) {
   );
 }
 
+function BuildRunTask({ failureDir, onRetry }: { failureDir: string | null; onRetry?: () => void }) {
+  const workspaceActive = useContext(WorkspaceActiveContext);
+  const task = useApp((s) => s.buildTask);
+  const launchAttempt = useApp((s) => s.buildFailureAttempt);
+  const cancelBuild = useApp((s) => s.cancelBuild);
+  const openPathSafe = useApp((s) => s.openPathSafe);
+  const active = task.status === "running" || task.status === "cancelling";
+  if (!workspaceActive) return null;
+  return <>
+    <TaskBar task={task} title={t("task.buildTitle")} stageAsTitle
+      onCancel={active ? () => void cancelBuild() : undefined} onRetry={onRetry} />
+    {(failureDir || task.logPath) && (
+      <div className="build-phase-actions">
+        {failureDir && <Button size="sm" variant="ghost" icon={<FolderOpen size={12} aria-hidden />} onClick={() => void openPathSafe(failureDir)}>
+          {t("build.openBatch")}
+        </Button>}
+        {task.logPath && (
+          <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={() => void openPathSafe(task.logPath!)}>
+            {t("build.openInstallLog")}
+          </Button>
+        )}
+      </div>
+    )}
+    {launchAttempt && <LaunchAttemptsPanel attempts={[launchAttempt]} onOpenPath={(path) => void openPathSafe(path)} />}
+  </>;
+}
+
+function InstallNetworkCheck({ loader, gameVersion, loaderVersion, disabled }: {
+  loader: Loader;
+  gameVersion: string;
+  loaderVersion: string | null;
+  disabled: boolean;
+}) {
+  const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const active = useRef(false);
+  const inProgress = useRef(false);
+  const hintId = useId();
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  async function check() {
+    if (disabled || inProgress.current) return;
+    inProgress.current = true;
+    setChecking(true);
+    setStatus(null);
+    try {
+      const result = await checkInstallNetwork(loader, gameVersion, loaderVersion);
+      if (active.current) setStatus({ kind: "ok", text: t("build.installCheck.ok", { version: result.loader_version, url: result.artifact_url }) });
+    } catch (error) {
+      if (active.current) setStatus({ kind: "error", text: t("build.installCheck.error", {
+        detail: formatUserError(error),
+      }) });
+    } finally {
+      inProgress.current = false;
+      if (active.current) setChecking(false);
+    }
+  }
+
+  return (
+    <div className="build-install-check">
+      <div className="build-phase-row">
+        <p id={hintId} className="build-stage-summary">{t("build.installCheck.hint")}</p>
+        <Button size="sm" variant="secondary" aria-describedby={hintId} disabled={disabled || checking} loading={checking} onClick={() => void check()}>
+          {checking ? t("build.installCheck.checking") : t("build.installCheck.action")}
+        </Button>
+      </div>
+      <div role="status" aria-live="polite" aria-atomic="true">
+        {status && <p className={clsx("build-stage-summary selectable", status.kind === "error" ? "text-danger" : "text-keep")}>{status.text}</p>}
+      </div>
+    </div>
+  );
+}
+
 export function Build() {
+  const workspaceActive = useContext(WorkspaceActiveContext);
   const clientInstance = useApp((s) => s.clientInstance);
   const probeClient = useApp((s) => s.probeClient);
   const clientSwitched = useApp((s) => s.clientSwitched);
@@ -231,15 +310,16 @@ export function Build() {
   const findJava = useApp((s) => s.findJava);
   const inspectJava = useApp((s) => s.inspectJava);
   const javaLoading = useApp((s) => s.javaLoading);
-  const buildTask = useApp((s) => s.buildTask);
+  const buildStatus = useApp((s) => s.buildTask.status);
+  const buildRetryable = useApp((s) => s.buildTask.retryable);
   const buildResult = useApp((s) => s.buildResult);
   const repairBusy = useApp((s) => Boolean(s.launchRepair?.busy));
   const hasRepairHistory = useApp((s) => s.launchRepair?.runId === s.buildResult?.run_id && Boolean(s.launchRepair?.view?.history.length));
   const buildError = useApp((s) => s.buildError);
   const failureDir = useApp((s) => s.buildFailureDir);
-  const config = useApp((s) => s.config);
+  const server = useApp((s) => s.config?.server);
+  const savedOverrides = useApp((s) => s.config?.overrides);
   const startBuild = useApp((s) => s.startBuild);
-  const cancelBuild = useApp((s) => s.cancelBuild);
   const openPathSafe = useApp((s) => s.openPathSafe);
 
   // javaPath 放在 store 里：探测实例后要按游戏版本自动挑一个 Java
@@ -250,6 +330,7 @@ export function Build() {
   const iconPickSeq = useRef(0);
   const submittingBuild = useRef(false);
   const [checkingDependencies, setCheckingDependencies] = useState(false);
+  const [preflightError, setPreflightError] = useState<{ intent: string; detail: string } | null>(null);
 
   /* ── 分类步骤所需的 store 状态 ──
      「生成服务端」这条线自己就带分类，所以本页要能读扫描结果、
@@ -261,9 +342,10 @@ export function Build() {
   const clearingResult = useApp((s) => s.clearingResult);
   const result = useApp((s) => s.result);
   const runScan = useApp((s) => s.runScan);
+  const retryableScan = useApp((s) => s.scanTask.status === "failed" && s.scanTask.retryable);
   const building = useApp((s) => s.building);
   const importBusy = useApp((s) => s.importBusy);
-  const applying = useApp((s) => s.applyTask.status === "running" || s.applyTask.status === "cancelling");
+  const importFailed = useApp((s) => s.importError !== null || s.importInstance.status === "failed");
   const [preflight, setPreflight] = useState<{
     intent: string;
     scan: typeof result;
@@ -272,11 +354,14 @@ export function Build() {
   } | null>(null);
   const [dependencyConfirmed, setDependencyConfirmed] = useState(false);
   const preflightEpoch = useRef(0);
+  const preflightHeading = useRef<HTMLHeadingElement>(null);
 
   // `null` 表示「用户还没动过」，与「用户明确取消全部勾选」必须区分开
   // 曾经用 `[]` 同时表示这两件事，导致用户取消掉最后一个勾选后
   // 立刻被回退成推荐项——看起来像点击无效，也永远生不成不带配置目录的服务端
-  const [copyDirs, setCopyDirs] = useState<string[] | null>(null);
+  const [copySelection, setCopySelection] = useState<
+    { mode: "dirs" | "specs"; values: string[] } | { mode: "none" } | null
+  >(null);
   const [worlds, setWorlds] = useState<{
     root: string;
     names: string[];
@@ -287,8 +372,6 @@ export function Build() {
   } | null>(null);
   const [worldRefresh, retryWorldListing] = useReducer((attempt: number) => attempt + 1, 0);
   const currentWorld = worlds?.root === clientInstance?.root ? worlds : null;
-  const worldRef = useRef(currentWorld);
-  worldRef.current = currentWorld;
 
   useEffect(() => {
     const root = clientInstance?.root;
@@ -323,29 +406,17 @@ export function Build() {
   // 差别只在失败时交出一份能直接给 AI 的诊断
   const [checkLaunch, setCheckLaunch] = useState<boolean | null>(null);
   const [acceptEula, setAcceptEula] = useState(false);
-  // 诊断页是否被用户收掉。每次新构建都要重置，否则第二次失败
-  // 页面会「静默失败」——有诊断但不显示
-  const [dismissedDiagnosis, setDismissedDiagnosis] = useState(false);
   // 服务端图标来源图片。为空表示不生成——刻意不内置默认图
   const [serverIcon, setServerIcon] = useState<string | null>(null);
   // 逃生舱：用户明确确认「就用这个低版本 Java 继续
   const [javaRiskAccepted, setJavaRiskAccepted] = useState(false);
 
-  /**
-   * 上一次构建实际用的**「启动验证」开关值**。
-   * 判定结果区那句「没开启验证 / 验证失败」必须看构建时传了什么，
-   * 不能看当前表单里的开关：用户构建完把开关关掉，结果区就会把
-   * 「验证失败」说成「没有开启验证」——那不是事实，也掩盖了失败。
-   *
-   * 用 ref 而不是 state：它只在结果区渲染时被读一次，
-   * 改它不需要触发重渲染。而用 state + effect 清空会撞上
-   * 「startBuild 开头先把 buildResult 置空」这一步，刚记下的值立刻被抹掉。
-   */
-  const builtVerifyRef = useRef<boolean | null>(null);
-
   // 用户主动前进或回看时保持所选阶段，输入完成不会自动切走焦点。
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const [pickingInstance, setPickingInstance] = useState(false);
+  const instanceHintId = useId();
+  const [importExpanded, setImportExpanded] = useState(() => Boolean(useApp.getState().importArchivePath));
+  useEffect(() => { if (importBusy || importFailed) setImportExpanded(true); }, [importBusy, importFailed]);
   const previousRoot = useRef(clientInstance?.root);
   const mounted = useRef(true);
 
@@ -361,6 +432,8 @@ export function Build() {
   }, []);
 
   const resultRef = useRef<HTMLDivElement | null>(null);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const lastBuildFeedback = useRef({ building: false, result: null as BuildResult | null, status: "idle", failureDir: null as string | null });
 
   // 首次进入自动扫一。Java，用户不必手动点
   //
@@ -373,20 +446,10 @@ export function Build() {
     if (IN_TAURI) void findJava();
   }, [findJava]);
 
-  // 换了实例就把页内与实例绑定的状态一起复位
-  //
-  // `copyDirs` 是页。state，store 管不到它——不复位的话会拿着旧实例的
-  // 目录名去搭新实例，后端只会挑存在的那几个，用户会以为勾选丢了
-  // `expanded` 同理：新实例的第一步应该重新展开
-  //
-  // 。触发点是「实例变了」而不是「点了选择目录」：选择入口现在只有
-  // 顶栏那一条目录行，它直接。store 。`probeClient`，页内收不到点击事件
-  // 挂在 `clientInstance.root` 上，无论从哪条路换的实例都会复位
-  //
-  // 逃生舱也一起复位：它是针对「这一。Java + 这一个游戏版本」的确认
+  // 无论通过目录选择还是整合包导入切换实例，都复位与旧实例绑定的选项和风险确认。
   useEffect(() => {
     setJavaRiskAccepted(false);
-    setCopyDirs(null);
+    setCopySelection(null);
     setAcceptedScan(null);
     setExcludedOptionalScan(null);
     if (previousRoot.current !== clientInstance?.root) {
@@ -399,93 +462,73 @@ export function Build() {
     }
   }, [clientInstance?.root]);
 
-  // 换了实例之后旧的构建结果已经清掉了（store 负责），
-  // 这里同步清掉「上次用的验证开关」，否则结果区会拿新表单去解释旧结果
   useEffect(() => {
-    if (!clientInstance) builtVerifyRef.current = null;
-  }, [clientInstance]);
-
-  // 构建成功后把结果滚进视野。结果区在页面顶部，但用户此时可能停
-  // 页面底部点了「开始搭建」，不滚一下会以为没反应
-  useEffect(() => {
-    if ((buildResult || failureDir) && resultRef.current) {
-      resultRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }, [buildResult, failureDir]);
+    const previous = lastBuildFeedback.current;
+    lastBuildFeedback.current = { building, result: buildResult, status: buildStatus, failureDir };
+    if (!workspaceActive || repairBusy) return;
+    const newResult = buildResult && buildResult.run_id !== previous.result?.run_id;
+    const newFailure = !buildResult && ((failureDir && failureDir !== previous.failureDir) ||
+      (buildStatus !== previous.status && (buildStatus === "failed" || buildStatus === "cancelled")));
+    if (!newResult && !newFailure && !(building && !previous.building && !buildResult)) return;
+    const view = resultRef.current;
+    if (!view) return;
+    const active = view.ownerDocument.activeElement;
+    const focusIsFree = active === view.ownerDocument.body || !active?.isConnected;
+    if (!focusIsFree && !view.contains(active)) return;
+    view.scrollIntoView({ block: "start" });
+    if (newResult && focusIsFree) resultHeading.current?.focus({ preventScroll: true });
+  }, [workspaceActive, building, buildResult, failureDir, buildStatus, repairBusy]);
 
   // 探测到实例后，按「用户明确选过的 → 设置页默认值 → 推荐项」逐级回落
-  const selectableDirs = clientInstance?.dirs.filter((d) => !d.loader_managed && !isModsDir(d.name)) ?? [];
-  const knownDirs = selectableDirs.map((d) => d.name);
-  const requestedCopyDirs: string[] = (
-    copyDirs ??
-    (config?.server.copy_dirs?.length
-      ? config.server.copy_dirs.filter((n) => knownDirs.includes(n))
-      : null) ??
-    selectableDirs.filter((d) => d.recommended).map((d) => d.name)
-  ).filter((name) => knownDirs.includes(name));
-  const effectiveCopyDirs = requestedCopyDirs.filter((name) =>
-    !(currentWorld?.selected != null && name.toLowerCase() === "saves"));
+  const configuredSpecs = server?.copy_specs;
+  const configuredDirs = server?.copy_dirs;
+  const instanceDirs = clientInstance?.dirs;
+  const selectedWorldName = currentWorld?.selected ?? null;
+  const copiesWorld = selectedWorldName !== null;
+  const copySpecKeys = useMemo(() => copySelection?.mode === "none" ? [] : copySelection?.mode === "specs" ? copySelection.values : null, [copySelection]);
+  const copyPlan = useMemo(() => resolveBuildCopyPlan(instanceDirs ?? [], configuredDirs, configuredSpecs,
+    copySelection?.mode === "none" ? [] : copySelection?.mode === "dirs" ? copySelection.values : null,
+    copySpecKeys, copiesWorld), [instanceDirs, configuredDirs, configuredSpecs, copySelection, copySpecKeys, copiesWorld]);
+  const { selectableDirs, knownDirs, requestedDirs: requestedCopyDirs, copyDirs: effectiveCopyDirs, copySpecs: effectiveCopySpecs } = copyPlan;
+  const effectiveCopyCount = copyPlan.advanced ? effectiveCopySpecs.length : effectiveCopyDirs.length;
 
-  const effectiveZipAfter = zipAfter ?? config?.server.zip_after ?? false;
+  const effectiveZipAfter = zipAfter ?? server?.zip_after ?? false;
   const effectiveVerifyLaunch =
-    acceptEula && (verifyLaunch ?? config?.server.verify_launch ?? false);
+    acceptEula && (verifyLaunch ?? server?.verify_launch ?? false);
   // 开服检测默认关闭：它会真的跑一次服务端，属于「慢操作」，
   // 不该在用户没明确要求时拖慢每一次搭建
-  const effectiveCheckLaunch = checkLaunch ?? false;
+  const effectiveCheckLaunch = acceptEula && (checkLaunch ?? false);
 
   /* ── 逐步就绪判定 ── */
 
   const hasInstance = Boolean(clientInstance);
   const requiredJava = clientInstance?.required_java ?? null;
+  const javaRecommendation = requiredJava ?? (clientInstance?.game_version ? requiredJavaFor(clientInstance.game_version) : null);
   const selectedRuntime = javaRuntimes.find((j) => j.path === javaPath) ?? null;
   const selectedMajor = selectedRuntime?.major ?? null;
 
-  /**
-   * 选中的 Java 是否满足游戏版本要求。
-   *
-   * 两种情况刻意**不判为不满足**。
-   * - `required_java == null`：游戏版本没识别出来，没有依据可判；
-   * - `selectedMajor == null`：这是手填的 java.exe，还没拿到版本号
-   *   （`inspect_java` 失败时会出现）。宁可放行让后端在预检查阶段拒绝，
-   *   也不要拦下一个可能本来就没问题的实例。
-   */
-  const java32Bit = selectedRuntime?.arch === "32";
-  const javaMeetsRequirement = !java32Bit && (
-    requiredJava === null ||
-    selectedMajor === null ||
-    selectedMajor >= requiredJava);
-
-  /** 明确查到版本号、且低于要求 */
-  const javaTooLow = Boolean(
-    requiredJava !== null &&
-      selectedMajor !== null &&
-      selectedMajor < requiredJava,
-  );
-
-  const javaRisky = javaTooLow || java32Bit;
+  const { java32Bit, javaRisky } = buildJavaAssessment(requiredJava, selectedRuntime);
 
   const installationCapability = clientInstance?.loader_capabilities.auto_install;
   const loaderSupported = installationCapability === "supported";
+  const loader = clientInstance?.loader;
+  const gameVersion = clientInstance?.game_version?.trim() || null;
+  const loaderVersion = clientInstance?.loader_version?.trim() || null;
+  const installerMirror = server?.installer_mirror ?? true;
 
   /** 每个阻断原因一条，按优先级排列；空数组表示不阻。*/
-  const blockers: string[] = [];
-  if (clientInstance && !loaderSupported) {
-    blockers.push(
-      installationCapability === "unsupported-quilt"
-        ? t("build.loaderBlocked.quilt")
-        : t("build.loaderBlocked.unknown"),
-    );
-  }
-  // 逃生舱勾上后不再阻断，但 `accept_java_risk` 会随请求传给后端
-  if (!javaMeetsRequirement && !javaRiskAccepted) {
-    blockers.push(
-      java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
+  const blockers = buildEnvironmentBlockers(clientInstance, selectedRuntime, javaRiskAccepted).map((reason) => {
+    switch (reason) {
+      case "quilt": return t("build.loaderBlocked.quilt");
+      case "unknownLoader": return t("build.loaderBlocked.unknown");
+      case "java32": return t("build.java32Reason");
+      case "javaVersion": return t("build.javaBlockReason", {
         version: clientInstance?.game_version ?? t("build.gameVersionUnknown"),
         required: requiredJava ?? 0,
         major: selectedMajor ?? 0,
-      }),
-    );
-  }
+      });
+    }
+  });
 
   const [excludedOptionalScan, setExcludedOptionalScan] = useState<string | null>(null);
   const [acceptedScan, setAcceptedScan] = useState<string | null>(null);
@@ -532,55 +575,59 @@ export function Build() {
    * 所以这里把「扫过」加进 canBuild，并额外要求待确认项已处理
    * （处理干净或明确确认保留），见 `canGenerate`。
    */
-  const canBuild =
-    hasInstance &&
-    Boolean(javaPath) &&
-    hasClassification &&
-    canGenerate(flowInput) &&
-    !building &&
-    !importBusy &&
-    !applying &&
-    !pickingInstance &&
-    !javaLoading &&
-    blockers.length === 0 &&
-    buildTask.status !== "running" &&
-    buildTask.status !== "cancelling" &&
-    IN_TAURI;
+  const canBuild = canStartBuild({ flow: flowInput, building, importBusy, pickingInstance, javaLoading,
+    environmentBlocked: blockers.length > 0, status: buildStatus, desktop: IN_TAURI });
 
-  const buildIntentKey = JSON.stringify({
-    source: clientInstance?.root, javaPath, selectedMajor, copyDirs: effectiveCopyDirs,
-    worldName: currentWorld?.selected ?? null,
-    verifyLaunch: effectiveVerifyLaunch, checkLaunch: effectiveCheckLaunch,
-    zipAfter: effectiveZipAfter, zipOnly, serverIcon, acceptEula, javaRiskAccepted,
-    scanKey, selectedDir, acceptUnresolved, includeOptional, overrides: config?.overrides, jvm: config?.server.jvm,
-    properties: config?.server.properties,
-  });
+  const sourceRoot = clientInstance?.root;
+  const jvm = server?.jvm;
+  const properties = server?.properties;
+  const buildIntent = useMemo(() => {
+    const platform = loader && gameVersion ? { loader, gameVersion, loaderVersion } : undefined;
+    const request = sourceRoot && loader ? {
+      clientRoot: sourceRoot, javaPath, worldName: selectedWorldName,
+      copyDirs: effectiveCopyDirs, copySpecs: effectiveCopySpecs,
+      verifyLaunch: effectiveVerifyLaunch, checkLaunch: effectiveCheckLaunch,
+      zipAfter: effectiveZipAfter, zipOnly, serverIcon, acceptEula,
+      acceptJavaRisk: javaRisky && javaRiskAccepted, acceptUnresolved, includeOptional,
+    } satisfies Parameters<typeof startBuild>[0] : null;
+    const input = { platform, request, loader, loaderVersion, selectedMajor, javaRiskAccepted,
+      scanKey, selectedDir, overrides: savedOverrides, jvm, properties, installerMirror };
+    return { ...input, key: JSON.stringify(input) };
+  }, [sourceRoot, loader, gameVersion, loaderVersion, javaPath, selectedMajor,
+    effectiveCopyDirs, effectiveCopySpecs, selectedWorldName, effectiveVerifyLaunch, effectiveCheckLaunch,
+    effectiveZipAfter, zipOnly, serverIcon, acceptEula, javaRisky, javaRiskAccepted, scanKey, selectedDir,
+    acceptUnresolved, includeOptional, savedOverrides, jvm, properties, installerMirror]);
+  const buildIntentKey = buildIntent.key;
   const latestBuild = useRef({ key: buildIntentKey, canBuild });
   latestBuild.current = { key: buildIntentKey, canBuild };
   const currentPreflight = preflight?.intent === buildIntentKey && preflight.scan === result &&
-    preflight.overrides === config?.overrides ? preflight : null;
+    preflight.overrides === savedOverrides ? preflight : null;
+  const needsDependencyConfirmation = Boolean(currentPreflight?.report.findings.length);
   const requiredOptionalFiles = currentPreflight?.report.required_optional_files ?? [];
   useEffect(() => {
     preflightEpoch.current++;
     setPreflight(null);
     setDependencyConfirmed(false);
-  }, [buildIntentKey, result, config?.overrides, scanning, importBusy]);
+    setPreflightError(null);
+  }, [buildIntentKey, result, savedOverrides, scanning, importBusy]);
 
-  /* ── 步骤状。──
-     全部交给 `flow.ts` 算，页内不再自己维护一套「第几步」的判断。     两套判断并存时必然出现「进度条。2/5、卡片说。3 步」这种矛盾。*/
-
-  // 序号。FLOWS.build 的步骤一一对应
-  //   1 实例 · 2 分类 · 3 Java · 4 选项 · 5 生成
-  const states = stepStates("build", flowInput);
-  // 流程事实沿用纯函数；导航还必须在决策所在阶段完成风险确认。
+  const classificationReady = canGenerate(flowInput);
+  const javaReady = Boolean(javaPath) && !javaLoading && (!javaRisky || javaRiskAccepted);
   const reachableStep = !hasInstance
     ? 1
-    : !canGenerate(flowInput)
+    : !classificationReady
       ? 2
-      : !javaPath || javaLoading || (javaRisky && !javaRiskAccepted)
+      : !javaReady
         ? 3
         : 5;
   const currentStep = Math.min(activeStep ?? Math.min(reachableStep, 4), reachableStep);
+  const [reviewedIntent, setReviewedIntent] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (workspaceActive && currentStep === 5 && currentPreflight?.report.findings.length) {
+      preflightHeading.current?.focus();
+    }
+  }, [workspaceActive, currentStep, currentPreflight]);
 
   useEffect(() => {
     if (activeStep !== null && activeStep > reachableStep) {
@@ -590,7 +637,9 @@ export function Build() {
 
   const isExpanded = (n: number) => n === currentStep;
   function toggleStep(n: number) {
-    if (n >= 1 && n <= reachableStep) setActiveStep(n);
+    if (n < 1 || n > reachableStep) return;
+    if (n === 5) setReviewedIntent(buildIntentKey);
+    setActiveStep(n);
   }
   const stageTitles = [
     t("build.section.pick"),
@@ -599,16 +648,18 @@ export function Build() {
     t("build.section.options"),
     t("build.section.generate"),
   ];
+  const completed: Record<string, boolean> = {
+    instance: hasInstance,
+    classify: hasInstance && classificationReady,
+    java: hasInstance && classificationReady && javaReady,
+    options: reachableStep === 5 && (reviewedIntent === buildIntentKey || Boolean(buildResult)),
+    generate: reachableStep === 5 && Boolean(buildResult) && !buildResult?.launch_failed,
+  };
+  const nextIncomplete = FLOWS.build.steps.findIndex((step) => !completed[step.id]);
   const stageSteps = FLOWS.build.steps.map((step, index) => ({
     id: step.id,
     title: stageTitles[index]!,
-    state: (index + 1 > reachableStep
-      ? "pending"
-      : index + 1 < currentStep || (index < 3 && states[index] === "done")
-        ? "done"
-        : states[index] === "done" && buildResult
-          ? "done"
-          : "current") as StepState,
+    state: (completed[step.id] ? "done" : index === nextIncomplete ? "current" : "pending") as StepState,
   }));
   const stepClassify = stageSteps[1]!.state;
   const stepJava = stageSteps[2]!.state;
@@ -626,12 +677,19 @@ export function Build() {
             ? t("common.loading")
             : javaRisky && !javaRiskAccepted
               ? blockers[0] ?? t("build.needJava")
-               : t("build.workspace.stepHint");
+               : blockers[0] ?? (!IN_TAURI ? t("error.browserPreview")
+                 : importBusy || building || pickingInstance ? t("task.running")
+                   : t("build.workspace.stepHint"));
+
+  const footerHint = currentStep === 1 ? t("build.guide.instance")
+    : currentStep === 2 ? (scanning ? t("task.running") : t("build.guide.scan"))
+      : currentStep === 3 ? t("build.guide.java")
+        : currentStep === 4 ? t("build.guide.options") : undefined;
 
   /* ── 动作 ── */
 
   async function pickInstance() {
-    if (!IN_TAURI || building || importBusy || applying || pickingInstance || scanning) return;
+    if (!IN_TAURI || building || importBusy || pickingInstance || scanning) return;
     setPickingInstance(true);
     try {
       const picked = await open({ directory: true, multiple: false });
@@ -674,8 +732,7 @@ export function Build() {
 
   async function scanInstanceMods() {
     const current = useApp.getState();
-    if (!IN_TAURI || !current.clientInstance?.loader_capabilities.can_classify || current.scanning || current.clearingResult || current.building || current.importBusy ||
-        current.applyTask.status === "running" || current.applyTask.status === "cancelling" || pickingInstance) return;
+    if (!IN_TAURI || !current.clientInstance || current.scanning || current.clearingResult || current.building || current.importBusy || pickingInstance) return;
     setSelectedDir(modsDirOfInstanceRoot(current.clientInstance.root));
     setActiveStep(2);
     try {
@@ -703,22 +760,23 @@ export function Build() {
   }
 
   async function doBuild() {
-    if (!clientInstance || !canBuild || submittingBuild.current || pickingInstance) return;
+    const { key: intent, request, platform } = buildIntent;
+    if (!request || !canBuild || submittingBuild.current || pickingInstance) return;
     submittingBuild.current = true;
     setCheckingDependencies(true);
-    const source = clientInstance.root;
-    const selectedWorld = currentWorld?.selected ?? null;
-    const intent = buildIntentKey;
+    setPreflightError(null);
     const scan = result;
-    const overrides = config?.overrides;
+    const overrides = savedOverrides;
+    const instance = clientInstance;
     const epoch = preflightEpoch.current;
     const isCurrentIntent = () => {
       const current = useApp.getState();
       return mounted.current && preflightEpoch.current === epoch && latestBuild.current.canBuild && latestBuild.current.key === intent &&
-        current.clientInstance?.root === source && current.result === scan &&
-        current.config?.overrides === overrides && !current.scanning && !current.building && !current.importBusy &&
-        current.applyTask.status !== "running" && current.applyTask.status !== "cancelling" &&
-        current.javaPath === javaPath && (worldRef.current?.selected ?? null) === selectedWorld;
+        current.clientInstance === instance && current.selectedDir === buildIntent.selectedDir &&
+        current.result === scan &&
+        current.config?.overrides === overrides && current.config?.server === server &&
+        !current.scanning && !current.building && !current.importBusy && !current.javaLoading &&
+        current.javaPath === request.javaPath;
     };
     try {
       let dependencyToken: string | undefined;
@@ -727,7 +785,10 @@ export function Build() {
         if (!dependencyConfirmed) return;
         dependencyToken = previous.report.token;
       } else {
-        const report = await preflightDependencies(source, acceptUnresolved, includeOptional);
+        const report = await preflightDependencies(request.clientRoot, request.acceptUnresolved, request.includeOptional, platform).catch((error: unknown) => {
+          if (isCurrentIntent()) setPreflightError({ intent, detail: formatUserError(error) });
+          throw error;
+        });
         if (!isCurrentIntent()) return;
         setPreflight({ intent, scan, overrides, report });
         setDependencyConfirmed(false);
@@ -735,26 +796,10 @@ export function Build() {
         dependencyToken = report.token;
       }
       if (!isCurrentIntent()) return;
-      // 启动验证与开服检测都会真正启动服务端，结果应按本次请求解释。
-      builtVerifyRef.current = effectiveVerifyLaunch || effectiveCheckLaunch;
-      setDismissedDiagnosis(false);
+      setPreflight(null);
+      setDependencyConfirmed(false);
       setCheckingDependencies(false);
-      await startBuild({
-        clientRoot: source,
-        worldName: selectedWorld,
-        javaPath,
-        copyDirs: effectiveCopyDirs,
-        verifyLaunch: effectiveVerifyLaunch,
-        checkLaunch: effectiveCheckLaunch,
-        zipAfter: effectiveZipAfter,
-        zipOnly,
-        serverIcon,
-        acceptEula,
-        acceptJavaRisk: javaRisky && javaRiskAccepted,
-        acceptUnresolved,
-        includeOptional,
-        dependencyPreflightToken: dependencyToken,
-      });
+      await startBuild({ ...request, dependencyPreflightToken: dependencyToken });
     } catch (error) {
       if (isCurrentIntent()) reportActionError(error);
     } finally {
@@ -768,9 +813,11 @@ export function Build() {
   // 通过任务状态来判定「有没有东西要显示」，失败与进行中都要置顶
   // 原来失败原因落在长页面底部，用户看到的是「进度条消失、按钮又能点了」
   const taskVisible =
-    buildTask.status !== "idle" && buildTask.status !== "success";
+    buildStatus !== "idle" && buildStatus !== "success";
 
-  const buildFailed = buildTask.status === "failed";
+  const buildFailed = buildStatus === "failed";
+  const showTaskRetry = buildFailed && !buildResult && buildRetryable && canBuild &&
+    !checkingDependencies && !needsDependencyConfirmation;
 
   return (
     <BuildWorkspace
@@ -779,66 +826,21 @@ export function Build() {
       reachableStep={reachableStep}
       onSelect={toggleStep}
       blockedReason={navigationReason}
-      context={
-        <>
-          {clientInstance && (
-            <div className="space-y-2">
-              <p className="selectable break-all font-mono text-micro">{clientInstance.root}</p>
-              <p>{loaderLabel(clientInstance.loader)} · {clientInstance.game_version ?? t("build.gameVersionUnknown")}</p>
-            </div>
-          )}
-          <p>{t("build.workspace.sourceHint")}</p>
-          <p>{t("packImport.description")}</p>
-        </>
-      }
+      showFooter={hasInstance}
+      footerHint={footerHint}
+      nextLabel={needsDependencyConfirmation && currentStep < 5 ? t("dependency.review")
+        : currentStep === 4 ? t("build.nextGenerate") : undefined}
+      nextStep={needsDependencyConfirmation && currentStep < 5 ? 5 : undefined}
+      focusStageHeading={!needsDependencyConfirmation || currentStep === 5}
     >
         <PackDropHint />
-        <PackImportPanel />
-        {requiredOptionalFiles.length > 0 && (
-          <details className="build-inline-details text-meta">
-            <summary>{t("dependency.optionalRetained", { count: requiredOptionalFiles.length })}</summary>
-            <ul className="mt-2 space-y-1 break-all font-mono text-micro text-ink-muted">
-              {requiredOptionalFiles.map((name) => <li key={name}>{name}</li>)}
-            </ul>
-          </details>
-        )}
-        {currentPreflight && currentPreflight.report.findings.length > 0 && (
-          <DependencyPreflightPanel
-            report={currentPreflight.report}
-            confirmed={dependencyConfirmed}
-            disabled={!canBuild}
-            checking={checkingDependencies}
-            onConfirmChange={setDependencyConfirmed}
-            onContinue={() => void doBuild()}
-          />
-        )}
-        {/* ════顶部：构建结。/ 任务状态（不再藏在页面底部。════*/}
+        {/* 运行、失败与交付使用同一个可见反馈区。 */}
         <div ref={resultRef} className="build-status-stack scroll-mt-4">
-          {buildResult?.launch_failed && <LaunchRepairPanel result={buildResult} />}
-          {hasRepairHistory && <p className="text-meta text-ink-muted">{t("repair.initialResult")}</p>}
-          {/* 诊断页排在结果卡**之前**：开服检测失败时它是用户最该先看的东西。              而且它自带一份完整日志，比结果卡里那行路径有用得多。*/}
-          {buildResult?.diagnosis && !dismissedDiagnosis && (
-            <LaunchDiagnosisPanel
-              diagnosis={buildResult.diagnosis}
-              onOpenLog={() => {
-                if (buildResult.diagnosis?.log_path) {
-                  void openPathSafe(buildResult.diagnosis.log_path);
-                }
-              }}
-              onDismiss={() => setDismissedDiagnosis(true)}
-            />
-          )}
-
-          {buildResult && (
-            <LaunchAttemptsPanel
-              attempts={buildResult.launch_attempts ?? []}
-              onOpenPath={(path) => { void openPathSafe(path); }}
-            />
-          )}
           {buildResult && (
             <DonePanel
               result={buildResult}
-              verifyWasOn={builtVerifyRef.current ?? effectiveVerifyLaunch}
+              headingRef={resultHeading}
+              hasRepairHistory={hasRepairHistory}
               onOpenDir={() => void openPathSafe(buildResult.out_dir)}
               onOpenLog={() => {
                 if (buildResult.launch_log) void openPathSafe(buildResult.launch_log);
@@ -851,46 +853,24 @@ export function Build() {
               }}
             />
           )}
+          {buildResult?.launch_failed && <LaunchRepairPanel key={buildResult.run_id} result={buildResult} />}
+          {buildResult?.diagnosis && (
+            <BuildDiagnosisDetails key={`diagnosis-${buildResult.run_id}`} diagnosis={buildResult.diagnosis} onOpenLog={openPathSafe} />
+          )}
+          {!!buildResult?.launch_attempts?.length && (
+            <details className="build-inline-details text-meta" key={`attempts-${buildResult.run_id}`}>
+              <summary>{t("launchAttempts.title")}</summary>
+              <LaunchAttemptsPanel attempts={buildResult.launch_attempts} embedded onOpenPath={(path) => { void openPathSafe(path); }} />
+            </details>
+          )}
 
-          <条件区块 show={taskVisible && !repairBusy && !hasRepairHistory}>
-            <TaskBar
-              task={buildTask}
-              title={t("task.buildTitle")}
-              onCancel={
-                buildTask.status === "running" ? () => void cancelBuild() : undefined
-              }
-              onRetry={buildFailed && buildTask.retryable && canBuild ? doBuild : undefined}
-            />
-            {failureDir && !buildResult && (
-              <div className="build-phase-actions">
-                <Button size="sm" variant="ghost" icon={<FolderOpen size={12} aria-hidden />} onClick={() => void openPathSafe(failureDir)}>
-                  {t("build.openBatch")}
-                </Button>
-                {buildTask.logPath && (
-                  <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={() => void openPathSafe(buildTask.logPath!)}>
-                    {t("build.openInstallLog")}
-                  </Button>
-                )}
-              </div>
-            )}
+          <条件区块 show={taskVisible && !repairBusy && !hasRepairHistory && !buildResult}>
+            <BuildRunTask failureDir={failureDir} onRetry={showTaskRetry ? () => { toggleStep(5); void doBuild(); } : undefined} />
           </条件区块>
+          {building && buildStatus !== "running" && buildStatus !== "cancelling" && !repairBusy && (
+            <p className="build-stage-summary" role="status">{t("build.guide.finishing")}</p>
+          )}
         </div>
-
-        {/* 当前。Java 阻断时，把原因也提到顶部一份：用户在页面底部点按钮。            未必会回头看第二步的展开。*/}
-        {javaRisky && !javaRiskAccepted && (
-          <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
-            <p className="font-medium">
-              {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
-                version: clientInstance?.game_version ?? t("build.gameVersionUnknown"),
-                required: requiredJava ?? 0,
-                major: selectedMajor ?? 0,
-              })}
-            </p>
-            <p className="mt-1 text-micro">
-              {java32Bit ? t("build.java32Fix") : t("build.javaBlockFix", { required: requiredJava ?? 0 })}
-            </p>
-          </Callout>
-        )}
 
         {/* 探针 / Java 扫描 / 手动校验的失败。
             **必须放在折叠步骤之外**：这三类失败都写进同一个 buildError，
@@ -902,7 +882,7 @@ export function Build() {
             已经把同一句错误显示出来了，两处各画一遍会让用户以为
             出了两次错。这个 Callout 只负责「没有任务态可承载」的场景
             （预检查就失败、探测失败、手动 Java 校验失败）。 */}
-        {buildError && buildTask.status !== "failed" && (
+        {buildError && !buildFailed && (
           <Callout tone="danger" icon={<AlertTriangle size={12} aria-hidden />}>
             {buildError}
           </Callout>
@@ -915,65 +895,32 @@ export function Build() {
           title={t("build.section.pick")}
           state={hasInstance ? "done" : "current"}
         >
-          <div className="build-instance-selector" data-selected={hasInstance ? "true" : undefined}>
-            <div className="build-instance-art" aria-hidden="true">
-              <LauncherScene />
-            </div>
-            <div className="build-instance-copy">
-              <p className="build-instance-name">
-                {clientInstance
-                  ? clientInstance.root.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? clientInstance.root
-                  : t("build.dirPlaceholder")}
-              </p>
-              <p className="build-instance-description">{t("build.section.pickDesc")}</p>
-              {clientInstance && (
-                <div
-                  aria-label={t("build.workspace.directoryLabel")}
-                  title={clientInstance.root}
-                  className="build-workspace-directory"
-                >
-                  <FolderOpen size={14} aria-hidden="true" />
-                  <span className="selectable font-mono">{clientInstance.root}</span>
-                </div>
-              )}
+          <WorkspaceEntry empty={!hasInstance}>
+            <div className="build-instance-actions">
+              {!hasInstance && <p id={instanceHintId} className="build-stage-summary">{t("build.workspace.chooseHint")}</p>}
               <Button
-                variant="primary"
-                icon={<FolderOpen size={14} aria-hidden />}
+                variant={hasInstance ? "secondary" : "primary"}
+                size={hasInstance ? "md" : "lg"}
+                icon={<FolderOpen size={16} aria-hidden />}
                 loading={pickingInstance}
-                disabled={!IN_TAURI || building || scanning || importBusy || applying || pickingInstance}
+                aria-busy={pickingInstance}
+                aria-describedby={hasInstance ? undefined : instanceHintId}
+                disabled={!IN_TAURI || building || scanning || importBusy || pickingInstance}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
                 onClick={() => void pickInstance()}
               >
                 {t("build.workspace.browse")}
               </Button>
             </div>
-          </div>
-          {/* 错误统一在页面顶部显示，这里不再重复一份：
-              同一。buildError 渲染两遍，用户会以为出了两次错。*/}
           {clientInstance && (
             <>
-              <dl className="build-instance-facts">
-                <div>
-                  <dt>{t("build.kv.loader")}</dt>
-                  <dd>
-                    {loaderLabel(clientInstance.loader)}
-                    {clientInstance.loader_version && <span className="font-mono"> {clientInstance.loader_version}</span>}
-                  </dd>
-                </div>
-                <div>
-                  <dt>{t("build.kv.gameVersion")}</dt>
-                  <dd className="font-mono">{clientInstance.game_version ?? t("build.gameVersionUnknown")}</dd>
-                </div>
-                <div>
-                  <dt>{t("build.kv.modCount")}</dt>
-                  <dd>{t("build.kv.modCountValue", { count: clientInstance.mods_count })}</dd>
-                </div>
+              <dl className="build-result-facts build-instance-facts">
+                <ResultFact label={t("build.workspace.directoryLabel")} value={clientInstance.root} mono wide />
+                <ResultFact label={t("build.kv.loader")} value={[loaderLabel(clientInstance.loader), clientInstance.loader_version].filter(Boolean).join(" ")} />
+                <ResultFact label={t("build.kv.gameVersion")} value={clientInstance.game_version ?? t("build.gameVersionUnknown")} mono />
+                 <ResultFact label={t("build.kv.modCount")} value={clientInstance.mods_count === null ? t("dependency.unknown") : t("build.kv.modCountValue", { count: clientInstance.mods_count })} />
                 {clientInstance.required_java && (
-                  <div>
-                    <dt>{t("build.kv.requiredJava")}</dt>
-                    <dd><span className="font-mono">Java {clientInstance.required_java}</span></dd>
-                    <dd className="build-instance-fact-hint">{t("build.javaFromVersion")}</dd>
-                  </div>
+                  <ResultFact label={t("build.kv.requiredJava")} value={`Java ${clientInstance.required_java}`} mono />
                 )}
               </dl>
 
@@ -1006,7 +953,18 @@ export function Build() {
               )}
             </>
           )}
+          </WorkspaceEntry>
         </StepShell>
+
+        <details className="build-instance-source-details" hidden={currentStep !== 1 && !importBusy && !importFailed}
+          open={importExpanded || importBusy} onToggle={(event) => setImportExpanded(event.currentTarget.open)}>
+          <summary className="build-guide-disclosure" aria-disabled={importBusy || undefined} onClick={(event) => { if (importBusy) event.preventDefault(); }}>
+            <Package size={14} aria-hidden />
+            {t("packImport.title")}
+            <ChevronDown className="build-guide-chevron" size={14} aria-hidden />
+          </summary>
+          <PackImportPanel embedded />
+        </details>
 
         {/* ════实例切换提示（第 7.2 节） ════*/}
         {clientSwitched && clientInstance && (
@@ -1057,21 +1015,20 @@ export function Build() {
               ) : undefined
             }
           >
-            <div className="build-phase-row build-phase-block">
-              <div className="min-w-0 flex-1">
-                <p className="text-micro leading-relaxed text-ink-muted">
+            <div className="build-phase-row build-workflow-panel">
+              <div className="build-phase-copy">
+                <p className="text-body leading-relaxed text-ink">
                   {t("build.section.classifyDesc")}
                 </p>
-                <p className="mt-1 break-all font-mono text-micro text-ink-faint">
+                <p className="build-stage-summary selectable font-mono">
                   {t("build.classify.dirHint", { dir: modsDirOfInstanceRoot(clientInstance!.root) })}
                 </p>
               </div>
               <Button
-                size="sm"
-                variant={instanceResult ? "ghost" : "primary"}
-                icon={<ScanPlay size={12} aria-hidden />}
+                variant={hasClassification || scanning || (selectedInstanceMods && retryableScan) ? "secondary" : "primary"}
+                icon={<ScanPlay size={14} aria-hidden />}
                 loading={scanning && selectedInstanceMods}
-                disabled={scanning || clearingResult || building || importBusy || applying || pickingInstance || !IN_TAURI}
+                disabled={scanning || clearingResult || building || importBusy || pickingInstance || !IN_TAURI}
                 disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
                 onClick={() => void scanInstanceMods()}
               >
@@ -1080,7 +1037,7 @@ export function Build() {
             </div>
 
             {selectedInstanceMods && (
-              <BuildScanTask onRetry={!scanning && !clearingResult && !building && !pickingInstance && IN_TAURI ? () => void scanInstanceMods() : undefined} />
+              <BuildScanTask onRetry={!scanning && !clearingResult && !building && !importBusy && !pickingInstance && IN_TAURI ? () => void scanInstanceMods() : undefined} />
             )}
 
             {result && !scanning && !hasClassification && (
@@ -1096,7 +1053,7 @@ export function Build() {
             )}
 
             {hasClassification && !scanning && (instanceResult?.summary.server_optional ?? 0) > 0 && (
-              <div className="px-4 py-2.5">
+              <div className="build-workflow-panel">
                 <Checkbox checked={includeOptional} onChange={(keep) => setExcludedOptionalScan(keep ? null : scanKey)}
                   disabled={building} label={t("build.classify.includeOptional", { count: instanceResult?.summary.server_optional ?? 0 })}
                   hint={t("build.classify.optionalHint")} />
@@ -1104,12 +1061,11 @@ export function Build() {
             )}
 
             {hasClassification && instanceResult && !scanning && instanceResult.summary.unresolved > 0 && (
-              <div className="space-y-2 px-4 py-2.5">
-                <p className="text-micro leading-relaxed text-ink-faint">
-                  {t("build.classify.pendingNote", { count: instanceResult.summary.unresolved })}
-                </p>
+              <div className="build-stage-priority" data-tone={!acceptUnresolved ? "warning" : undefined}>
+                <p className="build-stage-summary">{t("build.classify.pendingNote", { count: instanceResult.summary.unresolved })}</p>
                 <Checkbox
                   checked={acceptUnresolved}
+                  disabled={building || importBusy}
                   onChange={(accepted) => setAcceptedScan(accepted ? scanKey : null)}
                   label={t("build.classify.acceptUnresolved", { count: instanceResult.summary.unresolved })}
                   hint={t("build.classify.acceptUnresolvedHint")}
@@ -1145,16 +1101,19 @@ export function Build() {
               ) : undefined
             }
           >
-            {/* 说明行：一句说。+ 重新扫描。两者同属一行，不各自占一。*/}
-            <div className="build-phase-row build-phase-block">
-              <p className="text-micro leading-relaxed text-ink-muted">
+            {javaRecommendation !== null && <div className="build-stage-priority build-java-recommendation">
+              <p className="font-semibold text-ink">{t("build.javaRecommended", { major: javaRecommendation })}</p>
+              <p className="build-stage-summary">{t("build.javaRecommendedHint", { version: gameVersion ?? t("build.gameVersionUnknown") })}</p>
+            </div>}
+            <div className="build-phase-row build-java-toolbar">
+              <p className="text-body leading-relaxed text-ink-muted">
                 {t("build.section.javaDesc")}
               </p>
               <Button
-                size="sm"
-                variant="ghost"
+                variant="secondary"
                 icon={<RotateCcw size={12} aria-hidden />}
                 loading={javaLoading}
+                disabled={javaLoading || building}
                 onClick={() => void findJava(true)}
               >
                 {t("build.rescanJava")}
@@ -1162,8 +1121,8 @@ export function Build() {
             </div>
 
             {javaRuntimes.length === 0 && !javaLoading && (
-              <div className="px-4 py-2.5">
-                <p className="text-meta text-ink-muted">
+              <div className="build-workflow-panel">
+                <p className="text-body font-semibold text-ink">
                   {t("build.noJava")}
                 </p>
                 <p className="mt-0.5 text-micro leading-relaxed text-ink-faint">
@@ -1171,12 +1130,6 @@ export function Build() {
                 </p>
               </div>
             )}
-
-            {/* 先摆要求，再列候选：用户需要知道「要几」才看得。                「哪个合适」。放在列表之前，视线顺序就是决策顺序。*/}
-            <JavaVersionTable
-              gameVersion={clientInstance?.game_version ?? null}
-              selectedMajor={selectedMajor}
-            />
 
             {/*
               ── Java 选项：卡片里的行，单选 ──
@@ -1186,15 +1139,17 @@ export function Build() {
               `<input type="radio">`，整行可点、可 Tab、可空格。
               原来每一项还套一层 `Card`，于是「模块卡 → 小卡 → 每项一张卡」三层框。
             */}
+            {javaRuntimes.length > 0 && <ul className="build-java-runtimes" aria-label={t("build.section.java")}>
             {javaRuntimes.map((j) => {
               const exact = j.arch !== "32" && requiredJava !== null && j.major === requiredJava;
               const tooLow = requiredJava !== null && j.major < requiredJava;
               const above = j.arch !== "32" && requiredJava !== null && j.major > requiredJava;
 
               return (
-                <div key={j.path} className="px-4 py-2.5">
+                <li key={j.path} data-selected={javaPath === j.path || undefined}>
                   <Radio
                     checked={javaPath === j.path}
+                    disabled={building}
                     onChange={() => {
                       // 低版本也允许点选：用户可能有意为之（本机只装了这一个）。
                       // 选中后立刻在下方显示阻断提示 + 逃生舱。
@@ -1234,15 +1189,16 @@ export function Build() {
                       </span>
                     }
                   />
-                </div>
+                </li>
               );
             })}
+            </ul>}
 
-            <div className="build-phase-row build-phase-block">
+            <div className="build-phase-row build-java-manual">
               <Button
-                size="sm"
-                variant="ghost"
+                variant={javaPath || javaLoading ? "secondary" : "primary"}
                 icon={<FolderOpen size={12} aria-hidden />}
+                disabled={!IN_TAURI || building || javaLoading}
                 onClick={pickJava}
               >
                 {t("build.pickJavaManually")}
@@ -1256,8 +1212,7 @@ export function Build() {
 
             {/* 选中低版本：阻断原因 + 逃生舱。两者各占一行，不再套小卡片 */}
             {javaRisky && (
-              <>
-                <div className="px-4 py-2.5">
+              <div className="build-risk-group">
                   <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
                     <p className="font-medium">
                       {java32Bit ? t("build.java32Reason") : t("build.javaBlockReason", {
@@ -1272,18 +1227,18 @@ export function Build() {
                       {java32Bit ? t("build.java32Fix") : t("build.javaBlockFix", { required: requiredJava ?? 0 })}
                     </p>
                   </Callout>
-                </div>
-
-                <div className="px-4 py-2.5">
+                <div className="build-risk-confirmation">
                   <Checkbox
                     checked={javaRiskAccepted}
+                    disabled={building}
                     onChange={setJavaRiskAccepted}
                     label={t("build.javaOverride.toggle")}
                     hint={t("build.javaOverride.hint")}
                   />
                 </div>
-              </>
+              </div>
             )}
+            <JavaVersionTable required={javaRecommendation} selectedMajor={selectedMajor} />
           </StepShell>
         )}
 
@@ -1294,11 +1249,11 @@ export function Build() {
             isOpen={isExpanded(4)}
             title={t("build.section.options")}
             state={stepDirs}
-            summary={
+            summary={copyPlan.advanced ? undefined : (
               <SummaryLine>
-                {t("build.summary.dirs", { count: effectiveCopyDirs.length })}
+                {t("build.summary.dirs", { count: effectiveCopyCount })}
               </SummaryLine>
-            }
+            )}
             lockedReason={t("build.locked.needJava")}
           >
             {!javaPath ? (
@@ -1308,25 +1263,50 @@ export function Build() {
                 </Callout>
               </div>
             ) : (
-              <div className="build-option-group build-phase-block">
+              <BuildOptionGroup title={t("build.options.copyGroup")}>
+                {copyPlan.advanced ? <>
+                <p className="text-meta text-ink-muted">{t("build.copySpecs.hint")}</p>
+                <div className="build-phase-row build-copy-toolbar">
+                  <div className="build-phase-actions">
+                    <Button size="sm" variant="secondary" onClick={() => setCopySelection(null)}>{t("build.dirs.selectAll")}</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setCopySelection({ mode: "none" })}>{t("build.dirs.clearAll")}</Button>
+                  </div>
+                  <span className="text-meta tabular-nums">{t("build.copySpecs.count", { count: effectiveCopyCount })}</span>
+                </div>
+                <ul className="build-copy-rules">
+                  {copyPlan.rules.map(({ key, spec, selected, blocked }) => (
+                    <li key={key} data-selected={selected || undefined}>
+                      <Checkbox checked={selected} disabled={Boolean(blocked)}
+                        label={describeCopyRoute(spec)}
+                        hint={describeCopyFilters(spec)}
+                        onChange={(checked) => {
+                          const keys = copySpecKeys ?? copyPlan.rules.map((rule) => rule.key);
+                          const values = checked ? Array.from(new Set([...keys, key])) : keys.filter((value) => value !== key);
+                          setCopySelection(values.length ? { mode: "specs", values } : { mode: "none" });
+                        }} />
+                      {blocked && <p className="mt-1 text-meta text-ink-muted">{t(blocked === "world" ? "build.copySpecs.worldBlocked" : "build.copySpecs.managedBlocked")}</p>}
+                    </li>
+                  ))}
+                </ul>
+                </> : <>
                 <p className="text-meta leading-relaxed text-ink-muted">
                   {t("build.section.dirsDesc")}
                 </p>
 
                 {/* 全。/ 全部不。+ 计数。全部不选是**明确的选择**。                    不能把它当成「还没动过」而回落到推荐项。*/}
-                <div className="build-phase-row">
+                <div className="build-phase-row build-copy-toolbar">
                   <div className="build-phase-actions">
                     <Button
                       size="sm"
-                      variant="ghost"
-                      onClick={() => setCopyDirs(knownDirs)}
+                      variant="secondary"
+                      onClick={() => setCopySelection({ mode: "dirs", values: knownDirs })}
                     >
                       {t("build.dirs.selectAll")}
                     </Button>
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => setCopyDirs([])}
+                      onClick={() => setCopySelection({ mode: "none" })}
                     >
                       {t("build.dirs.clearAll")}
                     </Button>
@@ -1341,20 +1321,17 @@ export function Build() {
 
                 <div className="build-directory-grid">
                   {clientInstance.dirs.map((d) => (
-                    <div key={d.name} className="min-w-0 py-2">
+                    <div key={d.name} data-selected={effectiveCopyDirs.includes(d.name) || undefined}>
                       <Checkbox
                         checked={effectiveCopyDirs.includes(d.name)}
                         disabled={d.loader_managed || isModsDir(d.name) || (currentWorld?.selected != null && d.name.toLowerCase() === "saves")}
-                        onChange={(v) =>
-                          setCopyDirs(
-                            v
-                              ? [...requestedCopyDirs, d.name]
-                              : requestedCopyDirs.filter((x) => x !== d.name),
-                          )
-                        }
+                        onChange={(v) => {
+                          const values = v ? [...requestedCopyDirs, d.name] : requestedCopyDirs.filter((x) => x !== d.name);
+                          setCopySelection(values.length ? { mode: "dirs", values } : { mode: "none" });
+                        }}
                         label={
                           <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="break-all font-mono">{d.name}</span>
+                              <span className="min-w-0 wrap-anywhere font-mono">{d.name}</span>
                             {isModsDir(d.name) ? (
                               <Badge>{t("build.dirs.modsHandled")}</Badge>
                             ) : CLIENT_DIRS.has(d.name.toLowerCase()) ? (
@@ -1392,10 +1369,11 @@ export function Build() {
                     {t("build.modsNotNeeded")}
                   </Callout>
                 </div>
-              </div>
+                </>}
+              </BuildOptionGroup>
             )}
 
-            <div className="build-phase-row build-phase-block">
+            <div className="build-phase-row build-workflow-panel">
               <div className="build-phase-copy">
                 <label htmlFor="build-world" className="block text-body font-medium text-ink">
                   {t("build.world.label")}
@@ -1445,7 +1423,7 @@ export function Build() {
 
             {/* 服务端图标：可选。不选就不生成——刻意不内置默认图，
                 因为作者没选图标说明他不在乎，塞一张无关的默认图反而误导。*/}
-            <div className="build-phase-block build-phase-row">
+            <div className="build-workflow-panel build-phase-row">
               <div className="build-phase-copy">
                 <p className="text-body font-medium text-ink">
                     {t("build.serverIcon")}
@@ -1459,7 +1437,7 @@ export function Build() {
               <div className="build-phase-actions">
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
                   icon={<FolderOpen size={12} aria-hidden />}
                   onClick={() => void pickIcon()}
                 >
@@ -1483,7 +1461,8 @@ export function Build() {
               </div>
             </div>
 
-            <div className="build-phase-block build-switch-list">
+            <BuildOptionGroup title={t("build.options.outputGroup")}>
+              <div className="build-switch-list">
               <SwitchField
                 label={t("build.zipAfter")}
                 hint={t("build.zipAfterHint")}
@@ -1499,6 +1478,10 @@ export function Build() {
                 onChange={setZipOnly}
                 last
               />
+              </div>
+            </BuildOptionGroup>
+            <BuildOptionGroup title={t("build.options.launchGroup")}>
+              <div className="build-switch-list">
               <SwitchField
                 label={t("build.acceptEula")}
                 hint={t("build.acceptEulaHint")}
@@ -1541,18 +1524,16 @@ export function Build() {
               <p className="build-stage-summary">
                 {t("build.optionOrderHint")}
               </p>
-            </div>
-            <div className="build-phase-block">
+              </div>
+            </BuildOptionGroup>
+            <div className="build-embedded-settings">
               <ServerSettings />
-            </div>
-            <div className="build-phase-actions build-phase-block">
-              <Button variant="primary" onClick={() => toggleStep(5)}>{t("build.nextGenerate")}</Button>
             </div>
           </StepShell>
         )}
 
         {/* ════执行。════            与步骤卡一样带左侧留白（`pl-9`），让「开始搭建」按钮与上面。            步骤轴对齐——它是这条路径的终点，不该突然缩回左边。            本身不套卡片：按钮本身就是最强的视觉元素，再包一层框反而弱化它。*/}
-        {hasInstance && (
+        {clientInstance && (
           <StepShell
             n={5}
             isOpen={isExpanded(5)}
@@ -1560,98 +1541,111 @@ export function Build() {
             state={stepGenerate}
             summary={<SummaryLine>{t("build.section.outDesc")}</SummaryLine>}
           >
-          <div className="space-y-2 px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              {!repairBusy && (buildTask.status === "running" || buildTask.status === "cancelling") ? (
-                <Button
-                  variant="danger"
-                  size="lg"
-                  icon={<Square size={12} aria-hidden />}
-                  // 取消中不允许再点：重复发取消指令没有意义，
-                  // 而且会让用户以为「点了没反应」
-                  disabled={buildTask.status === "cancelling"}
-                  onClick={() => void cancelBuild()}
-                >
-                  {buildTask.status === "cancelling"
-                    ? t("task.cancelling")
-                    : t("build.stop")}
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="lg"
-                  icon={<Server size={14} aria-hidden />}
-                  disabled={!canBuild || checkingDependencies}
-                  loading={checkingDependencies}
-                  disabledReason={navigationReason}
-                  onClick={() => void doBuild()}
-                >
-                  {t("build.start")}
-                </Button>
-              )}
-
-              {/* 。「重试」只。*失败**时出现。                  原来条件。`buildResult &&`，而成功与失败都会留下 buildResult。                  于是刚构建成功，按钮旁边又冒出一个「重试」——用户在成功。                  看到建议他重来的按钮，只会怀疑「是不是没成功」                  失败态的重试本来就在 TaskBar 里有一份，这里只是顺手补一。                  大按钮，不改变语义。*/}
-              {buildResult && buildTask.status === "failed" && !hasRepairHistory && (
-                <Button
-                  size="lg"
-                  variant="secondary"
-                  icon={<RotateCcw size={14} aria-hidden />}
-                  disabled={!canBuild || checkingDependencies}
-                  loading={checkingDependencies}
-                  disabledReason={navigationReason}
-                  onClick={() => void doBuild()}
-                >
-                  {t("task.retry")}
-                </Button>
-              )}
-
-              {/* 不能构建时，按钮旁必须写清楚差什么、下一步做什。*/}
-              {!canBuild &&
-                buildTask.status !== "running" &&
-                buildTask.status !== "cancelling" && (
-                  <span className="text-micro leading-relaxed text-ink-faint">
-                    {blockers.length > 0
-                      ? blockers[0]
-                      : scanning
-                        ? t("task.running")
-                        : !hasClassification
-                          ? t("build.classify.needScan")
-                          : !canGenerate(flowInput)
-                            ? t("build.classify.needReview")
-                            : !javaPath
-                              ? t("build.needJava")
-               : ""}
-                  </span>
+          <div className="build-execution-stack">
+            <section aria-label={t("build.plan.title")} className="build-plan build-option-group">
+              <h3 className="build-group-title">{t("build.plan.title")}</h3>
+              <dl className="build-result-facts build-plan-facts">
+                <ResultFact label={t("build.kv.gameVersion")} value={gameVersion ?? t("build.gameVersionUnknown")} />
+                <ResultFact label={t("build.kv.loader")} value={t("build.plan.loaderVersion", {
+                  loader: loaderLabel(clientInstance.loader), version: loaderVersion ?? t("build.plan.resolveAtInstall"),
+                })} />
+                <ResultFact label="Java" value={selectedRuntime ? t("build.plan.javaVersion", { version: selectedRuntime.version }) : javaPath || t("build.needJava")} />
+                {hasClassification && instanceResult && (
+                  <>
+                    <ResultFact label={t("build.plan.requiredMods")} value={t("build.plan.modCount", { count: instanceResult.summary.both_sides })} />
+                    <ResultFact label={t("build.plan.optionalMods")} value={includeOptional
+                      ? t("build.plan.modCount", { count: instanceResult.summary.server_optional ?? 0 })
+                      : t("build.plan.optionalByDependency")} />
+                    <ResultFact label={t("build.plan.pendingMods")} value={t("build.plan.modCount", { count: acceptUnresolved ? instanceResult.summary.unresolved : 0 })} />
+                    {currentPreflight && <ResultFact label={t("build.plan.checkedCandidates")} value={t("build.plan.modCount", { count: currentPreflight.report.checked_mods })} />}
+                  </>
                 )}
-            </div>
+                <ResultFact label={t("build.plan.output")} value={zipOnly ? t("build.plan.zipOnly") : effectiveZipAfter ? t("build.plan.directoryAndZip") : t("build.plan.directory")} />
+                <ResultFact label={t("build.plan.download")} value={installerMirror ? t("build.plan.mirrorFirst") : t("build.plan.officialOnly")} />
+                <ResultFact label={t("build.plan.launch")} value={effectiveVerifyLaunch || effectiveCheckLaunch
+                  ? t(effectiveCheckLaunch && effectiveVerifyLaunch ? "build.plan.verifyAndCheck" : effectiveCheckLaunch ? "build.checkLaunch" : "build.verifyLaunch")
+                   : t("build.plan.willNotLaunch")} />
+              </dl>
+              {(effectiveVerifyLaunch || effectiveCheckLaunch) && <Callout tone="warning">{t("build.plan.usesFormalListening")}</Callout>}
+              <details className="build-inline-details text-meta">
+                <summary>{t("build.plan.more")}</summary>
+                <dl className="build-result-facts">
+                  <ResultFact label={t("build.plan.javaPath")} value={javaPath || t("build.needJava")} mono wide />
+                   <ResultFact label={t(copyPlan.advanced ? "build.copySpecs.title" : "build.plan.copyDirs")}
+                     value={copyPlan.advanced && effectiveCopyCount > 0
+                       ? t("build.copySpecs.count", { count: effectiveCopyCount })
+                       : effectiveCopyDirs.join("、") || t("build.plan.noCopyDirs")} wide />
+                  <ResultFact label={t("build.world.label")} value={currentWorld?.selected ?? t("build.world.none")} />
+                  <ResultFact label={t("build.plan.eula")} value={acceptEula ? t("build.plan.writeEula") : t("build.plan.noEula")} />
+                  <ResultFact label={t("build.plan.icon")} value={serverIcon || t("build.plan.noIcon")} />
+                   {jvm && <ResultFact label={t("build.plan.heap")} value={t("build.plan.heapRange", { min: jvm.xms, max: jvm.xmx })} />}
+                   {properties && <ResultFact label={t("build.plan.port")} value={String(properties.port)} />}
+                 </dl>
+                 {copyPlan.rules.some((rule) => rule.selected || rule.blocked) && <ul className="mt-2 space-y-1 break-all text-meta text-ink-muted" aria-label={t("build.copySpecs.title")}>
+                   {copyPlan.rules.filter((rule) => rule.selected || rule.blocked).map(({ key, spec, blocked }) => <li key={key}>
+                     <span className="font-medium text-ink">{describeCopyRoute(spec)}</span>{" · "}{describeCopyFilters(spec)}
+                     {blocked && <p>{t(blocked === "world" ? "build.copySpecs.worldBlocked" : "build.copySpecs.managedBlocked")}</p>}
+                   </li>)}
+                 </ul>}
+              </details>
+              {requiredOptionalFiles.length > 0 && (
+                <details className="build-inline-details text-meta">
+                  <summary>{t("dependency.optionalRetained", { count: requiredOptionalFiles.length })}</summary>
+                  <ul className="mt-2 space-y-1 break-all font-mono text-micro text-ink-muted">
+                    {requiredOptionalFiles.map((name) => <li key={name}>{name}</li>)}
+                  </ul>
+                </details>
+              )}
+            </section>
 
-            {/* 阻断原因的完整版（含可执行路径）放在按钮下方。                上面的单行只是「差什么。*/}
-            {blockers.length > 0 && (
-              <div className="space-y-1.5">
-                {blockers.map((b, i) => (
-                  <Callout
-                    key={i}
-                    tone="warning"
-                    icon={<AlertTriangle size={12} aria-hidden />}
-                  >
-                    {b}
-                  </Callout>
-                ))}
+            {needsDependencyConfirmation && currentPreflight && !building && (
+              <DependencyPreflightPanel
+                key={currentPreflight.report.token}
+                report={currentPreflight.report}
+                confirmed={dependencyConfirmed}
+                disabled={!canBuild}
+                checking={checkingDependencies}
+                onConfirmChange={setDependencyConfirmed}
+                onContinue={() => void doBuild()}
+                headingRef={preflightHeading}
+              />
+            )}
+
+            {!needsDependencyConfirmation && !building && !showTaskRetry && (
+              <div className="build-stage-priority build-submit-panel" data-tone={!canBuild || preflightError?.intent === buildIntentKey ? "warning" : undefined}>
+                {(checkingDependencies || preflightError?.intent === buildIntentKey || !canBuild || !buildResult) && <div className="build-submit-copy">
+                {currentStep === 5 && checkingDependencies && (
+                <p role="status" className="build-stage-summary">{t("build.guide.checkingDependencies")}</p>
+                )}
+                {preflightError?.intent === buildIntentKey && (
+                  <p role="alert" className="build-stage-summary text-danger">
+                    {t("build.guide.preflightError", { detail: preflightError.detail })}
+                  </p>
+                )}
+                {!checkingDependencies && <p className="build-stage-summary">
+                  {!canBuild ? navigationReason : !buildResult ? t("build.guide.generate") : null}
+                </p>}
+                </div>}
+                <Button
+                  variant={buildResult ? "secondary" : "primary"}
+                  size="lg"
+                  icon={buildResult ? <RotateCcw size={14} aria-hidden /> : <Server size={14} aria-hidden />}
+                  disabled={!canBuild || checkingDependencies}
+                  loading={checkingDependencies}
+                  disabledReason={navigationReason}
+                  onClick={() => void doBuild()}
+                >
+                  {t(buildResult ? "build.guide.rebuild" : "build.start")}
+                </Button>
               </div>
             )}
 
-            {/* 加载器不支持时明确说「按钮为什么灰」，
-                而不是让用户对着一个灰按钮。*/}
-            {!loaderSupported && clientInstance && (
-              <p className="text-micro text-ink-faint">
-                {t("build.loaderBlocked.action")}
-              </p>
-            )}
-
-            {buildResult && (
-              <p className="text-micro leading-relaxed text-ink-faint">
-                {t("build.doneHint")}
-              </p>
+            {workspaceActive && currentStep === 5 && loader && gameVersion && loaderSupported && IN_TAURI && !building && (
+              <details className="build-inline-details text-meta" key={JSON.stringify([clientInstance.root, loader, gameVersion, loaderVersion])}>
+                <summary>{t("build.guide.network")}</summary>
+                <InstallNetworkCheck loader={loader} gameVersion={gameVersion} loaderVersion={loaderVersion}
+                  disabled={importBusy || checkingDependencies} />
+              </details>
             )}
           </div>
           </StepShell>
@@ -1663,31 +1657,47 @@ export function Build() {
 
 /* ───────────────────────── 构建完成 ───────────────────────── */
 
-/**
- * 完成区。
- *
- * 放在页面顶部：原来它在长页面最底下，用户点完「开始生成」进度条消失，
- * 得往下滚才知道到底成没成。现在结果永远在视野最上方。
- */
+function BuildDiagnosisDetails({ diagnosis, onOpenLog }: {
+  diagnosis: LaunchDiagnosis;
+  onOpenLog: (path: string) => Promise<boolean>;
+}) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const summary = useRef<HTMLElement>(null);
+  return (
+    <details ref={details} className="build-inline-details build-diagnosis-disclosure text-meta">
+      <summary ref={summary}>{t("diag.openDiagnosis")}</summary>
+      <LaunchDiagnosisPanel
+        diagnosis={diagnosis}
+        onOpenLog={() => { if (diagnosis.log_path) void onOpenLog(diagnosis.log_path); }}
+        onDismiss={() => {
+          if (details.current) details.current.open = false;
+          summary.current?.focus();
+        }}
+      />
+    </details>
+  );
+}
+
+/** 首先呈现本次产物与验证结论，排障细节可按需展开。 */
 function DonePanel({
   result,
-  verifyWasOn,
+  headingRef,
+  hasRepairHistory,
   onOpenDir,
   onOpenLog,
   onOpenInstallLog,
   onOpenZip,
 }: {
   result: BuildResult;
-  /** 构建时是否开启了启动验证（不是表单当前值） */
-  verifyWasOn: boolean;
+  headingRef: React.Ref<HTMLHeadingElement>;
+  hasRepairHistory: boolean;
   onOpenDir: () => void;
   onOpenLog: () => void;
   onOpenInstallLog: () => void;
   onOpenZip: () => void;
 }) {
-  // 四种状态要能分开，不能只有「已验证 / 未验证」两档：
-  // 没开验证和开了但失败，用户的下一步动作完全不同
-  const launchWasAttempted = verifyWasOn || result.launch_failed || Boolean(result.launch_log);
+  // 结果只依赖本次回执，不受工作区表单调整影响。
+  const launchWasAttempted = result.launch_failed || Boolean(result.launch_log || result.launch_attempts?.length);
   const launchTone = result.launch_verified
     ? "keep"
     : launchWasAttempted
@@ -1700,13 +1710,17 @@ function DonePanel({
       : t("build.launchVerifiedSkipped");
 
   return (
-    <section className="build-finish" aria-label={t("build.section.done")}>
+    <section className="build-finish" data-launch={launchTone} aria-label={t("build.section.done")}>
       <header className="build-phase-heading">
         <div className="build-finish-heading build-phase-heading-main">
-          <CheckCircle2 size={18} className="shrink-0 text-keep" aria-hidden />
+          {result.launch_failed
+            ? <AlertTriangle size={18} className="shrink-0 text-unsure" aria-hidden />
+            : <CheckCircle2 size={18} className="shrink-0 text-keep" aria-hidden />}
           <div className="min-w-0">
-            <h2 className="text-title font-semibold text-ink">{t("build.doneTitle")}</h2>
-            <p className="build-stage-summary">{t("build.doneSubtitle")}</p>
+            <h2 ref={headingRef} tabIndex={-1} className="text-title font-semibold text-ink">{t("build.doneTitle")}</h2>
+            {result.launch_failed && <p className="build-stage-summary">{t("build.guide.launchFailed")}</p>}
+            {result.launch_failed && result.diagnosis && <p className="build-stage-summary">{result.diagnosis.summary}</p>}
+            {hasRepairHistory && <p className="build-stage-summary">{t("repair.initialResult")}</p>}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">
@@ -1715,80 +1729,75 @@ function DonePanel({
         </div>
       </header>
 
-      <dl className="build-result-facts">
-        <ResultFact label={t("build.kv.outDir")} value={result.out_dir} mono wide />
-        <ResultFact label={t("build.kv.copiedMods")} value={t("build.copiedModsValue", { count: result.copied_mods })} />
-        <ResultFact label={t("build.kv.copiedConfigs")} value={t("build.copiedConfigsValue", { count: result.copied_configs })} />
-        {result.included_unresolved != null && (
-          <ResultFact label={t("build.kv.pendingPolicy")} value={result.included_unresolved === 0
-            ? t("build.pendingNone") : t("build.pendingIncluded", { count: result.included_unresolved })} />
-        )}
-        {result.launch_log && <ResultFact label={t("build.kv.launchLog")} value={result.launch_log} mono wide />}
-        {result.zip_path && <ResultFact label={t("build.kv.zip")} value={result.zip_path} mono wide />}
-      </dl>
-
-      {/* 验证失败要单独说一句：它不是「没验证」，而是「试了但没起来。*/}
-      {!result.launch_verified && launchWasAttempted && result.launch_log && (
-        <div className="build-phase-block">
-          <Callout tone="warning" icon={<AlertTriangle size={12} aria-hidden />}>
-            <p>{t("build.launchVerifiedFailed")}</p>
-            <p className="mt-1 font-mono text-micro break-all">
-              {result.launch_log}
-            </p>
-          </Callout>
-        </div>
-      )}
-
-      {result.warnings.length > 0 && (
-        <div className="build-phase-block space-y-1">
-          {result.warnings.map((w, i) => (
-            <p
-              key={i}
-              className="flex items-start gap-1.5 text-micro leading-relaxed text-unsure"
-            >
-              <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
-              <span className="min-w-0">{w}</span>
-            </p>
-          ))}
-        </div>
-      )}
-
-      <div className="build-phase-actions build-phase-block">
+      <div className="build-phase-actions build-finish-actions">
         <Button
           size="sm"
+          variant={result.zip_path || result.launch_failed ? "secondary" : "primary"}
           icon={<FolderOpen size={12} aria-hidden />}
           onClick={onOpenDir}
         >
           {t("build.openDir")}
         </Button>
-        {result.install_log && (
-          <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={onOpenInstallLog}>
-            {t("build.openInstallLog")}
-          </Button>
-        )}
-        {result.launch_log && (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<FileText size={12} aria-hidden />}
-            onClick={onOpenLog}
-          >
-            {t("build.openLaunchLog")}
-          </Button>
-        )}
         {result.zip_path && (
           <Button
             size="sm"
-            variant="ghost"
+            variant={result.launch_failed ? "secondary" : "primary"}
             icon={<Package size={12} aria-hidden />}
             onClick={onOpenZip}
           >
             {t("build.openZip")}
           </Button>
         )}
+        {result.launch_log && (
+          <Button
+            size="sm"
+            variant={result.launch_failed ? "secondary" : "ghost"}
+            icon={<FileText size={12} aria-hidden />}
+            onClick={onOpenLog}
+          >
+            {t("build.openLaunchLog")}
+          </Button>
+        )}
+        {result.install_log && (
+          <Button size="sm" variant="ghost" icon={<FileText size={12} aria-hidden />} onClick={onOpenInstallLog}>
+            {t("build.openInstallLog")}
+          </Button>
+        )}
       </div>
+      <dl className="build-result-facts build-finish-facts">
+        <ResultFact label={t("build.kv.copiedMods")} value={t("build.copiedModsValue", { count: result.copied_mods })} />
+        <ResultFact label={t("build.kv.copiedConfigs")} value={t("build.copiedConfigsValue", { count: result.copied_configs })} />
+        {result.included_unresolved != null && (
+          <ResultFact label={t("build.kv.pendingPolicy")} value={result.included_unresolved === 0
+            ? t("build.pendingNone") : t("build.pendingIncluded", { count: result.included_unresolved })} />
+        )}
+        <ResultFact label={t("build.kv.outDir")} value={result.out_dir} mono wide />
+        {result.zip_path && <ResultFact label={t("build.kv.zip")} value={result.zip_path} mono wide />}
+        {result.launch_log && <ResultFact label={t("build.kv.launchLog")} value={result.launch_log} mono wide />}
+      </dl>
+      {result.warnings.length > 0 && (
+        <ul className="build-phase-block space-y-1">
+          {result.warnings.map((warning, index) => (
+            <li key={`${index}:${warning}`} className="flex items-start gap-1.5 text-meta leading-relaxed text-unsure">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
+              <span className="min-w-0 wrap-anywhere">{warning}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
+}
+
+function describeCopyRoute(spec: CopySpec): string {
+  return t("build.copySpecs.route", { source: spec.source || t("build.copySpecs.root"),
+    target: spec.destination.trim() || spec.source || t("build.copySpecs.root") });
+}
+
+function describeCopyFilters(spec: CopySpec): string {
+  return t("build.copySpecs.filters", { include: spec.include.map((item) => JSON.stringify(item)).join("、") || t("build.copySpecs.all"),
+    exclude: spec.exclude.map((item) => JSON.stringify(item)).join("、") || t("build.copySpecs.none"),
+    scope: t(spec.recursive ? "build.copySpecs.recursive" : "build.copySpecs.topOnly") });
 }
 
 function ResultFact({ label, value, mono, wide }: { label: string; value: string; mono?: boolean; wide?: boolean }) {

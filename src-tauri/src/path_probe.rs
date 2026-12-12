@@ -114,30 +114,47 @@ pub(crate) fn validate_empty_server_output(path: &Path) -> Result<(), String> {
     }
 }
 
-fn inspect_dir(path: &Path) -> Result<(bool, bool), String> {
-    let entries =
-        std::fs::read_dir(path).map_err(|e| format!("无法读取目录 {}：{e}", path.display()))?;
-    let mut jar = false;
-    let mut uncertain = false;
-    for entry in entries.take(257) {
-        match entry {
-            Ok(entry) => {
-                if entry
-                    .path()
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-                    && entry.file_type().is_ok_and(|t| t.is_file())
-                {
-                    jar = true;
-                }
-                if jar {
-                    break;
-                }
-            }
-            Err(_) => uncertain = true,
+const MOD_DIRECTORY_SAMPLE: usize = 257;
+
+#[derive(Debug, PartialEq, Eq)]
+enum JarPresence {
+    Found,
+    Absent,
+    Unknown,
+}
+
+fn sample_jar_entries<T>(
+    mut entries: impl Iterator<Item = std::io::Result<T>>,
+    mut is_jar: impl FnMut(T) -> std::io::Result<bool>,
+) -> JarPresence {
+    let mut unreadable = false;
+    for entry in entries.by_ref().take(MOD_DIRECTORY_SAMPLE) {
+        match entry.and_then(&mut is_jar) {
+            Ok(true) => return JarPresence::Found,
+            Ok(false) => {}
+            Err(_) => unreadable = true,
         }
     }
-    Ok((jar, uncertain))
+    if unreadable || entries.next().is_some() {
+        JarPresence::Unknown
+    } else {
+        JarPresence::Absent
+    }
+}
+
+fn inspect_dir(path: &Path) -> Result<JarPresence, String> {
+    let entries =
+        std::fs::read_dir(path).map_err(|e| format!("无法读取目录 {}：{e}", path.display()))?;
+    Ok(sample_jar_entries(entries, |entry| {
+        if !Path::new(&entry.file_name())
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+        {
+            return Ok(false);
+        }
+        let meta = entry.metadata()?;
+        Ok(meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta))
+    }))
 }
 
 fn probe(path: &str, kind: &str, source: Option<&str>) -> PathProbe {
@@ -217,16 +234,27 @@ fn probe_inner(path: &str, kind: &str, source: Option<&str>) -> PathProbe {
             if !meta.is_dir() {
                 return response("error", "请选择目录。", None);
             }
-            let (has_jar, uncertain) = match inspect_dir(path) {
+            let presence = match inspect_dir(path) {
                 Ok(v) => v,
                 Err(e) => return response("error", e, None),
             };
             let mods = path.join("mods");
             if kind == "mods" {
-                if has_jar {
-                    return response("ok", "目录中发现模组文件。", None);
+                match presence {
+                    JarPresence::Found => return response("ok", "目录中发现模组文件。", None),
+                    JarPresence::Unknown => {
+                        return response(
+                            "warning",
+                            "快速检查未能核对全部目录条目，无法确定是否有模组文件。确认位置正确后可继续完整扫描。",
+                            None,
+                        );
+                    }
+                    JarPresence::Absent => {}
                 }
-                if mods.is_dir() && inspect_dir(&mods).is_ok_and(|(jar, _)| jar) {
+                if std::fs::symlink_metadata(&mods).is_ok_and(|meta| {
+                    meta.is_dir() && !crate::path_safety::is_link_or_reparse(&meta)
+                }) && inspect_dir(&mods).is_ok_and(|v| v == JarPresence::Found)
+                {
                     return response(
                         "warning",
                         "当前目录未发现模组文件，子目录 mods 中发现模组。",
@@ -235,18 +263,14 @@ fn probe_inner(path: &str, kind: &str, source: Option<&str>) -> PathProbe {
                 }
                 return response(
                     "warning",
-                    if uncertain {
-                        "目录部分条目无法读取，请确认所选位置。"
-                    } else {
-                        "未在当前目录发现模组文件；可检查启动器具体实例游戏目录下的 mods 文件夹，也可继续使用当前目录。"
-                    },
+                    "未在当前目录发现模组文件；可检查启动器具体实例游戏目录下的 mods 文件夹，也可继续使用当前目录。",
                     None,
                 );
             }
             if mods.is_dir() {
                 return response("ok", "发现客户端实例的 mods 目录。", None);
             }
-            if has_jar
+            if presence == JarPresence::Found
                 && path
                     .file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("mods"))
@@ -370,6 +394,28 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         TestRoot(dir)
     }
+    #[test]
+    fn 模组抽样区分穷尽上限和读取错误() {
+        let sample =
+            |len, jar| sample_jar_entries((0..len).map(Ok), |index| Ok(Some(index) == jar));
+        assert_eq!(sample(0, None), JarPresence::Absent);
+        assert_eq!(sample(MOD_DIRECTORY_SAMPLE, None), JarPresence::Absent);
+        assert_eq!(
+            sample(MOD_DIRECTORY_SAMPLE, Some(MOD_DIRECTORY_SAMPLE - 1)),
+            JarPresence::Found
+        );
+        assert_eq!(
+            sample(MOD_DIRECTORY_SAMPLE + 1, Some(MOD_DIRECTORY_SAMPLE)),
+            JarPresence::Unknown
+        );
+        assert_eq!(
+            sample_jar_entries([Ok(())].into_iter(), |()| Err(std::io::Error::other(
+                "属性读取失败"
+            ))),
+            JarPresence::Unknown
+        );
+    }
+
     #[test]
     fn 实例根能建议模组子目录且空目录只警告() {
         let dir = root();

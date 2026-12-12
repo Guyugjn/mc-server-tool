@@ -19,21 +19,24 @@ const PRIORITY_LABELS = {
 function SourceConcurrency({ source }: { source: SourceView }) {
   const configured = useApp((s) => s.config?.sources.find((item) => item.id === source.id)?.concurrency);
   const patchConfig = useApp((s) => s.patchConfig);
-  const value = configured == null ? source.concurrency : Math.min(12, Math.max(1, configured));
+  const { concurrency_min: min, concurrency_max: max } = source;
+  const value = configured == null
+    ? source.concurrency
+    : Math.min(max, Math.max(min, configured));
   const [draft, setDraft] = useState(String(value));
   const [invalid, setInvalid] = useState(false);
 
   useEffect(() => {
     setDraft(String(value));
     setInvalid(false);
-  }, [value]);
+  }, [value, min, max]);
 
   function commit() {
-    if (!/^\d+$/.test(draft) || Number(draft) < 1 || Number(draft) > 12) {
+    const next = Number(draft);
+    if (!/^\d+$/.test(draft) || next < min || next > max) {
       setInvalid(true);
       return;
     }
-    const next = Number(draft);
     setInvalid(false);
     setDraft(String(next));
     if (next === value) return;
@@ -52,8 +55,8 @@ function SourceConcurrency({ source }: { source: SourceView }) {
         <Input
           type="number"
           inputMode="numeric"
-          min={1}
-          max={12}
+          min={min}
+          max={max}
           step={1}
           dense
           wrapperClassName="w-16 flex-none"
@@ -71,7 +74,7 @@ function SourceConcurrency({ source }: { source: SourceView }) {
           }}
         />
       </div>
-      {invalid && <span id={errorId} role="alert" className="text-micro text-unsure">{t("src.concurrencyInvalid")}</span>}
+      {invalid && <span id={errorId} role="alert" className="text-micro text-unsure">{t("src.concurrencyInvalid", { min, max })}</span>}
     </div>
   );
 }
@@ -105,11 +108,7 @@ export function SourcesSettings() {
         ) : sources.map((s) => (
           <div
             key={s.id}
-            className={clsx(
-              "settings-row",
-              // 关闭的来源压暗一点：一眼能看出「这一条这次不会被访问」
-              !s.enabled && "opacity-70",
-            )}
+            className="settings-row"
           >
             {/* 整块可点：热区从 38×22 扩大到左半屏，与 SwitchField 的行为一致 */}
             <button
@@ -163,7 +162,7 @@ export function SourcesSettings() {
               <span className="settings-description block">{s.note}</span>
             </button>
 
-            <div className="settings-controls">
+            <div className="settings-controls sources-action">
               {!s.local && <SourceConcurrency source={s} />}
               <Switch
                 checked={s.enabled}
@@ -175,11 +174,10 @@ export function SourcesSettings() {
             </div>
           </div>
         ))}
+        {!loading && <p className="settings-block text-meta leading-relaxed">{t("src.concurrencyHint")}</p>}
       </SettingGroup>
 
-      {sources.some((source) => source.id === "curseforge") && <CurseForgeCredentials />}
-
-      <p className="text-micro leading-relaxed text-ink-faint">{t("src.concurrencyHint")}</p>
+      {sources.some((source) => source.id === "curseforge") && <div className="settings-credentials"><CurseForgeCredentials /></div>}
 
       {enabled.length === 0 && (
         <Callout tone="warning">{t("src.noneEnabled")}</Callout>

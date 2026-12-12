@@ -3,13 +3,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, RwLock, RwLockReadGuard,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 use triage_core::fingerprint::fingerprint;
 
 mod database;
@@ -61,45 +58,120 @@ impl CacheKey {
 struct Entry {
     value: String,
     inserted: Instant,
+    /// 插入顺序号；`CacheState::order` 用它做 O(log n) 淘汰。
+    seq: u64,
+}
+
+impl Entry {
+    fn new(value: String) -> Self {
+        Self {
+            value,
+            inserted: Instant::now(),
+            seq: 0,
+        }
+    }
 }
 
 const MAX_MEMORY_ENTRIES: usize = 512;
 const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+/// 内存缓存的过期清理间隔：读/写只检查自己那一项，整表清理按这个周期做。
+const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_DISK_ENTRIES: usize = 2048;
 const MAX_DISK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WRITE_BATCH_ENTRIES: usize = 32;
+const MAX_WRITE_BATCH_BYTES: usize = 12 * 1024 * 1024;
+const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(3);
 
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<CacheKey, Entry>,
+    /// 插入顺序索引：seq → key。淘汰取最旧是 O(log n)，不必遍历整表找最小。
+    order: std::collections::BTreeMap<u64, CacheKey>,
+    /// 已缓存的字节总数，增删时增量维护（原来每次 insert 都整表求和）。
+    total_bytes: usize,
+    next_seq: u64,
+    /// 上次整表清理时间；`None` 表示还没清过。
+    swept_at: Option<Instant>,
     stats: CacheStats,
     generation: u64,
 }
 
 impl CacheState {
+    fn over_capacity(&self, extra: usize) -> bool {
+        self.entries.len() >= MAX_MEMORY_ENTRIES || self.total_bytes + extra > MAX_MEMORY_BYTES
+    }
+
+    fn drop_key(&mut self, key: &CacheKey) -> Option<Entry> {
+        let removed = self.entries.remove(key)?;
+        self.order.remove(&removed.seq);
+        self.total_bytes = self.total_bytes.saturating_sub(removed.value.len());
+        Some(removed)
+    }
+
+    /// 按实际内容校正计数与顺序索引（测试会直接改 `entries`，这里自愈）。
+    fn reconcile(&mut self) {
+        self.total_bytes = self.entries.values().map(|entry| entry.value.len()).sum();
+        let stale: Vec<u64> = self
+            .order
+            .iter()
+            .filter(|(_, key)| !self.entries.contains_key(*key))
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in stale {
+            self.order.remove(&seq);
+        }
+    }
+
+    /// 整表过期清理；按 `MEMORY_SWEEP_INTERVAL` 限频，读写路径不再全表扫。
+    fn sweep_expired(&mut self, ttl: Duration) {
+        if self
+            .swept_at
+            .is_some_and(|at| at.elapsed() < MEMORY_SWEEP_INTERVAL)
+        {
+            return;
+        }
+        self.swept_at = Some(Instant::now());
+        let expired: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.inserted.elapsed() > ttl)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.drop_key(&key);
+        }
+        self.reconcile();
+    }
+
     fn insert(&mut self, key: CacheKey, entry: Entry, ttl: Duration) {
-        self.entries
-            .retain(|_, value| value.inserted.elapsed() <= ttl);
-        self.entries.remove(&key);
+        self.sweep_expired(ttl);
         if entry.value.len() > MAX_ENTRY_BYTES {
             return;
         }
-        let mut bytes = self.entries.values().map(|e| e.value.len()).sum::<usize>();
-        while self.entries.len() >= MAX_MEMORY_ENTRIES
-            || bytes + entry.value.len() > MAX_MEMORY_BYTES
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.inserted)
-                .map(|(key, _)| key.clone())
-            else {
+        self.drop_key(&key);
+        let bytes = entry.value.len();
+        while self.over_capacity(bytes) {
+            let mut victim = self.order.pop_first().map(|(_, key)| key);
+            if victim.is_none() {
+                // 顺序索引耗尽（例如测试直接插入）：按实际内容重算后兜底扫描。
+                self.reconcile();
+                victim = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted)
+                    .map(|(key, _)| key.clone());
+            }
+            let Some(victim) = victim else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                bytes -= removed.value.len();
-            }
+            self.drop_key(&victim);
         }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let entry = Entry { seq, ..entry };
+        self.total_bytes += bytes;
+        self.order.insert(seq, key.clone());
         self.entries.insert(key, entry);
     }
 }
@@ -108,11 +180,91 @@ impl CacheState {
 struct DiskState {
     prepared: bool,
     store: Option<database::Store>,
+    #[cfg(test)]
+    write_commits: usize,
+}
+
+struct PendingWrite {
+    key: CacheKey,
+    value: String,
+    generation: u64,
+    done: oneshot::Sender<()>,
+}
+
+struct BatchEntries {
+    writes: Vec<PendingWrite>,
+    bytes: usize,
+}
+
+struct PendingBatch {
+    entries: std::sync::Mutex<Option<BatchEntries>>,
+    ready: Notify,
+}
+
+impl PendingBatch {
+    fn new(first: PendingWrite) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Some(BatchEntries {
+                bytes: first.value.len(),
+                writes: vec![first],
+            })),
+            ready: Notify::new(),
+        }
+    }
+
+    /// 返回本批不能接纳的条目；调用方等待下一批，不丢弃成功查询。
+    fn try_push(&self, write: PendingWrite) -> Option<PendingWrite> {
+        let mut pending = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(batch) = pending.as_mut() else {
+            return Some(write);
+        };
+        if batch.writes.len() >= MAX_WRITE_BATCH_ENTRIES
+            || batch.bytes + write.value.len() > MAX_WRITE_BATCH_BYTES
+        {
+            self.ready.notify_one();
+            return Some(write);
+        }
+        batch.bytes += write.value.len();
+        batch.writes.push(write);
+        if batch.writes.len() == MAX_WRITE_BATCH_ENTRIES || batch.bytes == MAX_WRITE_BATCH_BYTES {
+            self.ready.notify_one();
+        }
+        None
+    }
+
+    async fn collect(&self) -> Vec<PendingWrite> {
+        tokio::select! {
+            () = self.ready.notified() => {},
+            () = tokio::time::sleep(WRITE_BATCH_WINDOW) => {},
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map_or_else(Vec::new, |batch| batch.writes)
+    }
+}
+
+/// 按磁盘操作的对外顺序编组：读取、失效与清除封口，后来的写入另开一批。
+#[derive(Default)]
+struct DiskOrder {
+    open: Option<Weak<PendingBatch>>,
+}
+
+impl DiskOrder {
+    fn seal(&mut self) {
+        if let Some(batch) = self.open.take().and_then(|batch| batch.upgrade()) {
+            batch.ready.notify_one();
+        }
+    }
 }
 
 struct DiskLocation {
     path: PathBuf,
-    unavailable: AtomicBool,
+    failure: std::sync::Mutex<Option<CacheDiskFailure>>,
 }
 
 impl DiskLocation {
@@ -120,7 +272,6 @@ impl DiskLocation {
         if !disk.prepared {
             disk.store = database::Store::prepare(&self.path, ttl)?;
             disk.prepared = true;
-            self.unavailable.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -131,17 +282,14 @@ impl DiskLocation {
         ttl: Duration,
         create: bool,
     ) -> Option<&'a mut database::Store> {
-        if let Err(error) = self.prepare(disk, ttl) {
-            self.note_failure(&error);
+        if self.prepare(disk, ttl).is_err() {
+            self.note_prepare_failure();
             return None;
         }
         if disk.store.is_none() {
             match database::Store::open(&self.path, create) {
-                Ok(store) => {
-                    disk.store = store;
-                    self.unavailable.store(false, Ordering::Release);
-                }
-                Err(error) => self.note_failure(&error),
+                Ok(store) => disk.store = store,
+                Err(_) => self.note_prepare_failure(),
             }
         }
         disk.store.as_mut()
@@ -152,14 +300,15 @@ impl DiskLocation {
         disk: &mut DiskState,
         ttl: Duration,
     ) -> Result<(), database::Error> {
+        let verify_commit = self.failure().is_some();
         // 没有句柄时重新核验现状：原来不存在的目录可能已经出现，也可能变得不可写。
         let result = if let Some(store) = disk.store.as_mut() {
-            store.verify_writable()
+            store.verify_writable(verify_commit)
         } else {
             (|| {
                 let store = database::Store::prepare_writable(&self.path, ttl)?;
-                if let Some(store) = store {
-                    store.verify_writable()?;
+                if let Some(mut store) = store {
+                    store.verify_writable(verify_commit)?;
                     disk.store = Some(store);
                 }
                 Ok(())
@@ -168,17 +317,56 @@ impl DiskLocation {
         match result {
             Ok(()) => {
                 disk.prepared = true;
-                self.unavailable.store(false, Ordering::Release);
+                self.note_recovery();
             }
-            Err(ref error) => self.note_failure(error),
+            Err(_) => self.note_prepare_failure(),
         }
         result
     }
 
-    fn note_failure(&self, error: &database::Error) {
-        if !self.unavailable.swap(true, Ordering::AcqRel) {
-            tracing::warn!(dir = %self.path.display(), %error, "查询缓存磁盘暂不可用，暂用内存缓存");
+    fn note_prepare_failure(&self) {
+        self.note_failure(
+            "准备缓存目录",
+            "磁盘缓存不可用，已暂用内存缓存。请检查权限和可用空间。",
+        );
+    }
+
+    fn note_failure(&self, stage: &'static str, detail: &'static str) {
+        let mut failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = failure.is_none();
+        if changed {
+            *failure = Some(CacheDiskFailure {
+                stage,
+                detail,
+                at: SystemTime::now(),
+            });
         }
+        drop(failure);
+        if changed {
+            tracing::warn!(stage, "查询缓存磁盘暂不可用，已暂用内存缓存");
+        }
+    }
+
+    fn note_recovery(&self) {
+        if self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+        {
+            tracing::info!("查询缓存磁盘已恢复");
+        }
+    }
+
+    fn failure(&self) -> Option<CacheDiskFailure> {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -188,6 +376,7 @@ impl DiskLocation {
 pub struct Cache {
     state: Arc<Mutex<CacheState>>,
     disk: Arc<Mutex<DiskState>>,
+    disk_order: Arc<Mutex<DiskOrder>>,
     ttl: Arc<RwLock<Duration>>,
     disk_dir: Option<Arc<DiskLocation>>,
 }
@@ -196,6 +385,14 @@ pub struct Cache {
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
+}
+
+/// 磁盘降级的首次故障；只含固定诊断文案和时间，不携带底层错误或查询数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheDiskFailure {
+    pub stage: &'static str,
+    pub detail: &'static str,
+    pub at: SystemTime,
 }
 
 /// 查询缓存的物理文件数和文件长度总和，不含判定记忆或内存条目。
@@ -242,6 +439,7 @@ impl Cache {
         Self {
             state: Arc::new(Mutex::new(CacheState::default())),
             disk: Arc::new(Mutex::new(DiskState::default())),
+            disk_order: Arc::new(Mutex::new(DiskOrder::default())),
             ttl: Arc::new(RwLock::new(ttl)),
             disk_dir: None,
         }
@@ -267,10 +465,16 @@ impl Cache {
         Self {
             disk_dir: Some(Arc::new(DiskLocation {
                 path: dir.into(),
-                unavailable: AtomicBool::new(false),
+                failure: std::sync::Mutex::new(None),
             })),
             ..Self::new(ttl)
         }
+    }
+
+    async fn lock_disk_ordered(&self) -> OwnedMutexGuard<DiskState> {
+        let mut order = self.disk_order.lock().await;
+        order.seal();
+        self.disk.clone().lock_owned().await
     }
 
     /// 在阻塞池准备并验证磁盘缓存、迁移有效旧件；必要时建目录，但不创建空库。
@@ -279,7 +483,7 @@ impl Cache {
         let Some(dir) = self.disk_dir.clone() else {
             return Ok(());
         };
-        let mut disk = self.disk.clone().lock_owned().await;
+        let mut disk = self.lock_disk_ordered().await;
         let policy = Arc::clone(&self.ttl);
         tokio::task::spawn_blocking(move || {
             let ttl = read_ttl(&policy);
@@ -300,17 +504,21 @@ impl Cache {
         let generation = {
             let mut state = self.state.lock().await;
             let ttl = read_ttl(&self.ttl);
-            state
+            // 只检查被访问的这一项；整表过期清理交给限频的 sweep。
+            let fresh = state
                 .entries
-                .retain(|_, value| value.inserted.elapsed() <= *ttl);
-            if let Some(value) = state.entries.get(key).map(|e| e.value.clone()) {
+                .get(key)
+                .is_some_and(|entry| entry.inserted.elapsed() <= *ttl);
+            if fresh {
+                let value = state.entries.get(key).map(|entry| entry.value.clone());
                 state.stats.hits += 1;
-                return Some(value);
+                return value;
             }
+            state.drop_key(key);
             state.generation
         };
         let entry = if let Some(dir) = &self.disk_dir {
-            let mut disk = self.disk.clone().lock_owned().await;
+            let mut disk = self.lock_disk_ordered().await;
             let digest = key.digest();
             let dir = Arc::clone(dir);
             let policy = Arc::clone(&self.ttl);
@@ -364,7 +572,7 @@ impl Cache {
         expected: &str,
         generation: u64,
     ) {
-        let mut disk = self.disk.clone().lock_owned().await;
+        let mut disk = self.lock_disk_ordered().await;
         {
             let mut state = self.state.lock().await;
             if state.generation != generation
@@ -375,7 +583,7 @@ impl Cache {
             {
                 return;
             }
-            state.entries.remove(key);
+            state.drop_key(key);
         }
         let Some(dir) = &self.disk_dir else {
             return;
@@ -395,6 +603,7 @@ impl Cache {
         .await;
     }
 
+    /// 发布内存条目；配置磁盘时，等待所属批次完成一次尽力写入。
     pub async fn put(&self, key: CacheKey, value: String) {
         let generation = self.generation().await;
         self.put_if_current(key, value, generation).await;
@@ -405,38 +614,104 @@ impl Cache {
         if value.len() > MAX_ENTRY_BYTES {
             return;
         }
-        let mut disk = self.disk.clone().lock_owned().await;
-        {
+        let Some(dir) = self.disk_dir.clone() else {
+            let _disk = self.disk.lock().await;
             let mut state = self.state.lock().await;
-            if state.generation != generation {
-                return;
+            if state.generation == generation {
+                state.insert(key, Entry::new(value), *read_ttl(&self.ttl));
             }
-            let ttl = read_ttl(&self.ttl);
-            state.insert(
-                key.clone(),
-                Entry {
-                    value: value.clone(),
-                    inserted: Instant::now(),
-                },
-                *ttl,
-            );
-        }
-        let Some(dir) = &self.disk_dir else {
             return;
         };
-        let digest = key.digest();
-        let dir = Arc::clone(dir);
+        let (done, finished) = oneshot::channel();
+        let write = PendingWrite {
+            key,
+            value,
+            generation,
+            done,
+        };
+        let worker = {
+            let mut order = self.disk_order.clone().lock_owned().await;
+            let write = match order.open.as_ref().and_then(Weak::upgrade) {
+                Some(batch) => batch.try_push(write),
+                None => Some(write),
+            };
+            if let Some(write) = write {
+                let batch = Arc::new(PendingBatch::new(write));
+                order.open = Some(Arc::downgrade(&batch));
+                let cache = self.clone();
+                Some(tokio::spawn(async move {
+                    // 持有编组锁直至取得磁盘锁；清除和失效不能越过先入队的批次。
+                    let disk = cache.disk.clone().lock_owned().await;
+                    drop(order);
+                    cache.write_batch(dir, disk, batch.collect().await).await;
+                }))
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = worker
+            && let Err(error) = worker.await
+        {
+            tracing::warn!(%error, "查询缓存批写任务异常");
+        }
+        let _ = finished.await;
+    }
+
+    async fn write_batch(
+        &self,
+        dir: Arc<DiskLocation>,
+        mut disk: OwnedMutexGuard<DiskState>,
+        mut writes: Vec<PendingWrite>,
+    ) {
+        {
+            let mut state = self.state.lock().await;
+            writes.retain(|write| write.generation == state.generation && !write.done.is_closed());
+            let ttl = read_ttl(&self.ttl);
+            for write in &writes {
+                state.insert(write.key.clone(), Entry::new(write.value.clone()), *ttl);
+            }
+        }
+        if writes.is_empty() {
+            return;
+        }
         let policy = Arc::clone(&self.ttl);
-        // 拥有型磁盘锁随任务移动；内存锁不跨磁盘 IO。
-        let _ = tokio::task::spawn_blocking(move || {
+        // 拥有型磁盘锁随任务移动；响应取消也不会让清除越过进行中的事务。
+        let status = dir.clone();
+        if tokio::task::spawn_blocking(move || {
             let ttl = read_ttl(&policy);
-            if let Some(store) = dir.store(&mut disk, *ttl, true)
-                && let Err(error) = store.put(digest, &value, *ttl, SystemTime::now())
-            {
-                tracing::debug!(%error, "查询缓存写入失败");
+            if let Some(store) = dir.store(&mut disk, *ttl, true) {
+                let rows = writes
+                    .iter()
+                    .map(|write| (write.key.digest(), write.value.as_str(), SystemTime::now()));
+                match store.put_batch(rows, *ttl) {
+                    Ok(()) => {
+                        dir.note_recovery();
+                        #[cfg(test)]
+                        {
+                            disk.write_commits += 1;
+                        }
+                        tracing::trace!(entries = writes.len(), "查询缓存批写已提交");
+                    }
+                    Err(_) => {
+                        dir.note_failure(
+                            "写入磁盘缓存",
+                            "磁盘缓存写入失败，已暂用内存缓存。请检查可用空间或关闭其他程序副本。",
+                        );
+                    }
+                }
+            }
+            for write in writes {
+                let _ = write.done.send(());
             }
         })
-        .await;
+        .await
+        .is_err()
+        {
+            status.note_failure(
+                "写入磁盘缓存",
+                "磁盘缓存写入任务异常，已暂用内存缓存。请检查可用空间或关闭其他程序副本。",
+            );
+        }
     }
 
     pub async fn stats(&self) -> CacheStats {
@@ -446,7 +721,7 @@ impl Cache {
     /// 同时清空内存和磁盘、重置统计，并使此前捕获的网络请求代次失效。
     /// 不删除子目录或非缓存文件；磁盘失败通过报告显式交给上层处理。
     pub async fn clear(&self) -> CacheClearReport {
-        let mut disk = self.disk.clone().lock_owned().await;
+        let mut disk = self.lock_disk_ordered().await;
         let report = {
             let mut state = self.state.lock().await;
             state.generation = state.generation.wrapping_add(1);
@@ -455,6 +730,8 @@ impl Cache {
                 ..CacheClearReport::default()
             };
             state.entries.clear();
+            state.order.clear();
+            state.total_bytes = 0;
             state.stats = CacheStats::default();
             report
         };
@@ -491,9 +768,7 @@ impl Cache {
     pub async fn len(&self) -> usize {
         let mut state = self.state.lock().await;
         let ttl = read_ttl(&self.ttl);
-        state
-            .entries
-            .retain(|_, value| value.inserted.elapsed() <= *ttl);
+        state.sweep_expired(*ttl);
         state.entries.len()
     }
 
@@ -501,11 +776,16 @@ impl Cache {
         self.len().await == 0
     }
 
+    /// 读取共享缓存的持久化降级状态，不等待磁盘任务，也不触发磁盘探测。
+    pub fn disk_failure(&self) -> Option<CacheDiskFailure> {
+        self.disk_dir.as_ref().and_then(|dir| dir.failure())
+    }
+
     /// 返回已配置且尚未降级的路径，本方法不执行磁盘探测。
     pub fn disk_dir(&self) -> Option<&Path> {
         self.disk_dir
             .as_deref()
-            .filter(|dir| !dir.unavailable.load(Ordering::Acquire))
+            .filter(|dir| dir.failure().is_none())
             .map(|dir| dir.path.as_path())
     }
 }
@@ -789,6 +1069,128 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn 三百条突发写入有界合批并在返回前跨实例可见() {
+        const COUNT: usize = 300;
+        let baseline = tokio::task::spawn_blocking(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let ttl = Duration::from_hours(1);
+            let mut store = database::Store::open(dir.path(), true).unwrap().unwrap();
+            let start = Instant::now();
+            let mut p95 = Duration::ZERO;
+            for index in 0..COUNT {
+                let key = CacheKey::new("来源", index.to_string());
+                store
+                    .put(key.digest(), &format!("值{index}"), ttl, SystemTime::now())
+                    .unwrap();
+                if index + 1 == COUNT * 95 / 100 {
+                    p95 = start.elapsed();
+                }
+            }
+            p95
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = Cache::with_disk(Duration::from_hours(1), dir.path());
+        let other = Cache::with_disk(Duration::from_hours(1), dir.path());
+        let disk = first.disk.lock().await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..COUNT {
+            let cache = first.clone();
+            tasks.spawn(async move {
+                let start = Instant::now();
+                cache
+                    .put(
+                        CacheKey::new("来源", index.to_string()),
+                        format!("值{index}"),
+                    )
+                    .await;
+                start.elapsed()
+            });
+        }
+        // 先让所有响应排队；仅测有突发输入的合批，不模拟真实公网到达分布。
+        tokio::task::yield_now().await;
+        drop(disk);
+        let mut latencies = Vec::with_capacity(COUNT);
+        while let Some(result) = tasks.join_next().await {
+            latencies.push(result.unwrap());
+        }
+        latencies.sort_unstable();
+        let commits = first.disk.lock().await.write_commits;
+        assert!((COUNT.div_ceil(MAX_WRITE_BATCH_ENTRIES)..=15).contains(&commits));
+        eprintln!(
+            "{COUNT} 条缓存成功写入：{commits} 次数据提交（单条提交基线 {COUNT} 次），仅磁盘单条提交 p95：{baseline:?}，合批端到端写入 p95：{:?}",
+            latencies[COUNT * 95 / 100 - 1]
+        );
+        for index in 0..COUNT {
+            assert_eq!(
+                other.get(&CacheKey::new("来源", index.to_string())).await,
+                Some(format!("值{index}"))
+            );
+        }
+        assert_eq!(first.clear().await.disk_entries, COUNT as u64);
+        let fresh = Cache::with_disk(Duration::from_hours(1), dir.path());
+        assert!(fresh.get(&CacheKey::new("来源", "0")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn 合批屏障依次处理失效清除与旧代请求() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_disk(Duration::from_hours(1), dir.path());
+        let key = CacheKey::new("来源", "同一项");
+        let other = CacheKey::new("来源", "保留项");
+        cache.put(key.clone(), "坏值".into()).await;
+        let generation = cache.generation().await;
+
+        let disk = cache.disk.lock().await;
+        let mut writing = std::pin::pin!(cache.put(key.clone(), "新值".into()));
+        确认等待(writing.as_mut()).await;
+        let mut invalidating =
+            std::pin::pin!(cache.invalidate_if_current(&key, "坏值", generation));
+        确认等待(invalidating.as_mut()).await;
+        drop(disk);
+        tokio::join!(writing, invalidating);
+        let independent = Cache::with_disk(Duration::from_hours(1), dir.path());
+        assert_eq!(independent.get(&key).await.as_deref(), Some("新值"));
+
+        let disk = cache.disk.lock().await;
+        let mut writing = std::pin::pin!(cache.put(other.clone(), "清除前入队".into()));
+        确认等待(writing.as_mut()).await;
+        let mut clearing = std::pin::pin!(cache.clear());
+        确认等待(clearing.as_mut()).await;
+        let mut stale =
+            std::pin::pin!(cache.put_if_current(key.clone(), "旧代".into(), generation));
+        确认等待(stale.as_mut()).await;
+        drop(disk);
+        let ((), report, ()) = tokio::join!(writing, clearing, stale);
+        assert_eq!(report.failed_files, 0);
+        assert_eq!(report.disk_entries, 2);
+        assert!(cache.get(&key).await.is_none());
+        let fresh = Cache::with_disk(Duration::from_hours(1), dir.path());
+        assert!(fresh.get(&key).await.is_none());
+        assert!(fresh.get(&other).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn 取消尚未发布的合批写入不会填充缓存() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_disk(Duration::from_hours(1), dir.path());
+        let cancelled = CacheKey::new("来源", "退出项");
+        let kept = CacheKey::new("来源", "保留项");
+        let disk = cache.disk.lock().await;
+        {
+            let mut writing = std::pin::pin!(cache.put(cancelled.clone(), "不应填充".into()));
+            确认等待(writing.as_mut()).await;
+        }
+        drop(disk);
+        cache.put(kept.clone(), "正常结果".into()).await;
+        assert!(cache.get(&cancelled).await.is_none());
+        let independent = Cache::with_disk(Duration::from_hours(1), dir.path());
+        assert!(independent.get(&cancelled).await.is_none());
+        assert_eq!(independent.get(&kept).await.as_deref(), Some("正常结果"));
+    }
+
     #[tokio::test]
     async fn 磁盘摘要不建目录不迁移且只统计独立查询文件() {
         let root = tempfile::tempdir().unwrap();
@@ -855,6 +1257,51 @@ mod tests {
         let fresh = Cache::with_disk(Duration::from_hours(1), &dir);
         fresh.prepare_disk().await.unwrap();
         assert_eq!(fresh.get(&key).await.as_deref(), Some("磁盘值"));
+    }
+
+    #[tokio::test]
+    async fn 磁盘批写降级保留内存且真正提交后才恢复() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_hours(1);
+        let cache = Cache::with_disk(ttl, dir.path());
+        let clone = cache.clone();
+        cache.prepare_disk().await.unwrap();
+        let original = CacheKey::new("夹具", "原记录");
+        let newer = CacheKey::new("夹具", "新记录");
+        let later = CacheKey::new("夹具", "恢复后记录");
+        cache.put(original.clone(), "旧盘值".into()).await;
+        let independent = Cache::with_disk(ttl, dir.path());
+        assert_eq!(independent.get(&original).await.as_deref(), Some("旧盘值"));
+        let competing = database::Store::open(dir.path(), false).unwrap().unwrap();
+        let held = competing.hold_write_for_test();
+
+        cache.put(newer.clone(), "仅内存值".into()).await;
+        let failure = clone.disk_failure().expect("批写失败须进入健康状态");
+        assert_eq!(failure.stage, "写入磁盘缓存");
+        assert_eq!(cache.get(&newer).await.as_deref(), Some("仅内存值"));
+        assert!(cache.get(&CacheKey::new("夹具", "未收录")).await.is_none());
+        assert_eq!(
+            cache.disk_failure(),
+            Some(failure),
+            "读盘成功不证明写盘恢复"
+        );
+        cache.put(newer.clone(), "更新的内存值".into()).await;
+        assert!(cache.prepare_disk().await.is_err());
+        assert_eq!(cache.disk_failure(), Some(failure), "连续故障保留最初告警");
+        assert_eq!(cache.get(&newer).await.as_deref(), Some("更新的内存值"));
+
+        drop(held);
+        assert!(independent.get(&newer).await.is_none());
+        clone.put(later.clone(), "新盘值".into()).await;
+        assert_eq!(cache.disk_failure(), None);
+        assert_eq!(independent.get(&later).await.as_deref(), Some("新盘值"));
+        assert!(
+            independent.get(&newer).await.is_none(),
+            "不回填降级期间的响应"
+        );
+        assert_eq!(cache.clear().await.disk_entries, 2);
+        let fresh = Cache::with_disk(ttl, dir.path());
+        assert!(fresh.get(&later).await.is_none());
     }
 
     #[tokio::test]
@@ -1070,6 +1517,7 @@ mod tests {
             Entry {
                 value: "旧条目".into(),
                 inserted: Instant::now().checked_sub(Duration::from_secs(20)).unwrap(),
+                seq: 0,
             },
         );
         cache.put(CacheKey::new("p", "new"), "新条目".into()).await;

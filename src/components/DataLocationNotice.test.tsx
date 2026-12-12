@@ -53,7 +53,7 @@ beforeEach(() => {
   vi.mocked(api.markDataLocationSeen).mockResolvedValue(undefined);
   vi.mocked(api.probeDataDir).mockResolvedValue({
     exeDir: "D:/启动验收", dataDir: "D:/启动验收/data", known: [], unknown: [], sibling: [],
-    siblingTruncated: false, dataDirExisted: false, totalBytes: 0,
+    siblingTruncated: false, dataDirExisted: false, totalBytes: 0, totalBytesIncomplete: false, dataEntriesIncomplete: false,
   });
 });
 afterEach(() => {
@@ -89,6 +89,20 @@ describe("首次启动说明顺序", () => {
     render(<DataLocationNotice onSettled={继续} />);
     await waitFor(() => expect(继续).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("打开时聚焦确认，键盘不误操作底层，Escape 一次关闭", async () => {
+    vi.mocked(api.dataLocationSeen).mockResolvedValue(false);
+    render(<><button>底层操作</button><DataLocationNotice /></>);
+    screen.getByRole("button", { name: "底层操作" }).focus();
+    await screen.findByRole("dialog", { name: "数据存储位置" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "知道了" }));
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.markDataLocationSeen).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "底层操作" }));
   });
 
   it("应用要等说明检查与退出完成，才挂载新手引导", async () => {
@@ -138,22 +152,43 @@ describe("数据位置说明的占用展示", () => {
       exeDir: "D:/启动验收",
       dataDir: "D:/启动验收/data",
       known: [
-        { name: "mods", isDir: true, size: 0 },
-        { name: "config.zip", isDir: false, size: 1536 },
+        { name: "mods", isDir: true, size: 0, sizeIncomplete: false },
+        { name: "config.zip", isDir: false, size: 1536, sizeIncomplete: false },
       ],
       unknown: [],
-      sibling: [],
+      sibling: [{ name: "无关的文件.txt", isDir: false, size: 1, sizeIncomplete: false }],
       siblingTruncated: false,
       dataDirExisted: true,
       totalBytes: 1024 ** 3,
+      totalBytesIncomplete: false,
+      dataEntriesIncomplete: false,
     });
 
     render(<DataLocationNotice />);
     await screen.findByRole("dialog", { name: "数据存储位置" });
     // 1 GiB → "1.00 GB"；1536 B → "1.5 KB"：两处都必须与共享的 formatSize 一致
     expect(screen.getByText("已占用 1.00 GB")).toBeTruthy();
+    const 明细 = screen.getByText("查看目录内容");
+    expect(明细.parentElement?.hasAttribute("open")).toBe(false);
+    expect(screen.queryByText("无关的文件.txt")).toBeNull();
+    fireEvent.click(明细);
     expect(screen.getByText(/config\.zip · 1\.5 KB/)).toBeTruthy();
     // 目录条目不显示 0 字节
     expect(screen.getByText("mods")).toBeTruthy();
+  });
+
+  it("部分不可读时只报告已知下界，不声称目录条目完整", async () => {
+    vi.mocked(api.dataLocationSeen).mockResolvedValue(false);
+    vi.mocked(api.probeDataDir).mockResolvedValue({
+      exeDir: "D:/启动验收", dataDir: "D:/启动验收/data", unknown: [], sibling: [], siblingTruncated: false,
+      dataDirExisted: true, totalBytes: 1024, totalBytesIncomplete: true, dataEntriesIncomplete: true,
+      known: [{ name: "配置", isDir: false, size: 0, sizeIncomplete: true }],
+    });
+    render(<DataLocationNotice />);
+    await screen.findByRole("dialog", { name: "数据存储位置" });
+    expect(screen.getByText(/已知至少占用 1\.0 KB/)).toBeTruthy();
+    fireEvent.click(screen.getByText("查看目录内容"));
+    expect(screen.getByText(/条目列表不完整/)).toBeTruthy();
+    expect(screen.getByText(/配置 · 至少 0 B/)).toBeTruthy();
   });
 });

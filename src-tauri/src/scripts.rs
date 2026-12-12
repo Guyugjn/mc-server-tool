@@ -22,17 +22,14 @@
 
 use std::path::Path;
 
+pub(crate) use crate::diagnostic_names::{BAT_NAME, PS1_NAME, SH_NAME};
+use crate::diagnostic_names::{JVM_ARGS_NAME, LOADER_SH_NAME, VARIABLES_NAME};
 use crate::installer::RuntimeLaunch;
 
 #[cfg(windows)]
 pub(crate) mod native_argfile;
 
 pub(crate) const WINDOWS_ARGFILE_HELPER: &str = include_str!("scripts/windows_argfile.ps1");
-
-/// 生成的脚本文件名。
-pub const BAT_NAME: &str = "启动服务器.bat";
-pub const SH_NAME: &str = "启动服务器.sh";
-pub const PS1_NAME: &str = "启动服务器.ps1";
 
 /// 一份脚本的完整内容。
 pub struct Scripts {
@@ -67,7 +64,10 @@ fn launch_command(runtime: &RuntimeLaunch, unix: bool) -> LaunchCommand {
                 }
             } else {
                 LaunchCommand {
-                    require_file: Some(("run.sh".into(), "官方安装器生成的 Unix 启动工件".into())),
+                    require_file: Some((
+                        LOADER_SH_NAME.into(),
+                        "官方安装器生成的 Unix 启动工件".into(),
+                    )),
                     at_file: None,
                     tail: String::new(),
                 }
@@ -210,7 +210,7 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     ));
     s.push_str("XMS=\"\"\nXMX=\"\"\nEXTRA_JVM_ARGS=\"\"\nAUTO_RESTART=\"0\"\n\n");
 
-    s.push_str("if [ -f variables.txt ]; then\n");
+    s.push_str(&format!("if [ -f {} ]; then\n", quote_sh(VARIABLES_NAME)));
     // 用 while read 而不是 source：variables.txt 是纯文本配置，
     // source 会把它当 shell 脚本执行——里面任何一个反引号都会被当命令跑。
     s.push_str("  while IFS='=' read -r key value; do\n");
@@ -225,7 +225,7 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     s.push_str("      EXTRA_JVM_ARGS) [ -n \"$value\" ] && EXTRA_JVM_ARGS=\"$value\" ;;\n");
     s.push_str("      AUTO_RESTART) [ -n \"$value\" ] && AUTO_RESTART=\"$value\" ;;\n");
     s.push_str("    esac\n");
-    s.push_str("  done < variables.txt\n");
+    s.push_str(&format!("  done < {}\n", quote_sh(VARIABLES_NAME)));
     s.push_str("fi\n\n");
     s.push_str("[ -z \"$EXTRA_JVM_ARGS\" ] || printf '%s\\n' ");
     s.push_str(&quote_sh(crate::variables::LEGACY_EXTRA_WARNING));
@@ -266,7 +266,10 @@ fn render_sh(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     if cmd.is_empty() {
         s.push_str("  echo '缺少加载器平台参数文件。下一步：重新运行官方安装器，再重新生成服务端。' >&2\n  return 1\n");
     } else {
-        s.push_str("  set -- '@user_jvm_args.txt'\n");
+        s.push_str(&format!(
+            "  set -- {}\n",
+            quote_sh(&format!("@{JVM_ARGS_NAME}"))
+        ));
 
         s.push_str("  [ -n \"$XMS\" ] && set -- \"$@\" \"-Xms$XMS\"\n");
         s.push_str("  [ -n \"$XMX\" ] && set -- \"$@\" \"-Xmx$XMX\"\n");
@@ -301,7 +304,10 @@ fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     ));
     s.push_str("$XMS = ''; $XMX = ''; $EXTRA = ''; $AUTO_RESTART = '0'\n\n");
 
-    s.push_str("$varsFile = Join-Path $PSScriptRoot 'variables.txt'\n");
+    s.push_str(&format!(
+        "$varsFile = Join-Path $PSScriptRoot {}\n",
+        quote_ps1(VARIABLES_NAME)
+    ));
     s.push_str("if (Test-Path -LiteralPath $varsFile) {\n");
     s.push_str("  foreach ($line in Get-Content -LiteralPath $varsFile -Encoding UTF8) {\n");
     s.push_str("    $t = $line.Trim()\n");
@@ -370,7 +376,8 @@ fn render_ps1(embedded_java: &Path, cmd: &LaunchCommand) -> String {
     } else {
         // 整个 @路径作为单个原生参数传入，避免 PowerShell splatting 与 here-string。
         s.push_str(&format!(
-            "  $temporary = Join-Path $PSScriptRoot ('.jvm-' + [guid]::NewGuid().ToString('N') + '.args')\n  try {{\n    Convert-JvmArgfile $SERVER_JAVA (Join-Path $PSScriptRoot 'user_jvm_args.txt') $temporary\n    & $SERVER_JAVA ('@' + $temporary) @javaArgs {} {}\n    $script:serverExit = $LASTEXITCODE\n  }} finally {{ if (Test-Path -LiteralPath $temporary) {{ Remove-Item -LiteralPath $temporary -Force }} }}\n",
+            "  $temporary = Join-Path $PSScriptRoot ('.jvm-' + [guid]::NewGuid().ToString('N') + '.args')\n  try {{\n    Convert-JvmArgfile $SERVER_JAVA (Join-Path $PSScriptRoot {}) $temporary\n    & $SERVER_JAVA ('@' + $temporary) @javaArgs {} {}\n    $script:serverExit = $LASTEXITCODE\n  }} finally {{ if (Test-Path -LiteralPath $temporary) {{ Remove-Item -LiteralPath $temporary -Force }} }}\n",
+            quote_ps1(JVM_ARGS_NAME),
             cmd.at_arg_ps1(),
             cmd.tail
         ));

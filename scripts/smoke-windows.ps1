@@ -8,6 +8,7 @@ param(
     [switch]$CacheMigration,
     [string]$LegacyCacheFixture,
     [switch]$VisualEvidence,
+    [switch]$FirstRun,
     [ValidateSet('paper', 'graphite')][string]$Skin = 'paper',
     [switch]$ReportBuiltExecutable
 )
@@ -17,6 +18,7 @@ Set-StrictMode -Version Latest
 
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw '桌面冒烟仅支持 Windows。' }
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw '请用 Windows PowerShell 5.1 运行桌面冒烟。' }
+if ($FirstRun -and $ScanProgress) { throw '首次引导与记住目录的扫描场景须分开验证。' }
 $repo = Split-Path -Parent $PSScriptRoot
 $runId = [Guid]::NewGuid().ToString('N')
 $evidence = New-Item -Path (Join-Path $EvidenceRoot $runId) -ItemType Directory
@@ -346,7 +348,7 @@ public sealed class SmokeDesktop : IDisposable {
             @{ id = $sources[$index]; enabled = $false; order = $index + 1 }
         })
         recheck = @{ enabled = $false }
-        ui = @{ first_run_done = $true; skin = $Skin; theme = $(if ($Skin -eq 'graphite') { 'dark' } else { 'light' }) }
+        ui = @{ first_run_done = !$FirstRun; skin = $Skin; theme = $(if ($Skin -eq 'graphite') { 'dark' } else { 'light' }) }
     }
     if ($CacheMigration) {
         $cacheRoot = Join-Path $data 'cache'
@@ -395,7 +397,8 @@ public sealed class SmokeDesktop : IDisposable {
         $fixture.paths = @{ last_mods_dir = $mods }
     }
     [IO.File]::WriteAllText($config, ($fixture | ConvertTo-Json -Depth 4))
-    New-Item -Path (Join-Path $data '.data-location-seen') -ItemType File | Out-Null
+    $noticeMarker = Join-Path $data '.data-location-seen'
+    if (!$FirstRun) { New-Item -Path $noticeMarker -ItemType File | Out-Null }
     $beforeHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
     $beforeWrite = (Get-Item -LiteralPath $config).LastWriteTimeUtc
 
@@ -445,8 +448,26 @@ public sealed class SmokeDesktop : IDisposable {
         Write-SmokeLog "程序启动后将 $legacyCount 个旧缓存文件合并到单库（$dbBytes 字节），保留未知文件。"
     }
 
-    $phase = '验证分类首屏'
     $buttonType = [System.Windows.Automation.ControlType]::Button
+    if ($FirstRun) {
+        $phase = '验证首次引导'
+        $null = Wait-Smoke '首次数据位置说明' { Get-UiElement '知道了' $buttonType }
+        if (Get-UiElement '选择 mods 目录' $buttonType) { throw '数据说明关闭前不应显示引导。' }
+        if ($VisualEvidence) { Save-SmokeScreenshot 'first-run-data.png' }
+        Invoke-OwnedButton '知道了'
+        $null = Wait-Smoke '引导的目录操作' { Get-UiElement '选择 mods 目录' $buttonType }
+        if ($VisualEvidence) { Save-SmokeScreenshot 'first-run-guide.png' }
+        Invoke-OwnedButton '跳过引导'
+        $null = Wait-Smoke '保存首次运行标记' {
+            $state = [IO.File]::ReadAllText($config) | ConvertFrom-Json
+            if ($state.ui.first_run_done -and (Test-Path -LiteralPath $noticeMarker -PathType Leaf)) { $true }
+        }
+        $beforeHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
+        $beforeWrite = (Get-Item -LiteralPath $config).LastWriteTimeUtc
+        Write-SmokeLog '数据说明和引导按顺序显示，跳过只记录已完成，不开始分类。'
+    }
+
+    $phase = '验证分类首屏'
     $null = Wait-Smoke '分类模组标题' { Get-UiElement '分类模组' ([System.Windows.Automation.ControlType]::Text) }
     $null = Wait-Smoke '分类三步轨道' {
         $pick = Get-UiElement '^选择目录 · ' $buttonType -Regex
@@ -455,12 +476,14 @@ public sealed class SmokeDesktop : IDisposable {
         if ($pick -and $scan -and $review -and !$review.Current.IsEnabled) { $true }
     }
     if ($ScanProgress) {
-        $phase = '验证内嵌分类日志'
-        $null = Wait-Smoke '扫描步骤默认显示日志筛选' { Get-UiElement '^全部（0）$' $buttonType -Regex }
+        $phase = '验证分类日志按需展开'
+        $null = Wait-Smoke '扫描步骤显示分类日志入口' { Get-UiElement '分类日志' $buttonType }
+        if (Get-UiElement '^全部（0）$' $buttonType -Regex) { throw '分类日志筛选不应默认显示。' }
+        if ($VisualEvidence) { Save-SmokeScreenshot 'classify-ready.png' }
         $phase = '验证分类进度及自动归档'
         $sourceHashes = @(Get-ChildItem -LiteralPath $mods -File -Filter '*.jar' | Get-FileHash -Algorithm SHA256 | Sort-Object Path)
         Invoke-OwnedButton '开始分类'
-        $resultsSearch = '搜索文件名、模组 ID 或判定依据'
+        $resultsSearch = '搜索模组'
         $null = Wait-Smoke '分类自动进入结果表' { Get-UiElement $resultsSearch ([System.Windows.Automation.ControlType]::Edit) }
         $null = Wait-Smoke '本次输出入口' { Get-UiElement '打开本次输出' $buttonType }
         $saved = Join-Path $data 'last-result.json'
@@ -488,6 +511,7 @@ public sealed class SmokeDesktop : IDisposable {
             throw '完成的扫描进度条未显示 100。'
         }
         Write-SmokeLog '已进入分类结果、显示本次输出入口，扫描进度为 100%。'
+        Invoke-OwnedButton '分类日志'
         $null = Wait-Smoke '日志筛选记录数已更新' { Get-UiElement '^全部（[1-9]\d*）$' $buttonType -Regex }
         Invoke-OwnedButton '专注日志'
         try {
@@ -498,7 +522,8 @@ public sealed class SmokeDesktop : IDisposable {
         $beforeHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
         $beforeWrite = (Get-Item -LiteralPath $config).LastWriteTimeUtc
     } else {
-        $null = Wait-Smoke '首次分类空状态' { Get-UiElement '选择一个 mods 目录' }
+        $null = Wait-Smoke '首次分类的目录操作' { Get-UiElement '浏览目录' $buttonType }
+        if ($VisualEvidence) { Save-SmokeScreenshot 'classify-empty.png' }
         Write-SmokeLog '分类标题、三步轨道和目录选择空状态已显示。'
     }
 
@@ -511,9 +536,14 @@ public sealed class SmokeDesktop : IDisposable {
     $phase = '实际操作只读 IPC'
     Invoke-OwnedButton '设置'
     Invoke-OwnedButton '扫描行为'
-    $null = Wait-Smoke '判定说明入口' { Get-UiElement '判定说明' $buttonType }
     if ($VisualEvidence) { Save-SmokeScreenshot 'settings.png' }
-    Invoke-OwnedButton '判定说明'
+    $search = Wait-Smoke '设置搜索框' { Get-UiElement '搜索设置…' ([System.Windows.Automation.ControlType]::Edit) }
+    $valuePattern = $null
+    if (!$search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)) {
+        throw '设置搜索框没有 Windows UI Automation 输入入口。'
+    }
+    $valuePattern.SetValue('规则')
+    Invoke-OwnedButton '判定规则'
     $count = Wait-Smoke '只读 IPC 返回的非零规则行数' { Get-UiElement '^共 [1-9]\d* 条规则$' -Regex -AllowOffscreen }
     $null = Wait-Smoke '可见规则表' {
         $heading = Get-UiElement '判定规则'
@@ -527,6 +557,7 @@ public sealed class SmokeDesktop : IDisposable {
     if (!$ScanProgress -and (Test-Path -LiteralPath (Join-Path $data 'last-result.json'))) { throw '只读冒烟产生了扫描结果文件。' }
 
     $phase = '核对关于页发行版本'
+    Invoke-OwnedButton '清除搜索'
     Invoke-OwnedButton '关于'
     $null = Wait-Smoke '关于页的程序版本' { Get-UiElement "v$($tauriConfig.version)" ([System.Windows.Automation.ControlType]::Text) }
     Write-SmokeLog "关于页与发行 EXE 的 PE 版本一致：v$($tauriConfig.version)。"

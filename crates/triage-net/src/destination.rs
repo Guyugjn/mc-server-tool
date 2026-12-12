@@ -46,6 +46,15 @@ impl DestinationPolicy {
             .join(location)
             .map_err(|_| FetchError::Destination("无效的跳转地址"))?;
         self.validate(site, &next)?;
+        if matches!(self, Self::Sources)
+            && site == "modrinth"
+            && from.host_str() == Some("api.modrinth.com")
+            && next.host_str() != from.host_str()
+        {
+            return Err(FetchError::Destination(
+                "Modrinth 官方复核只接受官方同源跳转",
+            ));
+        }
         #[cfg(any(test, feature = "test-support"))]
         if matches!(self, Self::LoopbackFixture) && from.origin() != next.origin() {
             return Err(FetchError::Destination("本机测试只允许同源跳转"));
@@ -216,6 +225,28 @@ mod tests {
         ] {
             assert!(policy.parse("curseforge-fingerprint", target).is_err());
         }
+    }
+
+    #[test]
+    fn modrinth官方复核保留官方同源且不转交镜像() {
+        let policy = DestinationPolicy::Sources;
+        let official = policy
+            .parse("modrinth", "https://api.modrinth.com/v2/search")
+            .unwrap();
+        assert!(
+            policy
+                .redirect("modrinth", &official, "/v2/project/jade")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .redirect(
+                    "modrinth",
+                    &official,
+                    "https://mod.mcimirror.top/modrinth/v2/search"
+                )
+                .is_err()
+        );
     }
 
     #[test]

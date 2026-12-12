@@ -146,6 +146,37 @@ test("暂存文件校验失败时保留旧交付文件", (t) => {
   assert.deepEqual(readdirSync(join(root, "release")), [portableName]);
 });
 
+test("替换成功后清理失败只警告，保留已归集回执", (t) => {
+  const { destination, collect } = fixture(t, { release: true });
+  writeFileSync(destination, "原始发行");
+  const warnings = [];
+  const receipt = collect({
+    cleanup() { throw new Error("模拟目录占用"); },
+    log: { log() {}, warn(message) { warnings.push(message); } },
+  });
+  assert.equal(receipt.copied, true);
+  assert.match(receipt.cleanupWarning, /模拟目录占用/);
+  assert.equal(warnings.length, 1);
+  assert.equal(readFileSync(destination, "utf8"), "新构建");
+});
+
+test("摘要校验与清理都失败时保留原错误和旧交付文件", (t) => {
+  const { source, destination, collect } = fixture(t, { release: true });
+  writeFileSync(destination, "原始发行");
+  const warnings = [];
+  assert.throws(() => collect({
+    cleanup() { throw new Error("模拟目录占用"); },
+    log: {
+      log(message) {
+        if (message.startsWith("[归集] sha256：")) writeFileSync(source, "复制前被改变");
+      },
+      warn(message) { warnings.push(message); },
+    },
+  }), /sha256/);
+  assert.match(warnings[0], /模拟目录占用/);
+  assert.equal(readFileSync(destination, "utf8"), "原始发行");
+});
+
 test("相同内容跳过复制且返回一致哈希", (t) => {
   const { collect } = fixture(t);
   const first = collect();

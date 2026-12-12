@@ -28,7 +28,6 @@ vi.mock("../lib/bridge", () => {
     NOT_IN_TAURI_HINT: "",
     formatUserError: (e: unknown) =>
       typeof e === "string" ? e : e instanceof Error ? e.message : String(e),
-    reportActionError: () => {},
     getAppInfo: vi.fn(async () => ({
       name: "modtriage",
       version: "0.1.0",
@@ -49,15 +48,13 @@ vi.mock("../lib/bridge", () => {
     cancelScan: vi.fn(async () => true),
     clearLastResult: vi.fn(async () => {}),
     onScanProgress: vi.fn(async () => () => {}),
-    onScanRow: vi.fn(async () => () => {}),
+    onScanRows: vi.fn(async () => () => {}),
     onBuildProgress: vi.fn(async () => () => {}),
     startBuild: vi.fn(),
     cancelBuild: vi.fn(async () => true),
     setOverride: vi.fn(),
     clearOverride: vi.fn(async () => {}),
     clearAllOverrides: vi.fn(async () => {}),
-    previewOutput: vi.fn(),
-    applyOutput: vi.fn(),
     exportReport: vi.fn(),
     setBackground: vi.fn(),
     updateBackgroundOptions: vi.fn(),
@@ -308,5 +305,36 @@ describe("probeClient：切换实例时的状态清理", () => {
     const s = useApp.getState();
     expect(s.clientInstance).toBeNull();
     expect(s.buildError).toBe("读取 minecraftinstance.json 失败");
+  });
+
+  it("重扫后重新核验非标准目录的 Java；确认已失效才清除路径", async () => {
+    const runtime = { path: "D:/手选/java.exe", major: 17, arch: "64", version: "17.0.1", vendor: "测试", source: "manual" };
+    vi.mocked(api.findJavaRuntimes).mockResolvedValue([]);
+    vi.mocked(api.inspectJava).mockResolvedValue(runtime);
+    expect(await useApp.getState().inspectJava(runtime.path)).toBe(true);
+    useApp.getState().setJavaPath(runtime.path);
+    await useApp.getState().findJava(true);
+    expect(useApp.getState()).toMatchObject({ javaPath: runtime.path, javaRuntimes: [runtime] });
+    vi.mocked(api.inspectJava).mockRejectedValueOnce(new Error("测试 Java 文件已删除"));
+    await useApp.getState().findJava(true);
+    expect(useApp.getState()).toMatchObject({ javaPath: "", javaRuntimes: [], buildError: "测试 Java 文件已删除" });
+  });
+
+  it("重扫核验旧路径期间选择新 Java，旧失败不能覆盖新选择", async () => {
+    const old = { path: "D:/旧/java.exe", major: 17, arch: "64", version: "17.0.1", vendor: "测试", source: "manual" };
+    const next = { ...old, path: "D:/新/java.exe", major: 21, version: "21.0.1" };
+    useApp.setState({ javaPath: old.path, javaRuntimes: [old] });
+    vi.mocked(api.findJavaRuntimes).mockResolvedValue([]);
+    let rejectOld!: (reason: Error) => void;
+    vi.mocked(api.inspectJava).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+    const scan = useApp.getState().findJava(true);
+    await Promise.resolve();
+    expect(rejectOld).toBeDefined();
+    vi.mocked(api.inspectJava).mockResolvedValueOnce(next);
+    await useApp.getState().inspectJava(next.path);
+    useApp.getState().setJavaPath(next.path);
+    rejectOld(new Error("旧路径已删除"));
+    await scan;
+    expect(useApp.getState()).toMatchObject({ javaPath: next.path, javaRuntimes: [next], buildError: null });
   });
 });

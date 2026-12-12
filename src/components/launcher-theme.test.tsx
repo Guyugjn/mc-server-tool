@@ -40,6 +40,8 @@ describe("启动器共享视觉", () => {
     expect(按钮段).toContain("background-color: var(--control-primary)");
     expect(按钮段).toContain("background-color: var(--control-primary-hover)");
     expect(按钮段).toContain("background-color: var(--control-primary-active)");
+    expect(样式).toMatch(/\.ui-button\[data-variant="primary"\]\s*\{[^}]*--global-text-ink: var\(--control-primary-ink\)/);
+    expect(样式).toMatch(/\.ui-switch\[data-state="checked"\],\s*\.ui-checkbox\[data-state="checked"\]\s*\{[^}]*--global-text-ink: var\(--control-primary-ink\)/);
     expect(按钮段).not.toMatch(/box-shadow:|transform:|scale:|gradient\(|surface-highlight/);
     expect(样式).toContain("border-block-end-color: var(--control-focus-edge)");
     const 外观 = readFileSync("src/pages/settings/launcher-appearance.css", "utf8");

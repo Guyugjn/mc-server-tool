@@ -1,27 +1,29 @@
-/** 分类结果页：单行状态与操作，分类计数和筛选统一由表格标签承载。 */
-import { AlertTriangle, Copy, FileDown, FolderOpen, Server, X } from "lucide-react";
+/** 分类结果页：状态与操作在表格上方，分类计数和筛选由表格承载。 */
+import { AlertTriangle, Copy, Ellipsis, FileDown, FolderOpen, Server, X } from "lucide-react";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { checkPath, invalidatePathCheck, wasPathWarningAccepted } from "../lib/path-check";
 import { Button, Checkbox } from "../components/ui";
 import { DetailPanel, ResultsTable } from "../components/ResultsTable";
 import { WorkspaceActiveContext } from "../components/WorkspaceHost";
-import { useApp, summaryStats } from "../store/app";
+import { useApp } from "../store/app";
+import { summaryStats, tallyProfiles } from "../store/selectors";
 import { useVisibleSelection } from "../store/visible-selection";
 import { IN_TAURI } from "../lib/bridge";
 import * as api from "../lib/bridge";
-import { needsAttention } from "../lib/types";
 import type { ModProfile, OutputConfig as ExportFormats } from "../lib/types";
 import { t } from "../i18n";
 import { trimDirSeparators } from "../lib/paths";
 
 const EMPTY_PROFILES: ModProfile[] = [];
 
-export function Results({ embedded = false, viewOnly = false, classification = false, actions }: {
+export function Results({ embedded = false, viewOnly = false, classification = false, incompleteClassification = false, actions, secondaryActions }: {
   embedded?: boolean;
   viewOnly?: boolean;
   classification?: boolean;
+  incompleteClassification?: boolean;
   actions?: ReactNode;
+  secondaryActions?: ReactNode;
 } = {}) {
   const workspaceActive = useContext(WorkspaceActiveContext);
   const inspectingId = useVisibleSelection(workspaceActive, (s) => s.inspectingId, null);
@@ -57,9 +59,22 @@ export function Results({ embedded = false, viewOnly = false, classification = f
   const publishingRevision = useRef<number | null>(null);
   const buildRevision = useRef(0);
   const exportDialog = useRef<HTMLDivElement>(null);
+  const exportTitle = useRef<HTMLHeadingElement>(null);
+  const exportTrigger = useRef<HTMLButtonElement>(null);
+  const moreActions = useRef<HTMLDetailsElement>(null);
   const exportHeading = useId();
   const batchIdentity = scanning ? "scanning" : result ? `${result.directory}:${result.run_id}:${result.finished_at}` : "empty";
   const previousBatch = useRef(batchIdentity);
+
+  useEffect(() => {
+    if (!workspaceActive || !classification || showExport) return;
+    const dismiss = (event: PointerEvent) => {
+      const menu = moreActions.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [classification, workspaceActive, showExport]);
 
   useEffect(() => {
     if (previousBatch.current === batchIdentity) return;
@@ -75,6 +90,7 @@ export function Results({ embedded = false, viewOnly = false, classification = f
     setExportMode("share");
     setExportError(null);
     setAttentionOnly(false);
+    if (moreActions.current) moreActions.current.open = false;
   }, [batchIdentity]);
 
   useEffect(() => () => {
@@ -97,8 +113,8 @@ export function Results({ embedded = false, viewOnly = false, classification = f
       closeExportPanel();
       return;
     }
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    exportDialog.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+    const previous = exportTrigger.current;
+    exportTitle.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
       if (event.key === "Escape") {
@@ -124,7 +140,10 @@ export function Results({ embedded = false, viewOnly = false, classification = f
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      if (previous?.isConnected && !previous.closest("[hidden], [inert]")) previous.focus();
+      if (!previous?.isConnected || previous.closest("[hidden], [inert]")) return;
+      const disclosure = previous.closest<HTMLDetailsElement>("details");
+      if (disclosure && !disclosure.open) disclosure.querySelector("summary")?.focus();
+      else if (!previous.disabled) previous.focus();
     };
   }, [showExport, module, workspaceActive, viewOnly]);
 
@@ -132,6 +151,8 @@ export function Results({ embedded = false, viewOnly = false, classification = f
     () => scanning ? live.filter(Boolean) : result?.profiles ?? live.filter(Boolean),
     [scanning, live, result],
   );
+  // 扫描中每批行都会换新引用；一次遍历出全部计数，避免 8 遍 filter。
+  const tally = useMemo(() => tallyProfiles(profiles), [profiles]);
   const stats = useMemo(() => {
     if (!scanning && result) {
       const final = summaryStats(result.summary);
@@ -147,35 +168,65 @@ export function Results({ embedded = false, viewOnly = false, classification = f
       };
     }
     return {
-      total: profiles.length,
-      bothSides: profiles.filter((p) => p.verdict.requirement === "both-sides").length,
-      serverOptional: profiles.filter((p) => p.verdict.requirement === "server-optional").length,
-      displayOnly: profiles.filter((p) => p.verdict.requirement === "display-only").length,
-      unresolved: profiles.filter((p) => p.verdict.requirement === "unresolved").length,
-      contested: profiles.filter((p) => p.verdict.dissenting.length > 0).length,
-      damaged: profiles.filter((p) => !p.readable).length,
+      total: tally.total,
+      bothSides: tally.bothSides,
+      serverOptional: tally.serverOptional,
+      displayOnly: tally.displayOnly,
+      unresolved: tally.unresolved,
+      contested: tally.contested,
+      damaged: tally.damaged,
       seconds: null as string | null,
     };
-  }, [scanning, result, profiles]);
+  }, [scanning, result, profiles, tally]);
   const inspecting = useMemo(() => inspectingId ? profiles.find((p) => p.id === inspectingId) ?? null : null, [profiles, inspectingId]);
-  const attentionCount = useMemo(() => profiles.filter(needsAttention).length, [profiles]);
+  const attentionCount = tally.attention;
   const attentionDetail = useMemo(() => checkParts({
     ...stats,
-    dependency: profiles.filter((p) => p.verdict.inconclusive?.some((e) => e.provider === "dependency-rescue")).length,
-  }), [stats, profiles]);
+    dependency: tally.dependency,
+  }), [stats, tally]);
   const hasUsableResult = !viewOnly && !scanning && result !== null && stats.bothSides + stats.serverOptional + stats.displayOnly > 0;
   const autoOutput = classification && !scanning && !result?.cancelled ? result : null;
   const autoDirectory = autoOutput?.output_directory;
   const autoError = autoOutput?.output_error;
   const fileFailures = autoOutput?.output_report?.failed;
-  const statusText = classification && result && !scanning && !result.cancelled && stats.total === 0
-    ? t("results.noMods") : scanning
-    ? t("results.status.scanning", { total: scanRead })
+  const statusText = scanning ? t("results.status.scanning", { total: scanRead })
+    : classification && incompleteClassification && !result?.cancelled
+      ? t(result ? "results.status.previousBatch" : "results.status.partial", { total: stats.total })
+    : classification && result && !result.cancelled && stats.total === 0 ? t("results.noMods")
     : result
       ? t(result.cancelled ? "results.status.cancelled" : restored ? "results.status.restored" : "results.status.complete", {
           total: stats.total, seconds: stats.seconds ?? t("common.dash"),
         })
       : t("results.empty.title");
+  const nextHint = !classification || scanning || incompleteClassification ? null
+    : autoError ? t("results.next.archiveError")
+    : result && stats.total === 0 ? t("results.next.empty")
+    : null;
+  const primaryAction = !classification || scanning || incompleteClassification || autoError ? null
+    : attentionCount > 0 ? "attention"
+    : autoDirectory ? "output"
+    : hasUsableResult && !embedded ? "build"
+    : !viewOnly && result && profiles.length > 0 ? "export" : null;
+  const showReportActions = !viewOnly && (!classification || profiles.length > 0);
+  const showBuildAction = hasUsableResult && !embedded;
+
+  const exportButton = showReportActions && (
+    <Button ref={exportTrigger} size="sm" variant={primaryAction === "export" ? "primary" : "ghost"} icon={<FileDown size={13} aria-hidden />} onClick={openExportPanel}
+      disabled={!config || !result || scanning} disabledReason={scanning ? t("task.running") : !config ? t("results.exportConfigUnavailable") : t("results.empty.desc")}>
+      {t("results.export")}
+    </Button>
+  );
+  const copyButton = showReportActions && (
+    <Button size="sm" variant="ghost" icon={<Copy size={12} aria-hidden />} onClick={() => void copySummary()}
+      disabled={profiles.length === 0 || scanning} disabledReason={scanning ? t("task.running") : t("results.empty.desc")}>
+      {t("results.copySummary")}
+    </Button>
+  );
+  const buildButton = showBuildAction && (
+    <Button size="sm" variant={primaryAction === "build" ? "primary" : "ghost"} icon={<Server size={13} aria-hidden />} onClick={() => void takeToBuild()}>
+      {t("results.complete.gotoBuild")}
+    </Button>
+  );
 
   function openExportPanel() {
     if (viewOnly || !config || !result || scanning) return;
@@ -259,8 +310,10 @@ export function Results({ embedded = false, viewOnly = false, classification = f
     <div ref={bindWorkspace} className={`results-workspace flex min-h-0 flex-1 flex-col${embedded ? " results-workspace-embedded" : ""}${classification ? " classify-results" : ""}`}>
       <div className="results-toolbar page-pad-x shrink-0 py-1.5">
         <div className="results-status-row flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          {classification && <h2 className="classify-results-heading text-title font-semibold">{t("classify.tab.results")}</h2>}
-          <p role="status" className="min-w-0 text-meta text-ink-muted">{statusText}{autoDirectory && !autoError && ` · ${t("results.autoSaved")}`}</p>
+          {classification ? <div className="classify-results-overview">
+            <h2 className="classify-stage-title">{t("classify.tab.results")}</h2>
+            <p role="status" className="text-meta text-ink-muted">{statusText}{autoDirectory && !autoError && !incompleteClassification && ` · ${t("results.autoSaved")}`}</p>
+          </div> : <p role="status" className="min-w-0 text-meta text-ink-muted">{statusText}</p>}
           {!classification && (stats.unresolved > 0 || (scanning && stats.total > 0)) && (
             <span className={stats.unresolved > 0 ? "text-meta text-unsure" : "text-meta text-ink-muted"}>
               {scanning && result
@@ -270,7 +323,7 @@ export function Results({ embedded = false, viewOnly = false, classification = f
           )}
           {attentionCount > 0 && (
             <Button
-              size="sm" variant="ghost" icon={attentionOnly ? <X size={12} /> : <AlertTriangle size={12} />}
+              size="sm" variant={primaryAction === "attention" && !attentionOnly ? "primary" : "ghost"} icon={attentionOnly ? <X size={12} /> : <AlertTriangle size={12} />}
               aria-pressed={attentionOnly}
               aria-label={attentionOnly ? t("results.check.clear") : t("results.check.only")}
               title={t("results.check.title", { parts: attentionDetail })}
@@ -279,28 +332,33 @@ export function Results({ embedded = false, viewOnly = false, classification = f
               {attentionOnly ? t("results.check.clear") : t("results.status.review", { count: attentionCount })}
             </Button>
           )}
-          <div className={`${classification ? "classify-results-actions" : "button-group-surface"} ml-auto flex min-w-0 flex-wrap items-center gap-1`}>
-            {autoDirectory && <Button size="sm" variant="secondary" icon={<FolderOpen size={13} aria-hidden />}
+          <div className={`${classification ? "classify-results-actions" : "button-group-surface"} ms-auto flex min-w-0 flex-wrap items-center gap-1`}>
+            {autoDirectory && <Button size="sm" variant={primaryAction === "output" ? "primary" : "secondary"} icon={<FolderOpen size={13} aria-hidden />}
               title={autoDirectory} onClick={() => void openPathSafe(autoDirectory)}>{t("results.openAutoOutput")}</Button>}
-            {!viewOnly && (!classification || profiles.length > 0) && <>
-              <Button size="sm" variant="ghost" icon={<FileDown size={13} aria-hidden />} onClick={openExportPanel}
-                disabled={!result || scanning} disabledReason={scanning ? t("task.running") : t("results.empty.desc")}>
-                {t("results.export")}
-              </Button>
-              <Button size="sm" variant="ghost" icon={<Copy size={12} />} onClick={() => void copySummary()}
-                disabled={profiles.length === 0 || scanning} disabledReason={scanning ? t("task.running") : t("results.empty.desc")}>
-                {t("results.copySummary")}
-              </Button>
-            </>}
-            {hasUsableResult && !embedded && (
-              <Button size="sm" variant="ghost" icon={<Server size={13} aria-hidden />} onClick={() => void takeToBuild()}>
-                {t("results.complete.gotoBuild")}
-              </Button>
-            )}
-            {actions}
+             {(!classification || primaryAction === "export") && exportButton}
+             {!classification && copyButton}
+             {(!classification || primaryAction === "build") && buildButton}
+             {actions}
+             {classification && (showReportActions || (showBuildAction && primaryAction !== "build") || secondaryActions) && (
+               <details ref={moreActions} className="classify-more" onKeyDown={(event) => {
+                 if (event.key !== "Escape" || !event.currentTarget.open || event.defaultPrevented) return;
+                 event.currentTarget.open = false;
+                 event.currentTarget.querySelector("summary")?.focus();
+                 event.stopPropagation();
+               }}>
+                  <summary><Ellipsis size={15} aria-hidden />{t("results.moreActions")}</summary>
+                 <div className="classify-more-actions">
+                   {primaryAction !== "export" && exportButton}
+                   {copyButton}
+                   {primaryAction !== "build" && buildButton}
+                   {secondaryActions}
+                 </div>
+               </details>
+             )}
           </div>
-          {autoError && <div className="w-full min-w-0 text-meta text-danger">
-            <p className="break-words" role="alert">{t("results.autoSaveError", { reason: autoError })}</p>
+          {nextHint && <p className="classify-results-next w-full text-meta text-ink-muted">{nextHint}</p>}
+          {autoError && <div className="classify-results-archive-error w-full min-w-0 text-meta">
+            <p className="flex items-start gap-2" role="alert"><AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden /><span className="min-w-0 break-words">{t("results.autoSaveError", { reason: autoError })}</span></p>
             {!!fileFailures?.length && <details>
               <summary className="cursor-pointer">{t("results.autoSaveDetails")}</summary>
               <ul className="max-h-28 overflow-auto" tabIndex={0}>{fileFailures.map(({ file_name, reason }, index) => (
@@ -354,7 +412,7 @@ export function Results({ embedded = false, viewOnly = false, classification = f
           <div ref={exportDialog} role="dialog" aria-modal="true" aria-labelledby={exportHeading}
             className="surface-card flex max-h-[calc(100dvh-32px)] w-full max-w-xl flex-col overflow-y-auto rounded-[var(--radius-card)] p-4 shadow-2xl">
             <div className="mb-3 flex items-center justify-between gap-3">
-              <h2 id={exportHeading} className="text-title font-semibold text-ink">{t("results.exportTitle")}</h2>
+              <h2 ref={exportTitle} id={exportHeading} tabIndex={-1} className="text-title font-semibold text-ink">{t("results.exportTitle")}</h2>
               <Button size="sm" variant="ghost" aria-label={t("common.close")} disabled={publishing} onClick={closeExportPanel} icon={<X size={14} />} />
             </div>
             <div className="results-export-formats grid gap-x-4 gap-y-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))" }}>

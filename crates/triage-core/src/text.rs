@@ -6,6 +6,8 @@
 //!
 //! 这一层完全无副作用，可以放心单测——判定准确率的地基就在这里。
 
+use std::collections::HashSet;
+
 /// 折叠掉大小写、全半角与空白差异，得到用于比较的规范串。
 ///
 /// 全角转半角是必须的：中文输入法下的 ＪＥＩ 和 jei 应该视为同一个词。
@@ -383,13 +385,13 @@ pub fn is_searchable(value: &str) -> bool {
 
 /// 生成用于查询的候选词，按优先级排序、去重。
 ///
-/// ⚠ **顺序是「元数据里的名字」优先，「文件名推断」最后**。
+/// 元数据中的名字和模组 ID 优先于文件名标注及推断；查询词不是身份凭据。
 /// 整合包作者会给 jar 改名（`[星光] starlight-1.0.2+forge.546ae87.jar`），
 /// 而站点收录的是模组原名。拿改过的文件名去搜索，命中的概率接近于零，
 /// 还会白花请求；而元数据里的 `display_name` / `mod_id` 是模组作者自己写的，
 /// 才是站上真正存在的那个名字。
 ///
-/// 调用方按顺序尝试，靠前的命中就不用往后查了。
+/// 调用方按顺序在各自的预算内尝试，并按来源的身份与歧义规则处理结果。
 pub fn query_candidates(
     display_name: &str,
     mod_id: &str,
@@ -397,13 +399,11 @@ pub fn query_candidates(
     extra_aliases: &[String],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let push = |value: &str, out: &mut Vec<String>| {
+    let mut seen = HashSet::new();
+    let mut push = |value: &str| {
         let trimmed = value.trim();
-        if !trimmed.is_empty() && is_searchable(trimmed) && !is_too_generic(trimmed) {
-            let folded = fold(trimmed);
-            if !out.iter().any(|existing| fold(existing) == folded) {
-                out.push(trimmed.to_string());
-            }
+        if is_searchable(trimmed) && seen.insert(fold(trimmed)) {
+            out.push(trimmed.to_string());
         }
     };
 
@@ -412,18 +412,23 @@ pub fn query_candidates(
     // 实测依据：`Cloth Config v4 API` 在 MC百科 上搜到 0 条，
     // 而同一个条目的名字是 `ClothConfig API`、`Cloth Config` 都能搜到 1 条。
     // `v4` 是版本号，它不是名字的一部分，却足以让整条查询落空。
-    push(&search_form(display_name), &mut out);
+    let display_search = search_form(display_name);
+    push(&display_search);
 
     // ② 显示名原文，以及去掉方括号装饰后的形态
-    push(&strip_brackets(display_name), &mut out);
-    push(display_name, &mut out);
+    push(&strip_brackets(display_name));
+    push(display_name);
 
-    // ③ 方括号里的译名：国内条目常用「[钫] Francium」这种写法，中文名反而是主名
+    // ③ 项目 ID 与分隔符变体都要保留，站点可能只识别其中一种写法。
+    push(&mod_id.replace(['_', '-'], " "));
+    push(mod_id);
+
+    // ④ 方括号里的译名：国内条目常用「[钫] Francium」这种写法，中文名反而是主名
     for inner in bracket_contents(display_name) {
-        push(&inner, &mut out);
+        push(&inner);
     }
 
-    // ③-b 文件名方括号里的标注。
+    // ⑤ 文件名方括号里的标注。
     //
     // 中文整合包作者习惯把译名写进 jar 名：`[更多箱子] ironchest-1.20.1.jar`、
     // `【机械动力】create-0.5.jar`。这个中文名往往正是国内站点收录时用的标题，
@@ -431,36 +436,27 @@ pub fn query_candidates(
     // 于是最有价值的那一截从来没被发出去过——这是「手动能搜到、软件搜不到」
     // 最常见的原因。
     //
-    // 排在元数据名之后：它仍来自整合包作者的标注，可信度低于模组自己的名字，
-    // 但高于「剥完括号剩下的英文文件名」。
+    // 排在元数据名和模组 ID 之后，避免多个文件名标注占满查询预算。
     for inner in bracket_contents(file_stem(file_name)) {
-        push(&inner, &mut out);
+        push(&inner);
     }
 
-    // ④ 模组 ID。下划线/连字符换成空格也要试：
-    //    站点标题里写的是 `ClothConfig API` 这种连写形式，而 ID 是 `cloth_config`，
-    //    直接拿 ID 去搜会因为分隔符不同而落空。
-    push(&mod_id.replace(['_', '-'], " "), &mut out);
-    push(mod_id, &mut out);
+    // ⑥ 文件名推断。不作为独立的身份凭据。
+    push(&name_from_filename(file_name));
 
-    // ⑤ 文件名推断。**放在最后**：它来自整合包作者的改名，
-    //    是所有候选里最不可信的一个，只在前面的都没得到结论时才轮到它。
-    let from_file = name_from_filename(file_name);
-    push(&from_file, &mut out);
-
-    // ⑥ 首字母缩写。中文社区普遍用 AE2 / IC2 / RS 这类简称称呼模组，
+    // ⑦ 首字母缩写。中文社区普遍用 AE2 / IC2 / RS 这类简称称呼模组，
     //    而站点标题里通常只有全名，两边对不上。只从**元数据名**生成缩写：
     //    文件名是包作者改的，从它推缩写会造出大量无意义的字母组合。
-    for source in [display_name, &search_form(display_name)] {
+    for source in [display_name, &display_search] {
         for acronym in acronym_candidates(source) {
-            push(&acronym, &mut out);
+            push(&acronym);
         }
     }
 
     for alias in extra_aliases {
-        push(alias, &mut out);
+        push(alias);
         for inner in bracket_contents(alias) {
-            push(&inner, &mut out);
+            push(&inner);
         }
     }
 
@@ -725,48 +721,31 @@ pub enum NameMatch {
     Exact,
 }
 
-/// 提取首字母缩写候选。`Applied Energistics 2` → `ae2`。
+/// 提取首字母缩写候选。`Applied Energistics 2` → `ae2`、`ae`（含编号的优先）。
 ///
 /// 中文社区大量使用缩写（AE2、IC2、RS），这条路径能救回很多
 /// 全名对不上的情况。
 pub fn acronym_candidates(input: &str) -> Vec<String> {
-    let parts: Vec<String> = input
+    let trimmed = input.trim_end();
+    let stem = trimmed.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    let digits = &trimmed[stem.len()..];
+    let mut initials = stem
         .split(|c: char| !c.is_alphanumeric() && !is_cjk(c))
-        .filter(|s| !s.is_empty())
-        .map(std::string::ToString::to_string)
-        .collect();
-
-    if parts.len() < 2 {
+        .filter_map(|word| word.chars().next());
+    let (Some(first), Some(second)) = (initials.next(), initials.next()) else {
         return Vec::new();
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    // 取每个词的首字符
-    let initials: String = parts
-        .iter()
-        .filter_map(|p| p.chars().next())
+    };
+    let initials = [first, second]
+        .into_iter()
+        .chain(initials)
         .collect::<String>()
         .to_lowercase();
-
-    if initials.chars().count() >= 2 {
-        // 带尾部数字的写法：Applied Energistics 2 → ae2
-        let trailing_digits: String = input
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if !trailing_digits.is_empty() {
-            out.push(format!("{initials}{trailing_digits}"));
-        }
-        out.push(initials);
+    if digits.is_empty() {
+        vec![initials]
+    } else {
+        let numbered = format!("{initials}{digits}");
+        vec![numbered, initials]
     }
-
-    out.sort();
-    out.dedup();
-    out
 }
 
 // ── 展示用截断 ──
@@ -925,6 +904,39 @@ mod tests {
         assert_eq!(c.first().map(String::as_str), Some("JEI"));
         // 文件名推出来的 jei 与显示名重复，应被去重
         assert_eq!(c.iter().filter(|s| fold(s) == "jei").count(), 1);
+    }
+
+    #[test]
+    fn 文件昵称不能挤掉预算内的真实模组标识() {
+        let c = query_candidates(
+            "Nebula Physics v2 API",
+            "nebularig",
+            "[标签甲][标签乙][标签丙][标签丁] pack-copy-1.0.jar",
+            &[],
+        );
+        assert_eq!(
+            c.iter().take(4).map(String::as_str).collect::<Vec<_>>(),
+            [
+                "Nebula Physics",
+                "Nebula Physics v2 API",
+                "nebularig",
+                "标签甲"
+            ]
+        );
+    }
+
+    #[test]
+    fn 显示名的多个括号别名排在主身份之后() {
+        let c = query_candidates("[别名甲][别名乙] Nebula Rig", "nebularig", "copy.jar", &[]);
+        assert_eq!(
+            c.iter().take(4).map(String::as_str).collect::<Vec<_>>(),
+            [
+                "Nebula Rig",
+                "[别名甲][别名乙] Nebula Rig",
+                "nebularig",
+                "别名甲"
+            ]
+        );
     }
 
     /// ⚠ **查询词里绝不能出现文件名中的版本号。**
@@ -1189,6 +1201,14 @@ mod tests {
         assert!(c.contains(&"ae2".to_string()));
         // 单词不产生缩写
         assert_eq!(acronym_candidates("Create"), [] as [String; 0]);
+    }
+
+    #[test]
+    fn 缩写保留完整数字且不重复编号() {
+        assert_eq!(acronym_candidates("Nebula Physics 20"), ["np20", "np"]);
+        assert_eq!(acronym_candidates("Nebula Physics20"), ["np20", "np"]);
+        assert_eq!(acronym_candidates("Nebula Physics 20 "), ["np20", "np"]);
+        assert_eq!(acronym_candidates("Nebula Physics v20"), ["npv20", "npv"]);
     }
 
     /// 截断的边界只有两条：恰好等长原样返回，超出才补省略号。

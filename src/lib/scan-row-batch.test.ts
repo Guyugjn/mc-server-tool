@@ -7,10 +7,10 @@ afterEach(() => vi.useRealTimers());
 it("首条计时不被持续事件推迟，乱序与重复下标保留最后值", () => {
   const publish = vi.fn();
   const batch = createScanRowBatch<string>(publish);
-  batch.push(8, "旧值");
+  batch.pushBatch([[8, "旧值"]]);
   vi.advanceTimersByTime(30);
-  batch.push(1, "第一行");
-  batch.push(8, "新值");
+  batch.pushBatch([[1, "第一行"]]);
+  batch.pushBatch([[8, "新值"]]);
   vi.advanceTimersByTime(SCAN_ROW_BATCH_MS - 31);
   expect(publish).not.toHaveBeenCalled();
   vi.advanceTimersByTime(1);
@@ -21,7 +21,7 @@ it("首条计时不被持续事件推迟，乱序与重复下标保留最后值"
 it("突发和同一行反复更新均在事件上限发布，不留下重复计时器", () => {
   const publish = vi.fn();
   const batch = createScanRowBatch<number>(publish);
-  for (let i = 0; i < SCAN_ROW_BATCH_LIMIT; i++) batch.push(0, i);
+  for (let i = 0; i < SCAN_ROW_BATCH_LIMIT; i++) batch.pushBatch([[0, i]]);
   expect(publish).toHaveBeenCalledTimes(1);
   expect(publish.mock.calls[0]![0].get(0)).toBe(SCAN_ROW_BATCH_LIMIT - 1);
   expect(vi.getTimerCount()).toBe(0);
@@ -30,13 +30,13 @@ it("突发和同一行反复更新均在事件上限发布，不留下重复计�
 it("手动 flush 恰好一次；dispose 丢弃尾部且永久拒绝新事件", () => {
   const publish = vi.fn();
   const batch = createScanRowBatch<number>(publish);
-  batch.push(2, 3);
+  batch.pushBatch([[2, 3]]);
   batch.flush();
   batch.flush();
   expect(publish).toHaveBeenCalledTimes(1);
-  batch.push(4, 5);
+  batch.pushBatch([[4, 5]]);
   batch.dispose();
-  batch.push(6, 7);
+  batch.pushBatch([[6, 7]]);
   batch.flush();
   vi.runAllTimers();
   expect(publish).toHaveBeenCalledTimes(1);
@@ -46,7 +46,7 @@ it("手动 flush 恰好一次；dispose 丢弃尾部且永久拒绝新事件", (
 it("无效下标不分配稀疏数组或定时器", () => {
   const publish = vi.fn();
   const batch = createScanRowBatch<number>(publish);
-  for (const index of [-1, NaN, 1.5, Infinity]) batch.push(index, 1);
+  for (const index of [-1, NaN, 1.5, Infinity]) batch.pushBatch([[index, 1]]);
   expect(vi.getTimerCount()).toBe(0);
   expect(publish).not.toHaveBeenCalled();
 });

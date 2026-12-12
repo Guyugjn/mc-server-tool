@@ -1,145 +1,50 @@
-/**
- * 生成服务端页的两条硬门槛：Java 版本与加载器支持。
- *
- * 文档 P0「低版本 Java 仍允许开始构建」与 P2「生成服务端页对不支持加载器
- * 仍允许继续」都是**判定逻辑**的缺陷，不是样式问题——所以它们应该能用
- * 纯函数测住，而不是靠人点界面。
- *
- * 这里把门槛抽成纯函数来测，理由：
- * 1. 组件里 `canBuild` 是一个布尔表达式，混在 JSX 里没法单独断言；
- * 2. 后端也有一份同样的判断，两处必须一致——把规则写成可测的函数，
- *    至少让前端这一半有据可查；
- * 3. 反向验证容易：把阈值改错一个版本号，测试立刻失败。
- */
-
 import { describe, expect, it } from "vitest";
-import type { ClientInstance, JavaRuntime, Loader } from "../lib/types";
+import { buildEnvironmentBlockers, buildJavaAssessment, canStartBuild } from "../lib/build-gates";
+import type { ClientInstance, JavaRuntime } from "../lib/types";
 
-/**
- * 判断选中的 Java 是否满足游戏版本要求。
- *
- * 与 `Build.tsx` 里的 `javaMeetsRequirement` 必须是同一套规则。
- * `required_java` 为 null（没识别出版本）时**不阻断**——
- * 猜一个版本去拦用户，比不拦更糟。
- */
-function javaMeetsRequirement(
-  required: number | null,
-  selected: JavaRuntime | null,
-): boolean {
-  if (required == null) return true;
-  if (!selected) return false;
-  return selected.major >= required;
+function java(major: number, arch = "64"): JavaRuntime {
+  return { path: `C:/Java${major}/bin/java.exe`, major, arch, version: `${major}`, vendor: "测试", source: "registry" };
 }
 
-function javaRuntime(major: number): JavaRuntime {
-  return {
-    path: `C:/java${major}/bin/java.exe`,
-    version: `${major}.0.1`,
-    major,
-    arch: "64",
-    vendor: "Eclipse Adoptium",
-    source: "registry",
-  };
+function instance(autoInstall: ClientInstance["loader_capabilities"]["auto_install"] = "supported"): ClientInstance {
+  return { root: "D:/实例", loader: "fabric", loader_version: "0.17.0", game_version: "1.21.1", mods_count: 1,
+    required_java: 21, dirs: [], warnings: [], loader_capabilities: { auto_install: autoInstall } };
 }
 
-function instance(
-  gameVersion: string,
-  loader: Loader,
-  required: number | null,
-  autoInstall: ClientInstance["loader_capabilities"]["auto_install"] = "supported",
-): ClientInstance {
-  return {
-    root: "D:/整合包",
-    loader,
-    loader_capabilities: { recognized: loader !== "unknown", can_classify: true, auto_install: autoInstall },
-    warnings: [],
-    loader_version: "0.15.0",
-    game_version: gameVersion,
-    mods_count: 128,
-    required_java: required,
-    dirs: [],
-  };
-}
-
-describe("Java 版本门槛", () => {
-  it("Java 17 不能满足 1.20.5+ 的 Java 21 要求", () => {
-    // 这一个版本差是真实事故来源：1.20.4 要 17、1.20.5 起要 21
-    expect(javaMeetsRequirement(21, javaRuntime(17))).toBe(false);
+describe("生产生成门槛", () => {
+  it.each([[21, 17, true], [17, 21, false], [21, 21, false], [25, 21, true], [null, 8, false]])(
+    "所需 Java %s、选中 Java %s 时风险为 %s", (required, major, risk) => {
+      expect(buildJavaAssessment(required, java(major)).javaRisky).toBe(risk);
+    },
+  );
+  it("未识别版本的手填路径由后端检查；明确 32 位始终需确认", () => {
+    expect(buildJavaAssessment(21, null).javaRisky).toBe(false);
+    expect(buildEnvironmentBlockers(instance(), java(25, "32"), false)).toEqual(["java32"]);
+    expect(buildEnvironmentBlockers(instance(), java(21, "32"), true)).toEqual([]);
+    expect(buildEnvironmentBlockers(instance(), java(17), false)).toEqual(["javaVersion"]);
+    expect(buildEnvironmentBlockers(instance(), java(17), true)).toEqual([]);
   });
-
-  it("Java 21 能满足 Java 17 的要求（高版本向后兼容）", () => {
-    expect(javaMeetsRequirement(17, javaRuntime(21))).toBe(true);
+  it("接受 Java 风险不能绕过加载器门槛，错误顺序稳定", () => {
+    expect(buildEnvironmentBlockers(instance("unsupported-quilt"), java(17), false)).toEqual(["quilt", "javaVersion"]);
+    expect(buildEnvironmentBlockers(instance("unsupported-quilt"), java(21), true)).toEqual(["quilt"]);
+    expect(buildEnvironmentBlockers(instance("unknown-loader"), java(21), true)).toEqual(["unknownLoader"]);
+    expect(buildEnvironmentBlockers(instance(), java(21), false)).toEqual([]);
   });
-
-  it("版本恰好相等时满足", () => {
-    expect(javaMeetsRequirement(21, javaRuntime(21))).toBe(true);
-  });
-
-  it("没选 Java 时一律不满足", () => {
-    expect(javaMeetsRequirement(21, null)).toBe(false);
-  });
-
-  it("识别不出所需版本时不阻断", () => {
-    // 猜一个版本去拦用户，比不拦更糟：他可能拿着完全正确的 Java
-    expect(javaMeetsRequirement(null, javaRuntime(8))).toBe(true);
-    expect(javaMeetsRequirement(null, null)).toBe(true);
-  });
-
-  it("整张 Java 版本表逐条对照游戏版本要求", () => {
-    const table: [string, number, number][] = [
-      ["1.16.5", 8, 8],
-      ["1.17.1", 16, 16],
-      ["1.18.2", 17, 17],
-      ["1.20.4", 17, 17],
-      // 只差一个小版本，Java 从 17 跳到 21
-      ["1.20.5", 21, 17],
-      ["1.20.6", 21, 17],
-      ["1.21.1", 21, 21],
-    ];
-
-    for (const [version, required, selected] of table) {
-      const ok = javaMeetsRequirement(required, javaRuntime(selected));
-      const expected = selected >= required;
-      expect(ok, `${version} 需要 Java ${required}，选中 ${selected}`).toBe(expected);
+  const flow = { selectedDir: "D:/实例/mods", scanning: false, hasResult: true, unresolved: 0,
+    hasInstance: true, hasJava: true, optionsReviewed: true, hasBuildResult: false, acceptUnresolved: false };
+  const ready: Parameters<typeof canStartBuild>[0] = { flow, building: false, importBusy: false,
+    pickingInstance: false, javaLoading: false, environmentBlocked: false, status: "idle", desktop: true };
+  it("真实门槛阻断环境、冲突任务和缺失分类；待确认须本轮同意", () => {
+    expect(canStartBuild(ready)).toBe(true);
+    for (const key of ["building", "importBusy", "pickingInstance", "javaLoading", "environmentBlocked"] as const) {
+      expect(canStartBuild({ ...ready, [key]: true })).toBe(false);
     }
-  });
-});
-
-describe("两个门槛的组合", () => {
-  /** 组件里 canBuild 的等价判定（不含 UI 态如 building / IN_TAURI） */
-  function canBuild(
-    inst: ClientInstance | null,
-    selected: JavaRuntime | null,
-    javaRiskAccepted: boolean,
-  ): boolean {
-    if (!inst) return false;
-    if (inst.loader_capabilities.auto_install !== "supported") return false;
-    const meets = javaMeetsRequirement(inst.required_java, selected);
-    return meets || javaRiskAccepted;
-  }
-
-  it("Quilt 实例即使 Java 完全匹配也不能开始搭建", () => {
-    expect(canBuild(instance("1.20.1", "quilt", 17, "unsupported-quilt"), javaRuntime(17), false)).toBe(false);
-    // 逃生舱不该绕过加载器门槛——那只对 Java 版本有效
-    expect(canBuild(instance("1.20.1", "quilt", 17, "unsupported-quilt"), javaRuntime(17), true)).toBe(false);
-  });
-
-  it("未知加载器仍可分类，但无自动安装能力", () => {
-    const unknown = instance("1.20.1", "unknown", 17, "unknown-loader");
-    expect(unknown.loader_capabilities.can_classify).toBe(true);
-    expect(canBuild(unknown, javaRuntime(17), false)).toBe(false);
-  });
-
-  it("Java 偏低默认不能搭建", () => {
-    expect(canBuild(instance("1.21.1", "fabric", 21), javaRuntime(17), false)).toBe(false);
-  });
-
-  it("Java 偏低 + 用户显式确认风险 → 可以搭建", () => {
-    // 文档 13.4 风险一要求必须留逃生舱，否则只装了 Java 17 的用户会完全卡死
-    expect(canBuild(instance("1.21.1", "fabric", 21), javaRuntime(17), true)).toBe(true);
-  });
-
-  it("一切正常时当然可以搭建", () => {
-    expect(canBuild(instance("1.21.1", "neo-forge", 21), javaRuntime(21), false)).toBe(true);
+    for (const status of ["running", "cancelling"] as const) expect(canStartBuild({ ...ready, status })).toBe(false);
+    expect(canStartBuild({ ...ready, desktop: false })).toBe(false);
+    for (const key of ["hasInstance", "hasJava", "hasResult"] as const) {
+      expect(canStartBuild({ ...ready, flow: { ...flow, [key]: false } })).toBe(false);
+    }
+    expect(canStartBuild({ ...ready, flow: { ...flow, unresolved: 1 } })).toBe(false);
+    expect(canStartBuild({ ...ready, flow: { ...flow, unresolved: 1, acceptUnresolved: true } })).toBe(true);
   });
 });

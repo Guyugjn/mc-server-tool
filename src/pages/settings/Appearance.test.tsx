@@ -47,7 +47,6 @@ beforeEach(() => {
 });
 afterEach(async () => {
   cleanup();
-  useApp.getState().setPaletteMode("auto");
   await useApp.getState().flushConfig();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -240,7 +239,7 @@ describe("背景预览与提示", () => {
     useApp.setState({ updateBackground: 更新背景 });
     render(<AppearanceSettings />);
     fireEvent.click(screen.getByRole("button", { name: "恢复默认观感" }));
-    expect(更新背景).toHaveBeenCalledWith({ dim: 0.1, opacity: 1, backdrop_blur: 0 });
+    expect(更新背景).toHaveBeenCalledWith({ fit: "cover", dim: 0.1, opacity: 1, backdrop_blur: 0 });
     cleanup();
     useApp.setState({ updateBackground: 原更新背景 });
   });
@@ -279,6 +278,16 @@ describe("皮肤设置", () => {
     expect(选中.checked).toBe(true);
   });
 
+  it("当前皮肤摘要跟随选择；读屏名称不重复朗读说明", () => {
+    const { container } = render(<AppearanceSettings />);
+    const 摘要 = container.querySelector(".appearance-skin-current");
+    expect(摘要?.textContent).toContain("纸白");
+    fireEvent.click(screen.getByRole("radio", { name: "夜苔" }));
+    expect(摘要?.textContent).toContain("夜苔");
+    expect(摘要?.textContent).toContain("林下绿底");
+    expect(摘要?.textContent).not.toContain("纸白");
+  });
+
   it.each<Skin>(["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush", "cream", "lavender"])(
     "恢复 %s 配置时选中状态准确",
     (皮肤) => {
@@ -295,7 +304,8 @@ describe("皮肤设置", () => {
   it("切换十套皮肤时同时设置对应明暗主题与 DOM 标识", () => {
     render(<AppearanceSettings />);
     const 皮肤组 = screen.getByRole("group", { name: "皮肤" });
-    for (const 输入 of within(皮肤组).getAllByRole("radio") as HTMLInputElement[]) {
+    const 选项 = within(皮肤组).getAllByRole("radio") as HTMLInputElement[];
+    for (const 输入 of [...选项.filter((项) => !项.checked), ...选项.filter((项) => 项.checked)]) {
       const id = 输入.value as Skin;
       fireEvent.click(输入);
       expect(useApp.getState().config?.ui.skin).toBe(id);
@@ -313,9 +323,10 @@ describe("手动配色预览", () => {
     fireEvent.click(screen.getByRole("button", { name: "自定义主色" }));
     const 输入 = screen.getByRole("textbox", { name: "自定义主色" }) as HTMLInputElement;
     fireEvent.change(输入, { target: { value: "#123abc" } });
-    await act(async () => { fireEvent.blur(输入); });
+    await act(async () => { fireEvent.blur(输入); await vi.runAllTimersAsync(); });
     expect(vi.mocked(paletteFromAccent)).toHaveBeenCalledWith("#123ABC");
     expect(输入.value).toBe("#123ABC");
+    expect(useApp.getState().config?.ui).toMatchObject({ palette_mode: "custom", custom_palette_hex: "#123ABC" });
     expect(screen.getByText("#234BCD")).toBeTruthy();
     expect(screen.getByText("由你指定")).toBeTruthy();
     expect(document.documentElement.style.getPropertyValue("--color-brand")).toBe("#234BCD");
@@ -323,7 +334,7 @@ describe("手动配色预览", () => {
     render(<AppearanceSettings />);
     expect((screen.getByRole("textbox", { name: "自定义主色" }) as HTMLInputElement).value).toBe("#123ABC");
     expect(screen.getByText("#234BCD")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "跟随背景图" }));
+    fireEvent.click(screen.getByRole("button", { name: "使用皮肤配色" }));
     expect(screen.getByText("默认配色")).toBeTruthy();
     expect(screen.queryByText("#234BCD")).toBeNull();
     expect(document.documentElement.style.getPropertyValue("--color-brand")).toBe("");
@@ -370,9 +381,11 @@ describe("图片参数与皮肤交互", () => {
     }
   });
 
-  it("设置仅有三项壁纸滑块和一个图片开关", () => {
+  it("设置含壁纸位置、衬底浓度及图片开关", () => {
     const { container } = render(<AppearanceSettings />);
-    expect(screen.getAllByRole("slider")).toHaveLength(3);
+    expect(screen.getAllByRole("slider")).toHaveLength(4);
+    expect(screen.getByRole("button", { name: "居中" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("slider", { name: "内容衬底浓度" }).getAttribute("aria-valuenow")).toBe("80");
     expect(screen.getAllByRole("switch")).toHaveLength(1);
     expect(screen.getByRole("switch", { name: "显示背景图" })).toBeTruthy();
     expect(container.querySelectorAll('.appearance-materials, .appearance-lightweight, input[name="material"]')).toHaveLength(0);

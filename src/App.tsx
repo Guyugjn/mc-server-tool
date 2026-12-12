@@ -9,7 +9,7 @@
  * 3. 通知条与拖放目录的全局挂载点。
  */
 
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { RotateCcw } from "lucide-react";
 import { startVisualLifecycle } from "./lib/visual-lifecycle";
@@ -22,23 +22,23 @@ import { checkPath, invalidatePathCheck } from "./lib/path-check";
 import { decideDroppedPaths } from "./lib/drop-path";
 import { DataLocationNotice } from "./components/DataLocationNotice";
 import { WorkspaceHost } from "./components/WorkspaceHost";
+import { RenderErrorBoundary } from "./components/RenderErrorBoundary";
 import { ClassifyWorkspace } from "./components/ClassifyWorkspace";
 import { 时长, 缓动 } from "./lib/motion";
 import { clearConfigSaveError, pendingSaveState, useApp } from "./store/app";
 import { Button, Callout } from "./components/ui";
 import { AppNotices } from "./components/AppNotices";
-import { IN_TAURI, formatUserError, getAppInfo, initStatus, retryInit, probePath } from "./lib/bridge";
+import { IN_TAURI, copyToClipboard, finishWindowClose, formatUserError, getAppInfo, initStatus, retryInit, probePath, windowVisualState, type InitStatus } from "./lib/bridge";
 import { t } from "./i18n";
-import { waitForBuildShutdown } from "./lib/build-shutdown";
+import { waitForBuildShutdown } from "./store/build-shutdown";
 import { setAppClosing } from "./lib/task-admission";
 
-const Build = lazy(() => import("./pages/Build").then((module) => ({ default: module.Build })));
-const Settings = lazy(() => import("./pages/Settings").then((module) => ({ default: module.Settings })));
+type LoadWorkspace = () => Promise<{ default: ComponentType }>;
+const loadBuild = () => import("./pages/Build").then((module) => ({ default: module.Build }));
+const loadSettings = () => import("./pages/Settings").then((module) => ({ default: module.Settings }));
 
-export default function App() {
+export default function App({ loadBuildPage = loadBuild }: { loadBuildPage?: LoadWorkspace } = {}) {
   const module = useApp((s) => s.module);
-  const classifyTab = useApp((s) => s.classifyTab);
-  const settingsTab = useApp((s) => s.settingsTab);
   const init = useApp((s) => s.init);
   const scanError = useApp((s) => s.scanError);
   const scanning = useApp((s) => s.scanning);
@@ -78,6 +78,8 @@ export default function App() {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       return getCurrentWindow();
     } : undefined,
+    // 合并成一条 IPC：这条兜底检查是常驻的，每秒两次和每秒一次差别在长期。
+    queryState: IN_TAURI ? () => windowVisualState() : undefined,
     onResume: () => { void useApp.getState().refreshBackground(); },
   }), []);
   useInitStatus();
@@ -115,12 +117,12 @@ export default function App() {
           不要在 tsx 上加 `bg-*` / `rounded-*` —— 那会与 CSS 争同一属性。
         */}
         <div className="app-shell flex min-h-0 flex-1 flex-col">
-          <TitleBar />
+          <TitleBar onClose={closeGuard.requestClose} />
 
           <div className="flex min-h-0 flex-1">
             <Sidebar />
 
-            <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-w-0 flex-1 flex-col" data-workspace-module={module}>
               <TopBar />
 
               {/*
@@ -176,16 +178,10 @@ export default function App() {
                   /* 分类、生成保持挂载；设置分区只对进入的内容做短淡入。 */
                   <>
                     <WorkspaceHost active={module === "build"}>
-                      <Suspense fallback={<LoadingSkeleton />}><Build /></Suspense>
+                      <LazyWorkspace load={loadBuildPage} context="generation" />
                     </WorkspaceHost>
-                    <WorkspaceHost active={module === "classify"}>
-                      <ClassifyWorkspace tab={classifyTab} />
-                    </WorkspaceHost>
-                    {module === "settings" && (
-                      <ViewFade viewKey={`${module}:${settingsTab}`}>
-                        <Suspense fallback={<LoadingSkeleton />}><Settings /></Suspense>
-                      </ViewFade>
-                    )}
+                     <ClassificationWorkspaceHost active={module === "classify"} />
+                     {module === "settings" && <SettingsWorkspace />}
                   </>
                 )}
               </main>
@@ -213,9 +209,57 @@ export default function App() {
       {/* 关闭拦截弹窗：保存失败时让用户决定「重试 / 不保存直接关」。
           由 `useCloseGuard()` 返回，必须在这里渲染——
           丢掉它等于把「窗口关不掉且没有任何提示」做成默认行为。 */}
-      {closeGuard}
+      {closeGuard.dialog}
+      {closeGuard.warning}
       <TaskWarningDialog />
     </>
+  );
+}
+
+const ClassificationWorkspaceHost = memo(function ClassificationWorkspaceHost({ active }: { active: boolean }) {
+  const classifyTab = useApp((s) => s.classifyTab);
+  return <WorkspaceHost active={active}><ClassifyWorkspace tab={classifyTab} /></WorkspaceHost>;
+});
+
+function SettingsWorkspace() {
+  const settingsTab = useApp((s) => s.settingsTab);
+  return <ViewFade viewKey={`settings:${settingsTab}`}><LazyWorkspace load={loadSettings} context="settings" /></ViewFade>;
+}
+
+const LazyWorkspace = memo(function LazyWorkspace({ load, context }: { load: LoadWorkspace; context: "generation" | "settings" }) {
+  const [attempt, setAttempt] = useState(() => ({ Page: lazy(load), key: 0 }));
+  const { Page, key } = attempt;
+  return (
+    <RenderErrorBoundary key={key} context={context} fallback={(error) => (
+      <WorkspaceFailure error={error} retry={() => setAttempt({ Page: lazy(load), key: key + 1 })} />
+    )}>
+      <Suspense fallback={<LoadingSkeleton />}><Page /></Suspense>
+    </RenderErrorBoundary>
+  );
+});
+
+function WorkspaceFailure({ error, retry }: { error: unknown; retry: () => void }) {
+  const notify = useApp((s) => s.notify);
+  const diagnostic = error instanceof Error ? error.stack ?? error.message : String(error);
+  const copyDiagnostic = async () => {
+    try {
+      if (IN_TAURI) await copyToClipboard(diagnostic);
+      else await navigator.clipboard.writeText(diagnostic);
+      notify.success(t("notice.workspaceDiagnosticCopied"));
+    } catch (error) {
+      notify.error(t("notice.copyFailed", { detail: formatUserError(error) }));
+    }
+  };
+  return (
+    <div className="page-pad">
+      <Callout tone="danger">
+        <p role="alert">{t("error.workspaceFailed")}</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button size="sm" onClick={retry}>{t("common.retry")}</Button>
+          <Button size="sm" variant="ghost" onClick={() => void copyDiagnostic()}>{t("error.copyWorkspaceDiagnostic")}</Button>
+        </div>
+      </Callout>
+    </div>
   );
 }
 
@@ -256,11 +300,11 @@ export function TaskWarningDialog() {
     : warning.outcome === "cancelled" ? t(warning.kind === "scan" ? "task.warning.scanCancelledMessage" : "task.warning.buildCancelledMessage")
       : t(warning.kind === "scan" ? "task.warning.scanMessage" : "task.warning.buildMessage");
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-canvas/85 p-6" role="presentation">
-      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="task-warning-title" aria-describedby="task-warning-message" className="surface-card max-h-[calc(100dvh-48px)] w-full max-w-xl overflow-y-auto rounded-[var(--radius-panel)] p-5 shadow-2xl">
+    <div className="ui-dialog-overlay fixed inset-0 z-[110]" role="presentation">
+      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="task-warning-title" aria-describedby="task-warning-message" className="surface-card ui-dialog-panel">
         <h2 id="task-warning-title" className="text-title font-semibold text-ink">{title}</h2>
         <p id="task-warning-message" className="mt-3 whitespace-pre-wrap break-words text-meta text-ink-muted">{message} {warning.detail}</p>
-        <div className="mt-4 flex justify-end"><Button size="sm" variant="primary" onClick={acknowledge}>{t("task.warning.confirm")}</Button></div>
+        <div className="ui-dialog-actions"><Button variant="primary" onClick={acknowledge}>{t("task.warning.confirm")}</Button></div>
       </div>
     </div>
   );
@@ -292,24 +336,7 @@ function ViewFade({
   );
 }
 
-/**
- * 后台初始化失败的提示与重试入口。
- *
- * ── 为什么需要这个 hook ──
- * `setup` 里那些「非首帧必须」的初始化（缓存目录预热、网络客户端）
- * 被挪进了 `tauri::async_runtime::spawn`——那是消除启动阻塞的正确做法，
- * 但代价是**失败后没有人接住**。
- *
- * 只写日志的话，用户看到的是「点扫描没反应」或者「一直提示网络错误」，
- * 而真正的原因在 `logs/modtriage.log` 里，只有开发者会去看。
- * 这不是「静默吞掉」，但效果一样。
- *
- * 所以这里：启动后查一次 `init_status`，失败就推一条带「重试」按钮的通知。
- * 重试成功后再查一次，把提示撤掉。
- *
- * ⚠ 只查一次，不轮询。初始化是**一次性**的后台任务，不存在「过一会儿自己好了」——
- * 轮询只会让日志变吵，而不会改变结果。
- */
+/** 读取日志设施的独立健康告警。 */
 function useLoggingWarning(startupWarning: string | null | undefined) {
   const [latest, setLatest] = useState<string | null>(null);
   useEffect(() => {
@@ -339,53 +366,91 @@ function useLoggingWarning(startupWarning: string | null | undefined) {
   return latest ?? startupWarning;
 }
 
-function useInitStatus() {
+const INIT_STATUS_POLL_MS = 1000;
+const INIT_STATUS_MAX_POLLS = 60;
+
+/** 后台缓存准备不阻塞首屏；只在确认准备中时有界复查。 */
+export function useInitStatus(enabled = IN_TAURI) {
   const notify = useApp((s) => s.notify);
   const configReady = useApp((s) => s.config !== null);
 
   useEffect(() => {
-    if (!IN_TAURI) return;
-    // 等配置就绪再查：`init_status` 内部会读 `cache_ttl_secs`，
-    // 太早调用拿到的是默认值，会误导判断。
-    if (!configReady) return;
+    if (!enabled || !configReady) return;
 
     let disposed = false;
+    let retrying = false;
+    let timer: number | undefined;
+    let polling = 0;
+    let queryVersion = 0;
+    let shown: { message: string; stage: string | null; id?: number } | undefined;
 
-    void (async () => {
+    function dismiss() {
+      if (shown?.id !== undefined) useApp.getState().dismissNotice(shown.id);
+      shown = undefined;
+    }
+
+    function showFailure(status: InitStatus) {
+      const detail = status.detail ?? status.stage ?? t("error.unknown");
+      const cache = status.cache_warning;
+      const cacheOnly = status.http_ready && cache && status.stage === cache.stage && status.detail === cache.detail;
+      const message = cacheOnly ? t("error.cacheStartupFailed", { detail: cache.detail })
+        : t("error.initFailed", { detail: cache && cache.detail !== detail ? `${detail}；${cache.detail}` : detail });
+      if (shown?.message === message && shown.stage === status.stage) return;
+      dismiss();
+      const action = { label: t("common.retry"), run: () => retry(status.stage) };
+      notify.error(message, action);
+      shown = { message, stage: status.stage, id: useApp.getState().notices.find((notice) => notice.action === action)?.id };
+    }
+
+    async function query(): Promise<"ready" | "failed" | "pending" | "unavailable"> {
+      const version = ++queryVersion;
       try {
         const status = await initStatus();
-        if (disposed || !status.failed) return;
-
-        const detail = status.detail ?? status.stage ?? t("error.unknown");
-        notify.error(t("error.initFailed", { detail }), {
-          label: t("common.retry"),
-          run: async () => {
-            try {
-              const ok = status.stage === "读取配置"
-                ? await useApp.getState().recoverConfig()
-                : await retryInit();
-              if (ok) {
-                notify.success(t("notice.initRetried"));
-              } else {
-                // 重试又失败了：不要把上一条错误撤掉，用户需要继续看到原因
-                notify.error(t("error.initRetryFailed"));
-              }
-            } catch (e) {
-              notify.error(t("error.saveFailed", { detail: formatUserError(e) }));
-            }
-          },
-        });
+        if (disposed || version !== queryVersion) return "unavailable";
+        if (status.failed || status.cache_warning) showFailure(status);
+        if (status.cache_pending === true) {
+          if (polling < INIT_STATUS_MAX_POLLS) {
+            polling += 1;
+            timer = window.setTimeout(() => void query(), INIT_STATUS_POLL_MS);
+          }
+          return "pending";
+        }
+        if (status.failed || status.cache_warning) return "failed";
+        dismiss();
+        return "ready";
       } catch {
-        // 查不到状态（浏览器预览 / 权限缺失）：不打扰用户。
-        // 这不是「吞掉错误」——它本身就是可选的诊断信息，
-        // 真正影响功能的失败会在用户操作时报出来。
+        // 健康查询失败时不清除已知告警，也不猜测缓存状态。
+        return "unavailable";
       }
-    })();
+    }
 
+    async function retry(stage: string | null) {
+      if (disposed || retrying) return;
+      retrying = true;
+      window.clearTimeout(timer);
+      queryVersion += 1;
+      polling = 0;
+      try {
+        const ok = stage === "读取配置" ? await useApp.getState().recoverConfig() : await retryInit();
+        if (disposed) return;
+        const status = await query();
+        if (disposed) return;
+        if (ok && status === "ready") notify.success(t("notice.initRetried"));
+        else if (!ok && status === "unavailable") notify.error(t("error.initRetryFailed"));
+      } catch (error) {
+        if (!disposed) notify.error(t("error.saveFailed", { detail: formatUserError(error) }));
+      } finally {
+        retrying = false;
+      }
+    }
+
+    queueMicrotask(() => { if (!disposed) void query(); });
     return () => {
       disposed = true;
+      window.clearTimeout(timer);
+      dismiss();
     };
-  }, [configReady, notify]);
+  }, [configReady, enabled, notify]);
 }
 
 /**
@@ -417,15 +482,20 @@ function useCloseGuard() {
   const buildCloseRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
+  const requestInFlight = useRef(false);
+  const registrationInFlight = useRef(false);
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const [registrationAttempt, setRegistrationAttempt] = useState(0);
   const reduce = useReducedMotion();
 
   const flushConfig = useApp((s) => s.flushConfig);
 
-  /** 真正关闭窗口。调用前会先把 closingRef 置位，让拦截逻辑放行 */
+  /** 原生命令重新核对任务守卫后销毁窗口，不再发起第二次关闭请求。 */
   const reallyClose = useCallback(async () => {
     if (useApp.getState().building) {
       setBuildCloseError(null);
       setBuildClose("confirm");
+      setSaving(false);
       return;
     }
     if (useApp.getState().importBusy) {
@@ -434,20 +504,20 @@ function useCloseGuard() {
       setSaving(false);
       return;
     }
-    if (scanFinishing()) {
-      useApp.getState().notify.warning(t("classify.closeSaving"));
+    if (useApp.getState().scanning) {
+      useApp.getState().notify.warning(t(scanFinishing() ? "classify.closeSaving" : "close.scanBusy"));
       setAppClosing(false);
       setSaving(false);
       return;
     }
     closingRef.current = true;
     try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().close();
+      await finishWindowClose();
     } catch (error) {
       closingRef.current = false;
+      setAppClosing(false);
       setSaving(false);
-      setFailed(formatUserError(error));
+      useApp.getState().notify.error(formatUserError(error));
     }
   }, []);
 
@@ -484,6 +554,32 @@ function useCloseGuard() {
     }
   };
 
+  const requestClose = useCallback(async () => {
+    if (!IN_TAURI || closingRef.current || requestInFlight.current || buildCloseRef.current) return;
+    if (useApp.getState().importBusy) {
+      useApp.getState().notify.warning(t("packImport.closeBusy"));
+      return;
+    }
+    if (useApp.getState().scanning) {
+      useApp.getState().notify.warning(t(scanFinishing() ? "classify.closeSaving" : "close.scanBusy"));
+      return;
+    }
+    setAppClosing(true);
+    if (useApp.getState().building) {
+      setBuildCloseError(null);
+      setBuildClose("confirm");
+      return;
+    }
+    requestInFlight.current = true;
+    try {
+      const state = pendingSaveState();
+      if (state.hasPending || state.error) await saveAndClose();
+      else await reallyClose();
+    } finally {
+      requestInFlight.current = false;
+    }
+  }, [reallyClose, saveAndClose]);
+
   useEffect(() => {
     if (!IN_TAURI) return;
 
@@ -493,61 +589,30 @@ function useCloseGuard() {
     void (async () => {
       try {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
-        const win = getCurrentWindow();
-
-        const un = await win.onCloseRequested(async (event) => {
-          // 再次收到关闭请求时，任务可能已经进入不可中断阶段。
-          if (closingRef.current) {
-            if (!useApp.getState().importBusy && !scanFinishing() && !useApp.getState().building) return;
-            closingRef.current = false;
-            setAppClosing(false);
-            setSaving(false);
-          }
-
+        if (disposed) return;
+        const un = await getCurrentWindow().onCloseRequested(async (event) => {
           event.preventDefault();
-
-          if (useApp.getState().importBusy) {
-            useApp.getState().notify.warning(t("packImport.closeBusy"));
-            return;
-          }
-
-          if (scanFinishing()) {
-            useApp.getState().notify.warning(t("classify.closeSaving"));
-            return;
-          }
-
-          setAppClosing(true);
-          if (buildCloseRef.current) return;
-          if (useApp.getState().building) {
-            setBuildCloseError(null);
-            setBuildClose("confirm");
-            return;
-          }
-
-          // 没有待写内容、也没有未解决的失败：直接关，不给用户看白等
-          const state = pendingSaveState();
-          if (!state.hasPending && !state.error) {
-            await reallyClose();
-            return;
-          }
-
-          await saveAndClose();
+          if (!disposed) await requestClose();
         });
-
         if (disposed) un();
-        else unlisten = un;
-      } catch {
-        // 拿不到窗口句柄（浏览器预览 / 权限不足）：
-        // 依赖 store 里的 beforeunload 兜底，不阻断界面。
+        else {
+          unlisten = un;
+          setGuardError(null);
+        }
+      } catch (error) {
+        if (!disposed) setGuardError(formatUserError(error));
+      } finally {
+        if (!disposed) registrationInFlight.current = false;
       }
     })();
 
     return () => {
       disposed = true;
       unlisten?.();
-      setAppClosing(false);
     };
-  }, [saveAndClose, reallyClose]);
+  }, [registrationAttempt, requestClose]);
+
+  useEffect(() => () => setAppClosing(false), []);
 
   const show = saving || Boolean(failed) || buildClose !== null;
   useEffect(() => {
@@ -583,7 +648,7 @@ function useCloseGuard() {
    * 注意它**没有外层容器包裹**（返回的是 Fragment 里的 AnimatePresence），
    * 所以不会多出一层影响 `fixed` 定位的 div。
    */
-  return (
+  const dialog = (
     <AnimatePresence>
       {show && (
       <motion.div
@@ -591,7 +656,7 @@ function useCloseGuard() {
         ref={dialogRef}
         data-close-guard
         tabIndex={-1}
-        className="fixed inset-0 z-[120] flex items-center justify-center bg-black/45 px-6"
+        className="ui-dialog-overlay fixed inset-0 z-[120]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="close-guard-title"
@@ -601,7 +666,8 @@ function useCloseGuard() {
         transition={{ duration: reduce ? 0 : 时长.base, ease: 缓动.标准 }}
       >
         <motion.div
-          className="surface-card w-full max-w-md rounded-[var(--radius-card)] border border-line p-4"
+          className="surface-card ui-dialog-panel"
+          data-dialog-size="compact"
           initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
           animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
           exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
@@ -621,7 +687,7 @@ function useCloseGuard() {
             </p>
           )}
 
-          <div className="mt-3.5 flex justify-end gap-2">
+          <div className="ui-dialog-actions">
             {buildClose ? (
               buildClose === "stopping" ? <span role="status" className="text-meta text-ink-muted">{t("close.buildStopping")}</span> : <>
                 <Button size="sm" variant="ghost" onClick={() => { setAppClosing(false); setBuildClose(null); setBuildCloseError(null); }}>{t("close.keepOpen")}</Button>
@@ -675,6 +741,22 @@ function useCloseGuard() {
       )}
     </AnimatePresence>
   );
+  return {
+    requestClose,
+    dialog,
+    warning: guardError !== null && (
+      <div className="fixed bottom-5 left-5 z-[105] max-w-sm">
+        <Callout tone="warning">
+          <div role="alert">{t("close.guardUnavailable", { detail: guardError })}</div>
+          <Button size="sm" variant="ghost" onClick={() => {
+            if (registrationInFlight.current) return;
+            registrationInFlight.current = true;
+            setRegistrationAttempt((value) => value + 1);
+          }}>{t("common.retry")}</Button>
+        </Callout>
+      </div>
+    ),
+  };
 }
 
 /**
@@ -724,7 +806,7 @@ function useDragDrop() {
           setDragging(false);
 
           const tasks = useApp.getState();
-          if (tasks.importBusy || tasks.building || tasks.applyTask.status === "running" || tasks.applyTask.status === "cancelling") { notify.warning(t("packImport.locked")); return; }
+          if (tasks.importBusy || tasks.building) { notify.warning(t("packImport.locked")); return; }
           if (tasks.scanning) { notify.warning(t("task.warning.scanBusy")); return; }
 
           const paths = event.payload.paths ?? [];

@@ -173,4 +173,22 @@ describe("COR-9B579：端口输入的边界", () => {
     await act(async () => { fireEvent.change(上限人数, { target: { value: "" } }); });
     expect(useApp.getState().config?.server.properties.max_players).toBe(20);
   });
+
+  it("非法数字草稿不会污染接下来的合法 MOTD 保存", () => {
+    render(<ServerSettings />);
+    const 人数 = screen.getByRole("spinbutton", { name: t("srv.props.maxPlayers") }) as HTMLInputElement;
+    const 视距 = screen.getByRole("spinbutton", { name: t("srv.props.viewDistance") }) as HTMLInputElement;
+    const 模拟距离 = screen.getByRole("spinbutton", { name: t("srv.props.simDistance") }) as HTMLInputElement;
+    for (const [输入, 非法值] of [[端口(), "25565.5"], [人数, "-1"], [视距, "4294967296"], [模拟距离, "9.5"]] as const) {
+      const 原值 = 输入.value;
+      fireEvent.change(输入, { target: { value: 非法值 } });
+      expect(输入.value).toBe(非法值);
+      fireEvent.blur(输入);
+      expect(输入.value).toBe(原值);
+    }
+    expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox", { name: t("srv.props.motd") }), { target: { value: "新的中文说明" } });
+    expect(useApp.getState().patchConfig).toHaveBeenCalledTimes(1);
+    expect(useApp.getState().config?.server.properties).toEqual({ ...创建配置().server.properties, motd: "新的中文说明" });
+  });
 });

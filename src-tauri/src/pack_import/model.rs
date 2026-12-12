@@ -91,6 +91,69 @@ pub struct ImportFailure {
     pub reused: usize,
 }
 
+#[derive(Debug)]
+pub(super) enum ImportError {
+    Cancelled,
+    Retry(String),
+    ReplaceArchive(String),
+    ActionRequired(String),
+}
+
+impl ImportError {
+    pub(super) fn retryable(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Retry(_))
+    }
+
+    pub(super) fn replace_archive(message: String) -> Self {
+        if message == super::pipeline::CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::ReplaceArchive(message)
+        }
+    }
+
+    pub(super) fn action_required(message: impl Into<String>) -> Self {
+        Self::ActionRequired(message.into())
+    }
+
+    pub(super) fn with_context(self, context: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Cancelled => Self::Cancelled,
+            Self::Retry(message) => Self::Retry(context(&message)),
+            Self::ReplaceArchive(message) => Self::ReplaceArchive(context(&message)),
+            Self::ActionRequired(message) => Self::ActionRequired(context(&message)),
+        }
+    }
+}
+
+impl From<String> for ImportError {
+    fn from(message: String) -> Self {
+        if message == super::pipeline::CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Retry(message)
+        }
+    }
+}
+
+impl From<&str> for ImportError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str(super::pipeline::CANCELLED),
+            Self::Retry(message) | Self::ActionRequired(message) => formatter.write_str(message),
+            Self::ReplaceArchive(message) => {
+                write!(formatter, "{message}。请选择另一份有效的整合包。")
+            }
+        }
+    }
+}
+
 /// builder 仅应在 schema_version=1 且完整导入后读取此文件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceDescriptor {
@@ -187,11 +250,12 @@ impl ProgressState {
             Ok(())
         }
     }
-    pub fn failure(&self, message: String) -> ImportFailure {
+    pub fn failure(&self, error: impl Into<ImportError>) -> ImportFailure {
+        let error = error.into();
         ImportFailure {
-            cancelled: message == super::pipeline::CANCELLED,
-            message,
-            retryable: true,
+            cancelled: matches!(&error, ImportError::Cancelled),
+            message: error.to_string(),
+            retryable: error.retryable(),
             workspace: self.workspace.as_ref().map(|p| p.display().to_string()),
             completed: self.completed,
             total: self.total,

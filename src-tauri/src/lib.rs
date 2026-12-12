@@ -47,6 +47,7 @@ mod commands;
 mod credentials;
 mod data_dir;
 mod diagnose;
+mod diagnostic_names;
 mod icon;
 mod image_decode;
 mod installer;
@@ -64,6 +65,7 @@ pub mod palette;
 mod proc;
 mod report;
 mod runtime_check;
+mod scan_files;
 mod scanner;
 mod scripts;
 mod source_catalog;
@@ -165,7 +167,7 @@ pub struct AppState {
     /// 而日志只有开发者会去看。存进状态里，前端有一个查询命令可以拿到它，
     /// 从而给出「重试」入口。
     init_error: Mutex<Option<InitFailure>>,
-    cache_init_error: Mutex<Option<InitFailure>>,
+    cache_init_state: Mutex<CacheInitState>,
     cache_init_lock: tokio::sync::Mutex<()>,
 
     /// 自适应配色的缓存：`(缓存键, 推导结果)`。
@@ -189,6 +191,13 @@ pub struct InitFailure {
     pub detail: String,
     /// 发生时刻，ISO 8601
     pub at: String,
+}
+
+enum CacheInitState {
+    NotStarted,
+    Pending,
+    Ready,
+    Degraded(InitFailure),
 }
 
 /// 在**同一次持锁**内完成「读 → 改 → 写」，返回新配置与「TTL 是否变了」。
@@ -474,22 +483,57 @@ impl AppState {
 
     async fn prepare_query_cache(&self) -> Result<(), String> {
         let _serial = self.cache_init_lock.lock().await;
-        let http = self.http()?;
-        let result = http
-            .cache()
-            .prepare_disk()
-            .await
-            .map_err(|error| error.to_string());
-        let mut failure = self
-            .cache_init_error
+        *self
+            .cache_init_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *failure = result.as_ref().err().map(|detail| InitFailure {
-            stage: "准备缓存目录".into(),
-            detail: detail.clone(),
-            at: triage_config::now_iso8601(),
-        });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CacheInitState::Pending;
+        let result = match self.http() {
+            Ok(http) => http
+                .cache()
+                .prepare_disk()
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        *self
+            .cache_init_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = match &result {
+            Ok(()) => CacheInitState::Ready,
+            Err(detail) => CacheInitState::Degraded(InitFailure {
+                stage: "准备缓存目录".into(),
+                detail: detail.clone(),
+                at: triage_config::now_iso8601(),
+            }),
+        };
         result
+    }
+
+    fn query_cache_status(&self) -> (bool, Option<InitFailure>) {
+        let initial_failure = match &*self
+            .cache_init_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            CacheInitState::Pending => return (true, None),
+            CacheInitState::NotStarted | CacheInitState::Ready => None,
+            CacheInitState::Degraded(failure) => Some(failure.clone()),
+        };
+        let Ok(http) = self.http() else {
+            return (false, initial_failure);
+        };
+        let failure = http.cache().disk_failure().map(|failure| {
+            let unix_seconds = failure
+                .at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX));
+            InitFailure {
+                stage: failure.stage.into(),
+                detail: failure.detail.into(),
+                at: triage_core::time::format_utc(unix_seconds),
+            }
+        });
+        (false, failure)
     }
 
     /// 记一条初始化失败，供前端查询。
@@ -514,7 +558,7 @@ impl AppState {
         self.record_init_failure(stage, detail);
     }
 
-    /// 当前是否有一个未处理的初始化失败。
+    /// 当前是否有一个未处理的配置或网络初始化失败。
     pub fn init_failure(&self) -> Option<InitFailure> {
         if let Some(detail) = self.config.load_failure() {
             return Some(InitFailure {
@@ -523,11 +567,7 @@ impl AppState {
                 at: triage_config::now_iso8601(),
             });
         }
-        self.init_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| self.cache_init_error.lock().ok().and_then(|g| g.clone()))
+        self.init_error.lock().ok().and_then(|g| g.clone())
     }
 
     /// 清掉失败记录（重试成功后调用）。
@@ -548,19 +588,25 @@ impl AppState {
 }
 
 /// 从任务开始到实际收尾保留独占权；提前返回也会自动释放。
-pub struct OperationGuard(Arc<AtomicBool>);
+pub struct OperationGuard(Option<Arc<AtomicBool>>);
 
 impl OperationGuard {
     pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| Self(Arc::clone(flag)))
+            .map(|_| Self(Some(Arc::clone(flag))))
+    }
+
+    fn keep_until_exit(&mut self) {
+        self.0 = None;
     }
 }
 
 impl Drop for OperationGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if let Some(flag) = &self.0 {
+            flag.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -576,6 +622,47 @@ fn acquire_operation<const N: usize>(
         .into_iter()
         .map(|(resource, message)| OperationGuard::try_acquire(resource).ok_or(message))
         .collect()
+}
+
+#[tauri::command]
+fn finish_window_close(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+    if window.label() != "main" {
+        return Err("只能关闭主窗口。".into());
+    }
+    let guards = acquire_operation([
+        (
+            state.build_running(),
+            "正在生成服务端，请等待任务收尾后再关闭。",
+        ),
+        (
+            state.import_running(),
+            "正在导入整合包，请等待任务收尾后再关闭。",
+        ),
+        (
+            state.scan_running(),
+            "分类任务尚未结束，请完成或取消分类后再关闭。",
+        ),
+        (
+            state.apply_running(),
+            "正在复制文件，请等待任务收尾后再关闭。",
+        ),
+    ])?;
+    if let Err(error) = window.app_handle().save_window_state(StateFlags::all()) {
+        tracing::warn!(%error, "关闭前未能保存窗口位置及大小");
+    }
+    window
+        .destroy()
+        .map_err(|error| format!("无法关闭主窗口：{error}"))?;
+    // 销毁命令异步投递。只有就此退出的进程才保留这些标志，防止窗口消失前接收新任务。
+    for mut guard in guards {
+        guard.keep_until_exit();
+    }
+    Ok(())
 }
 
 /* ───────────────────────── 数据目录 ───────────────────────── */
@@ -782,11 +869,16 @@ pub fn run() {
         // 而不是在 setup 里——它要在窗口创建时就挂上监听，
         // 才能拿到初始尺寸与后续的 Resized/Moved 事件。
         //
-        // 与前端 `onCloseRequested` 的关闭拦截共存：两者都是
-        // `CloseRequested` 事件上的监听者，互不取消。插件在窗口销毁前
-        // 把尺寸写盘，前端的拦截只影响「这次关闭要不要真的发生」。
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
+        // 即使 WebView 未能注册监听，也不能在未确认收尾时销毁主窗口。
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+            }
+        })
         .setup(move |app| {
             // ── 第三段打点：setup 进入 ──
             let setup_entered = Instant::now();
@@ -836,6 +928,7 @@ pub fn run() {
                     (None, Some(e))
                 }
             };
+            let prepare_cache = http.is_some();
 
             let state = AppState {
                 config: config_store,
@@ -856,7 +949,11 @@ pub fn run() {
                 classify_log: classify_log::ClassifyLog::new(),
                 http: Mutex::new(http),
                 init_error: Mutex::new(None),
-                cache_init_error: Mutex::new(None),
+                cache_init_state: Mutex::new(if prepare_cache {
+                    CacheInitState::Pending
+                } else {
+                    CacheInitState::NotStarted
+                }),
                 cache_init_lock: tokio::sync::Mutex::new(()),
                 palette_cache: Mutex::new(None),
             };
@@ -875,22 +972,21 @@ pub fn run() {
             // `load_last_result` 拿。把它们留在 setup 里，等于让用户
             // 多等一段与「看到界面」无关的时间。
             //
-            // 失败**不能静默吞掉**：`record_init_failure` 把原因存进
-            // AppState，前端通过 `init_status` 命令查询并给出重试入口。
-            let app_for_init = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let started = Instant::now();
-
-                let state = app_for_init.state::<AppState>();
-                match state.prepare_query_cache().await {
-                    Ok(()) => tracing::info!(
-                        ms_since_start = startup_ms(),
-                        cost_ms = started.elapsed().as_millis() as u64,
-                        "后台初始化：缓存目录已就绪"
-                    ),
-                    Err(detail) => tracing::warn!(%detail, "后台初始化：磁盘查询缓存未就绪"),
-                }
-            });
+            if prepare_cache {
+                let app_for_init = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let started = Instant::now();
+                    let state = app_for_init.state::<AppState>();
+                    match state.prepare_query_cache().await {
+                        Ok(()) => tracing::info!(
+                            ms_since_start = startup_ms(),
+                            cost_ms = started.elapsed().as_millis() as u64,
+                            "后台初始化：缓存目录已就绪"
+                        ),
+                        Err(detail) => tracing::warn!(%detail, "后台初始化：磁盘查询缓存未就绪"),
+                    }
+                });
+            }
 
             // ── 启动兜底：3 秒内前端没上报就绪就强制显示窗口 ──
             //
@@ -947,11 +1043,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            crate::finish_window_close,
             commands::app::app_info,
             commands::updates::check_for_updates,
             commands::imports::import_pack,
             commands::imports::cancel_pack_import,
             commands::dependencies::preflight_dependencies,
+            commands::build::check_install_network,
             commands::credentials::curseforge_credential_status,
             commands::credentials::set_curseforge_credential,
             commands::credentials::set_curseforge_scan_consent,
@@ -992,6 +1090,7 @@ pub fn run() {
             commands::system::reveal_in_explorer,
             commands::system::open_path,
             commands::system::open_output_root,
+            commands::system::window_visual_state,
             commands::system::copy_to_clipboard,
             commands::rules::default_rules,
             commands::rules::rule_set_view,
@@ -1000,6 +1099,7 @@ pub fn run() {
             commands::cache::set_cache_ttl,
             commands::report::build_summary_markdown,
             commands::app::report_frontend_ready,
+            commands::app::report_frontend_error,
             commands::app::init_status,
             commands::app::retry_init,
             commands::app::reset_all_data,
@@ -1123,7 +1223,7 @@ pub(crate) fn config_test_state(root: &Path) -> AppState {
         classify_log: classify_log::ClassifyLog::new(),
         http: Mutex::new(None),
         init_error: Mutex::new(None),
-        cache_init_error: Mutex::new(None),
+        cache_init_state: Mutex::new(CacheInitState::NotStarted),
         cache_init_lock: tokio::sync::Mutex::new(()),
         palette_cache: Mutex::new(None),
     }
@@ -1153,12 +1253,12 @@ mod tests {
         std::fs::write(&cache, b"existing").unwrap();
         state.retry_http_init().unwrap();
         assert!(state.prepare_query_cache().await.is_err());
-        assert_eq!(state.init_failure().unwrap().stage, "准备缓存目录");
+        assert_eq!(state.query_cache_status().1.unwrap().stage, "准备缓存目录");
         state.retry_http_init().unwrap();
-        assert!(state.init_failure().is_some());
+        assert!(state.query_cache_status().1.is_some());
         std::fs::remove_file(&cache).unwrap();
         state.prepare_query_cache().await.unwrap();
-        assert!(state.init_failure().is_none());
+        assert!(state.query_cache_status().1.is_none());
     }
 
     #[tokio::test]
@@ -1191,7 +1291,7 @@ mod tests {
             classify_log: classify_log::ClassifyLog::new(),
             http: Mutex::new(Some(Arc::new(client))),
             init_error: Mutex::new(None),
-            cache_init_error: Mutex::new(None),
+            cache_init_state: Mutex::new(CacheInitState::Ready),
             cache_init_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(None),
         };

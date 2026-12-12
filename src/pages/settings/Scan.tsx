@@ -1,6 +1,6 @@
 /** 扫描顺序、重试、查询缓存与复筛偏好。 */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -22,6 +22,7 @@ import { IN_TAURI, formatUserError } from "../../lib/bridge";
 import type { CacheInfo, ClientListStatus } from "../../lib/types";
 import { t } from "../../i18n";
 import { formatSize } from "../../lib/units";
+import { useInlineConfirmation } from "./useInlineConfirmation";
 import "./scan-controls.css";
 
 const RETRY_CHOICES = [0, 1, 2, 3, 4, 5] as const;
@@ -37,17 +38,22 @@ function toDays(id: TtlId): number {
 
 export function ScanSettings() {
   const config = useApp((s) => s.config);
+  const sources = useApp((s) => s.sources);
   const configError = useApp((s) => s.configError);
   const setRecheck = useApp((s) => s.setRecheck);
   const patchConfig = useApp((s) => s.patchConfig);
   const notify = useApp((s) => s.notify);
   const openPathSafe = useApp((s) => s.openPathSafe);
-  const scanTask = useApp((s) => s.scanTask);
+  const scanBusy = useApp((s) => s.scanTask.status === "running" || s.scanTask.status === "cancelling");
 
   const [cache, setCache] = useState<CacheInfo | null>(null);
   const [cacheError, setCacheError] = useState<string | null>(null);
+  const [cacheReading, setCacheReading] = useState(false);
+  const cacheReadInFlight = useRef(false);
+  const cacheClearInFlight = useRef(false);
   const [clearing, setClearing] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
+  const clearConfirmation = useInlineConfirmation();
   // 内置客户端名单的状态。三态：还没读到 / 读到了 / 读失败。
   //
   // ⚠ 用三态而不是「null = 没读到」的两态：两态下「读失败」与「正在读」
@@ -56,18 +62,19 @@ export function ScanSettings() {
   const [listStatus, setListStatus] = useState<ClientListStatus | null>(null);
   const [listError, setListError] = useState<string | null>(null);
 
-  // 扫描期间后端会拒绝清空。这里只做体验层禁用，真正的拦截在后端。
-  const scanBusy =
-    scanTask.status === "running" || scanTask.status === "cancelling";
-
   const readCache = useCallback(async () => {
-    if (!IN_TAURI) return;
+    if (!IN_TAURI || cacheReadInFlight.current) return;
+    cacheReadInFlight.current = true;
+    setCacheReading(true);
     try {
       const info = await api.cacheInfo();
       setCache(info);
       setCacheError(null);
     } catch (e) {
       setCacheError(formatUserError(e));
+    } finally {
+      cacheReadInFlight.current = false;
+      setCacheReading(false);
     }
   }, []);
 
@@ -108,13 +115,17 @@ export function ScanSettings() {
 
   if (!config) {
     return (
-      <div className="card-module px-4 py-2.5 text-meta text-ink-muted">
+      <div className="settings-group settings-block text-meta text-ink-muted" role="status">
         {t("common.loading")}
       </div>
     );
   }
 
   const retries = config.scan.retries;
+  const remoteLabels = sources
+    .filter((source) => !source.local && source.scan_order != null)
+    .sort((a, b) => a.scan_order! - b.scan_order!)
+    .map((source) => source.label);
   const ttlValue = TTL_CHOICES.find((id) => toDays(id) * 86400 === config.cache_ttl_secs) ?? "custom";
   const ttlOptions: { id: TtlId | "custom"; label: string }[] = TTL_CHOICES.map((id) => ({
     id,
@@ -125,11 +136,12 @@ export function ScanSettings() {
   }
 
   async function doClear() {
+    if (!clearConfirmation.confirming || !IN_TAURI || scanBusy || cacheReadInFlight.current || cacheClearInFlight.current) return;
+    cacheClearInFlight.current = true;
     setClearing(true);
-    setCacheError(null);
+    setClearError(null);
     try {
       const report = await api.clearQueryCache();
-      setConfirmClear(false);
       notify.success(t("scan.cache.clearedReport", {
         entries: report.memory_entries,
         files: report.disk_files,
@@ -138,19 +150,31 @@ export function ScanSettings() {
       }));
       // 清理后重读物理占用；空数据库文件仍可用于后续查询。
       await readCache();
+      clearConfirmation.close(!scanBusy && document.activeElement === document.body);
     } catch (e) {
       const detail = formatUserError(e);
-      setCacheError(detail);
-      notify.error(t("error.withNextStep", { detail }));
+      setClearError(detail);
+      notify.error(detail);
     } finally {
+      cacheClearInFlight.current = false;
       setClearing(false);
     }
+  }
+
+  function cancelClear() {
+    if (cacheClearInFlight.current) return;
+    setClearError(null);
+    clearConfirmation.close(!scanBusy && !cacheReading);
   }
 
   return (
     <div className="settings-sections">
       <SettingGroup title={t("scan.mode.title")} description={t("scan.mode.hint")}>
-        <p className="settings-block text-body font-medium text-ink">{t("scan.mode.order")}</p>
+        <p className="settings-block text-body font-medium text-ink">
+          {remoteLabels.length > 0
+            ? [t("scan.mode.local"), ...remoteLabels].join(" → ")
+            : t("scan.mode.orderUnavailable")}
+        </p>
       </SettingGroup>
 
       <SettingGroup title={t("scan.retries.title")} description={t("scan.retries.desc")}>
@@ -168,7 +192,19 @@ export function ScanSettings() {
         } />
       </SettingGroup>
 
-      <SettingGroup title={t("scan.cache.title")} description={t("scan.cache.desc")}>
+      <div className="settings-group settings-switches">
+        <SwitchField label={t("scan.recheck.label")} hint={t("scan.recheck.hint")}
+          checked={config.recheck.enabled} onChange={(v) => void setRecheck(v)} />
+        <SwitchField label={t("scan.dropzone.label")} hint={t("scan.dropzone.hint")}
+          checked={config.ui.allow_drag_drop}
+          onChange={(v) => void patchConfig((c) => { c.ui.allow_drag_drop = v; })} last />
+      </div>
+
+      <SettingGroup title={t("scan.cache.title")} description={t("scan.cache.desc")}
+        action={<Button size="sm" variant="ghost" icon={<RotateCw size={12} />} loading={cacheReading}
+          disabled={!IN_TAURI || clearing} onClick={() => void readCache()}>
+          {t("scan.cache.refresh")}
+        </Button>}>
         {configError && (
           <div className="settings-block" role="alert">
             <Callout tone="warning" icon={<AlertTriangle size={12} />}>{t("error.saveFailed", { detail: configError })}</Callout>
@@ -191,13 +227,18 @@ export function ScanSettings() {
 
         <SettingRow title={t("scan.cache.usage")} controls={
           <span className="font-mono text-meta text-ink-muted tabular-nums">
-            {cache
+            {cache && !cacheError && !cache.disk_usage_error
               ? cache.entries === 0
                 ? t("scan.cache.empty")
                 : t("scan.cache.usageValue", { entries: cache.entries, size: formatSize(cache.bytes) })
               : t("common.dash")}
           </span>
         } />
+        {cache?.cache_warning && (
+          <div className="settings-block" role="status">
+            <Callout tone="warning" icon={<AlertTriangle size={12} />}>{cache.cache_warning.detail}</Callout>
+          </div>
+        )}
         {/*
           内存缓存读不到时把原因说出来。
 
@@ -210,46 +251,55 @@ export function ScanSettings() {
             <Callout tone="warning" icon={<AlertTriangle size={12} />}>{cache.memory_error}</Callout>
           </div>
         )}
-        <SettingRow title={t("scan.cache.location")} description={<span className="selectable font-mono">{cache?.dir ?? t("common.dash")}</span>}
+        <SettingRow title={t("scan.cache.location")} description={<span className="settings-path-text selectable font-mono">{cache?.dir ?? t("common.dash")}</span>}
           controls={<Button size="sm" variant="ghost" icon={<FolderOpen size={12} />} disabled={!IN_TAURI || !cache?.dir}
             onClick={() => { if (cache?.dir) void openPathSafe(cache.dir); }}>
             {t("scan.cache.openDir")}
           </Button>} />
 
-        {cacheError && (
+        {(cacheError || cache?.disk_usage_error) && (
           <div className="settings-block">
-            <Callout tone="danger" icon={<AlertTriangle size={12} />}>{cacheError}</Callout>
+            <Callout tone="warning" icon={<AlertTriangle size={12} />}>
+              <div className="flex flex-wrap items-center gap-2">
+                <span role="alert">{cacheError ?? cache?.disk_usage_error}</span>
+                <Button size="sm" variant="ghost" loading={cacheReading} disabled={clearing} onClick={() => void readCache()}>
+                  {t("common.retry")}
+                </Button>
+              </div>
+            </Callout>
           </div>
         )}
-        {confirmClear ? (
-          <SettingRow title={<span className="text-danger">{t("scan.cache.clearConfirmTitle")}</span>}
-            description={t("scan.cache.clearConfirmBody")} controls={<>
-              <Button size="sm" variant="ghost" onClick={() => setConfirmClear(false)} disabled={clearing}>
-                {t("common.cancel")}
-              </Button>
-              <Button size="sm" variant="danger" loading={clearing} onClick={() => void doClear()}>
-                {t("scan.cache.clearConfirmYes")}
-              </Button>
-            </>} />
+        {clearConfirmation.confirming ? (
+          <div onKeyDown={(event) => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing && !clearing) {
+              event.preventDefault();
+              cancelClear();
+            }
+          }}>
+            <SettingRow title={<span className="text-danger">{t("scan.cache.clearConfirmTitle")}</span>}
+              description={t("scan.cache.clearConfirmBody")} controls={<>
+                <Button size="sm" variant="ghost" ref={clearConfirmation.cancel} onClick={cancelClear} disabled={clearing}>
+                  {t("common.cancel")}
+                </Button>
+                <Button size="sm" variant="danger" disabled={scanBusy || cacheReading} loading={clearing}
+                  disabledReason={scanBusy ? t("scan.cache.busy") : undefined} onClick={() => void doClear()}>
+                  {clearing ? t("scan.cache.clearing") : t("scan.cache.clearConfirmYes")}
+                </Button>
+              </>} />
+            {scanBusy && <p className="settings-block text-meta text-ink-muted" role="status">{t("scan.cache.busy")}</p>}
+            {clearError && <div className="settings-block" role="alert"><Callout tone="danger">{clearError}</Callout></div>}
+          </div>
         ) : (
           <div className="settings-block settings-controls">
             <Button size="sm" variant="danger" icon={<Trash2 size={12} />}
-              disabled={!IN_TAURI || scanBusy || clearing}
-              title={scanBusy ? t("scan.cache.busy") : undefined}
-              onClick={() => setConfirmClear(true)}>
-              {clearing ? t("scan.cache.clearing") : t("scan.cache.clear")}
+              ref={clearConfirmation.trigger} disabled={!IN_TAURI || scanBusy || cacheReading}
+              disabledReason={scanBusy ? t("scan.cache.busy") : !IN_TAURI ? t("error.browserPreview") : undefined}
+              onClick={clearConfirmation.open}>
+              {t("scan.cache.clear")}
             </Button>
           </div>
         )}
       </SettingGroup>
-
-      <div className="settings-switches">
-        <SwitchField label={t("scan.recheck.label")} hint={t("scan.recheck.hint")}
-          checked={config.recheck.enabled} onChange={(v) => void setRecheck(v)} />
-        <SwitchField label={t("scan.dropzone.label")} hint={t("scan.dropzone.hint")}
-          checked={config.ui.allow_drag_drop}
-          onChange={(v) => void patchConfig((c) => { c.ui.allow_drag_drop = v; })} last />
-      </div>
 
       <SettingGroup title={t("scan.clientList.label")} description={t("scan.clientList.hint")}
         action={<Button size="sm" variant="ghost" icon={<RotateCcw size={12} />} onClick={() => void onResetList()}>

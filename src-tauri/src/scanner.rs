@@ -5,8 +5,8 @@
 //!
 //! 四个设计要点：
 //!
-//! **逐条推送**。每判定完一个模组就通过 `ProgressFn` 之外的 `RowFn`
-//! 推出去，界面可以逐行填充。用户不必等几百个模组全部跑完才看到第一个结果。
+//! **增量推送**。每判定完一个模组就通过 `ProgressFn` 之外的 `RowFn`
+//! 上报，界面可以逐批填充，不必等本轮扫描全部完成。
 //!
 //! **读元数据并行、推送有序**。读 jar（open + 解 zip + 解压 + 解析）是纯阻塞
 //! 活，几百个模组时是扫描里最长的一段本地等待。这里按批并行读，**但推送严格
@@ -22,6 +22,10 @@
 pub(crate) mod decision_memory;
 mod online;
 
+use crate::scan_files::{
+    ScanDirectory, ScanDirectoryError, digest_open_file, id_for_path, jar_snapshot_by,
+    open_scan_directory, scan_entries, scan_parent, with_verified_jar,
+};
 use online::{OnlineQuery, local_concludes};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -31,7 +35,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use triage_archive::{Probe, default_probes, read_jar};
+use triage_archive::{ArchiveError, ParsedJar, Probe, default_probes, read_jar_from};
 use triage_config::{BUILTIN_CLIENT_LIST_SOURCE_ID, ScanMode};
 use triage_core::{
     Confidence, Evidence, ModProfile, ScanStage, ScanSummary, SideRequirement, Verdict, adjudicate,
@@ -80,6 +84,10 @@ pub type ProgressFn = Arc<dyn Fn(ScanStage) + Send + Sync>;
 /// 单条结果就绪回调。
 ///
 /// 参数：序号、总数、档案。用于界面逐行填充。
+///
+/// 第三参按值传：调用点在扫描主线程上，事件层会把它序列化成 JSON；
+/// 改成 `&ModProfile` 能让每次回调少一次整档 clone（大整合包合计数 MB），
+/// 但需要同时改 40 余处测试闭包与事件层签名，属独立改造，未随本次修复动。
 pub type RowFn = Arc<dyn Fn(usize, usize, ModProfile) + Send + Sync>;
 
 /// 取消检查回调。返回 true 表示应当尽快停止。
@@ -114,18 +122,19 @@ pub struct ScanOutcome {
     pub(crate) fresh_local_facts: Vec<decision_memory::LocalFact>,
     pub summary: ScanSummary,
     pub cancelled: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// 扫描器。
 pub struct Scanner {
     http: HttpClient,
-    probes: Vec<Box<dyn Probe>>,
+    probes: Arc<Vec<Box<dyn Probe>>>,
     /// 仅在测试中注入来源实现；启用范围仍由 `source_ids` 决定。
     source_override: Option<Vec<Arc<dyn RemoteSource>>>,
     digest_context: Option<ProbeContext>,
     memory: Option<Arc<decision_memory::Session>>,
     #[cfg(test)]
-    digest_reads: std::sync::atomic::AtomicUsize,
+    digest_reads: Arc<std::sync::atomic::AtomicUsize>,
 
     /// 测试用：复筛被真正**进入**了几次。
     ///
@@ -181,12 +190,12 @@ impl Scanner {
     pub fn new(http: HttpClient) -> Self {
         Self {
             http,
-            probes: default_probes(),
+            probes: Arc::new(default_probes()),
             source_override: None,
             digest_context: None,
             memory: None,
             #[cfg(test)]
-            digest_reads: std::sync::atomic::AtomicUsize::new(0),
+            digest_reads: Arc::default(),
             #[cfg(test)]
             recheck_entries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -257,9 +266,9 @@ impl Scanner {
     }
 
     /// 执行一次完整扫描。
-    pub async fn run(
+    pub(crate) async fn run(
         &self,
-        req: ScanRequest,
+        mut req: ScanRequest,
         progress: ProgressFn,
         on_row: RowFn,
         cancel: CancelFn,
@@ -267,15 +276,36 @@ impl Scanner {
     ) -> Result<ScanOutcome, ScanError> {
         let started = Instant::now();
 
-        if !req.directory.is_dir() {
-            return Err(ScanError::NotADirectory(
-                req.directory.display().to_string(),
-            ));
-        }
-
         // ── 1. 枚举 jar ──
-        let all_jars = enumerate_jars(&req.directory)?;
-        let jars = filter_jars(all_jars, req.only_files.as_deref());
+        let directory = req.directory.clone();
+        let (directory, entries) = tokio::task::spawn_blocking(move || {
+            let root = open_scan_directory(&directory)?;
+            let entries = scan_entries(&directory, &root)?;
+            Ok::<_, ScanError>((root, entries))
+        })
+        .await
+        .map_err(ScanError::ReadTask)??;
+        let jars = filter_jars(entries.jars, req.only_files.as_deref());
+        let mut warnings = Vec::new();
+        if !entries.skipped.is_empty() {
+            warnings.push(format!(
+                "跳过 {} 个非普通模组文件（目录、文件链接或重解析点）。",
+                entries.skipped.len()
+            ));
+            for skipped in entries.skipped {
+                log(
+                    crate::classify_log::LogLevel::Warn,
+                    crate::classify_log::LogCategory::Read,
+                    "",
+                    skipped
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default(),
+                    "",
+                    "已跳过非普通模组文件；未读取内容或用于联网查询。".into(),
+                );
+            }
+        }
         progress(ScanStage::Enumerating { found: jars.len() });
         log(
             crate::classify_log::LogLevel::Info,
@@ -313,14 +343,28 @@ impl Scanner {
         // 1. 并行只压缩「等 IO」的时间，不改变任何一条结果的内容，也不改变
         //    界面上的行顺序——`on_row` 的 `index` 仍然是原始下标，前端按下标
         //    落位（见 store 的 `live[p.index] = ...`）。
-        // 2. 推送必须留在调用方线程里串行做：`on_row` 会发 Tauri 事件，
-        //    并发发事件会让前端收到乱序的 `index`，而前端依赖「下标递增」这个
-        //    前提。串行推送把顺序保证留在唯一的地方。
+        // 2. 回调在同一编排任务内串行触发，事件层可按下标合并与发送。
         //
         // ⚠ 不用 `tokio::spawn` 做这件事：读 jar 是纯阻塞调用，塞进异步任务
         // 会占住运行时线程，把同时在跑的远程查询一起卡住。rayon 有自己的线程池，
         // 与 tokio 互不干扰。
         let mut cancelled_midway = false;
+        let rules = Arc::new(std::mem::take(&mut req.rules));
+        let client_list = req.client_list.take().map(Arc::new);
+        let local = Arc::new(LocalRead {
+            directory,
+            probes: Arc::clone(&self.probes),
+            rules,
+            client_list: client_list.clone(),
+            context: self.digest_context.clone(),
+            memory: self.memory.clone(),
+            cancel: cancel.clone(),
+            keep_file: cfg!(windows) && !req.source_ids.is_empty(),
+            #[cfg(test)]
+            digest_reads: Arc::clone(&self.digest_reads),
+        });
+        // 保持固定句柄直到两个联网阶段完成。
+        let mut guards = Vec::new();
 
         for start in batch_starts(total) {
             if cancel() {
@@ -329,61 +373,28 @@ impl Scanner {
             }
 
             let end = (start + READ_BATCH).min(total);
-            let chunk = &jars[start..end];
+            let chunk = jars[start..end].to_vec();
 
             // 并行读这一段。`collect` 保证返回顺序与输入顺序一致；
             // 元素为 `None` 表示这一项读到一半时用户点了停止。
-            let batch: Vec<Option<(ModProfile, Option<u64>)>> = chunk
-                .par_iter()
-                .map(|path| {
-                    if cancel() {
-                        return None;
-                    }
-                    if let Some((profile, age_minutes)) = self.memory.as_ref().and_then(|memory| memory.lookup(path, self.digest_context.as_ref(), &cancel)) {
-                        return Some((profile, Some(age_minutes)));
-                    }
-                    let metadata_before = std::fs::symlink_metadata(path).ok();
-                    let mut profile =
-                        read_one_with(path, &self.probes, &req.rules, req.client_list.as_ref());
-                    let read_digest = || {
-                        #[cfg(test)]
-                        self.digest_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        checked_file_digest(path, profile.file_size, cancel.as_ref())
-                    };
-                    let digest = self.digest_context.as_ref().map_or_else(
-                        read_digest,
-                        |context| match context.snapshot_sha256(&profile) {
-                            Ok(Some(hash)) => Ok(hash),
-                            Ok(None) => read_digest(),
-                            Err(error) => Err(error),
-                        },
-                    );
-                    match digest {
-                        Ok(hash) => {
-                            let unchanged = metadata_before.as_ref().zip(std::fs::symlink_metadata(path).ok().as_ref()).is_some_and(|(before, after)| before.file_type().is_file() && after.file_type().is_file() && before.len() == after.len() && before.modified().ok() == after.modified().ok());
-                            if unchanged {
-                                profile.file_sha256 = Some(hash);
-                            } else {
-                                profile.warnings.push("元数据解析期间模组文件发生变化，未应用文件作用域改判，请重新扫描。".into());
-                            }
-                        },
-                        Err(reason) if !cancel() => profile.warnings.push(reason),
-                        Err(_) => return None,
-                    }
-                    Some((profile, None))
-                })
-                .collect();
+            let worker = Arc::clone(&local);
+            let batch: Vec<_> = tokio::task::spawn_blocking(move || {
+                chunk.par_iter().map(|path| worker.read(path)).collect()
+            })
+            .await
+            .map_err(ScanError::ReadTask)?;
 
             for (offset, item) in batch.into_iter().enumerate() {
-                let Some((mut profile, remembered)) = item else {
-                    // 取消是从这一刻起永久为真，后面不可能再有 `Some`，
-                    // 所以遇到第一个 `None` 就收工，不必继续看。
+                let Some((mut profile, remembered, guard)) = item else {
+                    // 取消时只发布已按原下标完成的连续前缀。
                     cancelled_midway = true;
                     break;
                 };
 
                 let idx = start + offset;
 
+                guards.extend(guard);
+                apply_verified_client_file(&mut profile, client_list.as_deref());
                 let local_verdict = profile.verdict.clone();
                 apply_override(&mut profile, &req.overrides);
                 if profile.overridden {
@@ -401,6 +412,11 @@ impl Scanner {
                     );
                 } else if self.memory.is_some()
                     && fresh_local_facts.len() < decision_memory::MAX_FRESH
+                    && !profile
+                        .verdict
+                        .supporting
+                        .iter()
+                        .any(|item| item.provider == BUILTIN_CLIENT_LIST_SOURCE_ID)
                     && let Some(fact) = decision_memory::LocalFact::capture(&profile)
                 {
                     fresh_local_facts.push(fact);
@@ -412,10 +428,7 @@ impl Scanner {
                     current: profile.file_name.clone(),
                 });
 
-                // 逐条推送，而不是等全部读完再推。
-                //
-                // 即使并行读，推送也保持「读到一个推一个」的节奏：一批读完立刻
-                // 把这一批按序推完，界面看到的是连续填充而不是最后一次性刷出。
+                // 读完一批后按原下标上报，不等整个目录完成。
                 on_row(idx, total, profile.clone());
 
                 // 读取结果是排查的第一现场：读不出来、或读到了但没描述符，
@@ -458,12 +471,16 @@ impl Scanner {
 
                 // 本地判定与查询词一起记：查询词是「搜不到」的第一嫌疑，
                 // 数量为 0 说明这条根本不会被发出去问。
-                let queries = triage_core::text::query_candidates(
-                    &profile.display_name,
-                    &profile.mod_id,
-                    &profile.file_name,
-                    &[],
-                );
+                let queries = if verified_query_input(&profile) {
+                    triage_core::text::query_candidates(
+                        &profile.display_name,
+                        &profile.mod_id,
+                        &profile.file_name,
+                        &[],
+                    )
+                } else {
+                    Vec::new()
+                };
                 log(
                     crate::classify_log::LogLevel::Info,
                     crate::classify_log::LogCategory::Local,
@@ -537,7 +554,9 @@ impl Scanner {
             let pending: Vec<usize> = profiles
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !p.is_damaged() && !p.overridden && needs_recheck(&p.verdict))
+                .filter(|(_, p)| {
+                    verified_query_input(p) && !p.overridden && needs_recheck(&p.verdict)
+                })
                 .map(|(i, _)| i)
                 .collect();
 
@@ -565,6 +584,7 @@ impl Scanner {
             }
         }
 
+        drop(guards);
         if !cancel() {
             for (index, profile) in profiles.iter_mut().enumerate() {
                 if let Some(automatic) = before_manual.get_mut(&index) {
@@ -601,6 +621,12 @@ impl Scanner {
         //
         // 取消时不救援：用户点了停止就该尽快收尾，而救援本身会改动结论，
         // 半途停下会让结果处于「一部分救了、一部分没救」的中间态。
+        // ⚠ 这里的整表 clone 不是浪费，别「优化」掉：
+        // 它保存的是**依赖救援之前**的自动判定快照。下面 `rescue_dependencies`
+        // 会改写 `profiles` 里的结论，而下次生成要用这份快照回答
+        // 「这条结论是自动判的，还是被救援改过」。只快照 verdict 也不够——
+        // 持久化格式存的就是整条档案，旧结果读取侧按同一形状反序列化。
+        // 真正可省的是逐行事件的第三参 clone（见 `RowFn` 注释），不是这里。
         let automatic_profiles = profiles
             .iter()
             .enumerate()
@@ -639,6 +665,7 @@ impl Scanner {
             fresh_local_facts,
             summary,
             cancelled,
+            warnings,
         })
     }
 
@@ -796,7 +823,7 @@ impl Scanner {
             .iter()
             .enumerate()
             .filter(|(_, profile)| {
-                profile.readable && !profile.overridden && !local_concludes(profile)
+                verified_query_input(profile) && !profile.overridden && !local_concludes(profile)
             })
             .map(|(index, _)| index)
             .collect();
@@ -833,7 +860,30 @@ impl Scanner {
             .await;
     }
 }
-/// 名单侧别只在远程首轮和复筛完成后参与裁决。
+/// 版本无关的名单命中只在远程核对后参与裁决；实机复现过的精确档案证据先应用。
+fn apply_verified_client_file(
+    profile: &mut ModProfile,
+    list: Option<&crate::clientlist::ClientModList>,
+) {
+    let Some(reason) = list.and_then(|list| list.verified_client_file(profile)) else {
+        return;
+    };
+    let mut evidence = collect_evidence(&profile.verdict);
+    evidence.retain(|item| item.provider != BUILTIN_CLIENT_LIST_SOURCE_ID);
+    evidence.push(
+        Evidence::new(
+            BUILTIN_CLIENT_LIST_SOURCE_ID,
+            "本地客户端名单",
+            Some(SideRequirement::DisplayOnly),
+            Confidence::Certain,
+            reason,
+        )
+        .with_archive_scope(),
+    );
+    profile.verdict = adjudicate_scanned(evidence);
+}
+
+/// 版本无关的名单证据在远程首轮和复筛完成后才参与裁决。
 fn conclude_client_list(verdict: &mut Verdict) -> bool {
     let Some(item) = verdict.inconclusive.iter_mut().find(|item| {
         item.provider == BUILTIN_CLIENT_LIST_SOURCE_ID && item.confidence == Confidence::Curated
@@ -932,14 +982,111 @@ fn batch_starts(total: usize) -> impl Iterator<Item = usize> {
     (0..total).step_by(READ_BATCH)
 }
 
+struct LocalRead {
+    directory: ScanDirectory,
+    probes: Arc<Vec<Box<dyn Probe>>>,
+    rules: Arc<RuleSet>,
+    client_list: Option<Arc<crate::clientlist::ClientModList>>,
+    context: Option<ProbeContext>,
+    memory: Option<Arc<decision_memory::Session>>,
+    cancel: CancelFn,
+    keep_file: bool,
+    #[cfg(test)]
+    digest_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+type ReadRecord = (ModProfile, Option<u64>, Option<std::fs::File>);
+
+impl LocalRead {
+    fn read(&self, path: &Path) -> Option<ReadRecord> {
+        if (self.cancel)() {
+            return None;
+        }
+        let read = self.read_verified(path);
+        if (self.cancel)() {
+            return None;
+        }
+        Some(read.unwrap_or_else(|error| {
+            let profile = profile_from_jar(
+                path,
+                0,
+                Err(ArchiveError::Io(std::io::Error::other(error))),
+                &self.rules,
+                self.client_list.as_deref(),
+            );
+            (profile, None, None)
+        }))
+    }
+
+    fn read_verified(&self, path: &Path) -> Result<ReadRecord, String> {
+        let name = path.file_name().ok_or("无效的模组文件名")?;
+        let mut file = self
+            .directory
+            .ordinary_file(name)
+            .map_err(|e| format!("模组未通过安全打开：{e}"))?;
+        let before = file.metadata().map_err(|e| e.to_string())?;
+        if let Some((profile, age)) = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.lookup(path, self.context.as_ref(), &self.cancel, &mut file))
+        {
+            self.directory.verify_file(&file, &before, name)?;
+            return Ok((profile, Some(age), self.keep_file.then_some(file)));
+        }
+        let parsed = read_jar_from(&mut file, path, &self.probes);
+        let mut profile = profile_from_jar(
+            path,
+            before.len(),
+            parsed,
+            &self.rules,
+            self.client_list.as_deref(),
+        );
+        let snapshot = self
+            .context
+            .as_ref()
+            .map(|context| context.snapshot_sha256(&profile))
+            .transpose()?
+            .flatten();
+        let digest = if let Some(hash) = snapshot {
+            hash
+        } else {
+            #[cfg(test)]
+            self.digest_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            digest_open_file(&mut file, before.len(), self.cancel.as_ref())?
+        };
+        self.directory.verify_file(&file, &before, name)?;
+        profile.file_sha256 = Some(digest);
+        Ok((profile, None, self.keep_file.then_some(file)))
+    }
+}
+
+fn verified_query_input(profile: &ModProfile) -> bool {
+    !profile.is_damaged() && profile.file_sha256.is_some()
+}
+
 /// 读一个 jar 并跑本地判定。
-///
-/// 写成自由函数而不是 `Scanner` 的方法：并行读时线程池里只有 `probes` 与
-/// `rules` 两个共享引用，拿不到（也不需要）整个 `Scanner`——它身上的
-/// `HttpClient` 与这一步无关，把入参收窄能让并行调用不需要额外的 `Sync` 约束。
+#[cfg(test)]
 fn read_one_with(
     path: &Path,
     probes: &[Box<dyn Probe>],
+    rules: &RuleSet,
+    client_list: Option<&crate::clientlist::ClientModList>,
+) -> ModProfile {
+    let file_size = std::fs::metadata(path).map_or(0, |m| m.len());
+    profile_from_jar(
+        path,
+        file_size,
+        triage_archive::read_jar(path, probes),
+        rules,
+        client_list,
+    )
+}
+
+fn profile_from_jar(
+    path: &Path,
+    file_size: u64,
+    parsed: Result<ParsedJar, ArchiveError>,
     rules: &RuleSet,
     client_list: Option<&crate::clientlist::ClientModList>,
 ) -> ModProfile {
@@ -949,9 +1096,7 @@ fn read_one_with(
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string();
-    let file_size = std::fs::metadata(path).map_or(0, |m| m.len());
-
-    match read_jar(path, probes) {
+    match parsed {
         Ok(parsed) => {
             // ⚠ 必须先取出 `parsed.warnings`：`parsed.metadata` 被移动之后
             // 整个 `parsed` 就不能再用了。历史上这里只取了 metadata，
@@ -1136,126 +1281,9 @@ fn filter_jars(jars: Vec<PathBuf>, only: Option<&[String]>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 列出目录下的 jar 文件，按名字排序保证结果稳定。
+#[cfg(test)]
 fn enumerate_jars(dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| ScanError::ReadDir {
-        path: dir.display().to_string(),
-        detail: e.to_string(),
-    })?;
-    collect_jar_paths(dir, entries.map(|entry| entry.map(|item| item.path())))
-}
-
-fn collect_jar_paths(
-    dir: &Path,
-    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
-) -> Result<Vec<PathBuf>, ScanError> {
-    let mut jars = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| ScanError::ReadDir {
-            path: dir.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        let is_jar = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-        if !is_jar {
-            continue;
-        }
-        let metadata = std::fs::metadata(&path).map_err(|e| ScanError::ReadDir {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        if metadata.is_file() {
-            jars.push(path);
-        }
-    }
-
-    jars.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    Ok(jars)
-}
-
-/// 完整摘要只在读前读后属性一致时可供文件作用域匹配。
-pub(crate) fn checked_file_digest(
-    path: &Path,
-    expected_size: u64,
-    cancel: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    let before =
-        std::fs::symlink_metadata(path).map_err(|error| format!("无法核验模组文件：{error}"))?;
-    if !before.file_type().is_file() || before.len() != expected_size {
-        return Err("模组文件身份发生变化，未应用文件作用域改判，请重新扫描。".into());
-    }
-    let digest = digest_file(path, cancel)?;
-    let after =
-        std::fs::symlink_metadata(path).map_err(|error| format!("无法复核模组文件：{error}"))?;
-    if !after.file_type().is_file()
-        || after.len() != before.len()
-        || after.modified().ok() != before.modified().ok()
-    {
-        return Err("模组文件在摘要读取期间发生变化，未应用文件作用域改判。".into());
-    }
-    Ok(digest)
-}
-
-/// 流式计算文件摘要，可在读取过程中取消。
-pub(crate) fn digest_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut input =
-        std::fs::File::open(path).map_err(|e| format!("读取模组 {} 失败：{e}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 65536];
-    loop {
-        if cancel() {
-            return Err("操作已取消".into());
-        }
-        let n = input
-            .read(&mut buf)
-            .map_err(|e| format!("读取模组 {} 失败：{e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    let mut digest = String::with_capacity(64);
-    for byte in hash.finalize() {
-        use std::fmt::Write as _;
-        write!(digest, "{byte:02x}").expect("写入字符串不会失败");
-    }
-    Ok(digest)
-}
-
-/// 枚举普通 JAR 文件名；局部重扫只比较全目录名称，不重新读取未选中文件的内容。
-pub(crate) fn jar_file_names(dir: &Path) -> Result<std::collections::BTreeSet<String>, String> {
-    enumerate_jars(dir)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-                .ok_or_else(|| "模组文件名不是有效 UTF-8，请重命名后重试。".to_owned())
-        })
-        .collect()
-}
-
-/// 仅为局部目标建立 SHA-256；不使用长度或时间戳判断内容相同。
-pub(crate) fn target_jar_snapshot(
-    dir: &Path,
-    targets: &[String],
-    mut digest: impl FnMut(&Path) -> Result<String, String>,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut result = std::collections::BTreeMap::new();
-    for name in targets {
-        let path = Path::new(name);
-        if !matches!(path.components().next(), Some(std::path::Component::Normal(part)) if part == path.as_os_str())
-        {
-            return Err("上次分类记录包含无效模组文件名，请重新完整分类。".into());
-        }
-        result.insert(name.clone(), digest(&dir.join(path))?);
-    }
-    Ok(result)
+    Ok(scan_entries(dir, &open_scan_directory(dir)?)?.jars)
 }
 
 pub(crate) fn snapshot_context_digest(
@@ -1263,30 +1291,32 @@ pub(crate) fn snapshot_context_digest(
     context: &ProbeContext,
     include_sha512: bool,
 ) -> Result<String, String> {
-    let size = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("无法检查模组文件：{error}"))?
-        .len();
-    context.snapshot_file(&path.display().to_string(), size, include_sha512)
+    snapshot_with_context(&scan_parent(path)?, path, context, include_sha512)
 }
 
-/// 为目录中的全部 JAR 建立内容身份。
-pub(crate) fn jar_snapshot(
-    dir: &Path,
-    cancel: &dyn Fn() -> bool,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut result = std::collections::BTreeMap::new();
-    for path in enumerate_jars(dir).map_err(|e| e.to_string())? {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("模组文件名不是有效 UTF-8，请重命名后重试。")?
-            .to_owned();
-        let digest = digest_file(&path, cancel)?;
-        if result.insert(name, digest).is_some() {
-            return Err("模组文件名重复，请重新分类。".into());
-        }
-    }
-    Ok(result)
+fn snapshot_with_context(
+    root: &ScanDirectory,
+    path: &Path,
+    context: &ProbeContext,
+    include_sha512: bool,
+) -> Result<String, String> {
+    with_verified_jar(root, path, |file, size| {
+        #[cfg(windows)]
+        let digest = {
+            let _ = file;
+            context.snapshot_file(
+                path.to_str().ok_or("模组路径不是有效 UTF-8")?,
+                size,
+                include_sha512,
+            )
+        };
+        #[cfg(not(windows))]
+        let digest = {
+            let _ = include_sha512;
+            digest_open_file(file, size, &|| context.is_cancelled())
+        };
+        digest
+    })
 }
 
 /// 完整前置快照和来源上下文同遍读取；摘要仅在上下文的强制保护下复用。
@@ -1295,39 +1325,24 @@ pub(crate) fn jar_snapshot_with_context(
     context: &ProbeContext,
     include_sha512: bool,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut result = std::collections::BTreeMap::new();
-    for path in enumerate_jars(dir).map_err(|e| e.to_string())? {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("模组文件名不是有效 UTF-8，请重命名后重试。")?
-            .to_owned();
-        let digest = snapshot_context_digest(&path, context, include_sha512)?;
-        if result.insert(name, digest).is_some() {
-            return Err("模组文件名重复，请重新分类。".into());
-        }
-    }
-    Ok(result)
-}
-
-/// 由完整路径的 UTF-8 展示字节派生稳定 ID，沿用既有 FNV-1a 编码。
-pub fn id_for_path(path: &Path) -> String {
-    let hash = triage_core::fingerprint::fingerprint(path.display().to_string().as_bytes());
-    format!("{hash:016x}")
+    jar_snapshot_by(dir, |root, path| {
+        snapshot_with_context(root, path, context, include_sha512)
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ScanError {
-    #[error("目录不存在：{0}")]
-    NotADirectory(String),
+pub(crate) enum ScanError {
+    #[error(transparent)]
+    Directory(#[from] ScanDirectoryError),
 
-    #[error("读取目录失败（{path}）：{detail}")]
-    ReadDir { path: String, detail: String },
+    #[error("读取模组的后台任务未完成：{0}")]
+    ReadTask(tokio::task::JoinError),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan_files::{checked_file_digest, jar_snapshot};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use triage_core::rules::RuleSet;
@@ -1343,36 +1358,21 @@ mod tests {
     }
 
     #[test]
-    fn 枚举错误和模组属性读取失败不能当作完整扫描() {
-        let dir = std::env::temp_dir().join(format!(
-            "modtriage-enumerate-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let jar = dir.join("模组.jar");
-        std::fs::write(&jar, "测试").unwrap();
-        let entries = vec![
-            Ok(jar.clone()),
-            Err(std::io::Error::other("模拟目录读取失败")),
-        ];
-        let error = collect_jar_paths(&dir, entries).err().unwrap();
-        assert!(error.to_string().contains("模拟目录读取失败"));
-
-        let missing = dir.join("缺失.jar");
-        let error = collect_jar_paths(&dir, vec![Ok(missing)]).err().unwrap();
-        assert!(error.to_string().contains("缺失.jar"));
-        assert_eq!(
-            collect_jar_paths(&dir, vec![Ok(jar.clone())])
-                .unwrap()
-                .len(),
-            1
-        );
-        std::fs::remove_file(jar).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+    fn 扫描准入区分普通项和非普通项且身份缺失不进入联网() {
+        let dir = tempfile::tempdir().unwrap();
+        造_待确认_jar(dir.path(), "中文模组.jar");
+        std::fs::create_dir(dir.path().join("子目录.jar")).unwrap();
+        let root = open_scan_directory(dir.path()).unwrap();
+        let entries = scan_entries(dir.path(), &root).unwrap();
+        assert_eq!(entries.jars, [dir.path().join("中文模组.jar")]);
+        assert_eq!(entries.skipped, [dir.path().join("子目录.jar")]);
+        let mut profile = fake_profile("normal_mod", SideRequirement::Unresolved);
+        assert!(verified_query_input(&profile));
+        profile.file_sha256 = None;
+        assert!(!verified_query_input(&profile));
+        profile.file_sha256 = Some("0".repeat(64));
+        profile.readable = false;
+        assert!(!verified_query_input(&profile));
     }
 
     fn make_http() -> HttpClient {
@@ -3624,7 +3624,7 @@ mod tests {
             provides: vec![],
             dependency_details: Vec::new(),
             bundled_mods: Vec::new(),
-            file_sha256: None,
+            file_sha256: Some("0".repeat(64)),
             nested_jars: 0,
             readable: true,
             read_error: None,
@@ -3636,6 +3636,33 @@ mod tests {
             },
             overridden: false,
         }
+    }
+
+    #[test]
+    fn 实机确认的客户端档案只按加载器身份与完整摘要生效() {
+        let mut profile = fake_profile("toadlib", SideRequirement::Unresolved);
+        profile.loader = triage_core::Loader::NeoForge;
+        let digest = "117fb312b170b5b38f1cd24ca51630737a9846412d3d14e69c2381b7c68b22dd";
+        let list = crate::clientlist::ClientModList::builtin();
+        for incorrect in [None, Some("117fb312"), Some("other")] {
+            profile.file_sha256 = incorrect.map(str::to_owned);
+            apply_verified_client_file(&mut profile, Some(&list));
+            assert_eq!(profile.verdict.requirement, SideRequirement::Unresolved);
+        }
+        profile.file_sha256 = Some(digest.to_owned());
+        let mut excepted = list.clone();
+        excepted.except("toadlib");
+        apply_verified_client_file(&mut profile, Some(&excepted));
+        assert_eq!(profile.verdict.requirement, SideRequirement::Unresolved);
+        apply_verified_client_file(&mut profile, Some(&list));
+        assert_eq!(profile.verdict.requirement, SideRequirement::DisplayOnly);
+        assert!(local_concludes(&profile));
+        apply_override(
+            &mut profile,
+            &测试改判("toadlib", SideRequirement::BothSides),
+        );
+        assert!(profile.overridden);
+        assert_eq!(profile.verdict.requirement, SideRequirement::BothSides);
     }
 
     fn 测试改判(id: &str, requirement: SideRequirement) -> triage_config::OverrideTable {
@@ -3902,7 +3929,10 @@ mod tests {
         let cancel: CancelFn = Arc::new(|| false);
 
         let result = scanner.run(req, progress, on_row, cancel, 空日志()).await;
-        assert!(matches!(result, Err(ScanError::NotADirectory(_))));
+        assert!(matches!(
+            result,
+            Err(ScanError::Directory(ScanDirectoryError::NotADirectory(_)))
+        ));
     }
 
     #[tokio::test]
@@ -3970,6 +4000,97 @@ mod tests {
         assert!(outcome.cancelled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct 慢读取探测器 {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Probe for 慢读取探测器 {
+        fn name(&self) -> &'static str {
+            "慢读取测试"
+        }
+
+        fn entry_path(&self) -> &'static str {
+            "fabric.mod.json"
+        }
+
+        fn parse(&self, raw: &str) -> Option<triage_archive::RawMetadata> {
+            let started = self.entered.lock().unwrap().take();
+            if let Some(started) = started {
+                started.send(()).expect("扫描测试未监听批次开始");
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_mins(1))
+                    .expect("单线程异步运行时未能在读取批次中推进计时器");
+            }
+            triage_archive::probes::fabric::FabricProbe.parse(raw)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn 三百个合成档案遇慢批次时计时器仍推进并按序发布() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..300 {
+            造_待确认_jar(directory.path(), &format!("模组-{index:04}.jar"));
+        }
+        let snapshot = jar_snapshot(directory.path(), &|| false).unwrap();
+        for cancel_on_tick in [false, true] {
+            let (entered, wait_entered) = tokio::sync::oneshot::channel();
+            let (release, wait_release) = std::sync::mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut scanner = Scanner::new(make_http());
+            scanner.probes = Arc::new(vec![Box::new(慢读取探测器 {
+                entered: std::sync::Mutex::new(Some(entered)),
+                release: std::sync::Mutex::new(wait_release),
+            })]);
+            let mut request = 扫描请求(directory.path(), false);
+            request.source_ids.clear();
+            let on_row: RowFn = {
+                let seen = Arc::clone(&seen);
+                Arc::new(move |index, _, _| seen.lock().unwrap().push(index))
+            };
+            let cancel: CancelFn = {
+                let cancelled = Arc::clone(&cancelled);
+                Arc::new(move || cancelled.load(SeqCst))
+            };
+            let scan = scanner.run(request, Arc::new(|_| {}), on_row, cancel, 空日志());
+            let heartbeat = async move {
+                wait_entered.await.expect("未进入慢读取批次");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if cancel_on_tick {
+                    cancelled.store(true, SeqCst);
+                }
+                release.send(()).expect("读取批次未等到计时器推进");
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(90), async {
+                tokio::join!(scan, heartbeat)
+            })
+            .await
+            .unwrap();
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.cancelled, cancel_on_tick);
+            if cancel_on_tick {
+                assert!(outcome.profiles.len() < READ_BATCH);
+            } else {
+                assert_eq!(outcome.profiles.len(), 300);
+            }
+            assert_eq!(
+                *seen.lock().unwrap(),
+                (0..outcome.profiles.len()).collect::<Vec<_>>()
+            );
+            for profile in outcome.profiles {
+                assert_eq!(
+                    profile.file_sha256.as_ref(),
+                    snapshot.get(&profile.file_name)
+                );
+            }
+        }
     }
 
     #[tokio::test]

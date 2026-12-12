@@ -64,21 +64,22 @@ it("恢复默认期间后选比例优先，关闭等待完整保存且不死锁"
   expect(useApp.getState().config?.ui.scale_percent).toBe(110);expect(applyUiScale).toHaveBeenLastCalledWith(110);
   expect(vi.mocked(api.saveConfig).mock.calls.at(-1)?.[0].ui.scale_percent).toBe(110);expect(pendingSaveState().hasPending).toBe(false);
 });
-it("切换紧凑布局原子恢复100%并保存，标准布局同样可切回",async()=>{
+it("切换两种布局保留原生缩放并保存布局",async()=>{
   const 配置=structuredClone(初始);配置.ui.scale_percent=80;配置.ui.compact_layout=false;useApp.setState({config:配置});
   const 紧凑=useApp.getState().setCompactLayout(true);await vi.runAllTimersAsync();await 紧凑;
-  expect(useApp.getState().config?.ui).toMatchObject({scale_percent:100,compact_layout:true});
+  expect(useApp.getState().config?.ui).toMatchObject({scale_percent:80,compact_layout:true});
   expect(document.documentElement.dataset.compactLayout).toBe('true');
   const 标准=useApp.getState().setCompactLayout(false);await vi.runAllTimersAsync();await 标准;
-  expect(useApp.getState().config?.ui).toMatchObject({scale_percent:100,compact_layout:false});
+  expect(useApp.getState().config?.ui).toMatchObject({scale_percent:80,compact_layout:false});
   expect(document.documentElement.dataset.compactLayout).toBe('false');
+  expect(applyUiScale).not.toHaveBeenCalled();
 });
 it("紧凑布局保存失败恢复原布局与缩放",async()=>{
   const 配置=structuredClone(初始);配置.ui.scale_percent=80;配置.ui.compact_layout=false;useApp.setState({config:配置});
   vi.mocked(api.saveConfig).mockRejectedValueOnce(Error('写入失败'));
   const 修改=useApp.getState().setCompactLayout(true);await vi.runAllTimersAsync();await 修改;
   expect(useApp.getState().config?.ui).toMatchObject({scale_percent:80,compact_layout:false});
-  expect(document.documentElement.dataset.compactLayout).toBe('false');expect(applyUiScale).toHaveBeenLastCalledWith(80);
+  expect(document.documentElement.dataset.compactLayout).toBe('false');expect(applyUiScale).not.toHaveBeenCalled();
 });
 it("旧布局保存失败叠加新缩放拒绝，排版与原生比例仍跟随最终配置",async()=>{
   const 配置=structuredClone(初始);配置.ui.scale_percent=90;配置.ui.compact_layout=false;useApp.setState({config:配置});

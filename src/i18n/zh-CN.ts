@@ -21,6 +21,18 @@ export const zhCN = {
   "ap.palette.fromCustom": "由你指定",
   "ap.palette.applyFailed": "未能应用自定义主色，已保留先前的颜色。",
   "build.copyDirs.loaderManaged": "加载器运行时目录由官方安装生成，不能从客户端复制。",
+  "build.copySpecs.title": "高级复制规格",
+  "build.copySpecs.count": "已选 {count} 条复制规格",
+  "build.copySpecs.hint": "本实例使用配置中的高级复制规格，不再沿用整目录选项。包含和排除按文件相对路径的子串匹配，排除优先；全部取消表示本次不复制这些内容。",
+  "build.copySpecs.route": "{source} → {target}",
+  "build.copySpecs.root": "根目录",
+  "build.copySpecs.filters": "包含：{include}；排除：{exclude}；{scope}",
+  "build.copySpecs.all": "全部",
+  "build.copySpecs.none": "无",
+  "build.copySpecs.recursive": "包含子目录",
+  "build.copySpecs.topOnly": "仅当前层",
+  "build.copySpecs.worldBlocked": "已选择单个存档，本次不能使用这条规格复制所有存档、整个实例或写入 World。",
+  "build.copySpecs.managedBlocked": "这条复制规格涉及模组目录、加载器运行时目录、顶层 JAR 或启动工件，本次不会执行。",
   "results.exportDiagnostic": "完整本机诊断",
   "results.exportDiagnosticHint": "包含本机路径、完整证据和改判备注，仅用于本机排查。",
   "results.exportShareHint": "默认分享版仅包含基础分类信息，不含路径、完整证据和改判备注。",
@@ -66,7 +78,7 @@ export const zhCN = {
   "repair.refreshError": "{reason}。请重新预览，核对当前记录后再操作。",
   "repair.invalid": "返回的修复记录与本次构建不符",
   "repair.cancelFailed": "服务端尚未接受停止请求，请稍后再试。",
-  "repair.initialResult": "以下为生成时的结果；修复后的状态请查看上方修复记录。",
+  "repair.initialResult": "此处为初次生成结果；修复后的状态请查看修复记录。",
   "launchAttempts.title": "逐轮启动记录",
   "launchAttempts.round": "第 {count} 轮",
   "launchAttempts.phase.configuration": "生成默认配置",
@@ -132,21 +144,35 @@ export const zhCN = {
   "packImport.phase.verifying": "核验导入文件",
   "packImport.phase.finished": "导入完成",
   "dependency.title": "依赖预检",
-  "dependency.description": "以下问题不会被自动修复。请逐项核对；确认后仍由后端校验本次扫描与改判状态。",
-  "dependency.checked": "已检查 {count} 个模组",
+  "dependency.description": "请核对各组明细后再确认。预览基于本次分类快照，不会自动修复问题。正式生成前仍会核对原文件内容和改判状态。",
+  "dependency.findingCounts": "已检查 {checked} 个模组 · 错误 {errors} · 警告 {warnings} · 待核对 {unknown}",
+  "dependency.groupCount": "{label}（{count} 条）",
+  "dependency.group.unknown": "其他待核对",
+  "dependency.group.platform": "平台版本待核对",
   "dependency.dependency": "依赖",
   "dependency.required": "要求版本",
   "dependency.actual": "当前版本",
-  "dependency.confirm": "我已核对以上全部问题，仍要继续生成",
+  "dependency.confirm": "我已核对全部问题，仍要继续生成",
   "dependency.continue": "确认并继续生成",
+  "dependency.pageStatus": "第 {page} / {pages} 页",
+  "dependency.previousPage": "上一页",
+  "dependency.nextPage": "下一页",
+  "dependency.review": "查看本次依赖预检",
   "dependency.unknown": "未知",
   "dependency.severity.error": "错误",
   "dependency.severity.warning": "警告",
   "dependency.severity.unknown": "待核对",
+  "dependency.version.any": "不限版本",
+  "dependency.version.all": "须同时满足：{parts}",
+  "dependency.version.anyOf": "满足任一：{parts}",
+  "dependency.version.part": "「{part}」",
+  "dependency.version.separator": "、",
   "src.credential.title": "CurseForge 本机凭据",
   "src.credential.description": "自动导入 CurseForge 整合包需要本机密钥，并从官方核对工件及下载。没有密钥时，请通过官方渠道手动导入。关闭 CurseForge 来源后不会访问。",
   "src.credential.notice": "密钥保存在 Windows 当前用户的本机凭据管理器中，不随便携目录、配置或报告导出，只发送给 CurseForge 官方接口。",
   "src.credential.legacyNotice": "检测到旧版明文凭据文件，程序不会读取或使用它。请先选择移除，再重新保存密钥；若曾分享旧目录，请在 CurseForge 轮换旧密钥。",
+  "src.credential.legacyRemove": "删除残留明文密钥",
+  "src.credential.legacyRemoving": "正在删除残留密钥…",
   "src.credential.unsupported": "当前平台不支持安全保存本机凭据。可以通过官方渠道手动导入整合包。",
   "src.credential.scanLabel": "允许分类时使用此密钥查询官方文件指纹",
   "src.credential.scanNotice": "仅在分类选用 CurseForge 并获得授权时，向官方发送密钥和文件指纹，不上传文件。指纹只核对文件身份，不判定侧别；网页核查无需密钥。更改从下一轮生效，不影响整合包导入；更换密钥后须重新授权。",
@@ -204,7 +230,10 @@ export const zhCN = {
   "error.unknown": "未知原因",
   "error.initFailed":
     "后台初始化未完成：{detail}。部分功能可能不可用，例如联网查询。请点「重试」；若反复失败，请联系支持并提供日志。",
+  "error.cacheStartupFailed": "磁盘查询缓存不可用：{detail}。仍可进行分类和联网查询；请点「重试」恢复缓存。",
   "error.initRetryFailed": "重试仍未成功。请提供日志以便排查。",
+  "error.workspaceFailed": "此工作区未能加载或正常显示。其他工作区仍可使用。",
+  "error.copyWorkspaceDiagnostic": "复制故障信息",
 
   /* ═══════════════ 通知 ═══════════════ */
 
@@ -217,6 +246,7 @@ export const zhCN = {
   "notice.revealFailed": "定位失败：{detail}",
   "notice.configSaved": "设置已保存",
   "notice.initRetried": "初始化已完成，联网查询可用",
+  "notice.workspaceDiagnosticCopied": "故障信息已复制。",
   "notice.resultCleared": "已清空结果",
   "notice.resultClearFailed": "清空失败：{detail}，界面已保留原结果",
   "notice.summaryCopied": "已复制摘要",
@@ -235,7 +265,6 @@ export const zhCN = {
   "task.openDir": "打开目录",
   "task.scanTitle": "扫描",
   "task.buildTitle": "构建",
-  "task.applyTitle": "复制",
   "task.completedCount": "{title} · 已完成 {done} / {total}",
   "task.percentValue": "{percent}%",
   "task.scanRead": "已读 {count} 个",
@@ -289,13 +318,11 @@ export const zhCN = {
      用户要求「侧边栏分为两个不同的功能」：
        ① 分类模组：只分类，终点是结论
        ② 生成服务端：也分类，但终点是服务端目录 */
-  "sidebar.openAppearance": "外观设置",
   "launcher.workspace": "模组工作台",
   "launcher.navigation": "工作空间",
 
   /* ═══════════════ 分类模块：工具栏 ═══════════════ */
 
-  "classify.dirPlaceholder": "选择一个 mods 目录",
   "classify.startScan": "开始分类",
   "classify.stop": "停止",
   "classify.clearResult": "清空结果",
@@ -318,7 +345,9 @@ export const zhCN = {
   "classify.steps.navigation": "分类步骤",
   "classify.steps.pick": "选择目录",
   "classify.steps.scan": "扫描模组",
-  "classify.steps.pickHint": "选择或拖入客户端的 mods 目录，原目录只读。",
+  "classify.steps.pickHint": "选择客户端的 mods 文件夹。原文件不会被改动。",
+  "classify.directory.current": "当前模组目录",
+  "classify.steps.ready": "准备就绪，开始后会扫描目录内的模组。",
   "classify.steps.needDirectory": "请先选择模组目录。",
   "classify.steps.needScan": "请先完成当前目录的模组扫描。",
   "classify.steps.readOnly": "当前只能查看已读取的结果。重新完成扫描后，可改判或导出报告。",
@@ -327,6 +356,9 @@ export const zhCN = {
   "classify.steps.copying": "正在复制…",
   "classify.steps.copyingLocked": "分类已提交，副本复制不能中途停止。",
   "classify.steps.busy": "请先等待其他任务结束。",
+  "classify.steps.goScan": "前往扫描",
+  "classify.steps.retryNext": "可先查看分类日志，处理问题后再试。",
+  "classify.steps.goResults": "查看分类结果",
 
   /* ═══════════════ 分类模块：结果页 ═══════════════ */
 
@@ -337,6 +369,7 @@ export const zhCN = {
   "results.autoSaved": "已保存分类副本",
   "results.openAutoOutput": "打开本次输出",
   "results.changeDirectory": "更换目录",
+  "results.moreActions": "更多操作",
   "results.autoSaveError": "分类已完成，副本未全部保存：{reason}",
   "results.autoSaveDetails": "查看未复制的文件",
   "results.noMods": "未发现模组，未创建输出目录。",
@@ -363,6 +396,7 @@ export const zhCN = {
   "results.exportLocation": "报告自动保存到 data/输出/分类报告。",
   "results.exported": "已导出 {count} 个文件：",
   "results.exportNeedDesktop": "导出需要在桌面版中使用。",
+  "results.exportConfigUnavailable": "设置未就绪，暂时不能导出。",
   "results.exportNeedFormat": "请至少选择一种报告格式。",
 
 
@@ -379,6 +413,10 @@ export const zhCN = {
 
 
   "results.complete.gotoBuild": "生成服务端",
+  "results.next.empty": "请确认所选目录包含模组 JAR，或更换目录。",
+  "results.next.archiveError": "可查看未复制的文件，处理问题后重新分类。",
+  "results.status.previousBatch": "显示上次完整结果 · {total} 个",
+  "results.status.partial": "已读取的条目 · {total} 个",
 
   /* ── 结果搜索 ── */
 
@@ -405,8 +443,10 @@ export const zhCN = {
   "table.filter.both": "两端都需要",
   "table.filter.client": "仅客户端",
   "table.filter.unresolved": "待确认",
-  "table.searchPlaceholder": "搜索文件名、模组 ID 或判定依据",
-  "table.searchHint": "不区分大小写。搜索与分类筛选是叠加关系。",
+  "table.searchPlaceholder": "输入模组名、ID 或其他关键词",
+  "table.searchLabel": "搜索模组",
+  "table.searchMatches": "匹配 {count} 个",
+  "table.searchHint": "可按模组名、文件名、ID、版本、加载器、来源或判定依据搜索。忽略大小写和全半角，空格或中文标点可分隔多个关键词，所有关键词均须匹配。",
 
   "table.col.mod": "模组",
   "table.col.verdict": "分类",
@@ -478,10 +518,6 @@ export const zhCN = {
   "detail.metaWarnings": "元数据读取存在问题",
   "detail.originFromFilename": "由文件名推断（未找到可用的描述符）",
 
-  "output.copied": "已复制 {count}",
-  "output.failed": "失败 {count}",
-  "output.interrupted": "已中断",
-
   /* ═══════════════ 分类模块：判定说明页 ═══════════════ */
 
   "about.description":
@@ -514,15 +550,27 @@ export const zhCN = {
 
   "build.workspace.directoryLabel": "客户端实例目录",
   "build.workspace.browse": "浏览目录",
+  "build.workspace.chooseHint": "选择包含 mods 文件夹的客户端实例目录。",
   "build.workspace.next": "下一步：{step}",
   "build.workspace.back": "上一步",
   "build.workspace.awaitInstance": "请先选择并读取客户端实例",
   "build.workspace.helpTitle": "实例目录说明",
   "build.workspace.safeHint": "扫描只读取原始文件；生成服务端使用单独的输出目录，不会修改原实例。",
-  "build.workspace.sourceHint": "请先使用 Minecraft 启动器安装整合包，再选择已安装的客户端实例目录。",
   "build.workspace.stepHint": "完成当前步骤后继续，可返回已完成步骤修改。",
   "build.workspace.currentStep": "当前步骤",
-  "build.dirPlaceholder": "选择客户端实例目录（含 mods 的那个）",
+  "build.guide.instance": "确认实例版本和加载器无误后，前往分类模组。",
+  "build.guide.scan": "完成分类并处理待确认项后，才能选择 Java。",
+  "build.guide.java": "选择满足当前实例要求的 Java；合适的本机版本可直接使用。",
+  "build.guide.options": "默认选项可直接使用。按需调整，再去核对生成计划。",
+  "build.options.copyGroup": "复制内容",
+  "build.options.outputGroup": "输出与打包",
+  "build.options.launchGroup": "启动与许可",
+  "build.guide.generate": "核对本次计划后即可开始。会先检查依赖；发现风险时，需要你确认才会继续。",
+  "build.guide.network": "安装网络自检（可选）",
+  "build.guide.checkingDependencies": "正在检查本次计划的模组依赖…",
+  "build.guide.preflightError": "依赖检查未完成。可修正问题后再试：{detail}",
+  "build.guide.finishing": "任务正在收尾，请等待生成结果。",
+  "build.guide.rebuild": "再次生成",
   "build.stop": "停止",
   "build.preparing": "准备中…",
   "build.done": "完成",
@@ -566,8 +614,6 @@ export const zhCN = {
   "build.status.current": "当前",
   "build.status.locked": "待开始",
   "build.locked.needJava": "选择 Java 后可继续",
-  "build.summary.instance":
-    "{loader} · Minecraft {version} · {mods} 个模组",
   "build.summary.java": "Java {major} · {path}",
   "build.summary.dirs": "已勾选 {count} 个目录",
 
@@ -575,7 +621,7 @@ export const zhCN = {
 
   "build.switched.title": "已切换客户端实例",
   "build.switched.detail":
-    "之前的 Java 与复制目录选择已重新检查。输出目录沿用上次的位置。",
+    "已按新实例重新检查 Java 与复制目录。生成时仍会创建新的输出批次。",
 
   /* ── Java 版本不满足（第 7.3 / P0 节） ── */
 
@@ -596,14 +642,50 @@ export const zhCN = {
     "本程序不支持 Quilt 服务端，仅可复制模组，需要自行安装 Quilt 服务端。",
   "build.loaderBlocked.unknown":
     "未能识别加载器，无法自动生成对应的服务端。请先确认这个整合包使用的加载器。",
-  "build.loaderBlocked.action": "无法生成服务端",
 
   "build.kv.loader": "加载器",
   "build.kv.gameVersion": "游戏版本",
   "build.kv.modCount": "模组数量",
   "build.kv.modCountValue": "{count} 个 jar",
   "build.kv.requiredJava": "需要 Java",
-  "build.javaFromVersion": "按游戏版本推断",
+  "build.plan.title": "本次生成计划",
+  "build.plan.loaderVersion": "{loader} · {version}",
+  "build.plan.resolveAtInstall": "安装时解析版本",
+  "build.plan.javaVersion": "Java {version}",
+  "build.plan.modCount": "{count} 个",
+  "build.plan.requiredMods": "两端都需要",
+  "build.plan.optionalMods": "服务端可选",
+  "build.plan.optionalByDependency": "仅保留硬依赖所需项",
+  "build.plan.pendingMods": "纳入待确认",
+  "build.plan.checkedCandidates": "预检模组候选",
+  "build.plan.output": "交付形式",
+  "build.plan.directory": "服务端目录",
+  "build.plan.directoryAndZip": "服务端目录和 ZIP",
+  "build.plan.zipOnly": "只输出 ZIP",
+  "build.plan.download": "下载策略",
+  "build.plan.mirrorFirst": "仅有官方强摘要的资源优先使用镜像",
+  "build.plan.officialOnly": "仅官方来源",
+  "build.plan.launch": "生成时启动",
+  "build.plan.verifyAndCheck": "启动验证并提供失败诊断",
+  "build.plan.willNotLaunch": "不启动",
+  "build.plan.more": "查看 Java 路径、复制与写入选项",
+  "build.plan.javaPath": "Java 路径",
+  "build.plan.copyDirs": "复制目录",
+  "build.plan.noCopyDirs": "不复制其他目录",
+  "build.plan.eula": "Minecraft EULA",
+  "build.plan.writeEula": "写入已同意状态",
+  "build.plan.noEula": "未同意，不写入已同意状态",
+  "build.plan.icon": "服务端图标",
+  "build.plan.noIcon": "不生成图标",
+  "build.plan.heap": "Java 堆内存",
+  "build.plan.heapRange": "{min} 至 {max}",
+  "build.plan.port": "服务端端口",
+  "build.plan.usesFormalListening": "启动验证沿用正式 server.properties 与监听端口；可达范围取决于端口配置、防火墙和网络环境。",
+  "build.installCheck.hint": "仅预查此版本的官方安装校验端点，不下载安装器、不启动服务端，也不保证实际下载或开服成功。",
+  "build.installCheck.action": "检查安装网络",
+  "build.installCheck.checking": "正在检查安装网络",
+  "build.installCheck.ok": "官方校验端点可用：版本 {version} · {url}",
+  "build.installCheck.error": "安装网络检查未通过：{detail}",
   "build.gameVersionUnknown": "（未识别）",
 
   /* ── Java 推荐对照表 ──
@@ -640,7 +722,7 @@ export const zhCN = {
   "build.pickJavaManually": "手动指定 java.exe",
   "build.javaFilter": "Java 可执行文件",
   "build.javaEmptyFix":
-    "下一步：安装 64 位 JDK（Minecraft 1.20.5 及以上需要 21，1.18–1.20.4 需要 17），然后点击「重新扫描」，或直接手动指定 java.exe。",
+    "按上方推荐版本安装 64 位 JDK，再点击「重新扫描」；也可以手动指定已有的 java.exe。",
 
   "build.section.dirsDesc": "仅列出实际存在的目录。标记为「推荐」的默认勾选。",
   "build.recommended": "推荐",
@@ -656,9 +738,9 @@ export const zhCN = {
 
   "build.section.outDesc": "每次生成自动在程序的 data/输出/服务端 中创建新批次，不覆盖上一次的文件。",
   "build.zipAfter": "同时生成 zip",
-  "build.zipAfterHint": "额外输出一份压缩包，便于分发",
+  "build.zipAfterHint": "压缩包不含本机诊断记录，仍包含生成的配置和你选择复制的文件；分享前请先检查内容。",
   "build.zipOnly": "只输出 ZIP",
-  "build.zipOnlyHint": "压缩包与安装日志留在同一批次；成功后清理展开的服务端目录，失败时保留现场。",
+  "build.zipOnlyHint": "压缩包和本机诊断分别保存在同一批次。成功后清理展开的服务端目录；分享时请只选择核对过的压缩包。",
   "build.serverIcon": "服务端图标（可选）",
   "build.serverIconHint":
     "选择后会自动缩为 64×64 的 server-icon.png，玩家在多人游戏列表中可见。不选则不生成。",
@@ -669,17 +751,17 @@ export const zhCN = {
     "仅在勾选后才会写入 eula=true 并允许启动验证。EULA 地址：https://aka.ms/MinecraftEULA",
   "build.verifyLaunch": "启动验证（较慢）",
   "build.verifyLaunchHint":
-    "启动验证会实际启动一次服务端，通常需要 1–2 分钟。前置条件：已同意 EULA、Java 版本符合要求、网络可访问加载器下载地址。",
+    "实际启动服务端，需要先同意 EULA。验证沿用正式 server.properties 与监听端口，不隔离第三方模组；请仅运行可信模组。",
   "build.verifyNeedEula": "启动验证需要先同意 EULA",
   "build.checkLaunch": "开服检测",
   "build.checkLaunchHint":
-    "实际运行一次服务端，用于检测「模组缺失」「模组冲突」「Java 版本不匹配」「内存不足」等问题。失败时会展示完整诊断页，列出关键报错行与完整日志，可直接复制用于排查。需要先同意 EULA。",
+    "实际按正式监听设置运行服务端，核对模组、Java 和内存等问题。需先同意 EULA；检测不会隔离第三方模组，请仅运行可信模组。",
   "build.optionOrderHint":
     "四个开关按风险递增排列：打包只额外生成一个文件，同意 EULA 会写入 eula=true，启动验证与开服检测会实际运行一次服务端。",
 
   /* ── 开服检测失败诊断页 ── */
   "diag.title": "开服检测未通过",
-  "diag.subtitle": "服务端目录已生成完毕，但本次实际启动未能成功。",
+  "diag.openDiagnosis": "查看启动诊断",
   "diag.kind": "判定原因",
   "diag.summary": "发生了什么",
   "diag.mods": "日志中提及的模组",
@@ -690,12 +772,14 @@ export const zhCN = {
   "diag.copyShare": "复制分享摘要",
   "diag.copyLog": "复制日志全文",
   "diag.copied": "已复制",
+  "diag.copyFailedManual": "复制失败。可选择下方文字手动复制。",
   "diag.shareMissingDependency": "缺少前置模组",
   "diag.shareClientClass": "客户端类被服务端加载",
   "diag.shareConflict": "模组冲突或版本不匹配",
   "diag.shareScript": "KubeJS 脚本报错",
   "diag.shareJava": "Java 版本不符合要求",
   "diag.shareMemory": "内存不足",
+  "diag.sharePortInUse": "端口被占用",
   "diag.shareUnknown": "启动失败，原因待核对",
   "diag.shareCounts": "本机诊断记录：模组线索 {mods} 条、候选 {candidates} 项、警告 {warnings} 条、关键日志 {highlights} 行。",
   "diag.shareExcluded": "摘要不含本机路径、模组标识或原始日志。",
@@ -705,13 +789,12 @@ export const zhCN = {
 
   "build.start": "开始生成",
   "build.needJava": "还需选择 Java",
-  "build.building": "正在生成…",
 
   /* ── 完成区（第 7.6 节：结果置顶 + 自动可见） ── */
 
   "build.section.done": "生成完成",
   "build.doneTitle": "服务端已生成",
-  "build.doneSubtitle": "结果位于页面顶部，无需向下滚动查找。",
+  "build.guide.launchFailed": "文件已生成，但未通过启动验证。请先查看诊断或本轮日志。",
   "build.kv.outDir": "输出目录",
   "build.kv.copiedMods": "复制的模组",
   "build.kv.pendingPolicy": "初始生成 · 待确认模组",
@@ -726,13 +809,12 @@ export const zhCN = {
   "build.kv.zip": "压缩包",
   "build.copiedModsValue": "{count} 个",
   "build.copiedConfigsValue": "{count} 个文件",
-  "build.openDir": "打开服务端目录",
+  "build.openDir": "打开输出目录",
   "build.openZip": "打开 zip",
   "build.openLaunchLog": "打开启动日志",
   "build.openInstallLog": "打开安装日志",
   "build.openBatch": "打开本轮输出目录",
   "build.nextGenerate": "下一步：生成服务端",
-  "build.doneHint": "结果位于页面顶部。可重新选择任一项再次生成。",
 
   /* ═══════════════ 设置模块 ═══════════════ */
 
@@ -741,7 +823,7 @@ export const zhCN = {
   "settings.tab.scan": "扫描行为",
   "settings.tab.overrides": "改判记录",
   "settings.tab.about": "关于",
-  "settings.tab.paths": "常规设置",
+  "settings.tab.paths": "环境与目录",
   "settings.tab.appearance": "外观",
 
   /* ── 设置分区导航（左侧栏）──
@@ -753,7 +835,19 @@ export const zhCN = {
      看起来不需要搜索——但它是给「记得有个开关，忘了在哪一页」的场景用的，
      搜的是**分区名 + 每页的一句话说明**，不是设置项本身。 */
   "settings.nav.search": "搜索设置…",
-  "settings.nav.searchEmpty": "没有匹配的分区",
+  "settings.nav.searchEmpty": "没有匹配的设置。试试 Java、规则或日志。",
+  "settings.nav.label": "设置分区",
+  "settings.search.sources": "来源 并发 联网 数据库 CurseForge 密钥 API Key",
+  "settings.search.scan": "缓存 重试 复筛 重扫 拖放 扫描 分类 客户端名单",
+  "settings.search.overrides": "手动 人工 改判 撤销 备注",
+  "settings.search.paths": "常规 目录 路径 数据 输出 归档 恢复 出厂",
+  "settings.search.appearance": "外观 界面 主题 皮肤 明暗 缩放 背景 壁纸",
+  "settings.search.about": "作者 版权 许可 版本 发布 检查更新",
+  "settings.search.rules": "判定 分类 规则 依据 算法",
+  "settings.search.environment": "Java JDK 环境 自检 检查",
+  "settings.search.logs": "程序 日志 log 日志目录 排查",
+  "settings.search.build": "开服 服务端 JVM 内存 加载器 端口 生成",
+  "settings.search.buildLabel": "前往生成服务端",
   "settings.nav.back": "返回",
   "settings.nav.backHint": "回到上一次的模块",
 
@@ -765,7 +859,7 @@ export const zhCN = {
   "settings.desc.scan": "查询顺序、重试、缓存与复筛",
   "settings.desc.overrides": "手工改判记录与备注，可逐条撤销",
   "settings.desc.about": "程序版本、作者、仓库链接与更新检测",
-  "settings.desc.paths": "环境自检、Java、目录路径与程序数据管理",
+  "settings.desc.paths": "记忆路径、输出目录、程序数据与恢复出厂",
   "settings.desc.appearance": "皮肤、布局大小、背景图与配色",
 
   /* ── 设置分组（第 8.1 节：按用户任务分组） ── */
@@ -787,7 +881,7 @@ export const zhCN = {
   "src.enableLabel": "启用 {name}",
   "src.concurrency": "{name} 并发数",
   "src.concurrencyShort": "并发",
-  "src.concurrencyInvalid": "请输入 1 至 12 的整数。",
+  "src.concurrencyInvalid": "请输入 {min} 至 {max} 的整数。",
   "src.concurrencyHint": "每个来源的同时请求上限。实际请求还受最小请求间隔和全局在途上限影响，修改通常在下次扫描生效。",
   "src.defaultOn": "默认启用",
   "src.defaultOff": "默认关闭",
@@ -808,6 +902,7 @@ export const zhCN = {
   "log.searchPlaceholder": "按模组名或内容搜索",
   "log.entries": "日志记录（最新在上）",
   "log.export": "导出",
+  "log.exportOptions": "导出选项",
   "log.exported": "已导出 {count} 个文件",
   "log.exportedTo": "导出位置：{path}",
   "log.empty": "还没有日志。运行一次分类后，这里会记录每个模组的判定过程。",
@@ -836,6 +931,7 @@ export const zhCN = {
   "program.updateDescription": "仅在点击时查询 GitHub 公开正式发布版本，不自动下载或安装；私有仓库或未发布版本会提示无法检查。",
   "program.check": "检查更新",
   "program.checking": "正在检查更新…",
+  "program.checkFailed": "检查更新失败：{detail}",
   "program.openReleases": "打开发布页面",
   "program.notChecked": "尚未检查更新。",
   "program.available": "发现新版本 v{latest}，当前为 v{current}。请在发布页面查看说明并下载。",
@@ -845,7 +941,8 @@ export const zhCN = {
   "build.steps.keyboardHint": "方向键移动焦点，Enter 或空格打开步骤。",
   "scan.controls.selected": "已选",
   "scan.mode.title": "分类查询顺序",
-  "scan.mode.order": "本地 → 麦块 → Modrinth → MC 百科 → CurseForge",
+  "scan.mode.local": "本地",
+  "scan.mode.orderUnavailable": "本地优先；联网顺序由桌面端提供。",
   "scan.mode.hint": "跳过关闭的来源。明确结论或可信参考能确定侧别且没有反证时，不再查下一站；仅有文件身份或模糊匹配时继续。",
   "scan.retries.title": "失败重试",
   "scan.retries.desc": "单个模组查询失败后的重试次数。间隔约 1 秒、3 秒，并加入随机抖动。",
@@ -862,7 +959,9 @@ export const zhCN = {
   "scan.cache.ttl": "保留时长",
   "scan.cache.custom": "自定义（{seconds} 秒）",
   "log.windowHint": "仅检索最近 {shown} 条，共 {total} 条；完整日志可导出。",
-  "results.scanWarnings": "扫描已完成，但有以下警告",
+  "results.scanWarnings": "还有 {count} 条警告 · 查看详情",
+  "detail.copyModName": "复制模组名",
+  "detail.searchMcmod": "在 MC 百科搜索",
   "error.loggingUnavailable": "日志文件不可用：{detail}",
   "scan.cache.days": "{count} 天",
   "scan.cache.hint":
@@ -880,6 +979,7 @@ export const zhCN = {
   "scan.cache.busy": "扫描进行中，请结束后再清空缓存",
   "scan.cache.empty": "（暂无缓存文件）",
   "scan.cache.openDir": "打开缓存目录",
+  "scan.cache.refresh": "刷新缓存状态",
 
   "scan.dropzone.label": "允许把文件夹拖进窗口",
   "scan.dropzone.hint":
@@ -897,36 +997,29 @@ export const zhCN = {
   /* ── 数据位置提示（首次启动弹一次） ── */
 
   "dataLoc.title": "数据存储位置",
-  "dataLoc.intro":
-    "本程序为便携版：所有数据都保存在程序旁的 data 文件夹中，不写入系统目录。拷贝 exe 与 data 即完成完整迁移。",
+  "dataLoc.intro": "设置和生成的文件都保存在程序旁的 data 文件夹。",
   "dataLoc.dataDir": "数据目录",
   "dataLoc.openDir": "打开这个目录",
   "dataLoc.sizeExisting": "已占用 {n}",
+  "dataLoc.sizeIncomplete": "已知至少占用 {n}，部分内容未能统计",
+  "dataLoc.entrySizeIncomplete": "至少 {n}",
+  "dataLoc.entriesIncomplete": "数据目录的条目列表不完整，下方仅显示已确认的内容。",
   "dataLoc.firstRun": "首次运行，目录已创建",
-  "dataLoc.hasData": "该目录中已有：",
+  "dataLoc.details": "查看目录内容",
   "dataLoc.unknownTitle": "目录中包含非本程序创建的内容",
-  "dataLoc.unknownBody":
-    "以下项目不是本程序创建的。如不需要，可直接移走——程序不会修改它们。",
-  "dataLoc.siblingTitle": "程序所在目录的其他内容",
-  "dataLoc.siblingBody": "exe 所在目录：{dir}",
-  "dataLoc.siblingEmpty": "只有程序本身。",
-  "dataLoc.siblingMore": "…还有更多（仅列出前 20 个）",
-  "dataLoc.isDir": "文件夹",
-  "dataLoc.portableHint":
-    "若将 exe 放入 C:\\Program Files 等系统目录，程序会因缺少写入权限而无法启动。此时将 exe 移到桌面或任意磁盘目录即可。",
-  "dataLoc.onlyOnce": "此提示只显示一次，之后可在设置中查看",
+  "dataLoc.unknownBody": "程序不会改动这些项目。",
   "dataLoc.gotIt": "知道了",
 
   /* ── 设置：判定规则（第 20.2.2 节，只读） ── */
 
   "rules.title": "判定规则",
   "rules.desc":
-    "按顺序求值，第一条匹配的规则生效。本地判定在联网查询之前执行，可定论的模组不会发出请求。",
+    "这里展示出厂规则，用于理解判定顺序。实际分类以当前配置为准：本地判定先于联网查询。",
   "rules.col.order": "序号",
   "rules.col.id": "规则",
   "rules.col.condition": "触发条件",
   "rules.col.verdict": "结论",
-  "rules.readonly": "本页只读。规则是程序内置的判定链，修改它等同于修改判定语义。",
+  "rules.readonly": "这是内置规则的只读说明；不会显示手动配置过的规则或词表。",
   "rules.why.main": "为什么「只有 main 入口」归为待确认而非仅客户端",
   "rules.why.mainBody":
     "许多纯客户端优化模组只声明 main 入口，但不少服务端必需的模组同样只声明 main。仅凭入口点判断会把后者误判为仅客户端，代价是服务端启动失败。",
@@ -935,7 +1028,7 @@ export const zhCN = {
     "兜底规则不做猜测。无法确定时交由人工判断，这是本工具的核心原则。",
   "rules.hints.title": "仅客户端入口词表",
   "rules.hints.body":
-    "以下是当前生效的词表，用于识别「仅客户端入口」：命中后置信度降为「较可信」，仍允许联网结果推翻。",
+    "以下是程序内置词表，用于识别「仅客户端入口」：命中后置信度降为「较可信」，仍允许联网结果推翻。它不代表当前配置中的自定义规则。",
   "rules.hints.empty": "（词表为空）",
   "rules.loadFailed": "读取判定规则失败：{detail}",
   "rules.count": "共 {count} 条规则",
@@ -968,7 +1061,7 @@ export const zhCN = {
 
   "srv.download.title": "服务端资源下载",
   "srv.download.mirror": "优先使用下载镜像",
-  "srv.download.hint": "可镜像的资源先走镜像，按官方摘要校验，失败后回官方。Windows 还会预取部分版本的服务端本体及部分 Forge／NeoForge 运行库；其余资源仍交给官方安装器。",
+  "srv.download.hint": "仅取得可信官方强摘要的资源可优先使用镜像，校验失败后回官方。仅有官方 SHA-1 的资源通过官方 HTTPS 下载；其余资源仍交给官方安装器。",
   "srv.jvm.title": "JVM 内存",
   "srv.jvm.desc":
     "这些值会写入启动脚本。实际取值取决于你的整合包与机器内存。",
@@ -1019,17 +1112,20 @@ export const zhCN = {
   "paths.output.title": "输出位置",
   "paths.output.desc": "服务端和导出的报告、日志保存在这里。分类副本在下方数据目录内按时间归档。",
   "paths.openOutputRoot": "打开总输出目录",
+  "paths.logs.title": "程序日志",
+  "paths.logs.open": "打开日志目录",
 
   "paths.data.title": "程序数据",
   "paths.data.desc":
-    "配置、缓存、日志、背景图与整合包实例都保存在这里。本程序为便携版：目录位于程序旁的 data 中，不写入系统目录，拷贝 exe 与 data 即完成完整迁移。",
+    "配置、缓存、程序日志、背景图与整合包实例保存在程序旁的 data 目录，可随程序一并备份。",
   "paths.openFolder": "打开文件夹",
+  "paths.files.details": "查看数据目录说明",
   "paths.unknownDir": "（未知）",
   "paths.fileConfig": "：全部设置与改判记录",
   "paths.fileResult": "：上次扫描结果",
-  "paths.fileCache": "：联网查询缓存，可随时删除",
+  "paths.fileCache": "：联网查询缓存",
   "paths.warn":
-    "删除 config.json 会使所有设置与改判记录恢复默认。仅删除 cache/ 是安全的，只会让下次扫描重新联网。",
+    "请使用「扫描行为」里的「清空缓存」管理缓存，不要手工删除配置文件。",
 
   /* ── 设置：恢复出厂 ── */
   "reset.title": "恢复出厂设置",
@@ -1054,7 +1150,7 @@ export const zhCN = {
   "ap.layout.title": "布局大小",
   "ap.layout.compact": "紧凑布局",
   "ap.layout.standard": "标准布局",
-  "ap.layout.hint": "紧凑布局使用较小字号、按钮和留白，不压缩整张界面。切换布局会恢复 100% 渲染，以尽量保持文字清晰。",
+  "ap.layout.hint": "紧凑布局缩小字号、按钮和留白。界面缩放比例可单独设置。",
   "ap.scale.failed": "界面大小调整失败：{detail}。请重试或重新启动程序。",
   "ap.skin.title": "皮肤",
   "ap.skin.darkGroup": "黑色系",
@@ -1090,11 +1186,13 @@ export const zhCN = {
   "ap.palette.desc":
     "界面主色可从背景图中自动提取，也可自行指定。复杂图片可能影响文字辨识，可调整背景图片的不透明度、模糊或压暗。",
   "ap.palette.auto": "跟随背景图",
+  "ap.palette.skin": "使用皮肤配色",
+  "ap.palette.skinHint": "随当前皮肤切换主色，可搭配任意壁纸。",
   "ap.palette.autoHint":
     "从背景图提取主色，据此推导整套界面配色。更换图片后自动更新；无背景图时使用默认配色。",
   "ap.palette.custom": "自定义主色",
   "ap.palette.customHint":
-    "指定一个颜色作为界面主色：按钮、选中态、图标都会随之变化。色相由你决定，明度会自动校正到可读范围。",
+    "色板和十六进制输入框都能调整主色。输入后按回车或移开焦点，颜色会自动保存。",
   "ap.palette.current": "当前主色",
   "ap.palette.fromImage": "取自背景图",
   "ap.palette.fromDefault": "默认配色",
@@ -1114,6 +1212,14 @@ export const zhCN = {
   "ap.bg.fit.contain": "完整显示",
   "ap.bg.fit.tile": "平铺",
   "ap.bg.fit.stretch": "拉伸",
+  "ap.bg.position": "对齐位置",
+  "ap.bg.position.center": "居中",
+  "ap.bg.position.top": "靠上",
+  "ap.bg.position.bottom": "靠下",
+  "ap.bg.position.left": "靠左",
+  "ap.bg.position.right": "靠右",
+  "ap.bg.contentOpacity": "内容衬底浓度",
+  "ap.bg.contentOpacityHint": "提高浓度可让内容卡片和设置区更清晰。",
   "ap.bg.group.image": "背景图本身",
   "ap.bg.opacity": "图片不透明度",
   "ap.bg.opacityHint":
@@ -1121,8 +1227,8 @@ export const zhCN = {
   "ap.bg.backdropBlur": "背景模糊",
   "ap.bg.backdropBlurHint":
     "调整整张壁纸的模糊强度，减弱图片对正文的干扰。不会影响上方的原图预览。",
-  "ap.bg.dim": "压暗",
-  "ap.bg.dimHint": "在壁纸上叠加随主题变化的渐变遮罩；调高可减弱图片对文字的干扰。",
+  "ap.bg.dim": "壁纸遮罩",
+  "ap.bg.dimHint": "浅色皮肤使用浅色遮罩，深色皮肤使用深色遮罩。",
   "ap.bg.resetLook": "恢复默认观感",
   "ap.bg.pickFailed": "选择图片失败：{detail}",
   "ap.bg.picked": "背景已更新",
@@ -1130,7 +1236,10 @@ export const zhCN = {
 
 
   "ap.check.title": "环境自检",
-  "ap.check.desc": "检查配置目录、数据源、网络与 Java 是否就绪。",
+  "ap.check.desc": "检查配置目录、已启用远程来源的探活端点和本机 Java，不代表生成服务端所需的下载地址均可用。",
+  "ap.check.waitPrevious": "正在逐项检查，下方暂显示上次结果。",
+  "ap.check.wait": "正在逐项检查，请稍候。",
+  "ap.check.resultLabel": "环境自检结果",
   "ap.check.rerun": "重新检查",
   "ap.check.never": "尚未检查",
   "ap.check.start": "开始检查",
@@ -1145,25 +1254,13 @@ export const zhCN = {
 
   /* ═══════════════ 首次引导 ═══════════════ */
 
-  "wizard.title": "开始之前",
-  "wizard.subtitle": "三步了解哪些模组需要放进服务端",
+  "wizard.title": "从分类模组开始",
+  "wizard.subtitle": "选择整合包中的 mods 文件夹，再点击「开始分类」。程序只读取原件，不会修改它们。",
   "wizard.skip": "跳过引导",
-  "wizard.step1.title": "选择一个 mods 目录",
-  "wizard.step1.desc":
-    "即整合包中存放 jar 的文件夹。程序只读，不会修改原目录中的任何文件。",
-  "wizard.step2.title": "点击「开始分类」",
-  "wizard.step2.desc":
-    "程序先读取每个 jar 自身声明的信息，可定论的直接给出结果，其余再联网核对。",
-  "wizard.step3.title": "处理待确认项",
-  "wizard.step3.desc":
-    "「服务端可选」已有结论，不是漏识别。优先核对「待确认」项，展开详情可查依据或手动指定分类。",
-
-  "wizard.checkPrompt": "先检查环境是否就绪？",
-  "wizard.checkButton": "检查环境",
-  "wizard.checking": "正在检查…",
-  "wizard.checkFailed": "有 {count} 项未通过。不影响先行试用，但对应功能可能无法正常使用。",
-  "wizard.later": "以后再说",
-  "wizard.start": "选择目录并开始",
+  "wizard.start": "选择 mods 目录",
+  "wizard.environment": "查看环境自检",
+  "wizard.validating": "正在检查所选目录…",
+  "wizard.pickFailed": "无法打开目录选择器，请重试。{detail}",
 
   /* ═══════════════ 拖放目录（第 20.3.1 节） ═══════════════ */
 
@@ -1187,6 +1284,8 @@ export const zhCN = {
   "close.buildStopFailed": "生成未能安全收尾",
   "close.buildStopTimeout": "停止生成后仍未完成收尾，窗口已保留。请查看任务状态和日志后重试。",
   "close.keepOpen": "保持窗口打开",
+  "close.guardUnavailable": "窗口关闭保护暂不可用。系统暂时不能直接关闭窗口，请使用标题栏关闭。原因：{detail}",
+  "close.scanBusy": "分类任务尚未结束，请完成或取消分类后再关闭。",
   "close.cancelBuildAndClose": "取消生成并关闭",
   "close.retryBuildStop": "重试收尾并关闭",
 
@@ -1205,8 +1304,12 @@ export const zhCN = {
   "stage.copyingOutput": "分类已完成，正在复制副本",
 
   "bstage.precheck": "预检查：{message}",
-  "bstage.resolveLoader": "识别加载器完成",
-  "bstage.download": "下载安装器 {percent}%",
+  "bstage.resolveLoader": "准备加载器安装",
+  "bstage.download": "正在下载安装器 · 已下载 {size}",
+  "bstage.progress.download": "安装器下载进度",
+  "bstage.progress.mods": "模组复制进度",
+  "bstage.progress.configs": "配置复制进度",
+  "bstage.phasePercent": "本阶段 {percent}%",
   "bstage.install": "安装服务端：{message}",
   "bstage.copyMods": "复制模组 {done}/{total}",
   "bstage.copyConfigs": "复制配置 {done}/{total}　{current}",
@@ -1214,7 +1317,6 @@ export const zhCN = {
   "bstage.firstLaunch": "首次启动：{message}",
   "bstage.verifyLaunch": "验证启动：{message}",
   "bstage.packaging": "打包：{message}",
-  "bstage.done": "完成",
   "bstage.failed": "{stage}失败：{error}",
 
   /* ═══════════════ 语义标签 ═══════════════ */

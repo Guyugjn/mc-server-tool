@@ -84,19 +84,13 @@ export function BuildSteps({
                 <span className="build-steps-number" aria-hidden="true">
                   {step.state === "done" ? <Check size={14} aria-hidden="true" /> : number}
                 </span>
-                <span className="build-steps-copy">
-                  <span className="build-steps-title">{step.title}</span>
-                  <span className="build-steps-meta">
-                    <span className="build-steps-status">{status}</span>
-                    {viewing && <span className="build-steps-viewing"> · {viewing}</span>}
-                  </span>
-                </span>
+                <span className="build-steps-title">{step.title}</span>
               </button>
             </li>
           );
         })}
       </ol>
-      {hasLockedStep && <p id={blockedId} className="build-steps-blocked">{blockedReason}</p>}
+      {hasLockedStep && <p id={blockedId} className="sr-only">{blockedReason}</p>}
     </nav>
   );
 }

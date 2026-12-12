@@ -34,7 +34,6 @@ pub(super) struct Download<'a> {
 /// 从已核验的官方元数据派生；网络失败时才允许继续交由官方安装器。
 pub(super) struct RuntimeDownload<'a> {
     pub url: &'a str,
-    pub mirror: &'a str,
     pub expected: &'a ExpectedDigest,
     pub size: u64,
     pub label: &'a str,
@@ -142,7 +141,7 @@ pub(super) async fn download_runtime(
 ) -> std::result::Result<bool, InstallError> {
     let dl = Download {
         url: asset.url,
-        installer_mirror: true,
+        installer_mirror: false,
         expected: asset.expected,
         max_bytes: asset.size,
         label: asset.label,
@@ -154,7 +153,7 @@ pub(super) async fn download_runtime(
         exact_size: Some(asset.size),
         deadline: Some(asset.deadline),
     };
-    match transfer_sources(client, &dl, dest, Some(asset.mirror), transport).await {
+    match transfer_sources(client, &dl, dest, None, transport).await {
         Ok(_) => Ok(true),
         Err(Failure::Stop(error)) => Err(error),
         Err(error) => {
@@ -193,6 +192,16 @@ async fn transfer_sources(
     transport: Transport,
 ) -> Result<u64> {
     active(dl.cancel)?;
+    let mirror = match dl.expected {
+        ExpectedDigest::Sha256(_) => mirror,
+        ExpectedDigest::Sha1(_) => {
+            (dl.progress)(&format!(
+                "{}仅有官方 SHA-1，只从官方 HTTPS 下载；SHA-1 仅核对传输一致性，不能独立证明文件真实性。",
+                dl.label,
+            ));
+            None
+        }
+    };
     let dest = dest.to_owned();
     let (_fixed_parent, dest) = tokio::task::spawn_blocking(move || {
         let parent = dest.parent().ok_or("目标缺少父目录。")?;
@@ -220,13 +229,7 @@ async fn transfer_sources(
             }
             (dl.progress)(&format!("正在从{source}下载{}…", dl.label));
             let file_timeout = if let Some(until) = transport.deadline {
-                // 为每个资源限制镜像等待时间，同时保留官方回退时间。
-                let timeout = if Some(url) == mirror {
-                    Duration::from_secs(12)
-                } else {
-                    Duration::from_secs(35)
-                };
-                timeout.min(until.saturating_duration_since(Instant::now()))
+                Duration::from_secs(35).min(until.saturating_duration_since(Instant::now()))
             } else {
                 super::REQUEST_TIMEOUT
             };
@@ -282,7 +285,14 @@ async fn transfer_sources(
                         .await
                         .map_err(|e| Failure::Stop(format!("发布下载文件任务失败：{e}").into()))?
                         .map_err(|error| Failure::Stop(error.into()))?;
-                        (dl.progress)(&format!("{}下载完成，已通过官方摘要校验。", dl.label));
+                        let algorithm = match dl.expected {
+                            ExpectedDigest::Sha256(_) => "SHA-256",
+                            ExpectedDigest::Sha1(_) => "SHA-1",
+                        };
+                        (dl.progress)(&format!(
+                            "{}下载完成，已通过官方 {algorithm} 校验。",
+                            dl.label
+                        ));
                         return Ok(written);
                     }
                     Failure::Source("下载内容与官方文件摘要不一致，已拒绝保存。".into())

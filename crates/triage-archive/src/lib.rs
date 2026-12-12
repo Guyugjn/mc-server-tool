@@ -304,8 +304,16 @@ impl MetadataCandidate {
 /// NeoForge 主模组；其身份无效时仍可回退到身份有效的 Forge。其他格式的
 /// 比较不受此规则影响。
 pub fn read_jar(path: &Path, probes: &[Box<dyn Probe>]) -> Result<ParsedJar, ArchiveError> {
-    let file = std::fs::File::open(path)?;
-    let mut archive = open_limited_archive(file)?;
+    read_jar_from(std::fs::File::open(path)?, path, probes)
+}
+
+/// 从已打开的归档读取元数据。路径只提供文件名，不会再次打开文件。
+pub fn read_jar_from(
+    reader: impl Read + Seek,
+    path: &Path,
+    probes: &[Box<dyn Probe>],
+) -> Result<ParsedJar, ArchiveError> {
+    let mut archive = open_limited_archive(reader)?;
 
     let mut warnings = Vec::new();
     let mut neoforge: Option<MetadataCandidate> = None;

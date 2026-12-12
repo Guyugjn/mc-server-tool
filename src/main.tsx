@@ -1,61 +1,55 @@
-import { StrictMode } from "react";
+/// <reference types="vite/client" />
+import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import App from "./App";
+import { RenderErrorBoundary } from "./components/RenderErrorBoundary";
 import { VISUAL_WINDOW_STATE_EVENT } from "./lib/visual-lifecycle";
 import { IN_TAURI, reportFrontendReady } from "./lib/bridge";
+import { captureFrontendError, listenForFrontendErrors } from "./lib/frontend-errors";
 import { useApp } from "./store/app";
 import "./styles.css";
+
+const stopListeningForErrors = listenForFrontendErrors(window, () => {
+  const { loadingConfig, module } = useApp.getState();
+  if (loadingConfig) return "startup";
+  return module === "classify" ? "classification" : module === "build" ? "generation" : "settings";
+});
+if (import.meta.hot) import.meta.hot.dispose(stopListeningForErrors);
 
 const container = document.getElementById("root");
 if (!container) {
   throw new Error("找不到挂载点 #root");
 }
 
-/**
- * 渲染期错误兜底。
- *
- * 没有这个的话，React 树里任何一处抛错都会留下纯白页面——
- * 用户看到白屏，开发者什么线索都没有。这里把错误直接画到页面上，
- * 至少能知道是哪一行、什么信息。
- *
- * 生产环境也不隐藏：这是个本地桌面工具，用户就是最接近现场的排查者，
- * 把错误藏起来只会让问题更难定位。
- *
- * **但它只该兜「界面已经活不下去」的情况。**
- *
- * 之前 `unhandledrejection` 也直接走这里，后果是：任何一次后台 IPC 失败
- * （比如点「打开配置文件夹」时目录不存在、explorer 被占用）都会把
- * `#root` 的 innerHTML 整个替换掉，React 树被摧毁，用户只能重启。
- * 那不是一个「界面启动失败」，只是一个操作失败了。
- *
- * 所以现在分两档：
- * - 未捕获异常（同步，渲染链路上）→ 整页兜底，因为 React 可能已经挂了
- * - 未处理的 Promise 拒绝 → 只打日志，界面继续可用
- */
-function showFatal(err: unknown) {
-  const text = err instanceof Error ? `${err.name}: ${err.message}\n\n${err.stack ?? ""}` : String(err);
-  container!.innerHTML = `
-    <div style="padding:32px;font:13px/1.6 ui-monospace,Consolas,monospace;color:#f87171;background:#0d0d12;height:100vh;box-sizing:border-box;overflow:auto">
-      <div style="color:#ececf3;font-size:15px;font-weight:600;margin-bottom:8px">界面启动失败</div>
-      <div style="color:#a1a1b5;margin-bottom:16px">请重新启动程序。若反复出现，请将下方信息提供给支持人员。</div>
-      <pre style="white-space:pre-wrap;word-break:break-all;margin:0">${text.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c]!)}</pre>
-    </div>`;
-  // ⚠ 出错时也要把窗口显示出来。
-  // 窗口是以 `visible: false` 启动的，白闪是靠「首帧渲染完再 show」消除的；
-  // 但如果首帧就崩了，不在这里补一次 show，用户看到的是「双击没反应」——
-  // 比白屏更糟，因为连错误信息都看不到。
-  void showWindow();
+const fatalTitle = "界面启动失败";
+const fatalHint = "请重新启动程序。若反复出现，请将下方信息提供给支持人员。";
+
+function diagnosticText(error: unknown) {
+  return error instanceof Error ? error.stack ?? error.message : String(error);
 }
 
-window.addEventListener("error", (e) => showFatal(e.error ?? e.message));
+function RootFailure({ error }: { error: unknown }) {
+  useEffect(() => { void showWindow(); }, []);
+  return (
+    <div role="alert" className="h-screen overflow-auto bg-canvas p-8 text-ink">
+      <h1 className="text-title font-semibold">{fatalTitle}</h1>
+      <p className="mt-2 text-meta text-ink-muted">{fatalHint}</p>
+      <pre className="mt-4 whitespace-pre-wrap break-all text-meta selectable">{diagnosticText(error)}</pre>
+    </div>
+  );
+}
 
-// 后台异步操作的失败不摧毁界面。
-// 这类失败绝大多数是「某一次 IPC 调用出错了」，界面本身是好的；
-// 真正需要用户知道的时候，调用点自己会把错误显示在该显示的地方。
-window.addEventListener("unhandledrejection", (e) => {
-  console.error("[未处理的异步错误]", e.reason);
-});
+/** React 根本身不可用时，提供不依赖 React 的最后兜底。 */
+function showFatal(error: unknown) {
+  captureFrontendError("root_boundary", error, "root");
+  const fallback = document.createElement("pre");
+  fallback.className = "h-screen overflow-auto whitespace-pre-wrap break-all bg-canvas p-8 text-ink selectable";
+  fallback.setAttribute("role", "alert");
+  fallback.textContent = `${fatalTitle}\n${fatalHint}\n\n${diagnosticText(error)}`;
+  container!.replaceChildren(fallback);
+  void showWindow();
+}
 
 /**
  * 显示窗口，并上报「前端已就绪」。
@@ -103,7 +97,7 @@ async function showWindow() {
 }
 
 try {
-  createRoot(container).render(
+  createRoot(container, { onUncaughtError: showFatal }).render(
     <StrictMode>
       {/*
         ── 全局动效配置 ──
@@ -126,9 +120,11 @@ try {
 
         `skipAnimations` 只在启动阶段用，这里不设。
       */}
-      <MotionConfig reducedMotion="user">
-        <App />
-      </MotionConfig>
+      <RenderErrorBoundary context="root" fallback={(error) => <RootFailure error={error} />}>
+        <MotionConfig reducedMotion="user">
+          <App />
+        </MotionConfig>
+      </RenderErrorBoundary>
     </StrictMode>,
   );
 

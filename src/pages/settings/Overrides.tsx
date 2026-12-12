@@ -9,9 +9,8 @@
  * 自己当时改过什么，需要能搜、能看时间、能一键跳回结果里那一条。
  */
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Eraser, Search, Trash2 } from "lucide-react";
-import clsx from "clsx";
 import {
   Badge,
   Button,
@@ -21,7 +20,7 @@ import {
 } from "../../components/ui";
 import { SettingGroup } from "./SettingGroup";
 import { useApp } from "../../store/app";
-import { SIDE_META } from "../../lib/types";
+import { SIDE_META } from "../../lib/ui-meta";
 import type { OverrideEntry } from "../../lib/types";
 
 import { matchesOverride, overrideRecordKey } from "../../lib/override-scope";
@@ -33,6 +32,7 @@ function scopeLabel(entry: OverrideEntry): string {
 }
 import { t } from "../../i18n";
 import { formatWhen } from "../../lib/units";
+import { useInlineConfirmation } from "./useInlineConfirmation";
 
 export function OverridesSettings() {
   const config = useApp((s) => s.config);
@@ -47,7 +47,8 @@ export function OverridesSettings() {
   const live = useApp((s) => s.live);
   const result = useApp((s) => s.result);
 
-  const [confirmAll, setConfirmAll] = useState(false);
+  const confirmAll = useInlineConfirmation();
+  const clearImpact = useId();
   const [query, setQuery] = useState("");
 
   const entries = config?.overrides ?? [];
@@ -64,7 +65,7 @@ export function OverridesSettings() {
 
   if (entries.length === 0) {
     return (
-      <div className="module-stack">
+      <div className="settings-card-frame settings-block">
         <EmptyState
           icon={<Eraser size={20} />}
           title={t("ov.empty.title")}
@@ -117,21 +118,28 @@ export function OverridesSettings() {
         title={t("ov.count", { count: entries.length })}
         description={t("ov.desc")}
         action={
-          confirmAll ? (
-            <div className="flex gap-1.5">
+          confirmAll.confirming ? (
+            <div className="flex flex-wrap gap-1.5" onKeyDown={(event) => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                confirmAll.close();
+              }
+            }}>
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => setConfirmAll(false)}
+                ref={confirmAll.cancel}
+                onClick={() => confirmAll.close()}
               >
                 {t("common.cancel")}
               </Button>
               <Button
                 size="sm"
                 variant="danger"
+                aria-describedby={clearImpact}
                 onClick={() => {
                   void clearAllOverrides();
-                  setConfirmAll(false);
+                  confirmAll.close();
                 }}
               >
                 {t("ov.confirmClear")}
@@ -142,7 +150,8 @@ export function OverridesSettings() {
               size="sm"
               variant="ghost"
               icon={<Trash2 size={12} />}
-              onClick={() => setConfirmAll(true)}
+              ref={confirmAll.trigger}
+              onClick={confirmAll.open}
             >
               {t("ov.clearAll")}
             </Button>
@@ -151,10 +160,10 @@ export function OverridesSettings() {
       >
         {/* 清空前的确认条要把影响范围说清楚：
             「会删掉全部 N 条」比一个光秃秃的「确认清空」有用得多。 */}
-        {confirmAll && (
-          <Callout tone="danger">
-            {t("ov.confirmClearScope", { count: entries.length })}
-          </Callout>
+        {confirmAll.confirming && (
+          <div className="settings-block" id={clearImpact}>
+            <Callout tone="danger">{t("ov.confirmClearScope", { count: entries.length })}</Callout>
+          </div>
         )}
 
         <div className="settings-block">
@@ -162,109 +171,54 @@ export function OverridesSettings() {
             placeholder={t("ov.search")} aria-label={t("ov.search")} dense leading={<Search size={12} />} />
         </div>
 
-        <div className="settings-override-list">
-          {/* 表头：列多了一列「最近命中」，用表格比一堆挤在一行的 span 清楚 */}
-          <div className="flex items-center gap-2 border-b border-hairline-strong px-4 py-1.5 text-micro font-medium text-ink-faint">
-            <span className="min-w-0 flex-1">{t("ov.col.mod")}</span>
-            <span className="w-20 shrink-0">{t("ov.col.verdict")}</span>
-            <span className="hidden w-24 shrink-0 sm:block">
-              {t("ov.col.created")}
-            </span>
-            <span className="w-20 shrink-0">{t("ov.col.lastUsed")}</span>
-            <span className="w-7 shrink-0" />
-            <span className="w-7 shrink-0" />
-          </div>
-
-          <div className="divide-y divide-hairline">
+        {filtered.length > 0 ? (
+          <ul className="settings-override-list" aria-label={t("ov.col.mod")}>
             {filtered.map((e) => {
               const meta = SIDE_META[e.requirement];
               return (
-                <div
-                  key={overrideRecordKey(e)}
-                  /*
-                   * 行内 `px-4`：与同页其它行式列表同一条左边缘线。
-                   * 纵向保持 `py-2`（不是别处的 `py-2.5`）——这一行本身就是
-                   * 两行文字（模组 ID + 备注），再抬纵向内边距会把整张表撑长，
-                   * 而这一页要的正是「一屏看到更多条」。
-                   */
-                  className="flex items-center gap-2 px-4 py-2 transition-colors hover:bg-faint"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-mono text-meta text-ink">
-                      {e.mod_id}
-                    </p>
-                    <p className="mt-0.5 truncate text-micro text-ink-muted" title={e.scope === "file" ? e.file_sha256 ?? undefined : undefined}>
+                <li key={overrideRecordKey(e)} className="settings-override-record">
+                  <div className="settings-override-copy">
+                    <p className="font-mono text-body font-semibold">{e.mod_id}</p>
+                    <p className="mt-0.5 text-meta" title={e.scope === "file" ? e.file_sha256 ?? undefined : undefined}>
                       {scopeLabel(e)}
                       {e.scope === "version-loader" && t("ov.scope.context", { version: e.mod_version ?? t("common.dash"), loader: e.loader ?? t("common.dash") })}
                       {e.scope === "file" && t("ov.scope.hash", { hash: e.file_sha256?.slice(0, 12) ?? t("common.dash") })}
                     </p>
-                    {e.note && (
-                      <p
-                        className="mt-0.5 truncate text-micro text-ink-faint"
-                        title={e.note}
-                      >
-                        {e.note}
-                      </p>
-                    )}
+                    {e.note && <p className="mt-0.5 text-meta text-ink-muted">{e.note}</p>}
                   </div>
 
-                  <span className="w-20 shrink-0">
-                    <Badge tone={meta.badge} dot>
-                      {meta.label()}
-                    </Badge>
-                  </span>
+                  <dl className="settings-override-facts text-micro">
+                    <div><dt className="sr-only">{t("ov.col.verdict")}</dt><dd><Badge tone={meta.badge} dot>{meta.label()}</Badge></dd></div>
+                    <div><dt>{t("ov.col.created")}</dt><dd title={e.created_at}>{e.created_at.slice(0, 10)}</dd></div>
+                    <div><dt>{t("ov.col.lastUsed")}</dt><dd title={e.last_used_at ?? undefined}>{e.last_used_at ? formatWhen(e.last_used_at) : t("ov.neverUsed")}</dd></div>
+                  </dl>
 
-                  <span
-                    className="hidden w-24 shrink-0 font-mono text-micro text-ink-faint tabular-nums sm:block"
-                    title={e.created_at}
-                  >
-                    {e.created_at.slice(0, 10)}
-                  </span>
-
-                  <span
-                    className={clsx(
-                      "w-20 shrink-0 truncate text-micro tabular-nums",
-                      e.last_used_at ? "text-ink-muted" : "text-ink-faint",
-                    )}
-                    title={e.last_used_at ?? undefined}
-                  >
-                    {e.last_used_at
-                      ? formatWhen(e.last_used_at)
-                      : t("ov.neverUsed")}
-                  </span>
-
-                  <span className="flex w-7 shrink-0 items-center justify-end">
+                  <div className="settings-override-actions">
                     <button
+                      type="button"
                       onClick={() => gotoResult(e)}
                       title={t("ov.gotoResult")}
                       aria-label={t("ov.gotoResult")}
-                      className="rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-brand-solid/12 hover:text-brand-solid"
+                      className="rounded-[var(--radius-control)] p-2 hover:bg-brand-solid/12"
                     >
                       <Search size={12} />
                     </button>
-                  </span>
-
-                  <span className="flex w-7 shrink-0 items-center justify-end">
                     <button
+                      type="button"
                       onClick={() => void removeOne(e)}
                       title={t("ov.deleteOne")}
                       aria-label={t("ov.deleteOne")}
-                      className="rounded-[var(--radius-control)] p-1 text-ink-faint transition-colors hover:bg-danger/12 hover:text-danger"
+                      className="rounded-[var(--radius-control)] p-2 hover:bg-danger/12"
                     >
                       <Trash2 size={12} />
                     </button>
-                  </span>
-                </div>
+                  </div>
+                </li>
               );
             })}
 
-            {filtered.length === 0 && (
-              <div className="px-4 py-6 text-center text-meta text-ink-muted">
-                {t("table.noMatch.title")}
-              </div>
-            )}
-          </div>
-        </div>
+          </ul>
+        ) : <p className="py-4 text-center text-meta text-ink-muted">{t("table.noMatch.title")}</p>}
       </SettingGroup>
 
       <Callout tone="info">{t("ov.hint")}</Callout>

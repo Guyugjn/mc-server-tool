@@ -463,14 +463,26 @@ impl Store {
         Ok(store)
     }
 
-    pub(super) fn verify_writable(&self) -> Result<()> {
-        // 核验目录中的库仍能读写打开，并且跨进程写锁可取得。不提交探测事务。
+    pub(super) fn verify_writable(&mut self, verify_commit: bool) -> Result<()> {
         self.folder
             .file(OsStr::new(QUERY_DATABASE_FILE), Access::Database)?;
-        begin_write(&self.database)?
-            .abort()
-            .map_err(redb::Error::from)?;
+        if verify_commit {
+            // 恢复核验遵循普通写入的磁盘预算，只提交现有库的用量元数据。
+            self.check_space()?;
+            let tx = begin_write(&self.database)?;
+            Records::open(&tx)?.save_usage()?;
+            tx.commit().map_err(redb::Error::from)?;
+        } else {
+            begin_write(&self.database)?
+                .abort()
+                .map_err(redb::Error::from)?;
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_write_for_test(&self) -> WriteTransaction {
+        begin_write(&self.database).expect("夹具须取得数据库写入锁")
     }
 
     fn prepare_in_folder(folder: Folder, path: &Path, ttl: Duration) -> Result<Option<Self>> {
@@ -600,6 +612,7 @@ impl Store {
             .map(|(inserted, value)| Entry {
                 inserted,
                 value: value.to_owned(),
+                seq: 0,
             }))
     }
 
@@ -615,6 +628,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn put(
         &mut self,
         digest: u64,
@@ -622,19 +636,29 @@ impl Store {
         ttl: Duration,
         time: SystemTime,
     ) -> Result<()> {
-        if value.len() > MAX_ENTRY_BYTES {
-            return Err(other("查询缓存条目超过大小上限"));
-        }
-        let timestamp = stamp(time).ok_or_else(|| other("查询缓存写入时间无效"))?;
+        self.put_batch([(digest, value, time)], ttl)
+    }
+
+    pub(super) fn put_batch<'a>(
+        &mut self,
+        writes: impl IntoIterator<Item = (u64, &'a str, SystemTime)>,
+        ttl: Duration,
+    ) -> Result<()> {
         self.check_space()?;
         let tx = begin_write(&self.database)?;
         let mut records = Records::open(&tx)?;
         records.prune(SystemTime::now(), ttl)?;
-        if let Some((seconds, nanos)) = records.timestamp(digest)? {
-            records.remove((seconds, nanos, digest))?;
+        for (digest, value, time) in writes {
+            if value.len() > MAX_ENTRY_BYTES {
+                return Err(other("查询缓存条目超过大小上限"));
+            }
+            let timestamp = stamp(time).ok_or_else(|| other("查询缓存写入时间无效"))?;
+            if let Some((seconds, nanos)) = records.timestamp(digest)? {
+                records.remove((seconds, nanos, digest))?;
+            }
+            records.evict_for(value.len() as u64)?;
+            records.insert(digest, timestamp, value.as_bytes())?;
         }
-        records.evict_for(value.len() as u64)?;
-        records.insert(digest, timestamp, value.as_bytes())?;
         records.save_usage()?;
         drop(records);
         tx.commit().map_err(redb::Error::from)?;
@@ -706,12 +730,17 @@ fn builder() -> redb::Builder {
 }
 
 fn begin_write(database: &Database) -> Result<WriteTransaction> {
+    // 写锁竞争时的等待用指数退避，不用固定 5ms 睡眠：
+    // 固定小睡在批写高峰会把 blocking 线程反复唤醒又立即睡回去，
+    // 退避到 1ms 上限既保留「最多等 500ms」的可见预算，又不空转。
     let start = Instant::now();
+    let mut backoff = Duration::from_micros(200);
     loop {
         match database.try_begin_write() {
             Ok(tx) => return Ok(tx),
             Err(TransactionError::WouldBlock) if start.elapsed() < Duration::from_millis(500) => {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(1));
             }
             Err(error) => return Err(redb::Error::from(error).into()),
         }

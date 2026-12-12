@@ -118,9 +118,31 @@ fn apply_current_verdicts(result: &mut SavedResult, overrides: &OverrideTable) {
 }
 
 impl PersistedResult {
-    /// 新格式把自动基线压缩成「与展示结果不同的条目」；读取时以展示结果为底
-    /// 还原完整基线，避免同一份档案数组在磁盘上出现两遍。
-    fn expand_automatic_baseline(mut self) -> Self {
+    /// 旧版镜像侧别尚未独立核实，不能作为新一轮复制、复筛或生成凭据。
+    fn needs_source_recheck(&self) -> bool {
+        self.result
+            .profiles
+            .iter()
+            .chain(&self.automatic_profiles)
+            .any(|profile| {
+                profile
+                    .verdict
+                    .supporting
+                    .iter()
+                    .chain(&profile.verdict.dissenting)
+                    .chain(&profile.verdict.inconclusive)
+                    .any(|evidence| {
+                        evidence.provider == "modrinth"
+                            && evidence.supports.is_some()
+                            && !evidence.reference.as_deref().is_some_and(|reference| {
+                                reference.starts_with("https://api.modrinth.com/")
+                            })
+                    })
+            })
+    }
+
+    /// 只为需要旧记录回退的路径展开历史候选；可信基线可直接移动到结果。
+    fn expand_legacy_baseline(mut self) -> Self {
         if !self.automatic_profile_diffs {
             return self;
         }
@@ -142,24 +164,74 @@ impl PersistedResult {
         self
     }
 
-    fn has_raw_baseline(&self) -> bool {
-        self.raw_automatic_baseline
-            && self.automatic_profiles.len() == self.result.profiles.len()
-            && self
-                .automatic_profiles
-                .iter()
-                .zip(&self.result.profiles)
-                .all(|(base, displayed)| {
-                    !has_manual_verdict(base)
-                        && !has_rescue_verdict(base)
-                        && same_profile_snapshot(base, displayed)
-                })
+    /// 验证成功后，按展示顺序用差异原位替换；失败时保持原样供旧记录回退。
+    fn restore_raw_baseline(&mut self) -> bool {
+        if !self.raw_automatic_baseline {
+            return false;
+        }
+        let displayed = &self.result.profiles;
+        if !self.automatic_profile_diffs {
+            if self.automatic_profiles.len() != displayed.len()
+                || !self
+                    .automatic_profiles
+                    .iter()
+                    .zip(displayed)
+                    .all(|(base, profile)| {
+                        is_automatic(base) && same_profile_snapshot(base, profile)
+                    })
+            {
+                return false;
+            }
+            self.result.profiles = std::mem::take(&mut self.automatic_profiles);
+            return true;
+        }
+        if self.automatic_profiles.is_empty() {
+            return displayed.iter().all(is_automatic);
+        }
+
+        // 和写盘一致：重复标识时以最后一个展示位置和最后一条差异为准。
+        let positions: std::collections::HashMap<_, _> = displayed
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| (profile.id.as_str(), index))
+            .collect();
+        let mut replacements =
+            std::collections::HashMap::with_capacity(self.automatic_profiles.len());
+        for (index, diff) in self.automatic_profiles.iter().enumerate() {
+            let Some(&position) = positions.get(diff.id.as_str()) else {
+                return false;
+            };
+            replacements.insert(position, index);
+        }
+        if !displayed.iter().enumerate().all(|(position, profile)| {
+            replacements.get(&position).map_or_else(
+                || is_automatic(profile),
+                |&index| {
+                    let base = &self.automatic_profiles[index];
+                    is_automatic(base) && same_profile_snapshot(base, profile)
+                },
+            )
+        }) {
+            return false;
+        }
+        drop(positions);
+        for (position, index) in replacements {
+            std::mem::swap(
+                &mut self.result.profiles[position],
+                &mut self.automatic_profiles[index],
+            );
+        }
+        self.automatic_profiles.clear();
+        true
     }
 
     fn effective_view(self, overrides: &OverrideTable) -> EffectiveSavedResult {
-        let valid_baseline = self.has_raw_baseline();
-        let result = self.effective(overrides);
+        let needs_source_recheck = self.needs_source_recheck();
+        let (result, valid_baseline) = self.project_effective(overrides);
         let mut warnings = Vec::new();
+        if needs_source_recheck {
+            warnings.push("历史分类含未经官方核实的镜像侧别，请重新完整分类。".into());
+        }
         if !valid_baseline {
             warnings.push("上次分类没有可信自动基线，请重新完整分类后再复筛。".into());
         }
@@ -169,19 +241,33 @@ impl PersistedResult {
         EffectiveSavedResult { result, warnings }
     }
 
-    fn effective(mut self, overrides: &OverrideTable) -> SavedResult {
-        if self.has_raw_baseline() {
-            self.result.profiles = self.automatic_profiles;
-        } else {
+    fn effective(self, overrides: &OverrideTable) -> SavedResult {
+        self.project_effective(overrides).0
+    }
+
+    fn project_effective(mut self, overrides: &OverrideTable) -> (SavedResult, bool) {
+        if self.needs_source_recheck() {
+            // 保留旧记录供用户查看，不删除原件，也不沿用旧生成确认。
+            self.result.jar_digests = None;
+        }
+        let valid_baseline = self.restore_raw_baseline();
+        if !valid_baseline {
             // 旧依赖救援记录没有原始裁决，不能作为供生成使用的完整基线。
             let legacy_rescue = self.result.profiles.iter().any(has_rescue_verdict);
             if legacy_rescue || self.raw_automatic_baseline {
                 self.result.jar_digests = None;
             }
-            let prior: std::collections::HashMap<_, _> = self
-                .automatic_profiles
+            let prior = if self.result.jar_digests.is_some() {
+                if self.automatic_profile_diffs {
+                    self = self.expand_legacy_baseline();
+                }
+                std::mem::take(&mut self.automatic_profiles)
+            } else {
+                Vec::new()
+            };
+            let prior: std::collections::HashMap<_, _> = prior
                 .into_iter()
-                .filter(|base| !has_manual_verdict(base) && !has_rescue_verdict(base))
+                .filter(is_automatic)
                 .map(|base| (base.id.clone(), base))
                 .collect();
             for profile in &mut self.result.profiles {
@@ -209,8 +295,12 @@ impl PersistedResult {
             }
         }
         apply_current_verdicts(&mut self.result, overrides);
-        self.result
+        (self.result, valid_baseline)
     }
+}
+
+fn is_automatic(profile: &ModProfile) -> bool {
+    !has_manual_verdict(profile) && !has_rescue_verdict(profile)
 }
 
 #[cfg(test)]
@@ -227,14 +317,20 @@ pub(crate) fn effective_test_result(result: SavedResult, overrides: &OverrideTab
 /// 结果存储。
 pub struct Store {
     result_path: PathBuf,
-    result_lock: Mutex<()>,
+    result_lock: Mutex<Option<CachedEffective>>,
+}
+
+struct CachedEffective {
+    revision: sha2::digest::Output<Sha256>,
+    overrides: OverrideTable,
+    result: Arc<SavedResult>,
 }
 
 impl Store {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             result_path: data_dir.join("last-result.json"),
-            result_lock: Mutex::new(()),
+            result_lock: Mutex::new(None),
         }
     }
 
@@ -242,26 +338,47 @@ impl Store {
         &self.result_path
     }
 
+    fn read_result_bytes(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        match std::fs::read(&self.result_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
     fn load_persisted(&self) -> Result<Option<(PersistedResult, Vec<u8>)>, StoreError> {
-        let bytes = match std::fs::read(&self.result_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(StoreError::Io(error)),
+        let Some(bytes) = self.read_result_bytes()? else {
+            return Ok(None);
         };
         let stored: PersistedResult = serde_json::from_slice(&bytes).map_err(StoreError::Parse)?;
-        let stored = stored.expand_automatic_baseline();
         Ok(Some((stored, bytes)))
     }
 
-    /// 历史文件保持只读；当前改判和依赖救援始终重新投影。
+    /// 每次核对历史完整字节。同一历史修订及改判可复用已解析的只读投影。
     pub(crate) fn load_effective_result(
         &self,
         overrides: &OverrideTable,
-    ) -> Result<Option<SavedResult>, StoreError> {
-        let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
-        Ok(self
-            .load_persisted()?
-            .map(|(saved, _)| saved.effective(overrides)))
+    ) -> Result<Option<Arc<SavedResult>>, StoreError> {
+        let mut cache = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
+        let Some(bytes) = self.read_result_bytes()? else {
+            *cache = None;
+            return Ok(None);
+        };
+        let revision = Sha256::digest(&bytes);
+        if let Some(value) = cache.as_ref()
+            && value.revision == revision
+            && value.overrides.list() == overrides.list()
+        {
+            return Ok(Some(Arc::clone(&value.result)));
+        }
+        let stored: PersistedResult = serde_json::from_slice(&bytes).map_err(StoreError::Parse)?;
+        let result = Arc::new(stored.effective(overrides));
+        *cache = Some(CachedEffective {
+            revision,
+            overrides: overrides.clone(),
+            result: Arc::clone(&result),
+        });
+        Ok(Some(result))
     }
 
     pub(crate) fn load_effective_view(
@@ -299,21 +416,21 @@ impl Store {
         overrides: &OverrideTable,
     ) -> Result<Option<PartialBaseline>, StoreError> {
         let _guard = self.result_lock.lock().map_err(|_| StoreError::Lock)?;
-        let Some((stored, bytes)) = self.load_persisted()? else {
+        let Some((mut stored, bytes)) = self.load_persisted()? else {
             return Ok(None);
         };
-        if !stored.has_raw_baseline() || stored.result.cancelled {
+        if stored.result.cancelled
+            || stored.needs_source_recheck()
+            || !stored.restore_raw_baseline()
+        {
             return Err(StoreError::IncompleteBaseline);
         }
+        let mut result = stored.result;
+        let automatic_profiles = result.profiles.clone();
+        apply_current_verdicts(&mut result, overrides);
         Ok(Some(PartialBaseline {
-            result: PersistedResult {
-                result: stored.result,
-                automatic_profiles: stored.automatic_profiles.clone(),
-                automatic_profile_diffs: false,
-                raw_automatic_baseline: true,
-            }
-            .effective(overrides),
-            automatic_profiles: stored.automatic_profiles,
+            result,
+            automatic_profiles,
             revision: Sha256::digest(&bytes),
         }))
     }
@@ -385,8 +502,8 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
 
-        let (temporary, mut file) = crate::output::open_unique_temp(&self.result_path)?;
-        let result = (|| {
+        let mut staged = crate::path_safety::StagedFile::create(&self.result_path, ".writing")?;
+        {
             // 只写与展示结果不同的自动基线条目；相同档案在读取时从 result.profiles
             // 重建，磁盘占用与启动解析量不再翻倍。
             let displayed: std::collections::HashMap<&str, &ModProfile> = saved
@@ -421,18 +538,13 @@ impl Store {
                 automatic_profile_diffs: true,
                 raw_automatic_baseline: saved.raw_automatic_baseline,
             };
-            let mut writer = std::io::BufWriter::new(&mut file);
+            let mut writer = std::io::BufWriter::new(staged.file());
             serde_json::to_writer(&mut writer, &wire).map_err(std::io::Error::other)?;
             writer.flush()?;
-            drop(writer);
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary, &self.result_path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
         }
-        result.map_err(StoreError::Io)
+        staged
+            .publish(&self.result_path, crate::path_safety::PublishMode::Replace)
+            .map_err(StoreError::Io)
     }
 
     /// 清空上次结果。
@@ -559,6 +671,65 @@ mod tests {
         result.jar_digests = Some(identities);
         result.summary = ScanSummary::tally(&result.profiles, 1234);
         result
+    }
+
+    #[test]
+    fn 历史投影按完整字节和改判复用或失效() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut large = sample();
+        let template = large.profiles.remove(0);
+        large.profiles = (0..1500)
+            .map(|index| {
+                let mut profile = template.clone();
+                profile.id = format!("id-{index}");
+                profile.mod_id = profile.id.clone();
+                profile.file_name = format!("{index}.jar");
+                profile.file_path = format!("C:/mods/{index}.jar");
+                profile
+            })
+            .collect();
+        large.jar_digests = None;
+        store
+            .save_scan(large.clone(), large.profiles.clone())
+            .unwrap();
+        let original = store
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        let repeated = store
+            .load_effective_result(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &repeated));
+        assert_eq!(repeated.profiles.len(), 1500);
+
+        let overrides: OverrideTable = serde_json::from_value(serde_json::json!([
+            {"mod_id":"id-0","requirement":"display-only","scope":"all"}
+        ]))
+        .unwrap();
+        let adjusted = store.load_effective_result(&overrides).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&original, &adjusted));
+        assert_eq!(
+            adjusted.profiles[0].verdict.requirement,
+            SideRequirement::DisplayOnly
+        );
+
+        let bytes = std::fs::read_to_string(store.result_path()).unwrap();
+        let changed = bytes.replacen("\"run_id\":7", "\"run_id\":8", 1);
+        assert_eq!(changed.len(), bytes.len());
+        std::fs::write(store.result_path(), changed).unwrap();
+        let current = store.load_effective_result(&overrides).unwrap().unwrap();
+        assert_eq!(current.run_id, 8);
+        assert!(!Arc::ptr_eq(&adjusted, &current));
+
+        std::fs::write(store.result_path(), "{损坏").unwrap();
+        assert!(matches!(
+            store.load_effective_result(&overrides),
+            Err(StoreError::Parse(_))
+        ));
+        store.clear_result().unwrap();
+        assert!(store.load_effective_result(&overrides).unwrap().is_none());
     }
 
     fn manual_host() -> OverrideTable {
@@ -754,6 +925,41 @@ mod tests {
     }
 
     #[test]
+    fn 旧镜像侧别历史必须重新完整分类而不修改原件() {
+        let dir = temp_dir("mirror-legacy");
+        let store = Store::new(&dir);
+        let mut saved = graph();
+        saved.profiles[0].verdict.supporting.push(
+            triage_core::Evidence::new(
+                "modrinth",
+                "Modrinth",
+                Some(SideRequirement::BothSides),
+                triage_core::Confidence::Verified,
+                "旧镜像记录",
+            )
+            .with_reference("https://mod.mcimirror.top/modrinth/v2/project/example"),
+        );
+        store.save_scan(saved.clone(), saved.profiles).unwrap();
+        let before = std::fs::read(store.result_path()).unwrap();
+        let view = store
+            .load_effective_view(&OverrideTable::default())
+            .unwrap()
+            .unwrap();
+        assert!(view.result.jar_digests.is_none());
+        assert!(
+            view.warnings
+                .iter()
+                .any(|warning| warning.contains("镜像侧别"))
+        );
+        assert!(matches!(
+            store.capture_partial_baseline(&OverrideTable::default()),
+            Err(StoreError::IncompleteBaseline)
+        ));
+        assert_eq!(std::fs::read(store.result_path()).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn 历史缺失和解析失败分别处理且显式清除可恢复() {
         let dir = temp_dir("history-error");
         let store = Store::new(&dir);
@@ -836,5 +1042,58 @@ mod tests {
             "读取时必须以差异覆盖展示结果，还原改判前的自动基线"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 差量基线保留未变化档案的原缓冲区和顺序() {
+        let mut stored = PersistedResult {
+            result: sample(),
+            automatic_profiles: Vec::new(),
+            automatic_profile_diffs: true,
+            raw_automatic_baseline: true,
+        };
+        let template = stored.result.profiles.remove(0);
+        for index in 0..1500 {
+            let mut profile = template.clone();
+            profile.id = format!("mod_{index}");
+            profile.description = format!("{}：{index}", "合成说明".repeat(32));
+            stored.result.profiles.push(profile);
+        }
+        for index in [1200, 500, 0] {
+            let profile = &mut stored.result.profiles[index];
+            stored.automatic_profiles.push(profile.clone());
+            profile.overridden = true;
+            profile.verdict.requirement = SideRequirement::Unresolved;
+        }
+        let unchanged = stored.result.profiles[999].description.as_ptr();
+        let replacement = stored.automatic_profiles[1].description.as_ptr();
+        let (restored, valid) = stored.project_effective(&OverrideTable::default());
+        assert!(valid);
+        assert_eq!(restored.profiles.len(), 1500);
+        assert_eq!(restored.profiles[999].description.as_ptr(), unchanged);
+        assert_eq!(restored.profiles[500].description.as_ptr(), replacement);
+        for (index, profile) in restored.profiles.iter().enumerate() {
+            assert_eq!(profile.id, format!("mod_{index}"));
+            assert_eq!(profile.verdict.requirement, SideRequirement::BothSides);
+            assert!(!profile.overridden);
+        }
+    }
+
+    #[test]
+    fn 差量身份不一致时保留不可信提示并作废摘要() {
+        let mut stored = PersistedResult {
+            result: sample(),
+            automatic_profiles: Vec::new(),
+            automatic_profile_diffs: true,
+            raw_automatic_baseline: true,
+        };
+        let mut drifted = stored.result.profiles[0].clone();
+        drifted.file_size += 1;
+        drifted.display_name = "错配差异不应投影".into();
+        stored.automatic_profiles.push(drifted);
+        let view = stored.effective_view(&OverrideTable::default());
+        assert_eq!(view.warnings.len(), 2);
+        assert_eq!(view.result.profiles[0].display_name, "Just Enough Items");
+        assert!(view.result.jar_digests.is_none());
     }
 }

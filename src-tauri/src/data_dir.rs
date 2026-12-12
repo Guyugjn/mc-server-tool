@@ -216,8 +216,9 @@ pub const KNOWN_ENTRIES: &[&str] = &[
 pub struct DirEntryInfo {
     pub name: String,
     pub is_dir: bool,
-    /// 文件字节数；目录为 0
+    /// 数据目录条目的已统计字节数；程序同层目录不计算大小。
     pub size: u64,
+    pub size_incomplete: bool,
 }
 
 /// 目录环境探测结果。首次启动的提示框与设置页都读它。
@@ -240,10 +241,17 @@ pub struct DirReport {
     pub data_dir_existed: bool,
     /// 数据目录总占用字节（递归）
     pub total_bytes: u64,
+    /// 为真时 `total_bytes` 只代表已统计的下界。
+    pub total_bytes_incomplete: bool,
+    /// 数据根目录的条目列表可能不完整。
+    pub data_entries_incomplete: bool,
 }
 
 /// 同级目录最多报告多少条。桌面可能有几百个文件，全列进弹窗没有意义。
 const SIBLING_LIMIT: usize = 20;
+const ROOT_ENTRY_LIMIT: usize = 4_096;
+const DESCENDANT_LIMIT: usize = 20_000;
+const DIR_DEPTH_LIMIT: usize = 32;
 
 /// 探测失败不返回错误，返回一个**字段尽量填上**的报告。
 ///
@@ -251,67 +259,95 @@ const SIBLING_LIMIT: usize = 20;
 /// 读不到某个子目录时不该让整个功能失败——弹窗里少一行，
 /// 比弹出一个「探测失败」的错误框有用得多。
 pub fn probe(data_dir: &Path, exe_dir: &Path) -> DirReport {
-    let data_dir_existed = data_dir.exists();
+    probe_with_budget(data_dir, exe_dir, ROOT_ENTRY_LIMIT, DESCENDANT_LIMIT)
+}
 
-    let (known, unknown, total_bytes) = read_dir_split(data_dir);
-    let (sibling, sibling_truncated) = read_siblings(exe_dir);
-
-    DirReport {
+fn probe_with_budget(
+    data_dir: &Path,
+    exe_dir: &Path,
+    root_limit: usize,
+    descendants: usize,
+) -> DirReport {
+    let mut report = DirReport {
         exe_dir: exe_dir.display().to_string(),
         data_dir: data_dir.display().to_string(),
-        known,
-        unknown,
-        sibling,
-        sibling_truncated,
-        data_dir_existed,
-        total_bytes,
-    }
+        known: Vec::new(),
+        unknown: Vec::new(),
+        sibling: Vec::new(),
+        sibling_truncated: false,
+        data_dir_existed: data_dir.exists(),
+        total_bytes: 0,
+        total_bytes_incomplete: false,
+        data_entries_incomplete: false,
+    };
+    let (sibling, sibling_truncated) = read_siblings(exe_dir);
+    report.sibling = sibling;
+    report.sibling_truncated = sibling_truncated;
+    read_data_entries(&mut report, data_dir, root_limit, descendants);
+    report
+}
+
+fn directories_first(a: &DirEntryInfo, b: &DirEntryInfo) -> std::cmp::Ordering {
+    b.is_dir
+        .cmp(&a.is_dir)
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 /// 把数据目录里的条目分成「我们的」与「不是我们的」两类。
-fn read_dir_split(dir: &Path) -> (Vec<DirEntryInfo>, Vec<DirEntryInfo>, u64) {
-    let mut known = Vec::new();
-    let mut unknown = Vec::new();
-    let mut total = 0_u64;
-
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return (known, unknown, total);
+fn read_data_entries(report: &mut DirReport, dir: &Path, root_limit: usize, mut remaining: usize) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(error) => {
+            report.data_entries_incomplete =
+                report.data_dir_existed || error.kind() != std::io::ErrorKind::NotFound;
+            report.total_bytes_incomplete = report.data_entries_incomplete;
+            return;
+        }
     };
 
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        let size = if is_dir {
-            dir_size(&entry.path())
-        } else {
-            entry.metadata().map_or(0, |m| m.len())
+    for (index, entry) in rd.enumerate() {
+        if index == root_limit {
+            report.data_entries_incomplete = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            report.data_entries_incomplete = true;
+            continue;
         };
-        total = total.saturating_add(size);
+        let name = entry.file_name().to_string_lossy().to_string();
+        let (is_dir, size, size_incomplete) = match entry.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                let (size, incomplete) = if crate::path_safety::is_link_or_reparse(&meta) {
+                    (0, true)
+                } else {
+                    dir_size(&entry.path(), 1, &mut remaining)
+                };
+                (true, size, incomplete)
+            }
+            Ok(meta) => (false, meta.len(), false),
+            Err(_) => (entry.file_type().is_ok_and(|kind| kind.is_dir()), 0, true),
+        };
+        report.total_bytes = report.total_bytes.saturating_add(size);
+        report.total_bytes_incomplete |= size_incomplete;
 
+        let is_known = KNOWN_ENTRIES.iter().any(|k| k.eq_ignore_ascii_case(&name));
         let info = DirEntryInfo {
-            name: name.clone(),
+            name,
             is_dir,
             size,
+            size_incomplete,
         };
-        if KNOWN_ENTRIES.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
-            known.push(info);
+        if is_known {
+            report.known.push(info);
         } else {
-            unknown.push(info);
+            report.unknown.push(info);
         }
     }
 
-    // 稳定顺序：目录在前、再按名字。避免每次启动条目顺序都变。
-    let sort = |v: &mut Vec<DirEntryInfo>| {
-        v.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-    };
-    sort(&mut known);
-    sort(&mut unknown);
-
-    (known, unknown, total)
+    report.total_bytes_incomplete |= report.data_entries_incomplete;
+    report.known.sort_by(directories_first);
+    report.unknown.sort_by(directories_first);
 }
 
 /// exe 同层里**不是我们创建过**的条目。
@@ -321,53 +357,79 @@ fn read_dir_split(dir: &Path) -> (Vec<DirEntryInfo>, Vec<DirEntryInfo>, u64) {
 fn read_siblings(exe_dir: &Path) -> (Vec<DirEntryInfo>, bool) {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(exe_dir) else {
-        return (out, false);
+        return (out, true);
     };
 
-    for entry in rd.flatten() {
+    let mut truncated = false;
+    for (index, entry) in rd.enumerate() {
+        if index == ROOT_ENTRY_LIMIT {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            truncated = true;
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         if name == DATA_DIR_NAME {
             continue;
         }
         // 不跳过 exe 自己：用户看到「除了 data 还有 1 个文件（就是程序本身）」
         // 反而更清楚。跳过会让「只放了 exe」看起来和「空的」一样。
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         // 同层目录不递归算大小：桌面上的文件夹可能是几十 GB，
         // 递归统计会让启动卡住好几秒，而这里只是「告知有哪些东西」。
-        let size = if is_dir {
-            0
-        } else {
-            entry.metadata().map_or(0, |m| m.len())
+        let (is_dir, size, size_incomplete) = match entry.metadata() {
+            Ok(meta) if meta.is_dir() => (true, 0, false),
+            Ok(meta) => (false, meta.len(), false),
+            Err(_) => (entry.file_type().is_ok_and(|kind| kind.is_dir()), 0, true),
         };
-        out.push(DirEntryInfo { name, is_dir, size });
+        out.push(DirEntryInfo {
+            name,
+            is_dir,
+            size,
+            size_incomplete,
+        });
     }
 
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
-    let truncated = out.len() > SIBLING_LIMIT;
+    out.sort_by(directories_first);
+    truncated |= out.len() > SIBLING_LIMIT;
     out.truncate(SIBLING_LIMIT);
     (out, truncated)
 }
 
-/// 递归算目录字节数。读不到的条目按 0 计，不中断。
-fn dir_size(dir: &Path) -> u64 {
+/// 各子目录共享一个条目预算；深度限制同时约束递归栈和打开的目录句柄数。
+fn dir_size(dir: &Path, depth: usize, remaining: &mut usize) -> (u64, bool) {
+    if depth > DIR_DEPTH_LIMIT || *remaining == 0 {
+        return (0, true);
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, true);
     };
     let mut sum = 0_u64;
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            sum = sum.saturating_add(dir_size(&entry.path()));
+    let mut incomplete = false;
+    for entry in rd {
+        if *remaining == 0 {
+            return (sum, true);
+        }
+        *remaining -= 1;
+        let Ok((entry, meta)) = entry.and_then(|entry| entry.metadata().map(|meta| (entry, meta)))
+        else {
+            incomplete = true;
+            continue;
+        };
+        if meta.is_dir() {
+            if crate::path_safety::is_link_or_reparse(&meta) {
+                incomplete = true;
+                continue;
+            }
+            let (size, partial) = dir_size(&entry.path(), depth + 1, remaining);
+            sum = sum.saturating_add(size);
+            incomplete |= partial;
         } else {
-            sum = sum.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            sum = sum.saturating_add(meta.len());
         }
     }
-    sum
+    (sum, incomplete)
 }
 
 /* ───────────────────────── 首次启动标记 ───────────────────────── */
@@ -481,8 +543,65 @@ mod tests {
         );
         assert!(report.data_dir_existed, "目录存在时应报 true");
         assert!(report.total_bytes > 0, "总占用应当大于 0");
+        assert!(!report.total_bytes_incomplete);
+        assert!(!report.data_entries_incomplete);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 后代条目共享预算且根目录仍列出所有已读取条目() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join(DATA_DIR_NAME);
+        for name in ["cache", "logs"] {
+            let folder = data.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 0..3 {
+                std::fs::write(folder.join(n.to_string()), b"12").unwrap();
+            }
+        }
+        std::fs::write(data.join("config.json"), b"{}\n").unwrap();
+        let full = probe_with_budget(&data, root.path(), 3, 6);
+        assert_eq!(full.total_bytes, 15);
+        assert!(!full.total_bytes_incomplete);
+        assert!(!full.data_entries_incomplete);
+
+        let partial = probe_with_budget(&data, root.path(), 3, 4);
+        assert_eq!(partial.total_bytes, 11);
+        assert!(partial.total_bytes_incomplete);
+        assert!(!partial.data_entries_incomplete);
+        assert_eq!(
+            partial
+                .known
+                .iter()
+                .filter(|entry| entry.size_incomplete)
+                .count(),
+            1
+        );
+
+        let partial = probe_with_budget(&data, root.path(), 2, 100);
+        assert!(partial.data_entries_incomplete);
+        assert!(partial.total_bytes_incomplete);
+        assert_eq!(partial.known.len(), 2);
+        assert!(partial.total_bytes < full.total_bytes);
+    }
+
+    #[test]
+    fn 到达目录深度上限后仍保留已统计的字节() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join(DATA_DIR_NAME);
+        let mut folder = data.join("cache");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("已统计"), b"12").unwrap();
+        for _ in 0..DIR_DEPTH_LIMIT {
+            folder.push("a");
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("超过深度"), b"1234").unwrap();
+        let report = probe(&data, root.path());
+        assert!(report.total_bytes_incomplete);
+        assert!(report.known[0].size_incomplete);
+        assert_eq!(report.total_bytes, 2);
     }
 
     #[test]

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 const nodeTests = [
   "src/components/material-styles.test.ts",
+  "src/lib/contract-assets.test.ts",
   "src/lib/cn.test.ts",
   "src/lib/drop-path.test.ts",
   "src/lib/flow.test.ts",

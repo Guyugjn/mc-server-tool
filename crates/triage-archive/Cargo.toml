@@ -17,10 +17,6 @@ thiserror = { workspace = true }
 zip = { workspace = true }
 toml = { workspace = true }
 
-[dev-dependencies]
-# 集成测试要自己造真实 jar，所以需要直接写 zip
-zip = { workspace = true }
-
 # 统一继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 # 缺了这一段，本 crate 完全不参与门禁——clippy 不会报，看起来像「很干净」。
 [lints]

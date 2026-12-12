@@ -30,7 +30,8 @@ const SITE: &str = "minekuai";
 ///
 /// ⚠ 只试第一个是错的：显示名常带后缀（`Cloth Config v4 API`），
 /// 站点上可能只有 `Cloth Config` 或 `cloth_config` 能命中。
-/// 上限 3 与 MC百科、Modrinth 一致——再多收益递减，
+/// 这里的 6 次与其它来源各自独立（Modrinth 3–4 次、MC百科另有一套），
+/// 不存在跨来源的「统一上限」；不再往上加是因为收益递减，
 /// 而每个词都是一次真实请求。
 const QUERY_ATTEMPTS: usize = 6;
 
@@ -49,7 +50,6 @@ impl MinekuaiSource {
 /// 列表接口的响应。
 #[derive(Debug, Deserialize)]
 struct ListResponse {
-    #[serde(default)]
     items: Vec<Item>,
 }
 
@@ -118,10 +118,16 @@ impl RemoteSource for MinekuaiSource {
                 .await
             {
                 Ok(FetchOutcome::Ok(l)) => l,
-                // 缓存条目不是完整响应（`get_json` 的缓存分支本不该走到这里，
-                // 但保持穷尽），接口返回空也一样——两种都只意味着「这个词没结果」，
-                // 换下一个查询词再试。
-                Ok(FetchOutcome::FromCache(_) | FetchOutcome::NotFound) => continue,
+                // 明确未收录才换词；不可解析的缓存不代表搜索成功。
+                Ok(FetchOutcome::NotFound) => continue,
+                Ok(FetchOutcome::FromCache(_)) => {
+                    return vec![inconclusive_kind(
+                        SITE,
+                        "麦块",
+                        EvidenceKind::NetworkError,
+                        "查询缓存不是有效的麦块列表响应",
+                    )];
+                }
                 other => {
                     let Some(failure) = fetch_failure(&other) else {
                         continue;
@@ -269,6 +275,19 @@ mod tests {
         assert_eq!(resp.items.len(), 1);
         assert_eq!(resp.items[0].server_side, SideTag::Optional);
         assert_eq!(resp.items[0].title_zh, "应有尽有");
+    }
+
+    #[test]
+    fn 明确空列表有效而缺失或错误的列表不是未收录() {
+        assert!(
+            serde_json::from_str::<ListResponse>(r#"{"items":[]}"#)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        for raw in ["{}", r#"{"items":null}"#, r#"{"items":{}}"#] {
+            assert!(serde_json::from_str::<ListResponse>(raw).is_err());
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::AppState;
+use crate::palette::CacheKey;
 
 /// 单个背景图文件的上限。
 ///
@@ -85,14 +86,14 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
         return Err("该文件为空。下一步：请选择另一张图片。".into());
     }
 
-    let ext = detect_image_ext(source).ok_or_else(|| {
+    let bytes = crate::image_decode::read_bounded(source).map_err(|e| e.to_string())?;
+    let ext = detect_image_ext(&bytes).ok_or_else(|| {
         "该文件不是受支持的图片格式（支持 JPEG / PNG / WebP / GIF / BMP）。下一步：请选择另一张图片，或先另存为 PNG。"
             .to_string()
     })?;
 
     // 按内容哈希命名：同一张图重复选择只会产生一个副本，
     // 也避免用文件名当路径带来中文/特殊字符问题
-    let bytes = crate::image_decode::read_bounded(source).map_err(|e| e.to_string())?;
     crate::image_decode::validate(&bytes)
         .map_err(|e| format!("该图片无法使用：{e}。下一步：缩小图片尺寸后重试。"))?;
     let hash = content_hash(&bytes);
@@ -102,52 +103,56 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<String, String> {
 
     let dest = dir.join(format!("{hash}.{ext}"));
     if dest.is_file() {
-        if crate::image_decode::read_bounded(&dest).ok().as_deref() != Some(bytes.as_slice()) {
-            return Err(
-                "已有背景副本与所选图片内容不同。下一步：检查背景目录中的同名文件。".into(),
-            );
-        }
-        ensure_thumbnail(&dest, &bytes);
+        let key = verified_copy_key(&dest, &bytes).ok_or(
+            "已有背景副本在读取中变化或与所选图片内容不同。下一步：检查背景目录中的同名文件。",
+        )?;
+        crate::image_decode::wallpaper_from_verified_bytes(&dest, &key, &bytes);
         return Ok(dest.display().to_string());
     }
     // 旧版无前缀副本继续按内容复用，不生成升级后的重复文件，也不改动旧配置。
-    if let Some(legacy) = find_legacy_copy(&dir, ext, &bytes) {
-        ensure_thumbnail(&legacy, &bytes);
+    if let Some((legacy, key)) = find_legacy_copy(&dir, ext, &bytes) {
+        crate::image_decode::wallpaper_from_verified_bytes(&legacy, &key, &bytes);
         return Ok(legacy.display().to_string());
     }
 
-    // 先写临时文件再改名：中途失败不会留下半个图片被当成可用背景
-    let tmp = dir.join(format!("{hash}.part"));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入背景图失败：{e}"))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存背景图失败：{e}")
-    })?;
+    // 只发布独占临时文件，不替换另一进程已经安装的图片。
+    let mut staged = crate::path_safety::StagedFile::create(&dest, ".background")
+        .map_err(|error| format!("创建背景图临时文件失败：{error}"))?;
+    staged
+        .write_all(&bytes)
+        .map_err(|error| format!("写入背景图失败：{error}"))?;
+    // 缩略图必须绑定已写入的那一版文件，不能用发布后另一份文件的元数据代替。
+    let written_key = CacheKey::from_path(staged.path()).map(|mut key| {
+        key.path = dest.display().to_string();
+        key
+    });
+    let key = match staged.publish(&dest, crate::path_safety::PublishMode::NoClobber) {
+        Ok(()) => written_key,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Some(
+            verified_copy_key(&dest, &bytes)
+                .ok_or("并发安装的背景副本在读取中变化或与所选图片内容不同，未覆盖原件。")?,
+        ),
+        Err(error) => return Err(format!("保存背景图失败：{error}")),
+    };
 
-    // 启动取色/标题栏只需要 256px 样本；提前落一份缩略图，
-    // 后续启动就不必为了小样本把整张 4K/8K 壁纸解码进内存。
-    ensure_thumbnail(&dest, &bytes);
+    if let Some(key) = key {
+        crate::image_decode::wallpaper_from_verified_bytes(&dest, &key, &bytes);
+    }
     Ok(dest.display().to_string())
 }
 
-/// 生成或复用背景图的 256px 缩略图；失败不影响原图使用，只退回启动时完整解码。
-fn ensure_thumbnail(image_path: &Path, bytes: &[u8]) -> Option<PathBuf> {
-    let thumb = image_path.with_extension("thumb.png");
-    if thumb.is_file() {
-        return Some(thumb);
+fn verified_copy_key(path: &Path, bytes: &[u8]) -> Option<CacheKey> {
+    let before = CacheKey::from_path(path)?;
+    if before.len != bytes.len() as u64
+        || crate::image_decode::read_bounded(path).ok()?.as_slice() != bytes
+    {
+        return None;
     }
-    let sample = crate::image_decode::decode_sample(bytes)?;
-    let image = image::RgbImage::from_raw(
-        u32::from(sample.width),
-        u32::from(sample.height),
-        sample.pixels,
-    )?;
-    image.save(&thumb).ok()?;
-    Some(thumb)
+    (CacheKey::from_path(path)? == before).then_some(before)
 }
 
 /// 兼容旧版十六进制文件名；这里只读取候选文件，绝不迁移、清理或删除副本。
-fn find_legacy_copy(dir: &Path, ext: &str, bytes: &[u8]) -> Option<PathBuf> {
+fn find_legacy_copy(dir: &Path, ext: &str, bytes: &[u8]) -> Option<(PathBuf, CacheKey)> {
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -157,11 +162,11 @@ fn find_legacy_copy(dir: &Path, ext: &str, bytes: &[u8]) -> Option<PathBuf> {
             if stem.len() != 16
                 || !stem.bytes().all(|b| b.is_ascii_hexdigit())
                 || path.extension()?.to_str()? != ext
-                || entry.metadata().ok()?.len() != bytes.len() as u64
             {
                 return None;
             }
-            (crate::image_decode::read_bounded(&path).ok()?.as_slice() == bytes).then_some(path)
+            let key = verified_copy_key(&path, bytes)?;
+            Some((path, key))
         })
 }
 
@@ -176,19 +181,15 @@ pub fn discard(path: &str, data_dir: &Path) {
     if p.parent() != Some(background_dir(data_dir).as_path()) {
         return;
     }
+    let thumb = crate::image_decode::thumbnail_for_source(p);
     let _ = std::fs::remove_file(p);
-    let _ = std::fs::remove_file(p.with_extension("thumb.png"));
+    if let Some(thumb) = thumb {
+        let _ = std::fs::remove_file(thumb);
+    }
 }
 
-/// 读文件头判断是不是认识的图片格式，返回规范扩展名。
-fn detect_image_ext(path: &Path) -> Option<&'static str> {
-    use std::io::Read;
-
-    let mut header = [0u8; 12];
-    let mut f = std::fs::File::open(path).ok()?;
-    let n = f.read(&mut header).ok()?;
-    let head = &header[..n];
-
+/// 从已读字节判断格式，返回规范扩展名。
+fn detect_image_ext(head: &[u8]) -> Option<&'static str> {
     for (ext, sig) in SIGNATURES {
         if head.starts_with(sig) {
             return Some(ext);
@@ -228,9 +229,22 @@ fn content_hash(bytes: &[u8]) -> String {
 /// **这不是白名单**：用户想用自己的壁纸，路径在哪都行。
 /// 详见 `validate` 模块头。
 #[tauri::command]
-pub fn set_background(
-    state: tauri::State<'_, AppState>,
+pub async fn set_background(
+    app: tauri::AppHandle,
     path: String,
+) -> Result<triage_config::BackgroundConfig, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        set_background_state(state.inner(), &path)
+    })
+    .await
+    .map_err(|error| format!("背景图片安装任务未完成：{error}"))?
+}
+
+fn set_background_state(
+    state: &AppState,
+    path: &str,
 ) -> Result<triage_config::BackgroundConfig, String> {
     let _background_guard = state
         .background_lock
@@ -249,7 +263,7 @@ pub fn set_background(
         return Ok(cfg.ui.background);
     }
 
-    let source = crate::validate::existing_file(&path)?;
+    let source = crate::validate::existing_file(path)?;
     let dest = install(&source, &data_dir)?;
 
     let cfg = state.try_mutate_config(|c| {
@@ -285,6 +299,9 @@ fn reset_appearance_fields(cfg: &mut triage_config::Config) {
     cfg.ui.scale_percent = defaults.scale_percent;
     cfg.ui.compact_layout = defaults.compact_layout;
     cfg.ui.background = defaults.background;
+    cfg.ui.wallpaper_appearance = defaults.wallpaper_appearance;
+    cfg.ui.palette_mode = defaults.palette_mode;
+    cfg.ui.custom_palette_hex = defaults.custom_palette_hex;
     cfg.ui.normalize_appearance();
 }
 
@@ -355,18 +372,22 @@ pub async fn get_adaptive_palette(
 
     // 取色本身是同步的重活，挪进 blocking 线程池。
     let task_path = path.clone();
+    let task_key = key.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let image = crate::image_decode::wallpaper_optimized(&task_path)?;
-        crate::palette::palette_from_image(&image)
+        let tokens = crate::image_decode::wallpaper_for_key(&task_path, &task_key)
+            .and_then(|image| crate::palette::palette_from_image(&image));
+        (crate::palette::CacheKey::from_path(&task_path).as_ref() == Some(&task_key))
+            .then_some(tokens)
     })
     .await;
 
     // join 失败（线程 panic）也按「取不出色」处理，不向用户抛错。
     let tokens = match result {
-        Ok(v) => v,
+        Ok(Some(tokens)) => tokens,
+        Ok(None) => return Ok(None),
         Err(e) => {
             tracing::warn!(error = %e, "取色线程异常，回落静态配色");
-            None
+            return Ok(None);
         }
     };
 
@@ -489,7 +510,7 @@ pub async fn get_titlebar_tone(
     })
 }
 
-/// 当前生效背景图的地址（供前端直接写进 CSS）。///
+/// 已选背景图的地址，关闭壁纸时仍供设置页预览。
 /// 只返回一个 URL 字符串，**不返回图片字节**——字节由 `bg://` 协议直传，
 /// 见文件头的说明。没有可用背景时返回 `None`，前端回落到底色。
 ///
@@ -501,12 +522,12 @@ pub async fn get_titlebar_tone(
 #[tauri::command]
 pub fn background_url(state: tauri::State<'_, AppState>) -> Option<String> {
     let bg = state.config().ui.background;
-    let path = bg.active_file()?.to_path_buf();
+    let path = std::path::Path::new(bg.file.as_deref()?);
     let name = path.file_name()?.to_str()?;
 
     // 文件大小在这一步就挡掉：协议处理器虽然也会检查，
     // 但让前端尽早知道「这张图用不了」，比等到 CSS 加载失败更好归因。
-    let meta = std::fs::metadata(&path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
     if meta.len() > MAX_BYTES || meta.len() == 0 {
         return None;
     }
@@ -652,7 +673,8 @@ mod tests {
         assert_eq!(Path::new(&dest).extension().unwrap(), "png");
         assert!(dest.contains("background"));
         assert!(
-            Path::new(&dest).with_extension("thumb.png").is_file(),
+            crate::image_decode::thumbnail_for_source(Path::new(&dest))
+                .is_some_and(|p| p.is_file()),
             "安装背景时应同时生成 256px 缩略图"
         );
 
@@ -678,7 +700,10 @@ mod tests {
             .flatten()
             .count();
         assert_eq!(count, 2, "原图与缩略图各一份，不应重复复制原图");
-        assert!(Path::new(&first).with_extension("thumb.png").is_file());
+        assert!(
+            crate::image_decode::thumbnail_for_source(Path::new(&first))
+                .is_some_and(|p| p.is_file())
+        );
 
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -703,7 +728,7 @@ mod tests {
         let chosen = install(&source, &data).unwrap();
         assert_eq!(Path::new(&chosen), legacy);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-        assert!(legacy.with_extension("thumb.png").is_file());
+        assert!(crate::image_decode::thumbnail_for_source(&legacy).is_some_and(|p| p.is_file()));
         assert_eq!(
             serve_protocol(&data, "/0123456789abcdef.png").unwrap().0,
             bytes
@@ -771,22 +796,29 @@ mod tests {
 
         let jpg = work.join("a.jpg");
         std::fs::write(&jpg, [0xFF, 0xD8, 0xFF, 0xE0, 0, 0]).unwrap();
-        assert_eq!(detect_image_ext(&jpg), Some("jpg"));
+        assert_eq!(detect_image_ext(&std::fs::read(&jpg).unwrap()), Some("jpg"));
 
         let png = work.join("b.png");
         std::fs::write(&png, fake_png()).unwrap();
-        assert_eq!(detect_image_ext(&png), Some("png"));
+        assert_eq!(detect_image_ext(&std::fs::read(&png).unwrap()), Some("png"));
 
         let webp = work.join("c.webp");
         let mut w = b"RIFF".to_vec();
         w.extend_from_slice(&[0, 0, 0, 0]);
         w.extend_from_slice(b"WEBP");
         std::fs::write(&webp, w).unwrap();
-        assert_eq!(detect_image_ext(&webp), Some("webp"));
+        assert_eq!(
+            detect_image_ext(&std::fs::read(&webp).unwrap()),
+            Some("webp")
+        );
 
         let txt = work.join("d.png");
         std::fs::write(&txt, b"plain text pretending to be png").unwrap();
-        assert_eq!(detect_image_ext(&txt), None, "扩展名不该被信任");
+        assert_eq!(
+            detect_image_ext(&std::fs::read(&txt).unwrap()),
+            None,
+            "扩展名不该被信任"
+        );
 
         let _ = std::fs::remove_dir_all(&work);
     }

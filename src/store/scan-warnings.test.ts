@@ -4,7 +4,7 @@ import * as api from "../lib/bridge";
 import type { Config, ModProfile, ProgressPayload, ScanResult } from "../lib/types";
 
 vi.mock("../lib/bridge", () => ({
-  onScanProgress: vi.fn(async () => vi.fn()), onScanRow: vi.fn(async () => vi.fn()),
+  onScanProgress: vi.fn(async () => vi.fn()), onScanRows: vi.fn(async () => vi.fn()),
   onClassifyLog: vi.fn(async () => vi.fn()), readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0, total: 0 })),
   startScan: vi.fn(), cancelScan: vi.fn(async () => true), formatUserError: String,
   describeStage: vi.fn(() => "扫描中"),
@@ -28,6 +28,31 @@ beforeEach(() => {
 afterEach(() => { useApp.setState({ notify }); });
 
 describe("扫描保存警告传播", () => {
+  it("自动复制未返回最终回执时继续占用扫描，禁止导入、重扫和取消", async () => {
+    let progress!: (payload: ProgressPayload) => void;
+    let finish!: (value: ScanResult) => void;
+    vi.mocked(api.onScanProgress).mockImplementationOnce(async (callback) => { progress = callback; return () => {}; });
+    vi.mocked(api.startScan).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const task = useApp.getState().runScan({ autoOutput: true });
+    try {
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      progress({ run_id: 2, stage: { kind: "copying-output" } });
+      expect(useApp.getState().stage?.kind).toBe("copying-output");
+      await useApp.getState().importPack("D:/另一个包.mrpack");
+      await useApp.getState().runScan({ autoOutput: true });
+      await useApp.getState().cancel();
+      expect(useApp.getState().importBusy).toBe(false);
+      expect(useApp.getState().scanning).toBe(true);
+      expect(api.startScan).toHaveBeenCalledTimes(1);
+      expect(api.cancelScan).not.toHaveBeenCalled();
+    } finally {
+      finish?.({ ...result(2), output_directory: "D:/工具/data/输出/分类模组/本批" });
+      await task;
+    }
+    expect(useApp.getState().scanTask.status).toBe("success");
+    expect(useApp.getState().result?.output_directory).toBe("D:/工具/data/输出/分类模组/本批");
+  });
+
   it("仅独立分类明确启用自动输出，副本错误不抹去成功分类", async () => {
     const saved = { ...result(2), output_error: "磁盘空间不足" };
     vi.mocked(api.startScan).mockResolvedValueOnce(saved);
@@ -115,15 +140,15 @@ describe("扫描保存警告传播", () => {
   });
 
   it.each(["runScan", "recheckPending"] as const)("%s 已发送后等待启动事件才取消", async (method) => {
-    let row!: (payload: never) => void;
+    let row!: Parameters<typeof api.onScanRows>[0];
     let finish!: (value: ScanResult) => void;
-    vi.mocked(api.onScanRow).mockImplementationOnce(async (callback) => { row = callback as (payload: never) => void; return () => {}; });
+    vi.mocked(api.onScanRows).mockImplementationOnce(async (callback) => { row = callback; return () => {}; });
     vi.mocked(api.startScan).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const task = useApp.getState()[method]();
     await vi.waitFor(() => expect(finish).toBeDefined());
     await useApp.getState().cancel();
     expect(api.cancelScan).not.toHaveBeenCalled();
-    row({ run_id: 3, index: 0, profile } as never);
+    row([{ run_id: 3, index: 0, total: 1, profile }]);
     await vi.waitFor(() => expect(api.cancelScan).toHaveBeenCalledTimes(1));
     finish({ ...result(3), cancelled: true, partial: true });
     await task;
@@ -163,14 +188,14 @@ describe("扫描保存警告传播", () => {
   });
 
   it("取消扫描 IPC 失败必须确认且扫描仍运行", async () => {
-    let row!: (payload: never) => void;
+    let row!: Parameters<typeof api.onScanRows>[0];
     let finish!: (value: ScanResult) => void;
-    vi.mocked(api.onScanRow).mockImplementationOnce(async (callback) => { row = callback as (payload: never) => void; return () => {}; });
+    vi.mocked(api.onScanRows).mockImplementationOnce(async (callback) => { row = callback; return () => {}; });
     vi.mocked(api.cancelScan).mockRejectedValueOnce(new Error("停止命令失败"));
     vi.mocked(api.startScan).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const task = useApp.getState().runScan();
     await vi.waitFor(() => expect(finish).toBeDefined());
-    row({ run_id: 4, index: 0, profile } as never);
+    row([{ run_id: 4, index: 0, total: 1, profile }]);
     await useApp.getState().cancel();
     expect(useApp.getState().scanning).toBe(true);
     expect(useApp.getState().scanTask.status).toBe("running");

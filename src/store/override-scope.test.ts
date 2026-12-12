@@ -5,7 +5,7 @@ import type { Config, ModProfile, OverrideEntry, ScanResult, SideRequirement } f
 import { overrideRecordKey } from "../lib/override-scope";
 
 vi.mock("../lib/bridge", () => ({
-  IN_TAURI: true, NOT_IN_TAURI_HINT: "", formatUserError: String, reportActionError: vi.fn(),
+  IN_TAURI: true, NOT_IN_TAURI_HINT: "", formatUserError: String,
   setOverride: vi.fn(), clearOverride: vi.fn(), clearAllOverrides: vi.fn(),
 }));
 

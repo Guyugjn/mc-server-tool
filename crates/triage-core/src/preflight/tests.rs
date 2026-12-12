@@ -70,6 +70,16 @@ fn 硬依赖缺失与明确版本错误可区分且不改输入() {
     assert_eq!(serde_json::to_value(&profiles).unwrap(), before);
 }
 #[test]
+fn fabric零主版本兼容范围不产生版本告警() {
+    let mut host = profile("host", "1");
+    host.dependency_details = vec![required("lib", range("^0.2.3"))];
+    assert_eq!(
+        preflight(&[host, profile("lib", "0.3.0")]).findings.len(),
+        0
+    );
+}
+
+#[test]
 fn 软依赖及客户端依赖不报缺失() {
     let mut host = profile("host", "1");
     let mut soft = required("soft", VersionRequirement::Any);
@@ -112,6 +122,186 @@ fn 平台未知版本及嵌套jar均不报确定缺失() {
             .iter()
             .all(|f| f.kind == PreflightKind::NeedsReview)
     );
+    assert!(!report.findings[0].unconfirmed_provider_absence);
+    assert!(report.findings[1].unconfirmed_provider_absence);
+}
+
+#[test]
+fn 只标识未见提供者的必需服务端依赖为待核对缺口() {
+    let mut host = profile("host", "1");
+    let mut client = required("guide", VersionRequirement::Any);
+    client.side = Some("CLIENT".into());
+    let mut unknown_side = required("unknown", VersionRequirement::Any);
+    unknown_side.side = Some("未知".into());
+    let mut conflict = required("conflict", VersionRequirement::Any);
+    conflict.relation = DependencyRelation::Conflicts;
+    host.dependency_details = vec![
+        required("guide", VersionRequirement::Any),
+        client,
+        unknown_side,
+        conflict,
+        required("mismatch", range(">2")),
+    ];
+    let profiles = vec![host, profile("mismatch", "1")];
+    let known = preflight(&profiles);
+    assert_eq!(known.findings[0].kind, PreflightKind::MissingRequired);
+    assert!(
+        known
+            .findings
+            .iter()
+            .all(|f| !f.unconfirmed_provider_absence)
+    );
+
+    let mut incomplete = profile("unrelated", "1");
+    incomplete.nested_jars = 1;
+    let report = preflight(&[profiles[0].clone(), profiles[1].clone(), incomplete.clone()]);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind == PreflightKind::NeedsReview)
+    );
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.unconfirmed_provider_absence)
+            .map(|f| f.dependency_id.as_str())
+            .collect::<Vec<_>>(),
+        ["guide"]
+    );
+
+    incomplete.provides.push("guide".into());
+    let report = preflight(&[profiles[0].clone(), profiles[1].clone(), incomplete]);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| !f.unconfirmed_provider_absence)
+    );
+}
+
+const SAMPLE_PLATFORM: PlatformVersions<'_> = PlatformVersions {
+    game_version: Some("1.21.1"),
+    loader: Some(Loader::NeoForge),
+    loader_version: Some("21.1.241"),
+};
+
+fn maven_required(id: &str, expression: &str) -> DependencyDetail {
+    DependencyDetail {
+        dialect: VersionDialect::Maven,
+        ..required(id, range(expression))
+    }
+}
+
+#[test]
+fn 平台仅消除已选游戏与同加载器的已证实满足项() {
+    let mut host = profile("host", "1");
+    host.nested_jars = 1;
+    host.dependency_details = vec![
+        maven_required("minecraft", "[1.21.1]"),
+        maven_required("neoforge", "[21.1.169,)"),
+        maven_required("minecraft", "1.21.1"),
+        maven_required("neoforge", "[21.2,)"),
+        required("fabricloader", VersionRequirement::Any),
+        maven_required("forge", "[21.1.169,)"),
+        required("java", range(">=21")),
+    ];
+    let mut misleading = profile("not_fabric", "99");
+    misleading.provides.push("fabricloader".into());
+    let report = preflight_with_platform(&[host, misleading], SAMPLE_PLATFORM);
+    let found = report
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.dependency_id.as_str(),
+                &f.kind,
+                f.platform_version.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            ("minecraft", &PreflightKind::NeedsReview, Some("1.21.1")),
+            (
+                "neoforge",
+                &PreflightKind::VersionMismatch,
+                Some("21.1.241")
+            ),
+            ("fabricloader", &PreflightKind::NeedsReview, None),
+            ("forge", &PreflightKind::NeedsReview, None),
+            ("java", &PreflightKind::NeedsReview, None),
+        ]
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.is_platform && f.related_profiles.is_empty())
+    );
+}
+
+#[test]
+fn 平台冲突只有证实未命中才可隐藏且未知侧别不能被吞掉() {
+    let mut host = profile("host", "1");
+    let mut known_conflict = maven_required("neoforge", "[21.1,21.2)");
+    known_conflict.relation = DependencyRelation::Breaks;
+    let mut irrelevant_conflict = maven_required("neoforge", "[21.2,)");
+    irrelevant_conflict.relation = DependencyRelation::Conflicts;
+    let mut unknown_conflict = maven_required("neoforge", "[21.2-beta,)");
+    unknown_conflict.relation = DependencyRelation::Conflicts;
+    let mut unknown_side = maven_required("minecraft", "[1.21.1]");
+    unknown_side.side = Some("UNSPECIFIED".into());
+    let mut unknown_relation = maven_required("minecraft", "[1.21.1]");
+    unknown_relation.relation = DependencyRelation::Unknown;
+    host.dependency_details = vec![
+        known_conflict,
+        irrelevant_conflict,
+        unknown_conflict,
+        unknown_side,
+        unknown_relation,
+    ];
+    let report = preflight_with_platform(&[host], SAMPLE_PLATFORM);
+    assert_eq!(
+        report.findings.iter().map(|f| &f.kind).collect::<Vec<_>>(),
+        [
+            &PreflightKind::DeclaredConflict,
+            &PreflightKind::NeedsReview,
+            &PreflightKind::NeedsReview,
+            &PreflightKind::NeedsReview,
+        ]
+    );
+}
+
+#[test]
+fn 自动选择加载器版本和未选加载器均不冒充已知版本() {
+    let mut host = profile("host", "1");
+    host.dependency_details = vec![
+        maven_required("minecraft", "[1.21.1]"),
+        maven_required("neoforge", "[21.1.169,)"),
+    ];
+    for platform in [
+        PlatformVersions {
+            loader_version: None,
+            ..SAMPLE_PLATFORM
+        },
+        PlatformVersions {
+            loader: Some(Loader::Unknown),
+            ..SAMPLE_PLATFORM
+        },
+        PlatformVersions {
+            loader_version: Some("  "),
+            ..SAMPLE_PLATFORM
+        },
+    ] {
+        let report = preflight_with_platform(std::slice::from_ref(&host), platform);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].dependency_id, "neoforge");
+        assert_eq!(report.findings[0].kind, PreflightKind::NeedsReview);
+        assert_eq!(report.findings[0].platform_version, None);
+    }
 }
 #[test]
 fn 旧扫描与未知版本保持待核对() {

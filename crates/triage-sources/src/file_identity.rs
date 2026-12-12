@@ -115,14 +115,9 @@ pub(crate) fn digest_path(
     })
 }
 
-pub(crate) fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
-    let mut out = String::new();
-    for byte in bytes {
-        write!(&mut out, "{byte:02x}").expect("写入字符串不会失败");
-    }
-    out
+pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {
+    triage_core::digest_hex(bytes.as_ref())
 }
-use std::fmt::Write as _;
 use std::io::Read;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;

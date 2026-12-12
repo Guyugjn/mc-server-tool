@@ -1,5 +1,5 @@
+import { Funnel, Server, SlidersHorizontal, type LucideIcon } from "lucide-react";
 import { useApp } from "../store/app";
-import { loaderLabel } from "../lib/types";
 import { t } from "../i18n";
 
 export function TopBar() {
@@ -14,40 +14,27 @@ export function TopBar() {
   );
 }
 
-function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) {
+function PageHeading({ title, section, icon: Icon }: { title: string; section?: string; icon: LucideIcon }) {
   return (
     <div className="page-heading page-pad-x min-w-0">
-      <h1 className="text-page text-ink">{title}</h1>
-      {subtitle && <p className="truncate text-meta leading-5 text-ink-muted" title={subtitle}>{subtitle}</p>}
+      <div className="workspace-page-name">
+        <Icon className="workspace-page-icon" size={18} aria-hidden="true" />
+        <h1 className="text-page text-ink">{title}</h1>
+      </div>
+      {section && <span className="page-section-name">{section}</span>}
     </div>
   );
 }
 
 function ClassifyBar() {
-  return <PageHeading title={t("classify.title")} />;
+  return <PageHeading title={t("classify.title")} icon={Funnel} />;
 }
 
 function BuildBar() {
-  const clientInstance = useApp((s) => s.clientInstance);
-  const building = useApp((s) => s.building);
-  const buildResult = useApp((s) => s.buildResult);
-
-  const subtitle = (() => {
-    if (building) return t("build.building");
-    if (buildResult) return t("build.doneTitle");
-    if (clientInstance) {
-      return t("build.summary.instance", {
-        loader: loaderLabel(clientInstance.loader),
-        version: clientInstance.game_version ?? t("build.gameVersionUnknown"),
-        mods: clientInstance.mods_count,
-      });
-    }
-    return t("build.section.pickDesc");
-  })();
-
-  return <PageHeading title={t("sidebar.nav.build")} subtitle={subtitle} />;
+  return <PageHeading title={t("sidebar.nav.build")} icon={Server} />;
 }
 
 function SettingsBar() {
-  return <PageHeading title={t("settings.title")} />;
+  const tab = useApp((s) => s.settingsTab);
+  return <PageHeading title={t("settings.title")} section={t(`settings.tab.${tab}`)} icon={SlidersHorizontal} />;
 }

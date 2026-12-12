@@ -13,8 +13,6 @@ use tokio::time::Instant;
 mod tests;
 
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-const QLU: &str = "https://mirrors.qlu.edu.cn/bmclapi";
-const BMCL: &str = "https://bmclapi2.bangbang93.com";
 const MINECRAFT_LIBRARIES: &str = "https://libraries.minecraft.net/";
 const FORGE_LIBRARIES: &str = "https://maven.minecraftforge.net/";
 const NEOFORGE_LIBRARIES: &str = "https://maven.neoforged.net/releases/";
@@ -57,9 +55,21 @@ struct Plan {
 struct Asset {
     path: PathBuf,
     url: String,
-    mirror: String,
     sha1: String,
     size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PrefetchPolicy {
+    deadline: Instant,
+}
+
+impl PrefetchPolicy {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + PREFETCH_TIME,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -138,21 +148,32 @@ struct LibraryDownloads {
     classifiers: BTreeMap<String, serde_json::Value>,
 }
 
-pub(super) async fn prepare(
-    client: &reqwest::Client,
-    installer: &Path,
-    root: &Path,
-    target: Target<'_>,
-    game: &str,
-    cancel: CancelFn<'_>,
-    feedback: DownloadFeedback<'_>,
-) -> Result<(), InstallError> {
+pub(super) struct PrepareRequest<'a> {
+    pub client: &'a reqwest::Client,
+    pub installer: &'a Path,
+    pub root: &'a Path,
+    pub target: Target<'a>,
+    pub game: &'a str,
+    pub cancel: CancelFn<'a>,
+    pub feedback: DownloadFeedback<'a>,
+}
+
+pub(super) async fn prepare(request: PrepareRequest<'_>) -> Result<(), InstallError> {
+    let PrepareRequest {
+        client,
+        installer,
+        root,
+        target,
+        game,
+        cancel,
+        feedback,
+    } = request;
     // 只有 Windows 能固定所有相关目录，其他平台保留原来的官方安装链路。
     if !feedback.installer_mirror || !cfg!(windows) {
         return Ok(());
     }
     check_cancel(cancel)?;
-    let deadline = Instant::now() + PREFETCH_TIME;
+    let policy = PrefetchPolicy::new();
     let plan = match target {
         // Fabric 1.1.2 的下载器验证并复用 server.jar，运行库则会被覆盖重下。
         Target::Fabric {
@@ -215,7 +236,7 @@ pub(super) async fn prepare(
                 "Minecraft 服务端本体",
                 cancel,
                 feedback,
-                deadline,
+                policy,
             )
             .await?;
         }
@@ -225,30 +246,9 @@ pub(super) async fn prepare(
         )),
         Err(_) => (feedback.progress)("查询 Minecraft 官方本体信息超时，交由官方安装器。"),
     }
-    let mut libs_ready = 0;
-    let mut consecutive_failures = 0;
-    for asset in plan.libraries.into_iter().take(MAX_LIBRARY_PREFETCH) {
-        check_cancel(cancel)?;
-        if Instant::now() >= deadline || consecutive_failures >= 3 {
-            break;
-        }
-        if fetch_asset(
-            client,
-            root,
-            &asset,
-            "加载器运行库",
-            cancel,
-            feedback,
-            deadline,
-        )
-        .await?
-        {
-            libs_ready += 1;
-            consecutive_failures = 0;
-        } else {
-            consecutive_failures += 1;
-        }
-    }
+    let mut libraries = plan.libraries;
+    libraries.truncate(MAX_LIBRARY_PREFETCH);
+    let libs_ready = fetch_libraries(client, root, &libraries, cancel, feedback, policy).await?;
     check_cancel(cancel)?;
     (feedback.progress)(&format!(
         "运行资源预取结束：服务端本体{}，已校验运行库 {libs_ready} 项；其余由官方安装器处理。",
@@ -259,6 +259,42 @@ pub(super) async fn prepare(
         },
     ));
     Ok(())
+}
+
+async fn fetch_libraries(
+    client: &reqwest::Client,
+    root: &Path,
+    libraries: &[Asset],
+    cancel: CancelFn<'_>,
+    feedback: DownloadFeedback<'_>,
+    policy: PrefetchPolicy,
+) -> Result<usize, InstallError> {
+    let fetch = |asset| {
+        fetch_asset(
+            client,
+            root,
+            asset,
+            "加载器运行库",
+            cancel,
+            feedback,
+            policy,
+        )
+    };
+    let mut ready = 0;
+    let mut consecutive_failures = 0;
+    for asset in libraries {
+        check_cancel(cancel)?;
+        if Instant::now() >= policy.deadline || consecutive_failures >= 3 {
+            break;
+        }
+        if fetch(asset).await? {
+            ready += 1;
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+        }
+    }
+    Ok(ready)
 }
 
 fn check_cancel(cancel: CancelFn<'_>) -> Result<(), InstallError> {
@@ -276,7 +312,7 @@ async fn fetch_asset(
     label: &str,
     cancel: CancelFn<'_>,
     feedback: DownloadFeedback<'_>,
-    deadline: Instant,
+    policy: PrefetchPolicy,
 ) -> Result<bool, InstallError> {
     check_cancel(cancel)?;
     let root = root.to_owned();
@@ -286,17 +322,17 @@ async fn fetch_asset(
             .await
             .map_err(|error| format!("校验预取目标的任务失败：{error}"))??;
     let digest = ExpectedDigest::Sha1(asset.sha1.clone());
+    let label = format!("{label}（{}）", asset.path.display());
     download_runtime(
         client,
         &RuntimeDownload {
             url: &asset.url,
-            mirror: &asset.mirror,
             expected: &digest,
             size: asset.size,
-            label,
+            label: &label,
             cancel,
             progress: feedback.progress,
-            deadline,
+            deadline: policy.deadline,
         },
         &destination,
     )
@@ -390,7 +426,6 @@ fn server_asset(
     Ok(Asset {
         path,
         url: server.url,
-        mirror: format!("{BMCL}{object}"),
         sha1: server.sha1,
         size: server.size,
     })
@@ -490,7 +525,7 @@ fn parse_plan(
     }
     let mut by_path = BTreeMap::new();
     for library in entries {
-        let Some(path) = maven_jar(&library.name) else {
+        let Some(path) = maven_archive(&library.name) else {
             continue;
         };
         let asset = if embedded(&format!("maven/{path}")) {
@@ -542,26 +577,26 @@ fn library_asset(library: Library, path: &str) -> Option<Asset> {
     if file.path != path || !sha1(&file.sha1) || !valid_size(file.size) {
         return None;
     }
-    let mirror = if [FORGE_LIBRARIES, NEOFORGE_LIBRARIES]
+    if ![FORGE_LIBRARIES, NEOFORGE_LIBRARIES, MINECRAFT_LIBRARIES]
         .iter()
         .any(|host| file.url == format!("{host}{path}"))
     {
-        format!("{QLU}/{path}")
-    } else if file.url == format!("{MINECRAFT_LIBRARIES}{path}") {
-        format!("{BMCL}/libraries/{path}")
-    } else {
         return None;
-    };
+    }
     Some(Asset {
         path: Path::new("libraries").join(path),
         url: file.url,
-        mirror,
         sha1: file.sha1,
         size: file.size,
     })
 }
 
-fn maven_jar(coordinate: &str) -> Option<String> {
+fn maven_archive(coordinate: &str) -> Option<String> {
+    let (coordinate, extension) = match coordinate.split_once('@') {
+        Some((base, extension @ ("jar" | "zip"))) => (base, extension),
+        Some(_) => return None,
+        None => (coordinate, "jar"),
+    };
     let mut parts = coordinate.split(':');
     let (group, name, version) = (parts.next()?, parts.next()?, parts.next()?);
     let classifier = parts.next();
@@ -579,10 +614,10 @@ fn maven_jar(coordinate: &str) -> Option<String> {
         classifier.map_or_else(String::new, |value| format!("-{value}"))
     );
     let path = format!(
-        "{}/{name}/{version}/{artifact}.jar",
+        "{}/{name}/{version}/{artifact}.{extension}",
         group.replace('.', "/")
     );
-    (path.len() <= 512 && safe_component(&format!("{artifact}.jar"))).then_some(path)
+    (path.len() <= 512 && safe_component(&format!("{artifact}.{extension}"))).then_some(path)
 }
 
 fn safe_component(value: &str) -> bool {

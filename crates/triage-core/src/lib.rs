@@ -14,11 +14,12 @@ pub mod preflight;
 pub mod rescue;
 pub mod rules;
 pub mod text;
+pub mod time;
 
 pub use adjudicate::{adjudicate, needs_recheck};
 pub use model::{
     Confidence, Evidence, EvidenceKind, Loader, ModProfile, ScanStage, ScanSummary,
-    SideRequirement, Verdict, describe_verdict,
+    SideRequirement, Verdict,
 };
 pub use rescue::{RescueCandidate, RescueOutcome, rescue_dependents};
 pub use rules::{LocalInput, LocalOutcome, RuleSet, evaluate};
@@ -28,3 +29,23 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 产品的展示名。技术标识用 `modtriage`，界面与文档统一用这个中文名。
 pub const PRODUCT_NAME: &str = "MC服务器工具";
+
+/// 将摘要字节编码为连续的小写十六进制，不计算摘要。
+pub fn digest_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 摘要编码保留前导零并统一小写() {
+        assert_eq!(super::digest_hex(&[0, 1, 15, 16, 171, 255]), "00010f10abff");
+        assert_eq!(super::digest_hex(&[]), "");
+    }
+}

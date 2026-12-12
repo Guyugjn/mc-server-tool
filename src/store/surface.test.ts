@@ -13,7 +13,7 @@ vi.mock("../lib/bridge", () => ({
 }));
 
 import * as api from "../lib/bridge";
-import { clearConfigSaveError, useApp } from "./app";
+import { clearConfigSaveError, pendingSaveState, useApp } from "./app";
 import { startVisualLifecycle } from "../lib/visual-lifecycle";
 
 const 文字结果 = {
@@ -66,26 +66,46 @@ describe("实际应用的配色只接受当前请求", () => {
     let resolveOld!: (value: PaletteTokens) => void;
     vi.mocked(api.paletteFromAccent).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
       .mockResolvedValueOnce(tokens("#227722"));
-    useApp.getState().setPaletteMode("custom");
+    void useApp.getState().setPaletteMode("custom");
     const old = useApp.getState().setCustomPalette("#FF0000");
-    await expect(useApp.getState().setCustomPalette("#00FF00")).resolves.toBe(true);
+    const latest = useApp.getState().setCustomPalette("#00FF00");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.documentElement.style.getPropertyValue("--color-brand")).toBe("#227722");
     resolveOld(tokens("#772222"));
     await expect(old).resolves.toBe(false);
+    await useApp.getState().flushConfig();
+    await expect(latest).resolves.toBe(true);
     expect(useApp.getState()).toMatchObject({ paletteSource: "custom", customPaletteHex: "#00FF00", palette: { brand: "#227722" } });
     expect(document.documentElement.style.getPropertyValue("--color-brand")).toBe("#227722");
+    expect(vi.mocked(api.saveConfig).mock.calls.at(-1)?.[0].ui).toMatchObject({ palette_mode: "custom", custom_palette_hex: "#00FF00" });
   });
 
   it("切回自动后过期手动结果只被丢弃，不覆盖自动色也不报失败", async () => {
     let finish!: (value: PaletteTokens) => void;
     vi.mocked(api.paletteFromAccent).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     vi.mocked(api.getAdaptivePalette).mockResolvedValueOnce(tokens("#335577"));
-    useApp.getState().setPaletteMode("custom");
+    useApp.setState({ backgroundUrl: "http://bg.localhost/壁纸.png" });
+    void useApp.getState().setPaletteMode("custom");
     const custom = useApp.getState().setCustomPalette("#FFFF00");
-    useApp.getState().setPaletteMode("auto");
+    void useApp.getState().setPaletteMode("auto");
     await vi.advanceTimersByTimeAsync(0);
     finish(tokens("#887722"));
     await expect(custom).resolves.toBe(false);
     expect(useApp.getState()).toMatchObject({ paletteSource: "image", customPaletteHex: null, palette: { brand: "#335577" } });
+  });
+
+  it("关窗等待主色计算并写入最终色值", async () => {
+    let 完成!: (value: PaletteTokens) => void;
+    vi.mocked(api.paletteFromAccent).mockReturnValueOnce(new Promise((resolve) => { 完成 = resolve; }));
+    const 模式 = useApp.getState().setPaletteMode("custom");
+    const 修改 = useApp.getState().setCustomPalette("#123ABC");
+    expect(pendingSaveState().hasPending).toBe(true);
+    const 刷盘 = useApp.getState().flushConfig();
+    完成(tokens("#123ABC"));
+    await expect(修改).resolves.toBe(true);
+    await Promise.all([模式, 刷盘]);
+    expect(vi.mocked(api.saveConfig).mock.calls.at(-1)?.[0].ui).toMatchObject({ palette_mode: "custom", custom_palette_hex: "#123ABC" });
+    expect(pendingSaveState().hasPending).toBe(false);
   });
 });
 

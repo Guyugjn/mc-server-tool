@@ -29,7 +29,7 @@ import {
   SwitchField,
 } from "../../components/ui";
 import { useApp } from "../../store/app";
-import type { BackgroundFit } from "../../lib/types";
+import type { BackgroundFit, PaletteMode, WallpaperPosition } from "../../lib/types";
 import { skinsForScheme, type Skin } from "../../lib/skins";
 import { IN_TAURI, formatUserError } from "../../lib/bridge";
 import { t, type ZhKey } from "../../i18n";
@@ -50,8 +50,8 @@ const SKIN_COPY = {
 } as const satisfies { [Id in Skin]: { name: `ap.skin.${Id}` & ZhKey; desc: `ap.skin.${Id}Desc` & ZhKey } };
 
 const SKIN_GROUPS = [
-  { label: "ap.skin.darkGroup", skins: skinsForScheme("dark") },
   { label: "ap.skin.lightGroup", skins: skinsForScheme("light") },
+  { label: "ap.skin.darkGroup", skins: skinsForScheme("dark") },
 ] as const;
 
 const PALETTE_SOURCE_COPY = {
@@ -61,6 +61,18 @@ const PALETTE_SOURCE_COPY = {
 } as const satisfies Record<"default" | "image" | "custom", ZhKey>;
 
 const DEFAULT_PALETTE_HEX = "#7C6CF6";
+const WALLPAPER_POSITIONS = {
+  center: "ap.bg.position.center",
+  top: "ap.bg.position.top",
+  bottom: "ap.bg.position.bottom",
+  left: "ap.bg.position.left",
+  right: "ap.bg.position.right",
+} as const satisfies Record<WallpaperPosition, ZhKey>;
+const PALETTE_HINTS = {
+  auto: "ap.palette.autoHint",
+  skin: "ap.palette.skinHint",
+  custom: "ap.palette.customHint",
+} as const satisfies Record<PaletteMode, ZhKey>;
 
 /** 图片预览独立于全窗铺排；换图时重新跟踪真实图片加载状态。 */
 function BackgroundPreview({ file, url, enabled }: { file: string | null; url: string | null; enabled: boolean }) {
@@ -102,6 +114,7 @@ export function AppearanceSettings() {
   const resetAppearance = useApp((s) => s.resetAppearance);
   const chooseBackground = useApp((s) => s.chooseBackground);
   const updateBackground = useApp((s) => s.updateBackground);
+  const updateWallpaperAppearance = useApp((s) => s.updateWallpaperAppearance);
   const backgroundUrl = useApp((s) => s.backgroundUrl);
   const palette = useApp((s) => s.palette);
   const paletteMode = useApp((s) => s.paletteMode);
@@ -120,9 +133,10 @@ export function AppearanceSettings() {
   const customDraftRevision = useRef(0);
   const [customError, setCustomError] = useState(false);
   const customHex = customPaletteHex ?? DEFAULT_PALETTE_HEX;
+  const pickerHex = customDraft && /^#[0-9a-fA-F]{6}$/.test(customDraft) ? customDraft : customHex;
 
   useEffect(() => {
-    if (paletteMode === "auto") {
+    if (paletteMode !== "custom") {
       customDraftRevision.current++;
       setCustomDraft(null);
       setCustomError(false);
@@ -154,6 +168,8 @@ export function AppearanceSettings() {
   }
 
   const bg = config.ui.background;
+  const wallpaper = config.ui.wallpaper_appearance;
+  const currentSkin = SKIN_COPY[config.ui.skin];
 
   async function pickImage() {
     if (!IN_TAURI) return;
@@ -287,6 +303,13 @@ export function AppearanceSettings() {
       >
         <fieldset>
           <legend className="sr-only">{t("ap.skin.title")}</legend>
+          {currentSkin && (
+            <output className="appearance-skin-current" aria-live="polite">
+              <CheckCircle2 size={16} aria-hidden="true" />
+              <strong>{t(currentSkin.name)}</strong>
+              <span>{t(currentSkin.desc)}</span>
+            </output>
+          )}
           {SKIN_GROUPS.map((group) => (
             <div key={group.label} role="group" aria-label={t(group.label)} className="mb-3">
               <h3 className="mb-2 text-meta font-medium text-ink">{t(group.label)}</h3>
@@ -300,6 +323,7 @@ export function AppearanceSettings() {
                       checked={config.ui.skin === id}
                       onChange={() => applySkin(id)}
                       className="sr-only"
+                      aria-labelledby={`skin-${id}-name`}
                       aria-describedby={`skin-${id}-desc`}
                     />
                     <span className="skin-option-body">
@@ -328,7 +352,7 @@ export function AppearanceSettings() {
                         </span>
                       </span>
                       <span className="skin-option-heading">
-                        <span>{t(SKIN_COPY[id].name)}</span>
+                        <span id={`skin-${id}-name`}>{t(SKIN_COPY[id].name)}</span>
                         <CheckCircle2 className="skin-option-check" size={14} aria-hidden="true" />
                       </span>
                       <span id={`skin-${id}-desc`} className="skin-option-desc">
@@ -374,9 +398,6 @@ export function AppearanceSettings() {
               )}
 
               {bg.file && (
-                /* 布尔项改成右对齐的 Switch：标签左对齐、开关贴右边。
-                   原来是原生 checkbox + label，勾选框在文字左边，
-                   与上面那排按钮的左对齐起点冲突，整块看起来没有对齐线。 */
                 <div className="ml-auto">
                   <SwitchField
                     label={t("ap.bg.enable")}
@@ -400,7 +421,7 @@ export function AppearanceSettings() {
 
           {/* 只有真的有背景时才显示这些参数，否则是一屏用不上的控件 */}
           {bg.file && (
-            <>
+            <div className="appearance-background-controls">
               <div className="appearance-setting-row appearance-background-fit">
                 <p className="text-meta font-medium text-ink">{t("ap.bg.fit")}</p>
                 <Segmented<BackgroundFit>
@@ -415,6 +436,18 @@ export function AppearanceSettings() {
                   ]}
                 />
               </div>
+
+              {bg.fit !== "stretch" && (
+                <div className="appearance-setting-row appearance-background-fit">
+                  <p className="text-meta font-medium text-ink">{t("ap.bg.position")}</p>
+                  <Segmented<WallpaperPosition>
+                    size="sm"
+                    value={wallpaper?.position ?? "center"}
+                    onChange={(position) => applyChange(updateWallpaperAppearance({ position }))}
+                    options={(Object.keys(WALLPAPER_POSITIONS) as WallpaperPosition[]).map((id) => ({ id, label: t(WALLPAPER_POSITIONS[id]) }))}
+                  />
+                </div>
+              )}
 
               <div className="appearance-slider-group">
                 <p className="text-micro font-medium tracking-wide text-brand-solid uppercase">
@@ -458,6 +491,16 @@ export function AppearanceSettings() {
                   format={(v) => `${Math.round(v * 100)}%`}
                   onChange={(v) => applyChange(updateBackground({ dim: v }))}
                 />
+                <SliderField
+                  label={t("ap.bg.contentOpacity")}
+                  hint={t("ap.bg.contentOpacityHint")}
+                  value={wallpaper?.content_opacity ?? 80}
+                  min={70}
+                  max={100}
+                  step={5}
+                  format={(v) => `${v}%`}
+                  onChange={(content_opacity) => applyChange(updateWallpaperAppearance({ content_opacity }))}
+                />
               </div>
 
               <div className="appearance-background-reset">
@@ -465,18 +508,20 @@ export function AppearanceSettings() {
                   size="sm"
                   variant="ghost"
                   icon={<RotateCcw size={12} />}
-                  onClick={() =>
+                  onClick={() => {
                     applyChange(updateBackground({
+                      fit: "cover",
                       dim: 0.10,
                       opacity: 1,
                       backdrop_blur: 0,
-                    }))
-                  }
+                    }));
+                    applyChange(updateWallpaperAppearance({ position: "center", content_opacity: 80 }));
+                  }}
                 >
                   {t("ap.bg.resetLook")}
                 </Button>
               </div>
-            </>
+            </div>
           )}
         </div>
       </Section>
@@ -492,19 +537,18 @@ export function AppearanceSettings() {
         panel={false}
       >
         <div className="appearance-palette-content">
-          <Segmented<"auto" | "custom">
+          <Segmented<PaletteMode>
             value={paletteMode}
-            onChange={setPaletteMode}
+            onChange={(mode) => applyChange(setPaletteMode(mode))}
             options={[
               { id: "auto", label: t("ap.palette.auto") },
+              { id: "skin", label: t("ap.palette.skin") },
               { id: "custom", label: t("ap.palette.custom") },
             ]}
           />
 
           <p className="text-micro leading-relaxed text-ink-faint">
-            {paletteMode === "auto"
-              ? t("ap.palette.autoHint")
-              : t("ap.palette.customHint")}
+            {t(PALETTE_HINTS[paletteMode])}
           </p>
 
           {/* 当前主色：一个色块 + 色值。用户需要知道「现在到底是什么色」，
@@ -521,7 +565,7 @@ export function AppearanceSettings() {
               }}
             />
             <span className="font-mono text-micro text-ink">
-              {palette?.brand ?? "—"}
+              {palette?.brand ?? ""}
             </span>
             <span className="text-micro text-ink-faint">
               {t(PALETTE_SOURCE_COPY[paletteSource])}
@@ -535,7 +579,7 @@ export function AppearanceSettings() {
               <input
                 type="color"
                 aria-label={t("ap.palette.custom")}
-                value={customHex}
+                value={pickerHex}
                 onChange={(e) => applyCustom(e.target.value)}
                 className="h-8 w-12 cursor-pointer rounded-[var(--radius-control)] border border-line bg-transparent"
               />
@@ -552,6 +596,9 @@ export function AppearanceSettings() {
                 }}
                 onBlur={(event) => {
                   if (customDraft !== null) applyCustom(event.target.value);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
                 }}
                 className="h-8 w-28 rounded-[var(--radius-control)] border border-line bg-faint px-2 font-mono text-meta text-ink"
               />

@@ -12,7 +12,7 @@
  * 复制出来是断的。
  */
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -23,7 +23,7 @@ import {
   Stethoscope,
 } from "lucide-react";
 
-import { Button, Callout, Section } from "../components/ui";
+import { Button, Callout } from "../components/ui";
 import { copyToClipboard } from "../lib/bridge";
 import { t } from "../i18n";
 import type { LaunchDiagnosis } from "../lib/types";
@@ -37,6 +37,7 @@ function buildShareReport(d: LaunchDiagnosis): string {
     ["ScriptIssue", "diag.shareScript"],
     ["WrongJava", "diag.shareJava"],
     ["OutOfMemory", "diag.shareMemory"],
+    ["PortInUse", "diag.sharePortInUse"],
   ] as const);
   const kind = [...kinds].find(([id]) => id === d.kind)?.[1] ?? "diag.shareUnknown";
   return [
@@ -65,19 +66,21 @@ export function LaunchDiagnosisPanel({
   onOpenLog: () => void;
   onDismiss: () => void;
 }) {
-  // 两个复制按钮各自记状态：共用一个会让「复制日志」显示成「复制报告」的反馈
-  const [copiedReport, setCopiedReport] = useState(false);
-  const [copiedLog, setCopiedLog] = useState(false);
+  const [reportCopy, setReportCopy] = useState<"copied" | "failed" | null>(null);
+  const [logCopy, setLogCopy] = useState<"copied" | "failed" | null>(null);
   const [showFullLog, setShowFullLog] = useState(false);
   const [showSharePreview, setShowSharePreview] = useState(false);
+  const headingId = useId();
+  const fullLogId = useId();
+  const sharePreviewId = useId();
   const shareReport = showSharePreview ? buildShareReport(diagnosis) : null;
 
   async function copyReport(report: string) {
     try {
       await copyToClipboard(report);
-      setCopiedReport(true);
-      window.setTimeout(() => setCopiedReport(false), 2000);
+      setReportCopy("copied");
     } catch {
+      setReportCopy("failed");
       setShowSharePreview(true);
     }
   }
@@ -85,47 +88,51 @@ export function LaunchDiagnosisPanel({
   async function copyLog() {
     try {
       await copyToClipboard(diagnosis.log_text);
-      setCopiedLog(true);
-      window.setTimeout(() => setCopiedLog(false), 2000);
+      setLogCopy("copied");
     } catch {
+      setLogCopy("failed");
       setShowFullLog(true);
     }
   }
 
   return (
-    <Section title={t("diag.title")} panel={false}>
-      <div className="card-module">
-        <div className="divide-y divide-hairline">
-          {/* 标题行：失败态用 danger 底色，与「搭建完成」的绿底区分开 */}
-          <div className="flex items-start gap-2 bg-danger/8 px-4 py-2.5">
-            <ServerCrash size={20} className="mt-px shrink-0 text-danger" />
+    <section aria-labelledby={headingId} className="launch-diagnosis">
+          <header className="launch-diagnosis-heading">
+            <ServerCrash size={20} className="shrink-0" aria-hidden />
             <div className="min-w-0 flex-1">
-              <p className="text-title font-semibold text-ink">{t("diag.title")}</p>
-              <p className="mt-0.5 text-micro leading-relaxed text-ink-muted">
-                {t("diag.subtitle")}
-              </p>
+              <h2 id={headingId} className="build-group-title">{t("diag.title")}</h2>
             </div>
-          </div>
+            <Button size="sm" variant="ghost" onClick={onDismiss}>{t("diag.dismiss")}</Button>
+          </header>
 
-          {/* 结论 */}
-          <div className="space-y-1.5 px-4 py-2.5">
+          <dl className="launch-diagnosis-facts">
             <Row label={t("diag.kind")} value={diagnosis.title} />
             <Row label={t("diag.summary")} value={diagnosis.summary} />
             {diagnosis.mods.length > 0 && (
               <Row label={t("diag.mods")} value={diagnosis.mods.join("、")} mono />
             )}
-          </div>
+          </dl>
 
-          {/* 下一步：这条必须是能直接做的动作 */}
-          <div className="px-4 py-2.5">
-            <Callout tone="info" icon={<Stethoscope size={12} />}>
-              <p className="text-micro leading-relaxed">{diagnosis.advice}</p>
+          <div className="launch-diagnosis-part">
+            <Callout tone="info" icon={<Stethoscope size={14} aria-hidden />}>
+              <p className="text-meta leading-relaxed wrap-anywhere">{diagnosis.advice}</p>
             </Callout>
           </div>
 
+          <div className="launch-diagnosis-part">
+            <h3 className="build-group-title">{t("diag.highlights")}</h3>
+            {diagnosis.highlights.length === 0 ? (
+              <p className="build-stage-summary">{t("diag.noHighlights")}</p>
+            ) : (
+              <pre tabIndex={0} aria-label={t("diag.highlights")} className="launch-diagnosis-code selectable">
+                {diagnosis.highlights.join("\n")}
+              </pre>
+            )}
+          </div>
+
           {!!diagnosis.mixin_candidates?.length && (
-            <div className="space-y-2 px-4 py-2.5">
-              <h3 className="text-micro font-medium text-ink">{t("diag.mixinCandidates")}</h3>
+            <div className="launch-diagnosis-part">
+              <h3 className="build-group-title">{t("diag.mixinCandidates")}</h3>
               <p className="text-micro leading-relaxed text-ink-muted">{t("diag.mixinHint")}</p>
               <ul className="divide-y divide-hairline">
                 {diagnosis.mixin_candidates.map((candidate, index) => (
@@ -133,66 +140,60 @@ export function LaunchDiagnosisPanel({
                     <p className="break-all font-mono text-micro text-ink">{candidate.file_name}</p>
                     <p className="break-all font-mono text-micro text-ink-muted">{candidate.config_path}</p>
                     <p className="break-all text-micro text-ink"><span className="text-ink-muted">{matchLabel(candidate.match_kind)}: </span>{candidate.matched}</p>
-                    <p className="break-words text-micro leading-relaxed text-ink-muted">{candidate.rationale}</p>
+                    <p className="wrap-anywhere text-micro leading-relaxed text-ink-muted">{candidate.rationale}</p>
                   </li>
                 ))}
               </ul>
             </div>
           )}
           {!!diagnosis.warnings?.length && (
-            <div className="space-y-2 px-4 py-2.5">
-              <h3 className="text-micro font-medium text-ink">{t("diag.warnings")}</h3>
-              <ul className="list-disc space-y-1 pl-4 text-micro leading-relaxed text-ink-muted">
+            <div className="launch-diagnosis-part">
+              <h3 className="build-group-title">{t("diag.warnings")}</h3>
+              <ul className="list-disc space-y-1 ps-4 text-meta leading-relaxed text-ink-muted wrap-anywhere">
                 {diagnosis.warnings.map((warning, index) => <li key={`${index}:${warning}`}>{warning}</li>)}
               </ul>
             </div>
           )}
 
-          {/* 关键行 */}
-          <div className="space-y-1 px-4 py-2.5">
-            <p className="text-micro font-medium text-ink-muted">
-              {t("diag.highlights")}
-            </p>
-            {diagnosis.highlights.length === 0 ? (
-              <p className="text-micro text-ink-muted">
-                {t("diag.noHighlights")}
-              </p>
-            ) : (
-              <pre className="max-h-72 overflow-auto rounded-[calc(var(--radius-control)-2px)] bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
-                {diagnosis.highlights.join("\n")}
-              </pre>
-            )}
-          </div>
-
           {/* 全文：默认折叠，避免把关键行挤出视野 */}
-          <div className="space-y-1.5 px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              <p className="text-micro font-medium text-ink-muted">
+          <div className="launch-diagnosis-part">
+            <div className="build-phase-row">
+              <h3 className="build-group-title">
                 {t("diag.fullLog")}
-              </p>
+              </h3>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="secondary"
+                aria-expanded={showFullLog}
+                aria-controls={fullLogId}
                 onClick={() => setShowFullLog((v) => !v)}
               >
                 {showFullLog ? t("diag.collapse") : t("diag.expand")}
               </Button>
             </div>
-            {showFullLog && (
-              <pre className="max-h-80 overflow-auto rounded-[calc(var(--radius-control)-2px)] bg-sunken px-3 py-2 font-mono text-micro leading-relaxed whitespace-pre-wrap break-all text-ink">
-                {diagnosis.log_text}
-              </pre>
-            )}
+            <div id={fullLogId} hidden={!showFullLog}>
+              {showFullLog && <>
+                {logCopy === "failed" && <p role="alert" className="text-meta text-danger">{t("diag.copyFailedManual")}</p>}
+                <pre tabIndex={0} aria-label={t("diag.fullLog")} className="launch-diagnosis-code selectable">
+                  {diagnosis.log_text}
+                </pre>
+              </>}
+            </div>
           </div>
 
           {/* 操作 */}
-          <div className="space-y-2 px-4 py-2.5">
-            <div className="flex flex-wrap gap-1">
+          <div className="launch-diagnosis-part launch-diagnosis-sharing">
+            <p className="flex items-start gap-2 text-meta leading-relaxed text-ink-muted">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
+              <span>{t("diag.copyHint")}</span>
+            </p>
+            <div className="build-phase-actions">
               <Button
                 size="sm"
                 aria-expanded={showSharePreview}
+                aria-controls={sharePreviewId}
                 onClick={() => {
-                  setCopiedReport(false);
+                  setReportCopy(null);
                   setShowSharePreview((visible) => !visible);
                 }}
               >
@@ -201,10 +202,10 @@ export function LaunchDiagnosisPanel({
               <Button
                 size="sm"
                 variant="ghost"
-                icon={copiedLog ? <Check size={12} /> : <FileText size={12} />}
+                icon={logCopy === "copied" ? <Check size={12} aria-hidden /> : <FileText size={12} aria-hidden />}
                 onClick={() => void copyLog()}
               >
-                {copiedLog ? t("diag.copied") : t("diag.copyLog")}
+                {t("diag.copyLog")}
               </Button>
               {diagnosis.log_path && (
                 <Button
@@ -216,28 +217,22 @@ export function LaunchDiagnosisPanel({
                   {t("diag.openLog")}
                 </Button>
               )}
-              <Button size="sm" variant="ghost" onClick={onDismiss}>
-                {t("diag.dismiss")}
-              </Button>
             </div>
-            {shareReport && (
-              <div className="space-y-2">
-                <pre aria-label={t("diag.previewShare")} className="max-h-48 overflow-auto bg-sunken px-3 py-2 whitespace-pre-wrap break-all">
+            <p role="status" className="text-meta text-ink-muted empty:hidden">{logCopy === "copied" && t("diag.copied")}</p>
+            <div id={sharePreviewId} className="space-y-2" hidden={!showSharePreview}>
+              {shareReport && <>
+                {reportCopy === "failed" && <p role="alert" className="text-meta text-danger">{t("diag.copyFailedManual")}</p>}
+                 <pre tabIndex={0} aria-label={t("diag.previewShare")} className="launch-diagnosis-code selectable">
                   {shareReport}
                 </pre>
-                <Button size="sm" icon={copiedReport ? <Check size={12} /> : <Copy size={12} />} onClick={() => void copyReport(shareReport)}>
-                  {copiedReport ? t("diag.copied") : t("diag.copyShare")}
+                <Button size="sm" icon={reportCopy === "copied" ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />} onClick={() => void copyReport(shareReport)}>
+                  {t("diag.copyShare")}
                 </Button>
-              </div>
-            )}
-            <p className="flex items-start gap-1.5 text-micro leading-relaxed text-ink-muted">
-              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-              <span>{t("diag.copyHint")}</span>
-            </p>
+                <p role="status" className="text-meta text-ink-muted empty:hidden">{reportCopy === "copied" && t("diag.copied")}</p>
+              </>}
+            </div>
           </div>
-        </div>
-      </div>
-    </Section>
+    </section>
   );
 }
 
@@ -252,15 +247,9 @@ function Row({
   mono?: boolean;
 }) {
   return (
-    <div className="flex items-start gap-2 text-micro leading-relaxed">
-      <span className="w-20 shrink-0 text-ink-muted">{label}</span>
-      <span
-        className={
-          mono ? "min-w-0 flex-1 font-mono break-all text-ink" : "min-w-0 flex-1 text-ink"
-        }
-      >
-        {value}
-      </span>
+    <div>
+      <dt>{label}</dt>
+      <dd className={mono ? "selectable font-mono" : undefined}>{value}</dd>
     </div>
   );
 }

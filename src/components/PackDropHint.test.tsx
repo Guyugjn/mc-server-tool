@@ -12,7 +12,7 @@ const warning = vi.fn();
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.tauri = true;
-  useApp.setState({ module: "build", config: { ui: { allow_drag_drop: true } } as never, scanning: false, building: false, importBusy: false, applyTask: { ...useApp.getState().applyTask, status: "idle" }, notify: { ...useApp.getState().notify, warning } });
+  useApp.setState({ module: "build", config: { ui: { allow_drag_drop: true } } as never, scanning: false, building: false, importBusy: false, notify: { ...useApp.getState().notify, warning } });
 });
 afterEach(() => cleanup());
 
@@ -25,10 +25,10 @@ describe("整合包拖放提示", () => {
     expect(warning).toHaveBeenCalledWith(t("packImport.browserDrop"));
     expect(read).not.toHaveBeenCalled();
   });
-  it.each(["扫描", "构建", "复制", "导入"])("%s时浏览器拖包仅显示任务锁提示", (任务) => {
+  it.each(["扫描", "构建", "导入"])("%s时浏览器拖包仅显示任务锁提示", (任务) => {
     mocks.tauri = false;
     const 导入 = vi.fn();
-    useApp.setState({ importPack: 导入 as never, scanning: 任务 === "扫描", building: 任务 === "构建", importBusy: 任务 === "导入", applyTask: { ...useApp.getState().applyTask, status: 任务 === "复制" ? "running" : "idle" } });
+    useApp.setState({ importPack: 导入 as never, scanning: 任务 === "扫描", building: 任务 === "构建", importBusy: 任务 === "导入" });
     render(<PackDropHint />);
     fireEvent.drop(window, { dataTransfer: { files: [{ name: "包.zip", path: "伪造路径.zip" }], types: ["Files"] } });
     expect(warning).toHaveBeenCalledWith(t("packImport.locked"));

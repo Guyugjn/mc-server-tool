@@ -158,13 +158,22 @@ fn frontend_events(source: &str) -> BTreeSet<String> {
 ///
 /// - `default_rules`：与 `rule_set_view` 完全等价的兼容别名，前端只用后者。
 /// - `set_cache_ttl`：保留旧调用方的入口；当前前端通过统一配置队列保存，避免双写。
+/// - `preview_output`、`apply_output`、`cancel_apply`：供兼容调用方使用；当前界面由扫描命令自动归档。
+/// - `except_client_mod`：兼容已有的本地名单单条例外调用；当前界面不提供逐条例外入口。
 ///
 /// ⚠ `report_frontend_ready` / `init_status` / `retry_init` 曾在这份名单里，
 /// 理由是「Lead 在前端统一接线，包装稍后补上」。现在 `bridge.ts` 已经接上
 /// （`reportFrontendReady` / `initStatus` / `retryInit`），所以把它们移出——
 /// **留在名单里就等于放弃校验这三个命令的双向一致**，而它们正是启动链路
 /// 与初始化重试的唯一通路。
-const BACKEND_ONLY_INTENTIONAL: &[&str] = &["default_rules", "set_cache_ttl"];
+const BACKEND_ONLY_INTENTIONAL: &[&str] = &[
+    "default_rules",
+    "set_cache_ttl",
+    "preview_output",
+    "apply_output",
+    "cancel_apply",
+    "except_client_mod",
+];
 
 #[test]
 fn 前端调用的每个命令后端都注册了() {
@@ -211,6 +220,14 @@ fn 后端注册的命令都在前端有对应包装或已登记为例外() {
 
     let backend = backend_commands(&backend_src);
     let frontend = frontend_commands(&frontend_src);
+
+    for name in BACKEND_ONLY_INTENTIONAL {
+        assert!(backend.contains(*name), "兼容命令 {name} 必须保持注册");
+        assert!(
+            !frontend.contains(*name),
+            "仅后端命令 {name} 不应有前端包装"
+        );
+    }
 
     let unused: Vec<&String> = backend
         .difference(&frontend)
@@ -585,11 +602,8 @@ fn 启动隐藏窗口与配套权限必须同时存在() {
         );
     }
 
-    // 既有的窗口权限不能被顺手删掉——关不掉窗口/拖不动窗口
-    // 都是之前真实出过的问题。
+    // 交互权限保留。关闭和销毁由后端检查任务状态后执行，前端不得绕过关闭保护。
     for existing in [
-        "core:window:allow-close",
-        "core:window:allow-destroy",
         "core:window:allow-minimize",
         "core:window:allow-maximize",
         "core:window:allow-unmaximize",
@@ -604,21 +618,33 @@ fn 启动隐藏窗口与配套权限必须同时存在() {
             "既有的窗口权限 {existing:?} 被删掉了——那是之前真实踩过的问题"
         );
     }
+
+    for forbidden in ["core:window:allow-close", "core:window:allow-destroy"] {
+        assert!(
+            !perms.contains(&forbidden),
+            "前端不应直接取得 {forbidden:?}；窗口销毁必须通过后端关闭保护"
+        );
+    }
 }
 
-/// 三个新命令必须真的注册进 `generate_handler!`。
+/// 启动与前端诊断入口必须注册进 `generate_handler!`。
 ///
 /// `ipc_contract` 的通用检查只验证「前端调的命令后端有」与「后端命令前端有包装
 /// 或已登记例外」，它**不会**发现「函数写了但忘了注册」——
 /// 那种情况下命令存在、编译通过、测试全绿，只有运行时才会「命令不存在」。
 #[test]
-fn 启动链路的三个新命令都已注册() {
+fn 启动与前端诊断命令都已注册() {
     let root = project_root().expect("找不到项目根");
     let backend_src =
         read(&root.join("src-tauri/src/lib.rs")).expect("读不到 src-tauri/src/lib.rs");
     let registered = backend_commands(&backend_src);
 
-    for name in ["report_frontend_ready", "init_status", "retry_init"] {
+    for name in [
+        "report_frontend_ready",
+        "report_frontend_error",
+        "init_status",
+        "retry_init",
+    ] {
         assert!(
             registered.contains(name),
             "{name} 没有注册进 generate_handler!。\n\

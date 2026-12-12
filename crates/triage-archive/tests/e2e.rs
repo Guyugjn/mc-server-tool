@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use triage_archive::{default_probes, read_jar};
 use triage_core::{SideRequirement, adjudicate, evaluate, rules::RuleSet};
@@ -29,14 +30,19 @@ fn make_jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> PathBuf {
     path
 }
 
+/// 进程内单调递增的临时目录序号。
+///
+/// 时钟在 Windows 上的粒度只有毫秒级，同一 tag 的两条用例可能拿到同一路径
+/// 并互相看到对方的夹具；序号保证并发下也互不干扰。
+static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
 fn temp_dir(tag: &str) -> PathBuf {
+    let seq = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "modtriage_e2e_{}_{}_{}",
         tag,
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
+        seq
     ));
     std::fs::create_dir_all(&dir).expect("创建临时目录失败");
     dir
@@ -172,6 +178,54 @@ fn fabric_声明客户端环境判为仅客户端() {
     assert_eq!(requirement, SideRequirement::DisplayOnly);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 没有目标 ID 的复合依赖不能占用 `mod_id`，也不能在预检里静默消失。
+#[test]
+fn 无法识别的依赖目标只作为原始声明待核对() {
+    use triage_core::{
+        dependency::{VersionRequirement, profile_rescue_dependencies},
+        preflight::{PreflightKind, preflight},
+    };
+
+    let dir = temp_dir("quilt_unresolved_target");
+    const COMPOSITE: &str = r#"{"unless":"server_alt"}"#;
+    let raw = format!(
+        r#"{{"schema_version":1,"quilt_loader":{{"group":"org.example","id":"host","version":"1.0.0","depends":[{COMPOSITE}]}},"minecraft":{{"environment":"dedicated_server"}}}}"#
+    );
+    let jar = make_jar(&dir, "host.jar", &[("quilt.mod.json", &raw)]);
+    let profile = read_profile(&jar);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let [detail] = profile.dependency_details.as_slice() else {
+        panic!(
+            "复合依赖必须保留一条原始声明：{:?}",
+            profile.dependency_details
+        );
+    };
+    assert_eq!(detail.mod_id, "", "目标模组 ID 位置不得放中文说明");
+    assert_eq!(
+        detail.requirement,
+        VersionRequirement::Unknown(COMPOSITE.into()),
+        "原始声明必须完整保留"
+    );
+    assert_eq!(
+        profile_rescue_dependencies(&profile).count(),
+        0,
+        "无法识别的目标不能参与依赖救援"
+    );
+
+    let report = preflight(std::slice::from_ref(&profile));
+    let [finding] = report.findings.as_slice() else {
+        panic!("必须保留一条待核对项：{report:?}");
+    };
+    assert_eq!(finding.kind, PreflightKind::NeedsReview);
+    assert_eq!(finding.dependency_id, "");
+    assert!(finding.message.contains("原始声明"), "{}", finding.message);
+    assert_eq!(
+        finding.requirement,
+        Some(VersionRequirement::Unknown(COMPOSITE.into()))
+    );
 }
 
 #[test]
@@ -416,6 +470,56 @@ fn 旧版_mcmod_info_识别为_forge() {
     assert_eq!(meta.mod_id, "oldmod");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 旧forge包裹格式保留主身份和预检所需的次级身份() {
+    use triage_core::preflight::{PreflightKind, preflight};
+
+    let dir = temp_dir("legacy-wrapper");
+    let jar = make_jar(
+        &dir,
+        "展示文件名.jar",
+        &[(
+            "mcmod.info",
+            r#"{"modListVersion":"2","modList":[{"modid":"oldmod","name":"旧版模组","version":"1.0"},{"modid":"secondary","version":"2.0"}]}"#,
+        )],
+    );
+    let parsed = read_jar(&jar, &default_probes()).unwrap();
+    assert_eq!(parsed.metadata.loader, triage_core::Loader::Forge);
+    assert_eq!(parsed.metadata.mod_id, "oldmod");
+    assert_eq!(parsed.metadata.display_name, "旧版模组");
+    assert_eq!(parsed.metadata.version, "1.0");
+    assert_eq!(parsed.metadata.bundled_mods.len(), 1);
+    assert_eq!(parsed.metadata.bundled_mods[0].mod_id, "secondary");
+    assert_eq!(parsed.metadata.bundled_mods[0].version, "2.0");
+    assert_eq!(parsed.metadata.origin.as_deref(), Some("mcmod.info"));
+
+    let consumer = make_jar(
+        &dir,
+        "consumer.jar",
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "consumer"
+version = "1.0"
+
+[[dependencies.consumer]]
+modId = "secondary"
+versionRange = "[2.0,3.0)"
+mandatory = true
+side = "BOTH"
+"#,
+        )],
+    );
+    let consumer = read_profile(&consumer);
+    let missing = preflight(std::slice::from_ref(&consumer));
+    assert_eq!(missing.findings.len(), 1);
+    assert_eq!(missing.findings[0].kind, PreflightKind::MissingRequired);
+    assert_eq!(missing.findings[0].dependency_id, "secondary");
+    assert_eq!(preflight(&[consumer, read_profile(&jar)]).findings, []);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { BuildWorkspace } from "./BuildWorkspace";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Badge, Button, Checkbox, IconButton, Input, Radio, Slider, Switch, Textarea } from "./ui";
+import { Badge, Button, Checkbox, IconButton, Input, Radio, SliderField, Switch, Textarea } from "./ui";
 
 afterEach(() => {
   cleanup();
@@ -37,13 +37,13 @@ describe("卡片式按钮", () => {
       <Switch checked onChange={vi.fn()} label="来源开关" />
       <Checkbox checked onChange={vi.fn()} label="复制模组" />
       <Radio checked onChange={vi.fn()} label="当前方案" />
-      <Slider value={30} min={0} max={100} onChange={vi.fn()} />
+      <SliderField label="轨道数值" value={30} min={0} max={100} onChange={vi.fn()} />
       <Badge tone="danger" dot>失败</Badge>
     </>);
     expect(screen.getByRole("switch", { name: "来源开关" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("checkbox", { name: "复制模组" }).getAttribute("aria-checked")).toBe("true");
     expect((screen.getByRole("radio", { name: "当前方案" }) as HTMLInputElement).checked).toBe(true);
-    expect(screen.getByRole("slider").getAttribute("aria-valuenow")).toBe("30");
+    expect(screen.getByRole("slider", { name: "轨道数值" }).getAttribute("aria-valuenow")).toBe("30");
     expect(screen.getByRole("textbox", { name: "搜索输入" }).className).toContain("focus:border-brand-solid");
     expect(screen.getByRole("textbox", { name: "普通输入" }).className).toContain("var(--color-brand-solid)");
     expect(screen.getByRole("textbox", { name: "多行输入" }).className).toContain("var(--color-brand-solid)");
@@ -58,6 +58,14 @@ describe("卡片式按钮", () => {
     render(<><Button disabled onClick={onClick}>不可用</Button><IconButton label="关闭" icon={<span>×</span>} /></>);
     expect((screen.getByRole("button", { name: "不可用" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole("button", { name: "关闭" }).getAttribute("title")).toBe("关闭");
+  });
+
+  it("加载不误提交，禁用原因和既有说明同时可读", () => {
+    render(<form><span id="操作说明">仅处理副本</span><Button loading disabledReason="请稍候" aria-describedby="操作说明">生成</Button></form>);
+    const 按钮 = screen.getByRole("button", { name: "生成", description: "仅处理副本 请稍候" }) as HTMLButtonElement;
+    expect(按钮.disabled).toBe(true);
+    expect(按钮.type).toBe("button");
+    expect(按钮.getAttribute("aria-busy")).toBe("true");
   });
 
   it.each([
@@ -105,12 +113,6 @@ describe("卡片式按钮", () => {
     expect(css).toContain('[aria-pressed="true"]');
     expect(css).toMatch(/\[aria-current="step"\]\)\s*\{\s*background-color: var\(--control-active\);\s*border-block-end-color: var\(--control-focus-edge\);/);
     expect(css).not.toContain("--control-indicator");
-  });
-
-  it("侧栏外观入口常态透明且保留悬停反馈", () => {
-    const css = readFileSync("src/styles.css", "utf8");
-    expect(css).toMatch(/\.appearance-shortcut\s*\{\s*background-color:\s*transparent;/);
-    expect(css).toMatch(/\.appearance-shortcut:not\(:disabled\):hover\s*\{\s*background-color:\s*var\(--color-faint-strong\);/);
   });
 
   it("默认不为所有按钮铺色，按操作语义提供悬停、焦点与选中反馈", () => {

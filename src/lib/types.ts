@@ -9,20 +9,12 @@
  * 所以 JSON 字段与这里的字段名逐字对应。
  */
 
-import { t } from "../i18n";
-
 /* ───────────────────────── 基础枚举 ───────────────────────── */
 
-/** 模组加载器 */
 /**
  * 模组加载器。
  *
- * ⚠ `"neo-forge"` 是**带连字符**的，不是 `"neoforge"`。
- * 后端 `Loader` 枚举标了 `#[serde(rename_all = "kebab-case")]`，
- * `NeoForge` 序列化出来就是 `"neo-forge"`。写成 `"neoforge"` 的话，
- * `LOADER_LABEL["neo-forge"]` 会是 `undefined`，调用 `.()` 直接抛
- * `TypeError: LOADER_LABEL[profile.loader] is not a function`，
- * 整个界面白屏——而且只有在扫描到 NeoForge 模组时才触发。
+ * `"neo-forge"` 带连字符，与 Rust 枚举的 kebab-case 序列化值一致。
  */
 export type Loader = "fabric" | "quilt" | "forge" | "neo-forge" | "unknown";
 
@@ -100,7 +92,7 @@ export interface ModProfile {
   overridden: boolean;
   /** 完整内容摘要，用于精确文件作用域；旧快照可缺省。 */
   file_sha256?: string | null;
-  dependency_details?: unknown[];
+  dependency_details?: DependencyDetail[];
   bundled_mods?: { mod_id: string; version: string }[];
   /**
    * 本模组对外提供的别名。
@@ -160,6 +152,8 @@ export interface TaskState {
   stage: string;
   /** 0–100。null 表示当前阶段无法估算（例如等外部进程） */
   percent: number | null;
+  /** 存在时，数值只描述这一个可计量阶段，而非整体任务。 */
+  progressLabel?: string;
   /** 正在处理的对象（文件名、站点名） */
   current: string | null;
   /** 失败原因。只在 status 为 failed 时有意义 */
@@ -215,13 +209,8 @@ export interface ProgressPayload {
   stage: ScanStage;
 }
 
-/**
- * 单条结果就绪事件。
- *
- * 扫描过程中每判定完一个模组就推一条，让结果表能逐行填充，
- * 用户不必等全部跑完才看到东西。
- */
-export interface ScanRowEvent {
+/** 实时扫描批事件中的一条档案；索引可能不连续。 */
+export interface ScanRow {
   run_id: number;
   index: number;
   total: number;
@@ -280,6 +269,10 @@ export interface CacheInfo {
    * 而是「读不到」。旧后端没有该字段，缺省表示内存缓存正常。
    */
   memory_error?: string | null;
+  /** 磁盘缓存持续降级时的可行动状态。 */
+  cache_warning?: { stage: string; detail: string; at: string } | null;
+  /** 磁盘占用统计失败时的原因；此时 bytes/entries 不代表空缓存。 */
+  disk_usage_error?: string | null;
   /** 当前 TTL，秒 */
   ttl_secs: number;
 }
@@ -294,6 +287,13 @@ export type Material = "frosted" | "liquid";
 
 /** 背景图的铺排方式 */
 export type BackgroundFit = "cover" | "contain" | "tile" | "stretch";
+export type WallpaperPosition = "center" | "top" | "bottom" | "left" | "right";
+export type PaletteMode = "auto" | "skin" | "custom";
+
+export interface WallpaperAppearance {
+  position: WallpaperPosition;
+  content_opacity: number;
+}
 
 /** 自定义壁纸；卡片材质参数仅保留旧配置兼容。 */
 export interface BackgroundConfig {
@@ -364,6 +364,9 @@ export interface UiConfig {
   /** 旧配置兼容字段，固定为 false。 */
   lightweight: boolean;
   background: BackgroundConfig;
+  wallpaper_appearance?: WallpaperAppearance;
+  palette_mode?: PaletteMode;
+  custom_palette_hex?: string | null;
   /** 首次引导是否已完成 */
   first_run_done: boolean;
   /**
@@ -525,7 +528,7 @@ export interface ServerPropertiesDefaults {
 
 /** 生成服务端配置 */
 export interface ServerBuildConfig {
-  /** 优先镜像下载有官方摘要的服务端资源，失败回官方；缺省开启。 */
+  /** 仅对具有可信官方强摘要的资源优先使用镜像，失败回官方；缺省开启。 */
   installer_mirror?: boolean;
   jvm: JvmConfig;
   properties: ServerPropertiesDefaults;
@@ -575,6 +578,7 @@ export interface SourceView {
   label: string;
   enabled: boolean;
   order: number;
+  scan_order?: number | null;
   note: string;
   default_enabled: boolean;
   local: boolean;
@@ -583,6 +587,8 @@ export interface SourceView {
   proxy_may_be_needed: boolean;
   may_require_verification: boolean;
   concurrency: number;
+  concurrency_min: number;
+  concurrency_max: number;
 }
 
 export interface ConfigView {
@@ -608,21 +614,6 @@ export interface UpdateCheck {
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
-/** 分类复制仅提交来源和覆盖授权，目标由后端决定。 */
-export interface OutputRequest {
-  mods_dir: string;
-  overwrite: boolean;
-}
-
-/** 预览/落地只传核对所需的档案投影，避免整份 ModProfile 经 IPC 重传。 */
-export interface RequestedProfile {
-  id: string;
-  file_name: string;
-  file_size: number;
-  file_sha256: string | null;
-  verdict: { requirement: SideRequirement };
-}
-
 /** 单个待复制项 */
 export interface CopyItem {
   file_name: string;
@@ -630,16 +621,6 @@ export interface CopyItem {
   from: string;
   to: string;
   requirement: SideRequirement;
-}
-
-/** 落地预览 */
-export interface OutputPreview {
-  items: CopyItem[];
-  total_bytes: number;
-  /** 目标已存在同名文件的数量 */
-  conflicts: number;
-  /** 目标目录路径，供界面展示 */
-  targets: { root: string; server: string; client: string; optional: string; pending: string };
 }
 
 /** 落地结果 */
@@ -685,13 +666,11 @@ export interface ClientInstance {
   loader_version: string | null;
   game_version: string | null;
   /** mods 目录里的 jar 数量 */
-  mods_count: number;
+  mods_count: number | null;
   /** 需要 Java 主版本 */
   required_java: number | null;
   dirs: CopyableDir[];
   loader_capabilities: {
-    recognized: boolean;
-    can_classify: boolean;
     auto_install: "supported" | "unsupported-quilt" | "unknown-loader";
   };
   warnings: string[];
@@ -888,13 +867,35 @@ export interface LaunchRepairView {
   log_path: string | null;
 }
 
+export type DependencyVersionRequirement =
+  | { kind: "any" }
+  | { kind: "all" | "any-of"; value: string[] }
+  | { kind: "unknown"; value: string };
+
+/**
+ * 一条依赖声明，与 Rust 的 `DependencyDetail` 同形。
+ *
+ * `mod_id` 的契约是「目标模组 ID」：目标无法识别时它是空串，原始声明放在
+ * `requirement.value` 里，由预检作为「需要人工核对的原始声明」呈现——
+ * 不要往这个字段塞说明文字。
+ */
+export interface DependencyDetail {
+  mod_id: string;
+  owner_mod_id?: string | null;
+  relation: "required" | "recommended" | "suggested" | "breaks" | "conflicts" | "unknown";
+  requirement: DependencyVersionRequirement;
+  dialect: "fabric" | "maven" | "quilt" | "unknown";
+  side?: string | null;
+}
+
 export interface DependencyPreflightFinding {
   kind: string;
   severity: "error" | "warning" | "unknown";
+  is_platform?: boolean;
   mod_id: string;
   file_name: string;
   dependency_id: string;
-  required_version: string | null;
+  required_version: DependencyVersionRequirement | null;
   actual_version: string | null;
   message: string;
 }
@@ -904,6 +905,11 @@ export interface DependencyPreflightReport {
   token: string;
   checked_mods: number;
   findings: DependencyPreflightFinding[];
+}
+
+export interface InstallNetworkCheck {
+  loader_version: string;
+  artifact_url: string;
 }
 
 export interface PackImportProgress {
@@ -956,83 +962,6 @@ export interface SelfCheckItem {
 export interface SelfCheckReport {
   items: SelfCheckItem[];
   all_ok: boolean;
-}
-
-/* ───────────────────────── 展示用元数据 ───────────────────────── */
-
-/**
- * 分类的展示配置。
- *
- * `label` 与 `advice` 做成函数而不是字符串：它们要经过 `t()` 取文案，
- * 而 `t()` 必须在运行时调用（将来切语言时才拿得到当前语言包的值）。
- * 写成属性会让语言在模块加载时就被固化，换语言不生效。
- *
- * `tone` 与 `dot` 是纯样式，与语言无关，保持字符串。
- */
-export const SIDE_META: Record<
-  SideRequirement,
-  { label: () => string; advice: () => string; tone: string; dot: string; badge: "keep" | "drop" | "neutral" | "unsure" }
-> = {
-  "both-sides": {
-    label: () => t("side.both"),
-    advice: () => t("side.bothAdvice"),
-    badge: "keep",
-    tone: "text-keep",
-    dot: "bg-keep",
-  },
-  "display-only": {
-    label: () => t("side.client"),
-    advice: () => t("side.clientAdvice"),
-    badge: "drop",
-    tone: "text-drop",
-    dot: "bg-drop",
-  },
-  "server-optional": {
-    label: () => t("side.optional"),
-    advice: () => t("side.optionalAdvice"),
-    badge: "neutral",
-    tone: "text-ink-muted",
-    dot: "bg-ink-faint",
-  },
-  unresolved: {
-    badge: "unsure",
-    label: () => t("side.unresolved"),
-    advice: () => t("side.unresolvedAdvice"),
-    tone: "text-unsure",
-    dot: "bg-unsure",
-  },
-};
-
-export const CONFIDENCE_META: Record<
-  Confidence,
-  { label: () => string; tone: string }
-> = {
-  certain: { label: () => t("conf.certain"), tone: "text-keep" },
-  verified: { label: () => t("conf.verified"), tone: "text-keep" },
-  curated: { label: () => t("conf.curated"), tone: "text-unsure" },
-  probable: { label: () => t("conf.probable"), tone: "text-unsure" },
-  hint: { label: () => t("conf.hint"), tone: "text-ink-faint" },
-};
-
-/**
- * 加载器显示名。
- *
- * 键必须与后端 `Loader` 的序列化值逐字一致（kebab-case）。
- * 取不到时回退到「未知」，而不是让 `undefined()` 把整个界面打白——
- * 后端将来加了新的加载器而这里忘了补，至少还能看到结果。
- */
-export const LOADER_LABEL: Record<Loader, () => string> = {
-  fabric: () => "Fabric",
-  quilt: () => "Quilt",
-  forge: () => "Forge",
-  "neo-forge": () => "NeoForge",
-  unknown: () => t("loader.unknown"),
-};
-
-/** 安全取加载器名称：未知值不抛错。 */
-export function loaderLabel(loader: string): string {
-  const fn = LOADER_LABEL[loader as Loader];
-  return typeof fn === "function" ? fn() : t("loader.unknown");
 }
 
 /** 是否需要在界面上标红提示人工介入 */

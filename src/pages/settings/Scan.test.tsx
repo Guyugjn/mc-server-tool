@@ -5,6 +5,7 @@ import { ScanSettings } from "./Scan";
 import { clearConfigSaveError, useApp } from "../../store/app";
 import * as api from "../../lib/bridge";
 import { idleTask, type Config } from "../../lib/types";
+import { t } from "../../i18n";
 
 vi.mock("../../lib/bridge", async (original) => ({
   ...(await original<typeof import("../../lib/bridge")>()),
@@ -33,13 +34,24 @@ beforeEach(() => {
   vi.mocked(api.saveConfig).mockReset().mockResolvedValue(undefined);
   clearConfigSaveError();
   vi.mocked(api.clearQueryCache).mockResolvedValue({ memory_entries: 2, disk_files: 3, disk_bytes: 1024, disk_entries: 120 });
-  useApp.setState({ config: config(3 * 86400), scanTask: idleTask(), configError: null, patchConfig: vi.fn(async (update) => {
+  useApp.setState({ config: config(3 * 86400), sources: [], scanTask: idleTask(), configError: null, patchConfig: vi.fn(async (update) => {
     const next = structuredClone(useApp.getState().config!);
     update(next);
     useApp.setState({ config: next });
   }), notify: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); useApp.setState(originalActions); });
+
+it("联网顺序由后端目录提供，而不是沿用用户的旧排序或固定文字", async () => {
+  const source = { label: "本地名单", id: "builtin", local: true, enabled: true, order: 4, note: "", default_enabled: true, verdict_priority: "curated" as const, proxy_may_be_needed: false, may_require_verification: false, concurrency: 1, concurrency_min: 1, concurrency_max: 12 };
+  useApp.setState({ sources: [
+    { ...source, scan_order: null },
+    { ...source, id: "second", label: "后查来源", local: false, order: 1, scan_order: 1 },
+    { ...source, id: "first", label: "先查来源", local: false, order: 9, scan_order: 0 },
+  ] });
+  await act(async () => { render(<ScanSettings />); });
+  expect(screen.getByText("本地 → 先查来源 → 后查来源")).toBeTruthy();
+});
 
 describe("COR-BD03F：缓存时长精确显示", () => {
   it.each([30, 7])("后端返回 %d 天时准确选中，渲染不写盘", async (selected) => {
@@ -107,11 +119,11 @@ describe("COR-BD03F：缓存时长精确显示", () => {
 });
 
 describe("扫描设置离散选项的可读状态", () => {
-  it.each(["fast", "full"] as const)("旧模式 %s 统一显示固定来源顺序且不改写配置", async (scan_mode) => {
+  it.each(["fast", "full"] as const)("旧模式 %s 不冒用固定来源文字且不改写配置", async (scan_mode) => {
     useApp.setState({ config: { ...config(259200), scan_mode } });
     await act(async () => { render(<ScanSettings />); });
     expect(screen.getByRole("heading", { name: "分类查询顺序" })).toBeTruthy();
-    expect(screen.getByText("本地 → 麦块 → Modrinth → MC 百科 → CurseForge")).toBeTruthy();
+    expect(screen.getByText("本地优先；联网顺序由桌面端提供。")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "完整核对" })).toBeNull();
     expect(useApp.getState().patchConfig).not.toHaveBeenCalled();
   });
@@ -218,6 +230,33 @@ describe("缓存清理结果", () => {
     await waitFor(() => expect(screen.getByText("磁盘缓存文件删除失败")).toBeTruthy());
     expect(useApp.getState().notify.success).not.toHaveBeenCalled();
   });
+
+  it("打开清理确认后如果扫描启动，不能提交；取消时不调用清理", async () => {
+    await act(async () => { render(<ScanSettings />); });
+    fireEvent.click(screen.getByRole("button", { name: t("scan.cache.clear") }));
+    const 取消 = screen.getByRole("button", { name: t("common.cancel") });
+    expect(document.activeElement).toBe(取消);
+    await act(async () => { useApp.setState({ scanTask: { ...idleTask(), status: "running" } }); });
+    const 确认 = screen.getByRole<HTMLButtonElement>("button", { name: t("scan.cache.clearConfirmYes") });
+    expect(确认.disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toBe(t("scan.cache.busy"));
+    fireEvent.click(确认);
+    expect(api.clearQueryCache).not.toHaveBeenCalled();
+    await act(async () => { useApp.setState({ scanTask: idleTask() }); });
+    fireEvent.keyDown(取消, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: t("scan.cache.clear") }));
+    expect(api.clearQueryCache).not.toHaveBeenCalled();
+  });
+
+  it("缓存统计错误可以重试且不调用清空缓存", async () => {
+    vi.mocked(api.cacheInfo).mockRejectedValueOnce(new Error("缓存信息暂不可读"));
+    await act(async () => { render(<ScanSettings />); });
+    expect(screen.getByRole("alert").textContent).toContain("缓存信息暂不可读");
+    fireEvent.click(screen.getByRole("button", { name: t("common.retry") }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(api.cacheInfo).toHaveBeenCalledTimes(2);
+    expect(api.clearQueryCache).not.toHaveBeenCalled();
+  });
 });
 
 describe("REL-E0346：内存缓存不可用时给出原因", () => {
@@ -240,6 +279,24 @@ describe("REL-E0346：内存缓存不可用时给出原因", () => {
     expect(screen.queryByText(/客户端不可用/)).toBeNull();
     expect(screen.getByText("（暂无缓存文件）")).toBeTruthy();
   });
+});
+
+it("磁盘统计失败仍显示持久化降级，刷新成功后移除告警", async () => {
+  const base = { dir: "D:/缓存", entries: 0, bytes: 0, memory_entries: 2, ttl_secs: 259200 };
+  vi.mocked(api.cacheInfo).mockResolvedValueOnce({
+    ...base,
+    disk_usage_error: "无法读取磁盘占用",
+    cache_warning: { stage: "写入磁盘缓存", detail: "磁盘缓存写入失败，已暂用内存缓存。", at: "2026-12-09T01:00:00Z" },
+  }).mockResolvedValueOnce({ ...base, entries: 1, bytes: 1024, disk_usage_error: null, cache_warning: null });
+  await act(async () => { render(<ScanSettings />); });
+  expect(screen.getByRole("status").textContent).toContain("已暂用内存缓存");
+  expect(screen.getByRole("alert").textContent).toContain("无法读取磁盘占用");
+  expect(screen.queryByText(t("scan.cache.empty"))).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: t("scan.cache.refresh") }));
+  await waitFor(() => expect(screen.getByText(/1 个缓存文件/)).toBeTruthy());
+  expect(screen.queryByText(/已暂用内存缓存/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(api.clearQueryCache).not.toHaveBeenCalled();
 });
 
 it("分开报告磁盘文件数量和清空的库内记录", async () => {

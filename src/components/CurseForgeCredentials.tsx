@@ -125,7 +125,19 @@ export function CurseForgeCredentials() {
         <p role="status" aria-live="polite" className="text-meta text-ink-muted">
           {!IN_TAURI ? t("src.credential.desktopOnly") : reading ? t("src.credential.reading") : !storageSupported ? t("src.credential.unsupported") : configured === null ? t("src.credential.readFailed") : configured ? t("src.credential.configured") : t("src.credential.missing")}
         </p>
-        {legacyPresent && <Callout tone="warning">{t("src.credential.legacyNotice")}</Callout>}
+        {legacyPresent && (
+          <Callout tone="warning">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{t("src.credential.legacyNotice")}</span>
+              <Button
+                disabled={!IN_TAURI || busyOperation}
+                onClick={() => void remove()}
+              >
+                {operation === "remove" ? t("src.credential.legacyRemoving") : t("src.credential.legacyRemove")}
+              </Button>
+            </div>
+          </Callout>
+        )}
         <div className="space-y-1.5">
           <label id={labelId} htmlFor={inputId} className="text-meta font-medium">{t("src.credential.label")}</label>
           <Input

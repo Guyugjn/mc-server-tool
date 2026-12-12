@@ -21,6 +21,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ResultsTable, DetailPanel } from "./ResultsTable";
+import { t } from "../i18n";
 import { useApp } from "../store/app";
 import type { ModProfile, ScanResult } from "../lib/types";
 
@@ -103,6 +104,20 @@ const RESULT: ScanResult = {
   directory: "D:/整合包/mods",
 };
 
+it("分类结果不在每行重复摆放快捷按钮，扫描警告按需展开", () => {
+  useApp.setState({ result: { ...RESULT, warnings: ["结果保存警告", "发现无法读取的子项"] }, scanning: false });
+  render(<ResultsTable compactEmpty />);
+  expect(screen.getByText("Just Enough Items")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("table.action.copyName", { name: "Just Enough Items" }) })).toBeNull();
+  expect(screen.queryByRole("button", { name: t("table.action.searchMcmod", { name: "Just Enough Items" }) })).toBeNull();
+  expect(screen.getAllByRole("status").some((item) => item.textContent === "结果保存警告")).toBe(true);
+  const 警告 = screen.getByText(t("results.scanWarnings", { count: 1 }));
+  expect(警告.closest("details")?.open).toBe(false);
+  fireEvent.click(警告);
+  expect(警告.closest("details")?.open).toBe(true);
+  expect(screen.getByText("发现无法读取的子项")).toBeTruthy();
+});
+
 beforeEach(() => {
   // store 是模块级单例：每个用例都从一份确定的状态开始，
   // 否则上一个用例留下的筛选/搜索会串到下一个
@@ -126,7 +141,7 @@ afterEach(() => {
 
 it("分类标签及搜索可叠加筛选，工具栏不显示重复的可见数量区", () => {
   const { container } = render(<ResultsTable />);
-  const search = screen.getByRole("textbox", { name: "搜索文件名、模组 ID 或判定依据" });
+  const search = screen.getByRole("textbox", { name: t("table.searchPlaceholder") });
   const client = screen.getByRole("tab", { name: /仅客户端/ });
   const expectNoCount = () => {
     expect(container.querySelector(".results-visible-count")).toBeNull();
@@ -539,9 +554,7 @@ describe("搜索：清除按钮", () => {
   it("有输入时出现清除按钮，点击后清空并保持焦点在输入框", async () => {
     render(<ResultsTable />);
 
-    const input = (await screen.findByPlaceholderText(
-      /搜索文件名/,
-    )) as HTMLInputElement;
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: t("table.searchPlaceholder") });
 
     await act(async () => {
       fireEvent.change(input, { target: { value: "jei" } });
@@ -554,9 +567,6 @@ describe("搜索：清除按钮", () => {
     });
 
     expect(useApp.getState().search).toBe("");
-    // 焦点回收发生在下一帧
-    await waitFor(() => {
-      expect(document.activeElement).toBe(input);
-    });
+    expect(document.activeElement).toBe(input);
   });
 });

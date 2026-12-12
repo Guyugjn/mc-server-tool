@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Profiler } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../i18n";
 import { useApp } from "../store/app";
 import { ClassifyLogPanel } from "./ClassifyLogPanel";
+import { WorkspaceHost } from "./WorkspaceHost";
+import { ClassifyLogBuffer } from "../store/classify-log";
 import type { ClassifyLogEntry } from "../lib/bridge";
 
 vi.mock("../lib/bridge", () => ({
@@ -35,6 +38,7 @@ const entry = (
 beforeEach(() => {
   useApp.setState({
     classifyLog: [],
+    classifyLogProblems: 0,
     classifyLogDropped: 0,
     classifyLogDroppedAtLeast: false,
     exportClassifyLog: vi.fn(async () => ({ directory: "D:/报告", files: ["D:/报告/分类日志.txt"], failures: [] })),
@@ -84,13 +88,13 @@ describe("分类日志面板", () => {
     const start = entry(0, "info", "读取到描述符 fabric.mod.json", { elapsed_ms: 1_000 });
     const miss = entry(1, "warn", "试过「星光」，搜索没有命中", { elapsed_ms: 200 });
     const failure = entry(2, "error", "来源连接失败", { elapsed_ms: 500 });
-    useApp.setState({ classifyLog: [start, miss] });
+    useApp.setState({ classifyLog: [start, miss], classifyLogProblems: 1 });
     render(<ClassifyLogPanel />);
 
     const messages = () => screen.getAllByRole("listitem").map((item) => item.lastElementChild?.textContent);
     expect(screen.getByRole("button", { name: "全部（2）", pressed: true })).toBeTruthy();
     expect(messages()).toEqual([miss.message, start.message]);
-    act(() => useApp.setState({ classifyLog: [start, miss, failure] }));
+    act(() => useApp.setState({ classifyLog: [start, miss, failure], classifyLogProblems: 2 }));
     expect(messages()).toEqual([failure.message, miss.message, start.message]);
     expect(useApp.getState().classifyLog).toEqual([start, miss, failure]);
 
@@ -98,6 +102,26 @@ describe("分类日志面板", () => {
     expect(messages()).toEqual([failure.message, miss.message]);
     fireEvent.click(screen.getByRole("button", { name: "全部（3）", pressed: false }));
     expect(messages()).toEqual([failure.message, miss.message, start.message]);
+  });
+
+  it("500 行窗口增量刷新只读取新增行的展示内容，旧行仍可交互和更新", () => {
+    const reads = vi.fn();
+    const rows = Array.from({ length: 500 }, (_, seq) => {
+      const row = entry(seq, "info", `消息 ${seq}`);
+      Object.defineProperty(row, "elapsed_ms", { get: () => { reads(seq); return seq * 100; } });
+      return row;
+    });
+    useApp.setState({ classifyLog: rows });
+    render(<ClassifyLogPanel />);
+    expect(reads).toHaveBeenCalledTimes(500);
+    reads.mockClear();
+    const appended = entry(500, "warn", "追加");
+    act(() => useApp.setState({ classifyLog: [...rows, appended] }));
+    expect(reads).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("listitem")).toHaveLength(500);
+    expect(screen.getAllByRole("listitem")[0]?.textContent).toContain("追加");
+    act(() => useApp.setState({ classifyLog: [...rows.slice(0, 499), entry(499, "error", "补齐后的消息"), appended] }));
+    expect(screen.getByText("补齐后的消息")).toBeTruthy();
   });
 
   it("按模组名筛选，且同时匹配文件名与正文", () => {
@@ -167,14 +191,22 @@ describe("分类日志面板", () => {
     useApp.setState({ classifyLog: [entry(0, "warn", "来源名单未匹配")] });
     render(<ClassifyLogPanel />);
     const submit = screen.getByRole("button", { name: t("log.export") });
+    const options = screen.getByText(t("log.exportOptions")).closest("details")!;
+    expect(options.open).toBe(false);
     await act(async () => { fireEvent.click(submit); });
     expect(useApp.getState().exportClassifyLog).toHaveBeenLastCalledWith("share", 1);
+    fireEvent.click(options.querySelector("summary")!);
+    expect(options.open).toBe(true);
     const diagnostic = screen.getByRole("checkbox", { name: t("log.exportDiagnostic") });
     fireEvent.click(diagnostic);
+    expect(options.querySelector("summary")?.textContent).toBe(t("log.exportDiagnostic"));
     await act(async () => { fireEvent.click(submit); });
     expect(useApp.getState().exportClassifyLog).toHaveBeenLastCalledWith("diagnostic", 1);
     expect(open).not.toHaveBeenCalled();
     expect(diagnostic.getAttribute("aria-checked")).toBe("false");
+    fireEvent.keyDown(diagnostic, { key: "Escape" });
+    expect(options.open).toBe(false);
+    expect(document.activeElement).toBe(options.querySelector("summary"));
   });
 
   it("部分完成显示已落盘文件和失败原因却不标成功", async () => {
@@ -199,5 +231,46 @@ describe("分类日志面板", () => {
     });
     render(<ClassifyLogPanel />);
     expect(screen.getByText(/更早的 12 条/)).toBeTruthy();
+  });
+
+  it("隐藏后 100 次后台发布不提交面板更新，恢复时保留草稿并读取最新日志与计数", () => {
+    const buffer = new ClassifyLogBuffer();
+    for (let seq = 0; seq < 15_000; seq += 1) buffer.add(entry(seq, "info", `原始 ${seq}`));
+    useApp.setState(buffer.snapshot());
+    const 提交 = vi.fn();
+    const 视图 = (active: boolean) => <WorkspaceHost active={active}>
+      <Profiler id="分类日志" onRender={提交}><ClassifyLogPanel standalone /></Profiler>
+    </WorkspaceHost>;
+    const { rerender } = render(视图(true));
+    const 搜索 = screen.getByRole<HTMLInputElement>("textbox", { name: t("log.searchPlaceholder") });
+    const 滚动 = screen.getByRole("region", { name: t("log.entries") });
+    fireEvent.change(搜索, { target: { value: "匹配" } });
+    fireEvent.click(screen.getByRole("button", { name: t("log.focus") }));
+    滚动.scrollTop = 80;
+    rerender(视图(false));
+    提交.mockClear();
+    for (let offset = 1; offset <= 100; offset += 1) {
+      act(() => {
+        buffer.add(entry(15_000 + offset, offset % 2 ? "info" : "warn", `匹配 ${offset}`));
+        useApp.setState(buffer.snapshot());
+      });
+    }
+    expect(提交).not.toHaveBeenCalled();
+    act(() => {
+      buffer.merge([entry(15_000, "error", "匹配 补齐")], 2);
+      useApp.setState(buffer.snapshot());
+    });
+    expect(提交).not.toHaveBeenCalled();
+    rerender(视图(true));
+    expect(提交).toHaveBeenCalled();
+    expect(screen.getByRole("region", { name: t("log.entries") })).toBe(滚动);
+    expect(滚动.scrollTop).toBe(80);
+    expect(screen.getByRole("textbox", { name: t("log.searchPlaceholder") })).toBe(搜索);
+    expect(搜索.value).toBe("匹配");
+    expect(screen.getByRole("button", { name: t("log.focus"), pressed: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "只看问题（51）" })).toBeTruthy();
+    const rows = screen.getAllByRole("listitem");
+    expect(rows[0]?.textContent).toContain("匹配 100");
+    expect(rows.at(-1)?.textContent).toContain("匹配 补齐");
   });
 });

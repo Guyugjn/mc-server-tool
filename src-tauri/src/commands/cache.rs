@@ -17,10 +17,14 @@ pub struct CacheInfo {
     pub bytes: u64,
     /// 磁盘上的已知缓存文件数
     pub entries: u64,
+    /// 统计失败时 `bytes` 与 `entries` 不代表真实值；其余健康信息仍有效。
+    pub disk_usage_error: Option<&'static str>,
     /// 当前内存缓存条目数，与磁盘文件数分别展示。
     pub memory_entries: usize,
     /// 内存缓存不可用时的原因；有值时 `memory_entries` 的 0 不代表缓存为空。
     pub memory_error: Option<String>,
+    /// 查询缓存当前无法持久化的原因；恢复后清除。
+    pub cache_warning: Option<crate::InitFailure>,
     /// 当前 TTL，秒
     pub ttl_secs: u64,
 }
@@ -39,28 +43,36 @@ pub(super) const CACHE_TTL_MAX_DAYS: u64 = 90;
 /// 用户想看「现在占了多少」不该被别的事情挡住。
 #[tauri::command]
 pub async fn cache_info(state: State<'_, AppState>) -> Result<CacheInfo, String> {
+    Ok(cache_info_snapshot(&state).await)
+}
+
+async fn cache_info_snapshot(state: &AppState) -> CacheInfo {
     let dir = state.cache_dir();
     let ttl_secs = state.config().cache_ttl_secs;
 
     // 遍历目录可能上万条，放阻塞线程池，别占 tokio 的 worker。
-    let (bytes, entries) = tokio::task::spawn_blocking(move || measure_dir(&dir))
-        .await
-        .map_err(|e| format!("统计缓存占用时出错：{e}"))?
-        .map_err(|e| format!("无法读取磁盘缓存占用：{e}"))?;
+    let (bytes, entries, disk_usage_error) =
+        match tokio::task::spawn_blocking(move || measure_dir(&dir)).await {
+            Ok(Ok((bytes, entries))) => (bytes, entries, None),
+            _ => (0, 0, Some("无法读取磁盘缓存占用。请检查缓存目录及其权限。")),
+        };
 
     let (memory_entries, memory_error) = match state.http() {
         Ok(http) => (http.cache().len().await, None),
         Err(error) => (0, Some(error)),
     };
 
-    Ok(CacheInfo {
+    let (_, cache_warning) = state.query_cache_status();
+    CacheInfo {
         dir: state.cache_dir().display().to_string(),
         bytes,
         entries,
+        disk_usage_error,
         memory_entries,
         memory_error,
+        cache_warning,
         ttl_secs,
-    })
+    }
 }
 
 /// 合并查询缓存所有者的摘要和独立判定记忆的空间占用。
@@ -208,6 +220,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[tokio::test]
+    async fn 磁盘占用不可读仍公开内存和持久化状态且恢复后清除告警() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::config_test_state(root.path());
+        let dir = state.cache_dir();
+        state.retry_http_init().unwrap();
+        let http = state.http().unwrap();
+        std::fs::write(&dir, "暂非目录").unwrap();
+        let key = CacheKey::new("夹具", "键");
+        http.cache().put(key.clone(), "内存值".into()).await;
+
+        let degraded = cache_info_snapshot(&state).await;
+        assert!(degraded.disk_usage_error.is_some());
+        assert_eq!(degraded.cache_warning.unwrap().stage, "准备缓存目录");
+        assert!(degraded.memory_error.is_none());
+        assert_eq!(degraded.memory_entries, 1);
+
+        std::fs::remove_file(&dir).unwrap();
+        http.cache().put(key, "磁盘值".into()).await;
+        let recovered = cache_info_snapshot(&state).await;
+        assert!(recovered.cache_warning.is_none());
+        assert!(recovered.disk_usage_error.is_none());
+        assert_eq!(recovered.entries, 1);
+        assert_eq!(recovered.memory_entries, 1);
     }
 
     #[tokio::test]

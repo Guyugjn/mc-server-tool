@@ -28,6 +28,11 @@ pub use copyspec::{CopySpec, defaults as default_copy_specs};
 /// 内置客户端名单在设置、扫描和证据中的来源标识。
 pub const BUILTIN_CLIENT_LIST_SOURCE_ID: &str = "builtin-client-list";
 
+/// 单个联网来源可配置的并发下限，不是进程的全局在途下限。
+pub const MIN_SOURCE_CONCURRENCY: usize = 1;
+/// 单个联网来源可配置的并发上限，不是进程的全局在途上限。
+pub const MAX_SOURCE_CONCURRENCY: usize = 12;
+
 /// 一个数据源的配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
@@ -52,21 +57,22 @@ impl SourceConfig {
         }
     }
 
-    /// 返回有效并发上限；全局请求上限为 12。
+    /// 返回有效的单来源并发上限；全局限制由网络层独立执行。
     pub fn effective_concurrency(&self) -> usize {
         self.concurrency
             .unwrap_or_else(|| default_source_concurrency(&self.id))
-            .clamp(1, 12)
+            .clamp(MIN_SOURCE_CONCURRENCY, MAX_SOURCE_CONCURRENCY)
     }
 }
 
 /// 老配置和尚未设置的来源使用的并发上限。
 pub fn default_source_concurrency(id: &str) -> usize {
-    match id {
+    let configured = match id {
         "minekuai" => 3,
         "modrinth" => 4,
-        _ => 1,
-    }
+        _ => MIN_SOURCE_CONCURRENCY,
+    };
+    configured.clamp(MIN_SOURCE_CONCURRENCY, MAX_SOURCE_CONCURRENCY)
 }
 
 /// 复筛策略。
@@ -434,6 +440,45 @@ fn clamp01(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// 壁纸在窗口中的对齐位置。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperPosition {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// 界面主色的来源。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaletteMode {
+    #[default]
+    Auto,
+    Skin,
+    Custom,
+}
+
+/// 壁纸与内容衬底的显示偏好。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperAppearance {
+    pub position: WallpaperPosition,
+    pub content_opacity: u8,
+}
+
+impl Default for WallpaperAppearance {
+    fn default() -> Self {
+        Self {
+            position: WallpaperPosition::Center,
+            content_opacity: 80,
+        }
+    }
+}
+
 /// 界面偏好。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +509,9 @@ pub struct UiConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<SurfaceStyle>,
     pub background: BackgroundConfig,
+    pub wallpaper_appearance: WallpaperAppearance,
+    pub palette_mode: PaletteMode,
+    pub custom_palette_hex: Option<String>,
     /// 首次引导是否已完成。完成后不再自动弹出
     pub first_run_done: bool,
     /// 是否允许把文件夹拖进窗口来选目录。
@@ -496,6 +544,15 @@ impl UiConfig {
         self.lightweight = false;
         self.surface = None;
         self.background.normalize_appearance();
+        self.wallpaper_appearance.content_opacity =
+            self.wallpaper_appearance.content_opacity.clamp(70, 100);
+        if self.custom_palette_hex.as_ref().is_some_and(|hex| {
+            hex.len() != 7
+                || !hex.starts_with('#')
+                || !hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        }) {
+            self.custom_palette_hex = None;
+        }
     }
 
     /// 程序内直接构造的缩放值也必须位于有效区间。
@@ -550,6 +607,9 @@ impl Default for UiConfig {
             // 新配置不写旧字段
             surface: None,
             background: BackgroundConfig::default(),
+            wallpaper_appearance: WallpaperAppearance::default(),
+            palette_mode: PaletteMode::default(),
+            custom_palette_hex: None,
             first_run_done: false,
             // 拖放默认开启：这是「选目录」最省事的方式
             allow_drag_drop: true,
@@ -781,6 +841,9 @@ pub enum ScanMode {
     Full,
 }
 
+/// 本程序可读写的最新配置格式版本；不接受更高版本。
+pub const CONFIG_FORMAT_VERSION: u32 = 2;
+
 /// 应用的全部配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -802,6 +865,7 @@ pub struct Config {
     /// 查询键包含版本，版本变化后不复用旧版本的结果。
     pub cache_ttl_secs: u64,
 
+    #[serde(deserialize_with = "read_config_ui")]
     pub ui: UiConfig,
     pub paths: PathConfig,
     pub scan: ScanConfig,
@@ -813,6 +877,31 @@ pub struct Config {
     /// 更早的平面开关只用于反序列化迁移，不再输出。
     #[serde(skip_serializing)]
     pub use_client_list: Option<bool>,
+}
+
+fn read_config_ui<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<UiConfig, D::Error> {
+    #[derive(Deserialize)]
+    struct UiWithExplicitSkin {
+        #[serde(default, deserialize_with = "read_explicit_skin")]
+        skin: Option<Skin>,
+        #[serde(flatten)]
+        ui: UiConfig,
+    }
+
+    let UiWithExplicitSkin { skin, mut ui } = UiWithExplicitSkin::deserialize(reader)?;
+    // 区分旧配置缺项和用户明确选纸白；只在界面配置子对象内记录存在性。
+    ui.skin = skin.unwrap_or(match ui.theme {
+        Theme::Light => Skin::Paper,
+        Theme::Dark => Skin::Graphite,
+    });
+    Ok(ui)
+}
+
+fn read_explicit_skin<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<Skin>, D::Error> {
+    // 缺项才取默认；显式 null 或未知标识仍报解码错误。
+    Skin::deserialize(reader).map(Some)
 }
 
 /// 内置客户端名单的配置。
@@ -843,7 +932,7 @@ impl Default for Config {
         let mut sources = default_network_sources();
         sources.push(SourceConfig::new(BUILTIN_CLIENT_LIST_SOURCE_ID, true, 5));
         Self {
-            version: 2,
+            version: CONFIG_FORMAT_VERSION,
             sources,
             recheck: RecheckConfig::default(),
             output: OutputConfig::default(),
@@ -948,46 +1037,19 @@ impl Config {
     }
 }
 
-/// 当前时刻的 ISO 8601 字符串。
-///
-/// 不引入 chrono 这类依赖，只用标准库算——格式固定为
-/// `YYYY-MM-DDTHH:MM:SSZ`，足够覆写记录排序与展示。
+/// 当前时刻的 ISO 8601 字符串，固定使用 UTC 和秒精度。
 pub fn now_iso8601() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
-/// Unix 秒 → 公历年月日时分秒（UTC）。
-///
-/// 用的是 Howard Hinnant 的 civil_from_days 算法：只用整数运算，
-/// 没有查表也没有循环，1970 到 9999 年都对。
-fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (h, mi, s) = (
-        (rem / 3600) as u32,
-        ((rem % 3600) / 60) as u32,
-        (rem % 60) as u32,
-    );
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-
-    (y, m, d, h, mi, s)
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(error) => {
+            let d = error.duration();
+            let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0));
+            i64::try_from(secs).map_or(i64::MIN, |secs| -secs)
+        }
+    };
+    triage_core::time::format_utc(secs)
 }
 
 /// 配置读写。
@@ -996,6 +1058,24 @@ pub struct ConfigStore {
     load_failure: std::sync::Mutex<Option<String>>,
     observed_existing: std::sync::atomic::AtomicBool,
     revision: std::sync::Mutex<ConfigRevision>,
+}
+
+/// 出厂重置的备份凭条，绑定产生它的配置存储及原件字节版本。
+pub struct ConfigResetBackup<'store> {
+    store: &'store ConfigStore,
+    revision: ConfigRevision,
+    path: Option<PathBuf>,
+}
+
+impl ConfigResetBackup<'_> {
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 仅当当前原件仍对应本次备份时，提交新配置。
+    pub fn commit(self, config: &Config) -> Result<(), ConfigError> {
+        self.store.commit_reset(self.revision, config)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1104,6 +1184,9 @@ impl ConfigStore {
             }
         };
         match serde_json::from_str::<Config>(&text) {
+            Ok(cfg) if cfg.version > CONFIG_FORMAT_VERSION => {
+                Err(self.unsupported_version(u64::from(cfg.version)))
+            }
             Ok(mut cfg) => {
                 // ⚠ 读进来之后立刻迁移旧材质字段。
                 //
@@ -1114,13 +1197,6 @@ impl ConfigStore {
                 migrate_surface(&mut cfg.ui);
                 cfg.normalize_client_list_source();
                 cfg.ui.scale_percent = cfg.ui.effective_scale_percent();
-                let has_skin = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|value| value.get("ui")?.get("skin").cloned())
-                    .is_some();
-                if !has_skin && cfg.ui.theme == Theme::Dark {
-                    cfg.ui.skin = Skin::Graphite;
-                }
                 cfg.ui.theme = if cfg.ui.skin.is_light() {
                     Theme::Light
                 } else {
@@ -1128,29 +1204,66 @@ impl ConfigStore {
                 };
                 Ok((cfg, config_revision(text.as_bytes())))
             }
-            Err(source) => Err(ConfigLoadError::Parse {
-                path: self.path.clone(),
-                source,
-            }),
+            Err(source) => {
+                // 新版可能也改了已知字段的类型；仅失败时再读版本，跳过其余值。
+                #[derive(Deserialize)]
+                struct VersionHeader {
+                    version: u64,
+                }
+                if let Ok(header) = serde_json::from_str::<VersionHeader>(&text)
+                    && header.version > u64::from(CONFIG_FORMAT_VERSION)
+                {
+                    return Err(self.unsupported_version(header.version));
+                }
+                Err(ConfigLoadError::Parse {
+                    path: self.path.clone(),
+                    source,
+                })
+            }
         }
     }
 
-    /// 明确重置前独占复制原件；备份失败不删除或移动原件。
-    pub fn backup_before_reset(&self) -> Result<Option<PathBuf>, ConfigError> {
-        use std::io::Write;
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && self.load_failure().is_none()
-                    && !self
-                        .observed_existing
-                        .load(std::sync::atomic::Ordering::Relaxed) =>
+    fn unsupported_version(&self, found: u64) -> ConfigLoadError {
+        ConfigLoadError::UnsupportedVersion {
+            path: self.path.clone(),
+            found,
+            supported: CONFIG_FORMAT_VERSION,
+        }
+    }
+
+    /// 在配置写锁内备份原件或确认首次缺失；备份失败不删除或移动原件。
+    pub fn backup_before_reset(&self) -> Result<ConfigResetBackup<'_>, ConfigError> {
+        let _writer = self.lock_writer()?;
+        let (revision, path) = if let Some(bytes) = self.read_reset_original()? {
+            (config_revision(&bytes), Some(self.backup_bytes(&bytes)?))
+        } else {
+            if self.load_failure().is_some()
+                || self
+                    .observed_existing
+                    .load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Ok(None);
+                return Err(ConfigError::ConcurrentChange);
             }
-            Err(error) => return Err(ConfigError::Io(error)),
+            (ConfigRevision::Missing, None)
         };
+        Ok(ConfigResetBackup {
+            store: self,
+            revision,
+            path,
+        })
+    }
+
+    fn read_reset_original(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(std::fs::read(&self.path)?)),
+            Ok(_) => Err(std::io::Error::other("配置原件不是普通文件").into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn backup_bytes(&self, bytes: &[u8]) -> Result<PathBuf, ConfigError> {
+        use std::io::Write;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1166,12 +1279,12 @@ impl ConfigStore {
                 .open(&backup)
             {
                 Ok(mut file) => {
-                    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                         drop(file);
                         let _ = std::fs::remove_file(&backup);
                         return Err(ConfigError::Io(error));
                     }
-                    return Ok(Some(backup));
+                    return Ok(backup);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(ConfigError::Io(error)),
@@ -1181,21 +1294,6 @@ impl ConfigStore {
             std::io::ErrorKind::AlreadyExists,
             "无法创建独占配置备份",
         )))
-    }
-
-    /// 兼容入口：明确备份并移除原路径后，解除故障写入保护。
-    /// 完整出厂重置应使用 `commit_reset_after_backup`，仅在默认配置落盘成功后解除保护。
-    pub fn allow_reset_after_backup(&self) {
-        *self
-            .revision
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ConfigRevision::Unobserved;
-        self.observed_existing
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        *self
-            .load_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 保存配置。
@@ -1227,13 +1325,19 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// 原件已备份且其余重置清理成功后，安全替换配置；失败保留原件与故障保护。
-    pub fn commit_reset_after_backup(&self, config: &Config) -> Result<(), ConfigError> {
+    fn commit_reset(&self, backed_up: ConfigRevision, config: &Config) -> Result<(), ConfigError> {
         let mut revision = self
             .revision
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _writer = self.lock_writer()?;
+        let on_disk = self
+            .read_reset_original()?
+            .as_deref()
+            .map_or(ConfigRevision::Missing, config_revision);
+        if backed_up != on_disk {
+            return Err(ConfigError::ConcurrentChange);
+        }
         *revision = self.write_config(config)?;
         *self
             .load_failure
@@ -1282,6 +1386,12 @@ impl ConfigStore {
 
     fn write_config(&self, config: &Config) -> Result<ConfigRevision, ConfigError> {
         use std::io::Write;
+        if config.version > CONFIG_FORMAT_VERSION {
+            return Err(ConfigError::UnsupportedVersion {
+                found: config.version,
+                supported: CONFIG_FORMAT_VERSION,
+            });
+        }
         let mut normalized = config.clone();
         normalized.ui.normalize_appearance();
         normalized.normalize_client_list_source();
@@ -1311,6 +1421,12 @@ pub enum ConfigLoadError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("已有配置 {} 使用版本 {found}，本程序最高支持版本 {supported}；原件已保留，请使用支持该版本的程序、换回兼容配置后重试，或确认备份原件并恢复出厂设置", path.display())]
+    UnsupportedVersion {
+        path: PathBuf,
+        found: u64,
+        supported: u32,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1318,7 +1434,10 @@ pub enum ConfigError {
     #[error("配置加载故障尚未解决，禁止覆盖原件：{0}")]
     LoadBlocked(String),
 
-    #[error("同一数据目录的另一个窗口正在保存设置，等待片刻后重试")]
+    #[error("禁止保存配置版本 {found}：本程序最高支持版本 {supported}")]
+    UnsupportedVersion { found: u32, supported: u32 },
+
+    #[error("同一数据目录的另一个窗口正在写入配置或备份配置，等待片刻后重试")]
     WriterBusy,
 
     #[error("配置已被其他窗口或程序更新，本次未覆盖；请重启以读取最新设置后重试")]
@@ -1600,6 +1719,191 @@ mod tests {
     }
 
     #[test]
+    fn 备份后另一存储提交新配置则重置拒绝覆盖() {
+        let dir = tempfile::tempdir().unwrap();
+        let resetter = ConfigStore::default_location(dir.path());
+        let writer = ConfigStore::default_location(dir.path());
+        let mut config = Config::default();
+        config.scan.concurrency = 7;
+        resetter.save(&config).unwrap();
+        let original = std::fs::read(resetter.path()).unwrap();
+
+        let backup = resetter.backup_before_reset().unwrap();
+        let backup_path = backup.path().unwrap().to_path_buf();
+        config = writer.try_load().unwrap();
+        config.scan.concurrency = 8;
+        writer.save(&config).unwrap();
+        let newer = std::fs::read(writer.path()).unwrap();
+
+        assert!(matches!(
+            backup.commit(&Config::default()),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert_eq!(std::fs::read(resetter.path()).unwrap(), newer);
+        assert_eq!(writer.try_load().unwrap().scan.concurrency, 8);
+        assert_eq!(std::fs::read(backup_path).unwrap(), original);
+    }
+
+    #[test]
+    fn 首次缺失备份只能在原件仍缺失时提交() {
+        let dir = tempfile::tempdir().unwrap();
+        let resetter = ConfigStore::default_location(dir.path());
+        let writer = ConfigStore::default_location(dir.path());
+        let mut config = writer.try_load().unwrap();
+        let backup = resetter.backup_before_reset().unwrap();
+        assert!(backup.path().is_none());
+        config.scan.concurrency = 8;
+        writer.save(&config).unwrap();
+        assert!(matches!(
+            backup.commit(&Config::default()),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert_eq!(writer.try_load().unwrap().scan.concurrency, 8);
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = ConfigStore::default_location(empty_dir.path());
+        let backup = empty.backup_before_reset().unwrap();
+        assert!(backup.path().is_none());
+        backup.commit(&Config::default()).unwrap();
+        assert_eq!(empty.try_load().unwrap().version, Config::default().version);
+    }
+
+    #[test]
+    fn 重置凭条只在持有跨进程写锁时允许备份或提交() {
+        let dir = tempfile::tempdir().unwrap();
+        let resetter = ConfigStore::default_location(dir.path());
+        let writer = ConfigStore::default_location(dir.path());
+        let locked = writer.lock_writer().unwrap();
+        assert!(matches!(
+            resetter.backup_before_reset(),
+            Err(ConfigError::WriterBusy)
+        ));
+        drop(locked);
+        let backup = resetter.backup_before_reset().unwrap();
+        let locked = writer.lock_writer().unwrap();
+        assert!(matches!(
+            backup.commit(&Config::default()),
+            Err(ConfigError::WriterBusy)
+        ));
+        drop(locked);
+        assert!(!resetter.path().exists());
+    }
+
+    #[test]
+    fn 损坏原件的字节变化阻止旧凭条提交而新备份可以重置() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::default_location(dir.path());
+        std::fs::write(store.path(), b"\xfffirst").unwrap();
+        assert!(store.try_load().is_err());
+        let backup = store.backup_before_reset().unwrap();
+        assert_eq!(std::fs::read(backup.path().unwrap()).unwrap(), b"\xfffirst");
+        std::fs::write(store.path(), b"\xffsecond").unwrap();
+        assert!(matches!(
+            backup.commit(&Config::default()),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert!(store.load_failure().is_some());
+        assert_eq!(std::fs::read(store.path()).unwrap(), b"\xffsecond");
+
+        let backup = store.backup_before_reset().unwrap();
+        let path = backup.path().unwrap().to_path_buf();
+        backup.commit(&Config::default()).unwrap();
+        assert!(store.load_failure().is_none());
+        assert_eq!(std::fs::read(path).unwrap(), b"\xffsecond");
+    }
+
+    #[test]
+    fn 更高版本保留原件且兼容配置可以显式重新加载() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::default_location(temp.path());
+        let future = u64::from(CONFIG_FORMAT_VERSION) + 1;
+        for (version, ui) in [
+            (future, r#"{"skin":"paper"}"#),
+            (future, r#"{"skin":{"新版格式":true}}"#),
+            (u64::from(u32::MAX) + 1, r#"{"skin":"paper"}"#),
+        ] {
+            let original = format!(
+                "{{\n  \"ui\": {ui},\n  \"新版专用\": [1,2],\n  \"version\": {version}\n}}\n"
+            );
+            std::fs::write(store.path(), &original).unwrap();
+            assert!(matches!(
+                store.try_load(),
+                Err(ConfigLoadError::UnsupportedVersion { found, supported, .. })
+                    if found == version && supported == CONFIG_FORMAT_VERSION
+            ));
+            assert!(store.load_failure().is_some());
+            let temporary = store.load();
+            assert_eq!(temporary.enabled_sources(), Vec::<String>::new());
+            assert!(matches!(
+                store.save(&temporary),
+                Err(ConfigError::LoadBlocked(_))
+            ));
+            assert_eq!(std::fs::read(store.path()).unwrap(), original.as_bytes());
+        }
+
+        let compatible = br#"{"version":1,"ui":{"theme":"dark"},"scan":{"concurrency":7}}"#;
+        std::fs::write(store.path(), compatible).unwrap();
+        assert!(store.save(&Config::default()).is_err());
+        let mut loaded = store.try_load().unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.ui.skin, Skin::Graphite);
+        assert_eq!(loaded.scan.concurrency, 7);
+        assert_eq!(std::fs::read(store.path()).unwrap(), compatible);
+        assert!(store.load_failure().is_none());
+        loaded.scan.concurrency = 8;
+        store.save(&loaded).unwrap();
+        assert_eq!(store.try_load().unwrap().scan.concurrency, 8);
+    }
+
+    #[test]
+    fn 保存复核拒绝磁盘上的超前配置且显式重置备份精确字节() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::default_location(temp.path());
+        let original = format!(
+            r#"{{ "version": {}, "新字段": {{ "示例": "保留" }} }}"#,
+            CONFIG_FORMAT_VERSION + 1
+        );
+        let stale = store.try_load().unwrap();
+        std::fs::write(store.path(), &original).unwrap();
+        assert!(matches!(
+            store.save(&stale),
+            Err(ConfigError::LoadBlocked(_))
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), original.as_bytes());
+        let backup = store.backup_before_reset().unwrap();
+        let backup_path = backup.path().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(store.path()).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(&backup_path).unwrap(), original.as_bytes());
+        backup.commit(&Config::default()).unwrap();
+        assert!(store.load_failure().is_none());
+        assert_eq!(store.try_load().unwrap().version, CONFIG_FORMAT_VERSION);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn 普通保存和显式重置都不写出程序无法读的版本() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::default_location(temp.path());
+        store.save(&Config::default()).unwrap();
+        let original = std::fs::read(store.path()).unwrap();
+        let future = Config {
+            version: CONFIG_FORMAT_VERSION + 1,
+            ..Config::default()
+        };
+        assert!(matches!(
+            store.save(&future),
+            Err(ConfigError::UnsupportedVersion { .. })
+        ));
+        let backup = store.backup_before_reset().unwrap();
+        assert!(matches!(
+            backup.commit(&future),
+            Err(ConfigError::UnsupportedVersion { .. })
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), original);
+        assert!(store.load_failure().is_none());
+    }
+
+    #[test]
     fn 损坏配置不得静默覆盖且禁用所有来源() {
         let dir = 回归目录("损坏配置");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1617,8 +1921,8 @@ mod tests {
         assert!(store.save(&cfg).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(!path.with_extension("json.tmp").exists());
-        let backup = store.backup_before_reset().unwrap().unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        let backup = store.backup_before_reset().unwrap();
+        assert_eq!(std::fs::read(backup.path().unwrap()).unwrap(), original);
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let mut restored = Config::default();
         restored
@@ -1647,30 +1951,34 @@ mod tests {
     }
 
     #[test]
-    fn 已读取配置随后缺失不能变成首次启动_明确备份重置才可覆盖() {
+    fn 已备份原件随后缺失不能当作首次启动或允许旧凭条提交() {
         let dir = 回归目录("配置消失与重置");
         let store = ConfigStore::default_location(&dir);
         let mut original = Config::default();
         original.scan.concurrency = 9;
         store.save(&original).unwrap();
-        let backup = store.backup_before_reset().unwrap().unwrap();
+        let backup = store.backup_before_reset().unwrap();
+        let backup_path = backup.path().unwrap().to_path_buf();
         std::fs::remove_file(store.path()).unwrap();
         assert!(store.try_load().is_err());
         assert!(store.save(&Config::default()).is_err());
         assert_eq!(
-            serde_json::from_slice::<Config>(&std::fs::read(&backup).unwrap())
+            serde_json::from_slice::<Config>(&std::fs::read(&backup_path).unwrap())
                 .unwrap()
                 .scan
                 .concurrency,
             9
         );
-        store.allow_reset_after_backup();
-        store.save(&Config::default()).unwrap();
-        assert_eq!(
-            store.try_load().unwrap().scan.concurrency,
-            Config::default().scan.concurrency
-        );
-        assert!(backup.is_file());
+        assert!(matches!(
+            backup.commit(&Config::default()),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert!(matches!(
+            store.backup_before_reset(),
+            Err(ConfigError::ConcurrentChange)
+        ));
+        assert!(!store.path().exists());
+        assert!(backup_path.is_file());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1882,6 +2190,13 @@ mod tests {
         assert!(!cfg.ui.background.enabled);
         assert!(cfg.ui.background.file.is_none());
         assert_eq!(cfg.ui.background.fit, BackgroundFit::Cover);
+        assert!(matches!(
+            cfg.ui.wallpaper_appearance.position,
+            WallpaperPosition::Center
+        ));
+        assert_eq!(cfg.ui.wallpaper_appearance.content_opacity, 80);
+        assert!(matches!(cfg.ui.palette_mode, PaletteMode::Auto));
+        assert!(cfg.ui.custom_palette_hex.is_none());
     }
 
     /// 默认外观：浅色主题 + 纸白皮肤 + 毛玻璃 + 开玻璃。
@@ -1932,6 +2247,10 @@ mod tests {
             blur: 0.2,
             ..Default::default()
         };
+        cfg.ui.wallpaper_appearance.position = WallpaperPosition::Top;
+        cfg.ui.wallpaper_appearance.content_opacity = 95;
+        cfg.ui.palette_mode = PaletteMode::Custom;
+        cfg.ui.custom_palette_hex = Some("#123ABC".into());
 
         let text = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
@@ -1943,6 +2262,13 @@ mod tests {
         assert!(back.ui.background.enabled);
         assert_eq!(back.ui.background.fit, BackgroundFit::Tile);
         assert!((back.ui.background.dim - 0.7).abs() < 1e-6);
+        assert!(matches!(
+            back.ui.wallpaper_appearance.position,
+            WallpaperPosition::Top
+        ));
+        assert_eq!(back.ui.wallpaper_appearance.content_opacity, 95);
+        assert!(matches!(back.ui.palette_mode, PaletteMode::Custom));
+        assert_eq!(back.ui.custom_palette_hex.as_deref(), Some("#123ABC"));
 
         // 序列化用的是 kebab-case，前端按这个值匹配
         let v: serde_json::Value = serde_json::to_value(&cfg).unwrap();
@@ -2024,6 +2350,11 @@ mod tests {
                 Skin::Graphite,
                 Theme::Dark,
             ),
+            (
+                r#"{"ui":{"skin":"paper","theme":"dark"}}"#,
+                Skin::Paper,
+                Theme::Light,
+            ),
             (r#"{"ui":{"theme":"dark"}}"#, Skin::Graphite, Theme::Dark),
             (r#"{"ui":{"theme":"light"}}"#, Skin::Paper, Theme::Light),
             ("{}", Skin::Paper, Theme::Light),
@@ -2039,6 +2370,24 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 无效显式皮肤不能冒充旧配置缺项() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::default_location(temp.path());
+        for text in [
+            r#"{"ui":{"theme":"dark","skin":null}}"#,
+            r#"{"ui":{"theme":"dark","skin":"未知"}}"#,
+            r#"{"ui":{"theme":"dark","skin":"paper","skin":"graphite"}}"#,
+        ] {
+            std::fs::write(store.path(), text).unwrap();
+            assert!(matches!(
+                store.try_load(),
+                Err(ConfigLoadError::Parse { .. })
+            ));
+            assert_eq!(std::fs::read(store.path()).unwrap(), text.as_bytes());
+        }
     }
 
     #[test]
@@ -2310,16 +2659,6 @@ mod tests {
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
-    }
-
-    #[test]
-    fn 纪元时间转换正确() {
-        // 1970-01-01T00:00:00Z
-        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
-        // 2000-01-01T00:00:00Z
-        assert_eq!(civil_from_unix(946_684_800), (2000, 1, 1, 0, 0, 0));
-        // 2024-02-29T12:34:56Z（闰日）
-        assert_eq!(civil_from_unix(1_709_210_096), (2024, 2, 29, 12, 34, 56));
     }
 
     #[test]

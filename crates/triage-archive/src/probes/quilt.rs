@@ -82,9 +82,11 @@ pub fn from_value(json: &serde_json::Value) -> RawMetadata {
     {
         for entry in depends {
             let Some(dep_id) = entry.get("id").and_then(|v| v.as_str()) else {
+                // 目标模组 ID 无法识别：不占用 `mod_id`（它的契约是「目标模组 ID」），
+                // 原文留在 `requirement` 里，由预检作为「需要核对的原始声明」呈现。
                 meta.dependency_details
                     .push(triage_core::dependency::DependencyDetail {
-                        mod_id: "（复杂依赖声明）".into(),
+                        mod_id: String::new(),
                         owner_mod_id: Some(meta.mod_id.clone()),
                         relation: triage_core::dependency::DependencyRelation::Unknown,
                         requirement: triage_core::dependency::VersionRequirement::Unknown(

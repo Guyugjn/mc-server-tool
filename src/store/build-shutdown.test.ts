@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { waitForBuildShutdown } from "./build-shutdown";
-import { useApp } from "../store/app";
+import { useApp } from "./app";
 
 const 原状态 = useApp.getState();
 afterEach(() => { vi.useRealTimers(); useApp.setState(原状态, true); });

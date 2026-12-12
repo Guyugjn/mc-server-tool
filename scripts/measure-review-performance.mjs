@@ -23,7 +23,7 @@ function measure(count, batched) {
   // 元数据、远程结论、复筛各一次；每轮末尾显式 flush，覆盖不足一批的尾部。
   for (let pass = 0; pass < 3; pass++) {
     for (let index = 0; index < count; index++) {
-      if (batch) batch.push(index, profiles[index]);
+      if (batch) batch.pushBatch([[index, profiles[index]]]);
       else {
         slots += live.length;
         copies++;
@@ -36,7 +36,7 @@ function measure(count, batched) {
   }
   batch?.dispose();
   const elapsed = performance.now() - start;
-  if (live.length !== count || live.some((profile, index) => profile !== profiles[index])) throw new Error("测量结果不完整");
+  if (live.length !== count || profiles.some((profile, index) => live[index] !== profile)) throw new Error("测量结果不完整");
   return { 毫秒: Number(elapsed.toFixed(3)), 发布次数: copies, 复制数组槽位: slots };
 }
 

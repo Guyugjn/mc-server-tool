@@ -33,7 +33,6 @@ fn 服务端元数据绑定版本_摘要_地址和完整大小() {
     )
     .unwrap();
     assert_eq!(result.url, url);
-    assert_eq!(result.mirror, format!("{BMCL}/v1/objects/{SHA}/server.jar"));
     assert_eq!(result.path, PathBuf::from("server.jar"));
     assert!(server_asset(body.as_bytes(), SHA, GAME, "server.jar".into()).is_err());
     for bad in [
@@ -126,12 +125,12 @@ fn 安装模板必须匹配官方固定规则_且只接收无条件的可下载�
         plan.libraries
             .first()
             .unwrap()
-            .mirror
+            .url
             .ends_with("neoforge-1-universal.jar")
     );
     assert!(
-        plan.libraries.iter().any(|lib| lib.mirror
-            == format!("{BMCL}/libraries/com/mojang/brigadier/1.0/brigadier-1.0.jar"))
+        plan.libraries.iter().any(|lib| lib.url
+            == format!("{MINECRAFT_LIBRARIES}com/mojang/brigadier/1.0/brigadier-1.0.jar"))
     );
     let plan = parsed(
         profile(None, vec![b], vec![json!({"sides":["client"]})]),
@@ -172,16 +171,44 @@ fn maven坐标路径及官方地址必须一致并拒绝穿越() {
         "org..test:a:1",
         "org.test:../a:1",
         "org.test:a:C:\\temp",
-        "org.test:a:1@zip",
+        "org.test:a:1@exe",
+        "org.test:a:1@zip@jar",
+        "org.test:a:1@../zip",
+        "org.test:a:1@ZIP",
         "org.test:CON:1",
         "org.test:a:1.",
         "org.test:a:1:%2e%2e",
         "org.test:a:1:..",
     ] {
-        assert_eq!(maven_jar(bad), None, "{bad}");
+        assert_eq!(maven_archive(bad), None, "{bad}");
     }
     let coordinate = "org.test:a:1.0";
-    let path = maven_jar(coordinate).unwrap();
+    let path = maven_archive(coordinate).unwrap();
+    assert_eq!(maven_archive("org.test:a:1.0@jar"), Some(path.clone()));
+    let neoform_coordinate = "net.neoforged:neoform:1.21.1-20240808.144430@zip";
+    let neoform_path =
+        "net/neoforged/neoform/1.21.1-20240808.144430/neoform-1.21.1-20240808.144430.zip";
+    assert_eq!(
+        maven_archive(neoform_coordinate).as_deref(),
+        Some(neoform_path)
+    );
+    let zip = artifact(
+        neoform_coordinate,
+        neoform_path,
+        NEOFORGE_LIBRARIES,
+        SHA,
+        1_683_830,
+    );
+    let plan = parsed(
+        profile(None, Vec::new(), Vec::new()),
+        version(vec![zip]),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.libraries[0].path,
+        Path::new("libraries").join(neoform_path)
+    );
     for (url, artifact_path, sha, size) in [
         ("http://maven.minecraftforge.net/", path.as_str(), SHA, 100),
         (
@@ -197,6 +224,42 @@ fn maven坐标路径及官方地址必须一致并拒绝穿越() {
         let lib = artifact(coordinate, artifact_path, url, sha, size);
         assert!(library_asset(serde_json::from_value(lib).unwrap(), &path).is_none());
     }
+}
+
+#[test]
+fn 未支持类型和超过总字节预算的条目不预取() {
+    let profile = || profile(None, Vec::new(), Vec::new());
+    let path = "net/neoforged/library/1/library-1.jar";
+    let valid = artifact(
+        "net.neoforged:library:1",
+        path,
+        NEOFORGE_LIBRARIES,
+        SHA,
+        100,
+    );
+    let unsupported = artifact(
+        "net.neoforged:other:1@exe",
+        path,
+        NEOFORGE_LIBRARIES,
+        SHA,
+        100,
+    );
+    let plan = parsed(profile(), version(vec![valid, unsupported]), |_| false).unwrap();
+    assert_eq!(plan.libraries.len(), 1);
+    let libraries = (0..10)
+        .map(|index| {
+            let name = format!("net.neoforged:library{index}:1");
+            artifact(
+                &name,
+                &maven_archive(&name).unwrap(),
+                NEOFORGE_LIBRARIES,
+                SHA,
+                64 * 1024 * 1024,
+            )
+        })
+        .collect();
+    let plan = parsed(profile(), version(libraries), |_| false).unwrap();
+    assert_eq!(plan.libraries.len(), 8);
 }
 
 #[test]

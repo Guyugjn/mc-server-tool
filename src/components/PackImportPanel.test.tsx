@@ -22,7 +22,7 @@ beforeEach(() => {
   vi.mocked(open).mockResolvedValue(null);
   useApp.setState({ importBusy: false, importTask: idleTask(), importResult: null, importError: null, importArchivePath: null,
     clientInstance: null, importInstance: { status: "idle" }, importCancelError: null, retryImportedInstance: 载入,
-    importPack: 导入, cancelPackImport: 停止, openPathSafe: 打开, scanning: false, building: false, applyTask: idleTask() });
+    importPack: 导入, cancelPackImport: 停止, openPathSafe: 打开, scanning: false, building: false });
 });
 afterEach(cleanup);
 
@@ -51,8 +51,8 @@ describe("整合包导入面板", () => {
     await act(async () => { 返回("D:/迟到.zip"); });
     expect(导入).not.toHaveBeenCalled();
   });
-  it.each(["扫描", "构建", "复制", "导入"]) ("%s中选择入口锁定", (任务) => {
-    useApp.setState({ scanning: 任务 === "扫描", building: 任务 === "构建", importBusy: 任务 === "导入", applyTask: { ...idleTask(), status: 任务 === "复制" ? "running" : "idle" } });
+  it.each(["扫描", "构建", "导入"]) ("%s中选择入口锁定", (任务) => {
+    useApp.setState({ scanning: 任务 === "扫描", building: 任务 === "构建", importBusy: 任务 === "导入" });
     render(<PackImportPanel />);
     expect((screen.getByRole("button", { name: t("packImport.choose") }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -65,6 +65,15 @@ describe("整合包导入面板", () => {
     await waitFor(() => expect(导入).toHaveBeenCalledWith("D:/包.zip"));
     fireEvent.click(screen.getByRole("button", { name: t("packImport.openWorkspace") }));
     expect(打开).toHaveBeenCalledWith("D:/隔离工作区");
+  });
+  it("不能重试的清单只提供重新选包入口", async () => {
+    useApp.setState({ importArchivePath: "D:/包.zip", importError: { message: "请选择另一份有效的整合包。", retryable: false, cancelled: false, workspace: null, completed: 0, total: 0, reused: 0 } });
+    vi.mocked(open).mockResolvedValue("D:/新包.zip");
+    render(<PackImportPanel />);
+    expect(screen.queryByRole("button", { name: t("packImport.retry") })).toBeNull();
+    expect(screen.getByText("请选择另一份有效的整合包。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("packImport.choose") }));
+    await waitFor(() => expect(导入).toHaveBeenCalledExactlyOnceWith("D:/新包.zip"));
   });
   it("运行状态显示导入进度，停止失败不禁用按钮", async () => {
     useApp.setState({ importBusy: true, importCancelError: "停止失败，请重试",
@@ -80,8 +89,8 @@ describe("整合包导入面板", () => {
     await waitFor(() => expect(停止).toHaveBeenCalledOnce());
   });
   it("复制任务的共享进度不使用扫描文案", () => {
-    render(<TaskBar title={t("task.applyTitle")} task={{ ...idleTask(), status: "running", done: 0, total: 4 }} />);
-    expect(screen.getByText(t("task.completedCount", { title: t("task.applyTitle"), done: 0, total: 4 }))).toBeTruthy();
+    render(<TaskBar title={t("packImport.title")} task={{ ...idleTask(), status: "running", done: 0, total: 4 }} />);
+    expect(screen.getByText(t("task.completedCount", { title: t("packImport.title"), done: 0, total: 4 }))).toBeTruthy();
     expect(screen.queryByText(/正在扫描/)).toBeNull();
   });
   it("已停止状态不伪报成功且保留重试入口", () => {

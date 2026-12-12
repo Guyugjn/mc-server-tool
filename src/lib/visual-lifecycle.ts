@@ -96,8 +96,18 @@ export function createAnimationPauseController(doc: Document) {
   };
 }
 
-/** 事件即时同步，并以一秒低频检查兜底无事件的原生隐藏；失焦本身绝不是暂停条件。 */
-export function startVisualLifecycle(options: { doc?: Document; getWindow?: () => Promise<WindowState>; onResume?: () => void }) {
+/**
+ * 事件即时同步，并以一秒低频检查兜底无事件的原生隐藏；失焦本身绝不是暂停条件。
+ *
+ * `queryState` 给调用方把「可见 + 最小化」合并成一次 IPC 的机会：默认回退到
+ * 窗口对象上的两个独立调用，行为不变，只是多一条 IPC。
+ */
+export function startVisualLifecycle(options: {
+  doc?: Document;
+  getWindow?: () => Promise<WindowState>;
+  queryState?: () => Promise<[visible: boolean, minimized: boolean]>;
+  onResume?: () => void;
+}) {
   const doc = options.doc ?? document;
   const animations = createAnimationPauseController(doc);
   let disposed = false;
@@ -134,7 +144,9 @@ export function startVisualLifecycle(options: { doc?: Document; getWindow?: () =
       do {
         recheckRequested = false;
         try {
-          const [visible, minimized] = await Promise.all([native.isVisible(), native.isMinimized()]);
+          const [visible, minimized] = options.queryState
+            ? await options.queryState()
+            : await Promise.all([native.isVisible(), native.isMinimized()]);
           if (disposed) return;
           lastQueryError = undefined;
           nativeHidden = !visible || minimized;

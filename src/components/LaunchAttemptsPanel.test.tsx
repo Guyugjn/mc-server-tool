@@ -54,4 +54,13 @@ describe("逐轮启动记录", () => {
     expect(screen.getByText("强制结束")).toBeTruthy();
     expect(screen.getByText("<script>不执行</script>")).toBeTruthy();
   });
+
+  it("没有游戏输出时只提供观察记录，不显示日志入口", () => {
+    const open = vi.fn();
+    render(<LaunchAttemptsPanel attempts={[attempt({ log_path: "", exit_code: null, termination_reason: "infrastructure-error", failure: "服务端目录不存在" })]} onOpenPath={open} />);
+    expect(screen.getByText("验证基础设施错误")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "打开本轮日志" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "打开观察记录" }));
+    expect(open).toHaveBeenCalledExactlyOnceWith("D:/输出/第一轮.json");
+  });
 });

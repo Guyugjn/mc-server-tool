@@ -4,6 +4,8 @@ mod batch;
 #[cfg(test)]
 use crate::file_identity;
 #[cfg(test)]
+mod test_fixture;
+#[cfg(test)]
 mod tests;
 mod transport;
 
@@ -13,11 +15,13 @@ use triage_core::{Confidence, Evidence, EvidenceKind, ModProfile, SideRequiremen
 use triage_net::{HttpClient, throttle::InflightTicket};
 
 use crate::{ProbeEndpoint, RemoteSource, inconclusive, inconclusive_kind};
+use transport::Fetched;
 
 const MIRROR_API: &str = "https://mod.mcimirror.top/modrinth/v2";
 const OFFICIAL_API: &str = "https://api.modrinth.com/v2";
 const SEARCH_PATH: &str = "/search";
 const SITE: &str = "modrinth";
+const DIRECT_PROJECT_ATTEMPTS: usize = 3;
 const SEARCH_ATTEMPTS: usize = 4;
 
 /// 同一逻辑来源的两个传输端点，不分别参与裁决。
@@ -236,13 +240,20 @@ impl ModrinthSource {
     ) -> Result<Option<Evidence>, Evidence> {
         let path = format!("/version_file/{hash}?algorithm=sha512");
         let fetched = self
-            .fetch::<Version, _>(http, &path, hash, ticket, |version| {
+            .fetch::<Version, _>(http, &path, hash, ticket, true, |version| {
                 version_matches(version, hash, profile) && version.environment.is_some()
             })
             .await?;
         let Some(fetched) = fetched else {
             return Ok(None);
         };
+        if !fetched.official {
+            return Ok(Some(fetched.attach(inconclusive(
+                SITE,
+                "Modrinth",
+                "镜像结果只作线索",
+            ))));
+        }
         if !version_matches(&fetched.data, hash, profile) {
             return Ok(Some(fetched.attach(inconclusive(
                 SITE,
@@ -250,11 +261,19 @@ impl ModrinthSource {
                 "哈希查询的版本、文件大小或加载器身份不一致，未采信侧别声明",
             ))));
         }
-        Ok(Some(fetched.attach(version_side_evidence(
+        let evidence = version_side_evidence(
             &fetched.data,
             profile.loader,
-            "已通过 SHA-512 核实文件身份",
-        ))))
+            "官方已通过 SHA-512 核实文件身份",
+        );
+        let mirror = fetched
+            .mirror
+            .as_ref()
+            .filter(|version| {
+                version.environment.is_some() && version_matches(version, hash, profile)
+            })
+            .and_then(version_requirement);
+        Ok(Some(fetched.attach(keep_uncontested(evidence, mirror))))
     }
 
     async fn after_hash_miss(
@@ -296,17 +315,22 @@ impl ModrinthSource {
             return vec![inconclusive(SITE, "Modrinth", "没有可用的查询词")];
         }
         let mut attempted = std::collections::BTreeSet::new();
-        for query in queries.iter().take(3) {
-            let slug = slugify(query);
-            if slug.is_empty() || !attempted.insert(slug.clone()) {
-                continue;
-            }
+        // 空路径和同一路径的不同写法不占直查预算，搜索词仍保留各自的原始写法。
+        let direct = queries
+            .iter()
+            .filter_map(|query| {
+                let slug = slugify(query);
+                (!slug.is_empty() && attempted.insert(slug.clone())).then_some((query, slug))
+            })
+            .take(DIRECT_PROJECT_ATTEMPTS);
+        for (query, slug) in direct {
             let fetched = self
                 .fetch::<Project, _>(
                     http,
                     &format!("/project/{slug}"),
                     &profile.version,
                     ticket,
+                    true,
                     |project| {
                         project.environment.is_some()
                             && identity_matches(project, query)
@@ -327,7 +351,7 @@ impl ModrinthSource {
                             &profile.mod_id,
                         ) =>
                 {
-                    return vec![project.attach(from_project(&project.data, query))];
+                    return vec![project_evidence(&project, query, profile)];
                 }
                 Ok(_) => (),
                 Err(evidence) => return vec![evidence],
@@ -374,7 +398,7 @@ impl ModrinthSource {
     ) -> SearchAttempt {
         let path = format!("{SEARCH_PATH}?query={}&limit=5", form_query(query));
         let response = match self
-            .fetch::<SearchResponse, _>(http, &path, &profile.version, ticket, |_| true)
+            .fetch::<SearchResponse, _>(http, &path, &profile.version, ticket, false, |_| true)
             .await
         {
             Ok(Some(response)) => response,
@@ -400,6 +424,7 @@ impl ModrinthSource {
                 &format!("/project/{}", modrinth_path_segment(&best.slug)),
                 &profile.version,
                 ticket,
+                true,
                 |project| {
                     project.slug == best.slug
                         && project.environment.is_some()
@@ -423,7 +448,7 @@ impl ModrinthSource {
                 "搜索结果与原始模组身份不一致，继续核查后续查询词",
             )));
         }
-        SearchAttempt::Found(detail.attach(from_project(&detail.data, query)))
+        SearchAttempt::Found(project_evidence(&detail, query, profile))
     }
 }
 
@@ -543,11 +568,7 @@ fn version_side_evidence(
     loader: triage_core::Loader,
     operation: &str,
 ) -> Evidence {
-    let requirement = environment_requirement(
-        version.environment,
-        version.server_side,
-        version.client_side,
-    );
+    let requirement = version_requirement(version);
     let evidence = side_evidence(
         requirement,
         format!(
@@ -567,6 +588,37 @@ fn version_side_evidence(
     } else {
         evidence
     }
+}
+
+fn version_requirement(version: &Version) -> Option<SideRequirement> {
+    environment_requirement(
+        version.environment,
+        version.server_side,
+        version.client_side,
+    )
+}
+
+fn keep_uncontested(evidence: Evidence, mirror: Option<SideRequirement>) -> Evidence {
+    if matches!((evidence.supports, mirror), (Some(official), Some(hint)) if official != hint) {
+        return inconclusive(SITE, "Modrinth", "镜像与官方的侧别声明不一致，保留待确认");
+    }
+    evidence
+}
+
+fn project_evidence(fetched: &Fetched<Project>, query: &str, profile: &ModProfile) -> Evidence {
+    if !fetched.official {
+        return fetched.attach(inconclusive(SITE, "Modrinth", "镜像项目结果只作线索"));
+    }
+    let mirror = fetched
+        .mirror
+        .as_ref()
+        .filter(|project| {
+            project.slug == fetched.data.slug
+                && identity_matches(project, query)
+                && project_matches_identity(project, &profile.display_name, &profile.mod_id)
+        })
+        .and_then(aggregate_requirement);
+    fetched.attach(keep_uncontested(from_project(&fetched.data, query), mirror))
 }
 
 fn side_evidence(

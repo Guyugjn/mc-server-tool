@@ -31,10 +31,14 @@ export function createScanRowBatch<T>(publish: (rows: ReadonlyMap<number, T>) =>
   }
 
   return {
-    push(index: number, profile: T) {
-      if (closed || !Number.isSafeInteger(index) || index < 0) return;
-      pending.set(index, profile);
-      events += 1;
+    pushBatch(rows: Iterable<readonly [number, T]>) {
+      if (closed) return;
+      for (const [index, profile] of rows) {
+        if (!Number.isSafeInteger(index) || index < 0) continue;
+        pending.set(index, profile);
+        events += 1;
+      }
+      if (events === 0) return;
       if (events >= SCAN_ROW_BATCH_LIMIT) flush();
       else if (timer === undefined) timer = setTimeout(flush, SCAN_ROW_BATCH_MS);
     },

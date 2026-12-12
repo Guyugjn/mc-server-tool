@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use archive::PreparedImport;
 #[cfg(test)]
 use model::ImportFormat;
-use model::{ImportState, ImportStatus, ProgressState};
+use model::{ImportError, ImportState, ImportStatus, ProgressState};
 use safety::Staging;
 
 /// 产品自有描述文件，只在所有文件完成校验后生成。
@@ -40,13 +40,14 @@ pub async fn import_pack(
 ) -> Result<ImportResult, ImportFailure> {
     let mut state = ProgressState::new(callbacks);
     state.emit(ImportPhase::Preparing, None);
-    let prepared = blocking({
+    let prepared = tokio::task::spawn_blocking({
         let path = PathBuf::from(&request.archive_path);
         let cancel = state.callbacks.cancel.clone();
         move || archive::prepare(&path, &*cancel)
     })
     .await
-    .map_err(|message| state.failure(message))?;
+    .map_err(|_| state.failure("整合包预检未能完成，请重试。"))?
+    .map_err(|error| state.failure(error))?;
     state.total = prepared.plan.files.len() + prepared.plan.overrides.len();
     state.emit(ImportPhase::Preparing, None);
     let source = prepared.plan.format.source_id();
@@ -55,10 +56,13 @@ pub async fn import_pack(
         .iter()
         .any(|item| item.id == source && item.enabled)
     {
-        return Err(state.failure(format!(
-            "{} 来源已关闭；未访问该来源，请在数据源设置中自行启用后重试。",
+        return Err(state.failure(ImportError::action_required(format!(
+            "{} 来源已关闭；未访问该来源。请在数据源设置中启用后重新选择整合包。",
             prepared.plan.format.label()
-        )));
+        ))));
+    }
+    if let Err(error) = preflight_metadata(&prepared) {
+        return Err(state.failure(error));
     }
     let workspace = blocking({
         let hash = prepared.archive_sha256.clone();
@@ -86,7 +90,7 @@ pub async fn import_pack(
         import_workspace(prepared, workspace, credentials, state).await
     })
     .await
-    .map_err(|_| fallback.failure("导入工作区任务未能正常完成".into()))?
+    .map_err(|_| fallback.failure("导入工作区任务未能正常完成"))?
 }
 
 struct AbortOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -155,7 +159,7 @@ async fn run_import(
     credentials: &ImportCredentials,
     state: &mut ProgressState,
     journal: &mut ProgressJournal,
-) -> Result<(), String> {
+) -> Result<(), ImportError> {
     state.check_cancel()?;
     journal.persist(state, ImportStatus::Running).await?;
     state.check_cancel()?;
@@ -192,7 +196,15 @@ async fn run_import(
     *journal = observed_journal;
     extraction?;
     state.emit(ImportPhase::Resolving, None);
-    let files = run_downloads(prepared, instance, credentials, state, journal).await?;
+    let files = run_downloads(
+        prepared,
+        instance,
+        credentials,
+        state,
+        journal,
+        tokio::time::Instant::now() + download::DOWNLOAD_BUDGET,
+    )
+    .await?;
     state.check_cancel()?;
     state.emit(ImportPhase::Verifying, None);
     blocking({
@@ -211,6 +223,7 @@ async fn run_import(
         }
     })
     .await
+    .map_err(ImportError::from)
 }
 
 async fn run_downloads(
@@ -219,10 +232,14 @@ async fn run_downloads(
     credentials: &ImportCredentials,
     state: &mut ProgressState,
     journal: &mut ProgressJournal,
-) -> Result<Vec<archive::DownloadFile>, String> {
+    download_deadline: tokio::time::Instant,
+) -> Result<Vec<archive::DownloadFile>, ImportError> {
+    preflight_metadata(prepared)?;
     let client = download::client()?;
     let callbacks = state.callbacks.clone();
-    let resolved = pipeline::run(
+    let budget = std::sync::Arc::new(download::MetadataBudget::new());
+    let mut admission = DownloadAdmission::new(prepared).map_err(ImportError::replace_archive)?;
+    let resolved = pipeline::run_metadata(
         prepared.plan.files.clone(),
         pipeline::MAX_IN_FLIGHT,
         callbacks.cancel.clone(),
@@ -230,19 +247,26 @@ async fn run_downloads(
             state.emit(ImportPhase::Resolving, Some(pending.path().to_owned()));
             let client = client.clone();
             let callbacks = callbacks.clone();
+            let budget = budget.clone();
             let credentials = ImportCredentials {
                 curseforge_api_key: credentials.curseforge_api_key.clone(),
             };
             async move {
-                let file = download::resolve(&client, &pending, &credentials, &callbacks).await?;
+                let file =
+                    download::resolve(&client, &pending, &credentials, &callbacks, &budget).await?;
                 Ok((pending, file))
             }
         },
-        |_| std::future::ready(Ok(())),
+        |(_, file)| {
+            std::future::ready(
+                admission
+                    .add(&file.path, file.size)
+                    .map_err(ImportError::replace_archive),
+            )
+        },
     )
     .await?;
     // 全部解析完成后统一准入，下载不与尚未确认的路径或容量预算竞跑。
-    validate_downloads(prepared, &resolved)?;
     state.check_cancel()?;
     state.emit(ImportPhase::Downloading, None);
     let staging = journal.staging.clone();
@@ -256,8 +280,15 @@ async fn run_downloads(
             let staging = staging.clone();
             let callbacks = callbacks.clone();
             async move {
-                let reused =
-                    download::obtain(&client, &instance, &staging, &file, &callbacks).await?;
+                let reused = download::obtain(
+                    &client,
+                    &instance,
+                    &staging,
+                    &file,
+                    &callbacks,
+                    download_deadline,
+                )
+                .await?;
                 Ok((file, reused))
             }
         },
@@ -275,40 +306,76 @@ async fn run_downloads(
     Ok(downloaded.into_iter().map(|(file, _)| file).collect())
 }
 
-fn validate_downloads(
-    prepared: &PreparedImport,
-    resolved: &[(archive::PendingFile, archive::DownloadFile)],
-) -> Result<(), String> {
-    let mut paths = std::collections::HashSet::new();
-    let mut total_bytes = 0_u64;
-    for (path, size) in prepared
-        .plan
-        .overrides
-        .iter()
-        .map(|file| (file.path.as_str(), file.size))
-        .chain(
-            resolved
-                .iter()
-                .map(|(_, file)| (file.path.as_str(), file.size)),
-        )
-    {
-        safety::relative(path)?;
-        if !paths.insert(path.to_lowercase()) {
-            return Err("整合包下载目标与其他文件发生冲突，未覆盖已导入内容".into());
-        }
-        total_bytes = total_bytes.checked_add(size).ok_or("导入总大小溢出")?;
-        if size > safety::MAX_FILE || total_bytes > safety::MAX_TOTAL {
-            return Err("导入文件总大小超过上限".into());
-        }
-    }
-    for path in &paths {
-        for (index, _) in path.match_indices('/') {
-            if paths.contains(&path[..index]) {
-                return Err("整合包存在文件与目录目标冲突，未覆盖已导入内容".into());
+fn preflight_metadata(prepared: &PreparedImport) -> Result<(), ImportError> {
+    use archive::PendingFile::Curseforge;
+    let mut requests = 0;
+    let mut projects = std::collections::HashSet::new();
+    for pending in &prepared.plan.files {
+        if let Curseforge { project_id, .. } = pending {
+            requests += 1;
+            if projects.insert(*project_id) {
+                requests += 1;
+            }
+            if requests > download::MAX_METADATA_REQUESTS {
+                return Err(ImportError::action_required(format!(
+                    "CurseForge 元数据请求超出单次导入预算（{} 次），请用官方客户端安装，再从本地实例继续",
+                    download::MAX_METADATA_REQUESTS
+                )));
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_downloads(
+    prepared: &PreparedImport,
+    resolved: &[(archive::PendingFile, archive::DownloadFile)],
+) -> Result<(), String> {
+    let mut admission = DownloadAdmission::new(prepared)?;
+    for (_, file) in resolved {
+        admission.add(&file.path, file.size)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct DownloadAdmission {
+    files: std::collections::HashSet<String>,
+    directories: std::collections::HashSet<String>,
+    total: u64,
+}
+
+impl DownloadAdmission {
+    fn new(prepared: &PreparedImport) -> Result<Self, String> {
+        let mut admission = Self::default();
+        for file in &prepared.plan.overrides {
+            admission.add(&file.path, file.size)?;
+        }
+        Ok(admission)
+    }
+
+    fn add(&mut self, path: &str, size: u64) -> Result<(), String> {
+        safety::relative(path)?;
+        let key = path.to_lowercase();
+        if self.files.contains(&key) {
+            return Err("整合包下载目标与其他文件发生冲突，未覆盖已导入内容".into());
+        }
+        let parents = key.match_indices('/').map(|(index, _)| &key[..index]);
+        if self.directories.contains(&key)
+            || parents.clone().any(|parent| self.files.contains(parent))
+        {
+            return Err("整合包存在文件与目录目标冲突，未覆盖已导入内容".into());
+        }
+        let total = self.total.checked_add(size).ok_or("导入总大小溢出")?;
+        if size > safety::MAX_FILE || total > safety::MAX_TOTAL {
+            return Err("导入文件总大小超过上限".into());
+        }
+        self.total = total;
+        self.directories.extend(parents.map(str::to_owned));
+        self.files.insert(key);
+        Ok(())
+    }
 }
 
 const CHECKPOINT_FILES: usize = 16;

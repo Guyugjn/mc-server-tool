@@ -14,6 +14,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ResultsTable } from "./ResultsTable";
+import { t } from "../i18n";
 import { useApp } from "../store/app";
 import type { ModProfile, ScanResult } from "../lib/types";
 
@@ -110,7 +111,7 @@ describe("结果表：键盘导航", () => {
     const { container } = render(<ResultsTable />);
     const table = screen.getByRole("table");
     const heading = container.querySelector("thead");
-    const search = screen.getByPlaceholderText(/搜索/);
+    const search = screen.getByRole("textbox", { name: t("table.searchPlaceholder") });
     act(() => useApp.setState({ scanning: true }));
     expect(screen.getByRole("table")).toBe(table);
     expect(screen.getByText("准备中…")).toBeTruthy();
@@ -122,7 +123,7 @@ describe("结果表：键盘导航", () => {
     act(() => useApp.setState({ result: null, live: [] }));
     expect(screen.getByRole("table")).toBe(table);
     expect(container.querySelector("thead")).toBe(heading);
-    expect(screen.getByPlaceholderText(/搜索/)).toBe(search);
+    expect(screen.getByRole("textbox", { name: t("table.searchPlaceholder") })).toBe(search);
   });
 
   it("两张常驻结果表并存时隐藏表不抢搜索焦点且方向键只走一格", () => {
@@ -161,7 +162,7 @@ describe("结果表：键盘导航", () => {
     render(<ResultsTable />);
     await screen.findAllByRole("button", { name: /展开详情/ });
 
-    const input = screen.getByPlaceholderText(/搜索/) as HTMLInputElement;
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: t("table.searchPlaceholder") });
     expect(document.activeElement).not.toBe(input);
 
     await act(async () => {
@@ -312,7 +313,7 @@ describe("结果表：键盘导航", () => {
       expect(collate.mock.calls.length).toBeGreaterThan(0);
       const first = screen.getAllByRole("button", { name: /展开详情/ })[0]!.dataset.expandFor;
       collate.mockClear();
-      const input = screen.getByRole("textbox", { name: /搜索/ });
+      const input = screen.getByRole("textbox", { name: t("table.searchPlaceholder") });
       for (const value of ["世", "世界", "世界生", "世界生成"]) {
         fireEvent.change(input, { target: { value } });
         expect(screen.getAllByRole("button", { name: /展开详情/ })[0]!.dataset.expandFor).toBe(first);
@@ -353,7 +354,7 @@ describe("结果表：键盘导航", () => {
     render(<ResultsTable />);
     await screen.findAllByRole("button", { name: /展开详情/ });
 
-    const input = screen.getByPlaceholderText(/搜索/) as HTMLInputElement;
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: t("table.searchPlaceholder") });
     input.focus();
 
     await act(async () => {

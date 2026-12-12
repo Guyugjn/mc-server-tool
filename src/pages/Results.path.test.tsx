@@ -24,6 +24,36 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it("从更多操作打开导出时先读标题，关闭后回到原入口", () => {
+  render(<Results classification />);
+  fireEvent.click(screen.getByText(t("results.moreActions")));
+  const 入口 = screen.getByRole("button", { name: t("results.export") });
+  fireEvent.click(入口);
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: t("results.exportTitle") }));
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(入口);
+});
+
+it("更多操作不遮挡后续点击，按在列表内不会误收起", () => {
+  render(<Results classification />);
+  const 触发器 = screen.getByText(t("results.moreActions"));
+  const 列表 = 触发器.closest("details")!;
+  fireEvent.click(触发器);
+  fireEvent.pointerDown(screen.getByRole("button", { name: t("results.export") }));
+  expect(列表.open).toBe(true);
+  fireEvent.pointerDown(document.body);
+  expect(列表.open).toBe(false);
+});
+
+it("设置尚不可读时，导出按钮明确说明不可用", () => {
+  useApp.setState({ config: null });
+  render(<Results />);
+  const 导出 = screen.getByRole<HTMLButtonElement>("button", { name: t("results.export") });
+  expect(导出.disabled).toBe(true);
+  expect(导出.title).toBe(t("results.exportConfigUnavailable"));
+});
+
 it("不选格式时禁用导出，不打开目录选择器", () => {
   useApp.setState({ config: { output: { write_csv: false, write_json: false, write_summary: false, write_html: false, write_markdown: false } } as never });
   render(<Results />);

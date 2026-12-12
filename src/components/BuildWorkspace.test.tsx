@@ -26,12 +26,12 @@ it("五步均完整呈现状态且不再施加固定最小轨道宽度", () => {
   expect(轨道.style.minWidth).toBe("");
   const 格子 = Array.from(轨道.children);
   expect(格子).toHaveLength(5);
-  expect(轨道.querySelectorAll(".build-steps-status")).toHaveLength(5);
+  expect(轨道.querySelectorAll(".build-steps-title")).toHaveLength(5);
   expect(轨道.querySelector(".button-group-surface")).toBeNull();
   const 按钮 = 格子.map((格) => 格.querySelector("button")!);
-  expect(按钮[0]!.textContent).toContain(t("build.status.done"));
-  expect(按钮[1]!.textContent).toContain(t("build.status.current"));
-  expect(按钮[2]!.textContent).toContain("未开始");
+  expect(按钮[0]!.getAttribute("aria-label")).toContain(t("build.status.done"));
+  expect(按钮[1]!.getAttribute("aria-label")).toContain(t("build.status.current"));
+  expect(按钮[2]!.getAttribute("aria-label")).toContain("未开始");
   expect(按钮[1]!.getAttribute("aria-current")).toBe("step");
   expect(按钮.map((项) => 项.disabled)).toEqual([false, false, true, true, true]);
   按钮[0]!.focus();
@@ -50,11 +50,19 @@ it("帮助默认收起并位于内容滚动区，不再独占侧栏", () => {
   const details = screen.getByText(t("build.workspace.helpTitle")).closest("details")!;
   expect(details.open).toBe(false);
   expect(details.closest(".build-workspace-scroll")).toBeTruthy();
-  expect(container.querySelector(".build-workspace-root")?.classList.contains("build-launcher-workspace")).toBe(true);
+  expect(container.querySelector(".build-workspace-root")?.getAttribute("data-workspace-layout")).toBe("guide");
   expect(screen.getByText("分类编辑区").compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(container.querySelector(".build-context-panel")).toBeNull();
   fireEvent.click(screen.getByText(t("build.workspace.helpTitle")));
   expect(details.open).toBe(true);
+});
+
+it("全高分类布局不用生成向导的面板，也不额外挂载帮助", () => {
+  const { container } = render(<BuildWorkspace steps={steps} activeStep={2} reachableStep={2} onSelect={vi.fn()}
+    blockedReason="请完成分类" fillContent showFooter={false}><section>分类编辑区</section></BuildWorkspace>);
+  expect(container.querySelector(".build-workspace-root")?.getAttribute("data-workspace-layout")).toBe("fill");
+  expect(screen.queryByText(t("build.workspace.helpTitle"))).toBeNull();
+  expect(container.querySelector(".build-workspace-footer")).toBeNull();
 });
 
 it("切换阶段回到内容顶部，同阶段重渲染保留滚动位置", () => {

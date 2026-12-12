@@ -222,7 +222,8 @@ impl ProbeContext {
             .is_ok_and(|set| set.contains(hash))
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    /// 本轮扫描已取消或网络票据已关闭。
+    pub fn is_cancelled(&self) -> bool {
         self.ticket.is_closed() || (self.cancelled)()
     }
 
@@ -334,7 +335,7 @@ mod snapshot_tests {
         std::fs::write(&path, &bytes).unwrap();
         let http = triage_net::HttpClient::new(
             triage_net::SiteLimiter::new(triage_net::ThrottleConfig::api()),
-            triage_net::Cache::new(std::time::Duration::from_secs(60)),
+            triage_net::Cache::new(std::time::Duration::from_mins(1)),
         )
         .unwrap();
         let flag = Arc::new(AtomicBool::new(false));

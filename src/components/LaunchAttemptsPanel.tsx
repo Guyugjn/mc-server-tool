@@ -19,15 +19,16 @@ export function LaunchAttemptsPanel({
   attempts,
   onOpenPath,
   title = t("launchAttempts.title"),
+  embedded = false,
 }: {
   title?: string;
   attempts: LaunchAttempt[];
   onOpenPath: (path: string) => void;
+  embedded?: boolean;
 }) {
   if (attempts.length === 0) return null;
 
-  return (
-    <Section title={title} panel={false}>
+  const rounds = (
       <ol className="divide-y divide-hairline">
         {attempts.map((attempt, index) => (
           <li key={attempt.attempt_id} className="space-y-2 py-3 first:pt-0 last:pb-0">
@@ -55,6 +56,6 @@ export function LaunchAttemptsPanel({
           </li>
         ))}
       </ol>
-    </Section>
   );
+  return embedded ? rounds : <Section title={title} panel={false}>{rounds}</Section>;
 }

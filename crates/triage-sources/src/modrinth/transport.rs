@@ -1,19 +1,30 @@
-//! 镜像优先、官方备用；退避和全局额度始终由统一客户端管理。
+//! 镜像可提供线索，官方独立确认侧别；请求使用同一限流与取消边界。
 
 use super::{ModrinthSource, SITE, cancelled};
 use crate::{FetchFailure, fetch_failure, inconclusive_kind};
 use serde::de::DeserializeOwned;
-use triage_core::{Evidence, EvidenceKind};
+use triage_core::{Confidence, Evidence, EvidenceKind, model::EvidenceScope};
 use triage_net::{FetchOutcome, HttpClient, throttle::InflightTicket};
 
 pub(super) struct Fetched<T> {
     pub(super) data: T,
     url: String,
     notes: Vec<String>,
+    pub(super) official: bool,
+    pub(super) mirror: Option<T>,
+    failure: Option<EvidenceKind>,
 }
 
 impl<T> Fetched<T> {
     pub(super) fn attach(&self, mut evidence: Evidence) -> Evidence {
+        if !self.official {
+            evidence.supports = None;
+            evidence.confidence = Confidence::Hint;
+            evidence.scope = EvidenceScope::Unspecified;
+            if let Some(kind) = self.failure {
+                evidence.kind = kind;
+            }
+        }
         evidence.reference = Some(self.url.clone());
         evidence
             .rationale
@@ -34,9 +45,10 @@ impl ModrinthSource {
         path: &str,
         version: &str,
         ticket: &InflightTicket,
+        needs_authority: bool,
         complete: F,
     ) -> Result<Option<Fetched<T>>, Evidence> {
-        let mut legacy = None;
+        let mut mirror = None;
         let mut notes = Vec::new();
         let mut failure = None;
         for (index, base) in self.bases.iter().enumerate() {
@@ -48,7 +60,11 @@ impl ModrinthSource {
             let response = http
                 .get_json_versioned_with_ticket::<T>(
                     SITE,
-                    "modrinth-schema-v3",
+                    if index == 0 {
+                        "modrinth-schema-v3"
+                    } else {
+                        "modrinth-official-v1"
+                    },
                     &url,
                     version,
                     ticket,
@@ -64,17 +80,32 @@ impl ModrinthSource {
             };
             match response {
                 Ok(FetchOutcome::Ok(data)) => {
-                    if index == 1 || complete(&data) {
-                        return Ok(Some(Fetched { data, url, notes }));
+                    if index == 1 {
+                        return Ok(Some(Fetched {
+                            data,
+                            url,
+                            notes,
+                            official: true,
+                            mirror: mirror.map(|(data, _)| data),
+                            failure: None,
+                        }));
                     }
-                    notes.push(format!(
-                        "{endpoint}缺少所需字段或文件身份未通过，已尝试官方备用"
-                    ));
-                    legacy = Some(Fetched {
-                        data,
-                        url,
-                        notes: Vec::new(),
+                    if !needs_authority && complete(&data) {
+                        return Ok(Some(Fetched {
+                            data,
+                            url,
+                            notes,
+                            official: false,
+                            mirror: None,
+                            failure: None,
+                        }));
+                    }
+                    notes.push(if complete(&data) {
+                        format!("{endpoint}已命中，继续向官方独立核实")
+                    } else {
+                        format!("{endpoint}缺少所需字段或文件身份未通过，已尝试官方备用")
                     });
+                    mirror = Some((data, url));
                 }
                 Ok(FetchOutcome::FromCache(_)) => {
                     // 缓存里没有可解析的响应体：这段数据不能当真
@@ -102,9 +133,16 @@ impl ModrinthSource {
                 }
             }
         }
-        if let Some(mut fetched) = legacy {
-            fetched.notes = notes;
-            return Ok(Some(fetched));
+        if let Some((data, url)) = mirror {
+            notes.push("仅有镜像线索，未获官方侧别确认".into());
+            return Ok(Some(Fetched {
+                data,
+                url,
+                notes,
+                official: false,
+                mirror: None,
+                failure,
+            }));
         }
         if let Some(kind) = failure {
             Err(inconclusive_kind(SITE, "Modrinth", kind, notes.join("；")))

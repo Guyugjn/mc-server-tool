@@ -38,7 +38,7 @@ pub(crate) const SOURCES: &[SourceDefinition] = &[
     SourceDefinition {
         id: "modrinth",
         label: "Modrinth",
-        note: "优先按文件摘要精确识别，并保留官方查询回退。",
+        note: "按文件摘要核对身份；镜像仅提供线索，侧别须由官方独立核实，冲突时保留待确认。",
         proxy_may_be_needed: false,
         may_require_verification: false,
         verdict_priority: Confidence::Verified,
@@ -72,6 +72,13 @@ pub(crate) const SOURCES: &[SourceDefinition] = &[
         factory: None,
     },
 ];
+
+pub(crate) fn scan_order(id: &str) -> Option<usize> {
+    SOURCES
+        .iter()
+        .filter(|source| !source.is_local())
+        .position(|source| source.id == id)
+}
 
 pub(crate) fn source_definition(id: &str) -> Option<&'static SourceDefinition> {
     SOURCES.iter().find(|source| source.id == id)
@@ -111,5 +118,7 @@ mod tests {
             }
         }
         assert!(make_source("未登记").is_none());
+        assert_eq!(scan_order(BUILTIN_CLIENT_LIST_SOURCE_ID), None);
+        assert_eq!(scan_order("未登记"), None);
     }
 }

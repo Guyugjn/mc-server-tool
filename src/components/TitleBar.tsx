@@ -62,7 +62,7 @@ type Edge =
   | "SouthWest"
   | "SouthEast";
 
-export function TitleBar() {
+export function TitleBar({ onClose }: { onClose?: () => void } = {}) {
   const appInfo = useApp((s) => s.appInfo);
   const visualPaused = useVisualPaused();
   const backgroundUrl = useApp((s) => s.backgroundUrl);
@@ -73,7 +73,10 @@ export function TitleBar() {
    * ⚠ 它只看 `glass` 开关，**不看 `material`**：毛玻璃与液态玻璃
    * 都让壁纸透出，只有关掉玻璃才是纯色。旧版在这里读四档材质枚举。
    */
-  const glassEnabled = useApp((s) => s.config?.ui.glass ?? false);
+  const wallpaperVisible = useApp((s) => {
+    const bg = s.config?.ui.background;
+    return !!(s.config?.ui.glass && bg?.enabled && bg.opacity !== 0);
+  });
   /**
    * 影响标题栏合成色的四个显示参数。
    *
@@ -106,7 +109,6 @@ export function TitleBar() {
    * 只有**玻璃模式 + 有壁纸**时才由 `detectTitlebarTone` 采样决定。
    */
   const [tone, setTone] = useState<TitlebarTone | null>(null);
-  const glass = glassEnabled;
 
   /*
    * 壁纸变化时重新判定标题栏明暗档。
@@ -128,7 +130,7 @@ export function TitleBar() {
    */
   useEffect(() => {
     if (visualPaused) return;
-    if (!backgroundUrl || !glass) {
+    if (!backgroundUrl || !wallpaperVisible) {
       setTone(null);
       return;
     }
@@ -159,7 +161,7 @@ export function TitleBar() {
     return () => {
       cancelled = true;
     };
-  }, [backgroundUrl, glass, toneKey, visualPaused]);
+  }, [backgroundUrl, wallpaperVisible, toneKey, visualPaused]);
 
   /** 窗口是否最大化。拿不到窗口（浏览器预览）时恒为 false */
   const syncMaximized = useCallback(async () => {
@@ -276,26 +278,6 @@ export function TitleBar() {
         await syncMaximized();
       } catch {
         /* 同上 */
-      }
-    })();
-  };
-
-  /**
-   * 关闭。
-   *
-   * **不能直接 `close()`**：`App.tsx` 的 `useCloseGuard` 拦的是
-   * `CloseRequested`，它负责在真正关闭前把配置冲盘。这里走同一个入口，
-   * 才能保证「点右上角叉号」与「点系统关闭」是同一套行为。
-   *
-   * `close()` 会触发 `CloseRequested`，正是我们要的。
-   */
-  const close = () => {
-    void (async () => {
-      try {
-        const { getCurrentWindow } = await import("@tauri-apps/api/window");
-        await getCurrentWindow().close();
-      } catch {
-        // 浏览器预览：退回 `beforeunload` 那条兜底
       }
     })();
   };
@@ -457,7 +439,7 @@ export function TitleBar() {
             )}
           </WindowButton>
 
-          <WindowButton label={t("titlebar.close")} onClick={close} danger>
+          <WindowButton label={t("titlebar.close")} onClick={() => onClose?.()} danger>
             <X size={16} strokeWidth={3} />
           </WindowButton>
         </div>

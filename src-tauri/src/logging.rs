@@ -25,6 +25,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
 
@@ -33,6 +34,112 @@ pub const HUMAN_LOG: &str = "modtriage.log";
 
 /// JSONL 日志的文件名。每行一个 JSON 对象。
 pub const JSONL_LOG: &str = "modtriage.jsonl";
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FrontendErrorSource {
+    WindowError,
+    UnhandledRejection,
+    RootBoundary,
+    WorkspaceBoundary,
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FrontendErrorKind {
+    TypeError,
+    ReferenceError,
+    RangeError,
+    SyntaxError,
+    Error,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FrontendErrorContext {
+    Startup,
+    Root,
+    Classification,
+    Generation,
+    Settings,
+}
+
+const FRONTEND_ERROR_PERIOD: Duration = Duration::from_secs(30);
+const FRONTEND_ERROR_LIMIT: u8 = 8;
+
+#[derive(Default)]
+struct FrontendErrorGate {
+    window: Option<Instant>,
+    admitted: u8,
+    writing: bool,
+}
+
+impl FrontendErrorGate {
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.writing {
+            return false;
+        }
+        if self
+            .window
+            .is_none_or(|since| now.saturating_duration_since(since) >= FRONTEND_ERROR_PERIOD)
+        {
+            self.window = Some(now);
+            self.admitted = 0;
+        }
+        if self.admitted >= FRONTEND_ERROR_LIMIT {
+            return false;
+        }
+        self.admitted += 1;
+        self.writing = true;
+        true
+    }
+}
+
+static FRONTEND_ERROR_GATE: Mutex<FrontendErrorGate> = Mutex::new(FrontendErrorGate {
+    window: None,
+    admitted: 0,
+    writing: false,
+});
+
+pub(crate) struct FrontendErrorPermit;
+
+pub(crate) fn reserve_frontend_error() -> Option<FrontendErrorPermit> {
+    let mut gate = FRONTEND_ERROR_GATE.lock().ok()?;
+    if !gate.admit(Instant::now()) {
+        return None;
+    }
+    Some(FrontendErrorPermit)
+}
+
+impl FrontendErrorPermit {
+    pub(crate) fn record(
+        self,
+        source: FrontendErrorSource,
+        kind: FrontendErrorKind,
+        context: Option<FrontendErrorContext>,
+    ) {
+        // 两个持久日志均走现有 tracing 输出，不回发 WebView 事件。
+        tracing::error!(
+            ?source,
+            ?kind,
+            ?context,
+            backend_ms_since_start = crate::startup_ms(),
+            frontend_ready =
+                crate::FRONTEND_READY_SEQ.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "界面未处理错误"
+        );
+        drop(self);
+    }
+}
+
+impl Drop for FrontendErrorPermit {
+    fn drop(&mut self) {
+        if let Ok(mut gate) = FRONTEND_ERROR_GATE.lock() {
+            gate.writing = false;
+        }
+    }
+}
 
 /// 一个「追加写文件」的 writer，供 `tracing` 的 fmt 层使用。
 ///
@@ -377,6 +484,67 @@ fn crash_log_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 界面上报一次只写一条且固定时间窗口限频() {
+        let mut gate = FrontendErrorGate::default();
+        let now = Instant::now();
+        for _ in 0..FRONTEND_ERROR_LIMIT {
+            assert!(gate.admit(now));
+            assert!(!gate.admit(now + FRONTEND_ERROR_PERIOD));
+            gate.writing = false;
+        }
+        let before_boundary = (now + FRONTEND_ERROR_PERIOD)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert!(!gate.admit(before_boundary));
+        assert!(gate.admit(now + FRONTEND_ERROR_PERIOD));
+    }
+
+    #[test]
+    fn 界面错误只接受固定分类并写入两类持久日志() {
+        use tracing_subscriber::prelude::*;
+
+        assert!(serde_json::from_str::<FrontendErrorSource>(r#""unhandled_rejection""#).is_ok());
+        assert!(serde_json::from_str::<FrontendErrorSource>(r#""任意事件""#).is_err());
+        assert!(serde_json::from_str::<FrontendErrorKind>(r#""type_error""#).is_ok());
+        assert!(serde_json::from_str::<FrontendErrorKind>(r#""任意错误消息""#).is_err());
+        assert!(serde_json::from_str::<FrontendErrorContext>(r#""settings""#).is_ok());
+        assert!(serde_json::from_str::<FrontendErrorContext>(r#""file:///local""#).is_err());
+
+        let root = tempfile::tempdir().unwrap();
+        let (logs, human, jsonl) = prepare_log_files(root.path());
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(human.unwrap()),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .flatten_event(true)
+                    .with_writer(jsonl.unwrap()),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            let permit = reserve_frontend_error().unwrap();
+            assert!(reserve_frontend_error().is_none());
+            permit.record(
+                FrontendErrorSource::UnhandledRejection,
+                FrontendErrorKind::TypeError,
+                Some(FrontendErrorContext::Settings),
+            );
+        });
+        let text = std::fs::read_to_string(logs.dir.join(HUMAN_LOG)).unwrap();
+        assert!(text.contains("界面未处理错误"));
+        let text = std::fs::read_to_string(logs.dir.join(JSONL_LOG)).unwrap();
+        let event: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(event["source"], "UnhandledRejection");
+        assert_eq!(event["kind"], "TypeError");
+        assert_eq!(event["context"], "Some(Settings)");
+        assert!(event["frontend_ready"].is_boolean());
+        assert!(event["backend_ms_since_start"].is_u64());
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =

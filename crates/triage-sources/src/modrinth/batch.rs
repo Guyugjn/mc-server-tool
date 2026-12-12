@@ -7,7 +7,10 @@ use serde_json::Value;
 use triage_core::{Evidence, EvidenceKind, Loader, ModProfile};
 use triage_net::{FetchOutcome, HttpClient};
 
-use super::{ModrinthSource, SITE, Version, cancelled, version_matches, version_side_evidence};
+use super::{
+    ModrinthSource, SITE, Version, cancelled, keep_uncontested, version_matches,
+    version_requirement, version_side_evidence,
+};
 use crate::inconclusive_kind;
 
 /// 有界分块同时限制请求正文、单次响应与取消前的哈希工作量。
@@ -49,6 +52,7 @@ impl ModrinthSource {
             }
             // 只有镜像与官方各自成功返回完整映射，且两次都没有该键，才跳过后续单哈希查询。
             let mut mirror_missing = BTreeSet::new();
+            let mut mirror_side = BTreeMap::new();
             for (endpoint_index, base) in self.bases.iter().enumerate() {
                 if pending.is_empty() || context.is_cancelled() {
                     break;
@@ -60,7 +64,11 @@ impl ModrinthSource {
                 let response = http
                     .post_json_versioned_with_ticket::<BTreeMap<String, Value>>(
                         SITE,
-                        "modrinth-batch-sha512-v1",
+                        if endpoint_index == 0 {
+                            "modrinth-batch-sha512-v1"
+                        } else {
+                            "modrinth-batch-official-v1"
+                        },
                         &url,
                         &body,
                         &ticket,
@@ -110,16 +118,20 @@ impl ModrinthSource {
                         if version.environment.is_none() {
                             return true;
                         }
-                        let mut evidence = version_side_evidence(
-                            &version,
-                            profile.loader,
-                            "已通过批量 SHA-512 核实文件身份",
+                        if endpoint_index == 0 {
+                            mirror_side.insert(index, version_requirement(&version));
+                            return true;
+                        }
+                        let mut evidence = keep_uncontested(
+                            version_side_evidence(
+                                &version,
+                                profile.loader,
+                                "官方已通过批量 SHA-512 核实文件身份",
+                            ),
+                            mirror_side.get(&index).copied().flatten(),
                         )
                         .with_reference(&url);
                         evidence.rationale.push_str(&format!("；实际端点：{url}"));
-                        if endpoint_index == 1 {
-                            evidence.rationale.push_str("；已尝试官方备用");
-                        }
                         results[index] = Some(vec![evidence]);
                         false
                     });

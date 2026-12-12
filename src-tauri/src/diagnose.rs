@@ -35,6 +35,8 @@ pub enum FailureKind {
     WrongJava,
     /// 内存不足
     OutOfMemory,
+    /// 端口被占用或监听失败
+    PortInUse,
     /// 认不出来，但确实失败了
     Unknown,
 }
@@ -49,6 +51,7 @@ impl FailureKind {
             FailureKind::ScriptIssue => "KubeJS 脚本报错",
             FailureKind::WrongJava => "Java 版本不对",
             FailureKind::OutOfMemory => "内存不足",
+            FailureKind::PortInUse => "端口被占用",
             FailureKind::Unknown => "启动失败",
         }
     }
@@ -81,6 +84,11 @@ impl FailureKind {
             FailureKind::OutOfMemory => {
                 "先核对报错：若是 Java heap space，且系统仍有余量，可适当提高最大堆（Xmx）；\
                  若是无法预留堆空间，请降低 Xmx、释放内存并确认使用 64 位 Java。不要原样反复重启。"
+            }
+            FailureKind::PortInUse => {
+                "服务端要用的端口已被别的进程占着，最常见的是你自己的正式服、另一次启动验证，\
+                 或会接管端口的代理组件。先关掉占用方再试；确实要并存，就在本服务端副本的 \
+                 server.properties 里改成空闲的 server-port 后重新验证。"
             }
             FailureKind::Unknown => {
                 "把下面的日志全文复制给你常用的 AI，说明「这是 Minecraft 服务端开服失败的日志，\
@@ -173,6 +181,14 @@ pub fn diagnose_with_mods(
 /// 判断顺序有讲究：**先认最具体的**。缺前置的日志里通常也含
 /// `Exception`、`Error` 这类泛词，先认泛词就永远分不到具体类别。
 fn classify(lower: &str, has_script_issue: bool) -> FailureKind {
+    // 端口占用：真实绑定端口后最常见，必须先于通用异常判断。
+    if lower.contains("failed to bind to port")
+        || lower.contains("address already in use")
+        || lower.contains("perhaps a server is already running")
+    {
+        return FailureKind::PortInUse;
+    }
+
     // 内存不足：JVM 自己的措辞，几乎不会误报
     if lower.contains("java.lang.outofmemoryerror")
         || lower.contains("there is insufficient memory")
@@ -301,6 +317,11 @@ fn collect_highlights(lines: &[&str], kind: FailureKind) -> Vec<String> {
                 lower.contains("outofmemory")
                     || lower.contains("insufficient memory")
                     || lower.contains("object heap")
+            }
+            FailureKind::PortInUse => {
+                lower.contains("failed to bind")
+                    || lower.contains("already in use")
+                    || lower.contains("already running")
             }
             FailureKind::Unknown => {
                 lower.contains("exception")
@@ -442,6 +463,10 @@ fn summarize(kind: FailureKind, mods: &[String], highlights: &[String]) -> Strin
             "KubeJS 脚本报错，但本轮证据不能确定唯一位置；请逐条核对关键日志。".into()
         }
         FailureKind::OutOfMemory => "Java 分配的堆内存不够，进程在启动阶段被终止。".to_string(),
+        FailureKind::PortInUse => {
+            "服务端没能绑定监听端口，日志里通常是 FAILED TO BIND 或 Address already in use。"
+                .to_string()
+        }
         FailureKind::Unknown => {
             if highlights.is_empty() {
                 "没有捕获到就绪标志，且日志里没有可识别的报错。可能是停在某个模组的初始化上，\

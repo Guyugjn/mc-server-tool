@@ -30,10 +30,14 @@ mod runtime_prefetch;
 use download::{Download, download_to};
 
 use crate::builder::{AutoInstallCapability, LoaderCapabilities};
+use crate::diagnostic_names::{
+    FABRIC_LAUNCHER_PROPERTIES_NAME, INSTALL_LOG_NAME, LOADER_BAT_NAME, LOADER_SH_NAME,
+    OFFICIAL_LOG_NAME, UNIX_ARGS_NAME, WIN_ARGS_NAME,
+};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
-use triage_core::Loader;
+use triage_core::{Loader, digest_hex};
 
 /* ───────────────────────── 常量 ───────────────────────── */
 
@@ -50,6 +54,8 @@ const INSTALL_TIMEOUT: Duration = Duration::from_mins(15);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(10);
+const INSTALL_CHECK_TIMEOUT: Duration = Duration::from_secs(50);
+const CHECKSUM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 版本号长度上限，防止把路径或整段说明文字当成版本号塞进来。
 const MAX_VERSION_LEN: usize = 64;
@@ -63,9 +69,15 @@ const PROGRESS_STEP_BYTES: u64 = 8 * 1024 * 1024;
 const LOG_TAIL_BYTES: u64 = 32 * 1024;
 const LOG_TAIL_LINES: usize = 12;
 
-/// 安装日志文件名。用户报问题时最常被要求提供的就是它。
-const INSTALL_LOG_NAME: &str = "加载器安装日志.txt";
-const OFFICIAL_LOG_NAME: &str = "官方加载器安装日志.txt";
+// 只约束安装器的控制台流，不改变 Java 的默认文件编码。旧版 Windows JDK
+// 读取 sun.*，新版 JDK 支持标准属性；两组同值不会产生歧义。
+#[cfg(windows)]
+const WINDOWS_INSTALL_CONSOLE_ENCODING: [&str; 4] = [
+    "-Dstdout.encoding=UTF-8",
+    "-Dstderr.encoding=UTF-8",
+    "-Dsun.stdout.encoding=UTF-8",
+    "-Dsun.stderr.encoding=UTF-8",
+];
 
 fn ordinary_log(path: &Path) -> bool {
     crate::path_safety::reject_link_ancestors(path).is_ok()
@@ -200,19 +212,8 @@ pub async fn install(req: InstallRequest<'_>) -> Result<InstalledRuntime, Instal
         installer_mirror,
     };
 
-    // 版本串是外部输入，先过白名单。trim 只是去掉用户手输时带的空白，
-    // 去完仍然要过同一套校验。
-    let game_version = game_version.trim();
-    validate_version(game_version, "Minecraft 版本")?;
-
-    let loader_version = match loader_version {
-        Some(v) => {
-            let v = v.trim();
-            validate_version(v, "加载器版本")?;
-            Some(v)
-        }
-        None => None,
-    };
+    let (game_version, loader_version) =
+        validate_install_versions(loader, game_version, loader_version)?;
 
     // 不支持的加载器先挡掉：不该为它建目录，也不该播报「准备安装」。
     if let Some(msg) = unsupported_loader_error(loader) {
@@ -271,6 +272,100 @@ pub async fn install(req: InstallRequest<'_>) -> Result<InstalledRuntime, Instal
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct InstallNetworkCheck {
+    loader_version: String,
+    artifact_url: String,
+}
+
+/// 仅检查所选加载器的版本及安装器校验信息，不下载或执行安装包。
+pub(crate) async fn check_network(
+    loader: Loader,
+    game_version: &str,
+    explicit: Option<&str>,
+) -> Result<InstallNetworkCheck, InstallError> {
+    let (game_version, explicit) = validate_install_versions(loader, game_version, explicit)?;
+    if let Some(message) = unsupported_loader_error(loader) {
+        return Err(message.to_owned().into());
+    }
+
+    let client = build_client()?;
+    let check = async {
+        let cancel = &|| false;
+        let loader_version =
+            resolve_install_loader(&client, loader, game_version, explicit, cancel).await?;
+        let artifact_url = match loader {
+            Loader::Fabric => resolve_fabric_installer(&client, cancel).await?.url,
+            Loader::NeoForge => {
+                let url = maven_installer_url(loader, game_version, &loader_version);
+                require_neoforge_official_digest(
+                    resolve_maven_digest(&client, &url, cancel).await,
+                )?;
+                url
+            }
+            Loader::Forge => {
+                let url = maven_installer_url(loader, game_version, &loader_version);
+                resolve_maven_digest(&client, &url, cancel).await?;
+                url
+            }
+            _ => return Err("没有可检查的官方安装器。".to_owned().into()),
+        };
+        Ok(InstallNetworkCheck {
+            loader_version,
+            artifact_url,
+        })
+    };
+    tokio::time::timeout(INSTALL_CHECK_TIMEOUT, check).await.map_err(|_| {
+        format!("检查 {} 官方版本及安装器摘要超时（{} 秒）。请检查到官方源的网络或代理后重试；镜像不能替代官方校验。", loader.label(), INSTALL_CHECK_TIMEOUT.as_secs())
+    })?
+}
+
+async fn resolve_install_loader(
+    client: &reqwest::Client,
+    loader: Loader,
+    game_version: &str,
+    explicit: Option<&str>,
+    cancel: CancelFn<'_>,
+) -> Result<String, InstallError> {
+    // 即使手填 NeoForge 版本，也不允许跨进旧 Forge 游戏版本线。
+    let neo_prefix = if loader == Loader::NeoForge {
+        Some(neoforge_prefix(game_version)?)
+    } else {
+        None
+    };
+    if let Some(version) = explicit {
+        return Ok(version.to_owned());
+    }
+    match loader {
+        Loader::Fabric => resolve_fabric_loader(client, game_version, cancel).await,
+        Loader::Forge => resolve_forge_version(client, game_version, cancel).await,
+        Loader::NeoForge => {
+            let prefix = neo_prefix.ok_or_else(|| "无法确定 NeoForge 游戏版本分支。".to_owned())?;
+            resolve_neoforge_version(client, game_version, &prefix, cancel).await
+        }
+        _ => Err("没有可安装的加载器。".to_owned().into()),
+    }
+}
+
+fn maven_installer_url(loader: Loader, game_version: &str, version: &str) -> String {
+    if loader == Loader::NeoForge {
+        neoforge_installer_url(version)
+    } else {
+        forge_installer_url(game_version, version)
+    }
+}
+
+fn require_neoforge_official_digest(
+    official: Result<ExpectedDigest, InstallError>,
+) -> Result<ExpectedDigest, InstallError> {
+    official.map_err(|error| match error {
+        InstallError::Cancelled(_) => error,
+        InstallError::Failed(detail) => InstallError::Failed(format!(
+            "{detail} 未取得独立于镜像的 NeoForge 官方发布摘要，未下载安装器，也未启动 Java。可访问 https://neoforged.net/ 获取官方安装器并手动安装。"
+        )),
+    })
+}
+
 /// 本工具装不了的加载器，返回给用户看的原因。
 fn unsupported_loader_error(loader: Loader) -> Option<&'static str> {
     match LoaderCapabilities::for_loader(loader).auto_install {
@@ -303,14 +398,19 @@ async fn install_fabric(
     let cancel = cancellation.as_ref();
     let client = build_client()?;
 
-    let loader = if let Some(v) = loader_version {
-        v.to_string()
-    } else {
+    if loader_version.is_none() {
         progress(&format!(
             "正在查询 Fabric 为 Minecraft {game_version} 提供的稳定加载器…"
         ));
-        resolve_fabric_loader(&client, game_version, cancel).await?
-    };
+    }
+    let loader = resolve_install_loader(
+        &client,
+        Loader::Fabric,
+        game_version,
+        loader_version,
+        cancel,
+    )
+    .await?;
 
     progress("正在查询 Fabric 安装器版本…");
     let artifact = resolve_fabric_installer(&client, cancel).await?;
@@ -341,17 +441,17 @@ async fn install_fabric(
         "Fabric 官方安装器下载完成"
     );
 
-    runtime_prefetch::prepare(
-        &client,
-        &dest,
-        out_dir,
-        runtime_prefetch::Target::Fabric {
+    runtime_prefetch::prepare(runtime_prefetch::PrepareRequest {
+        client: &client,
+        installer: &dest,
+        root: out_dir,
+        target: runtime_prefetch::Target::Fabric {
             installer_version: &artifact.version,
         },
-        game_version,
+        game: game_version,
         cancel,
         feedback,
-    )
+    })
     .await?;
     let args = fabric_install_args(game_version, &loader, out_dir);
     run_installer_args(
@@ -365,7 +465,7 @@ async fn install_fabric(
     )
     .await?;
     drop_installer(&dest).await;
-    let properties = out_dir.join("fabric-server-launcher.properties");
+    let properties = out_dir.join(FABRIC_LAUNCHER_PROPERTIES_NAME);
     match tokio::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -457,20 +557,21 @@ async fn install_forge(
     let cancel = cancellation.as_ref();
     let client = build_client()?;
 
-    let loader = if let Some(v) = loader_version {
-        v.to_string()
-    } else {
+    if loader_version.is_none() {
         progress(&format!(
             "正在查询 Forge 为 Minecraft {game_version} 推荐的版本…"
         ));
-        resolve_forge_version(&client, game_version, cancel).await?
-    };
+    }
+    let loader =
+        resolve_install_loader(&client, Loader::Forge, game_version, loader_version, cancel)
+            .await?;
 
     warn_if_reinstall(out_dir, progress);
 
-    let url = forge_installer_url(game_version, &loader);
+    let url = maven_installer_url(Loader::Forge, game_version, &loader);
     let installer = out_dir.join(format!("forge-{game_version}-{loader}-installer.jar"));
 
+    progress("正在校验 Forge 官方安装器摘要…");
     let digest = resolve_maven_digest(&client, &url, cancel).await?;
     progress(&format!("正在下载 Forge {loader} 安装器…"));
     let bytes = download_to(
@@ -496,17 +597,17 @@ async fn install_forge(
         "Forge 安装器下载完成"
     );
 
-    runtime_prefetch::prepare(
-        &client,
-        &installer,
-        out_dir,
-        runtime_prefetch::Target::Forge {
+    runtime_prefetch::prepare(runtime_prefetch::PrepareRequest {
+        client: &client,
+        installer: &installer,
+        root: out_dir,
+        target: runtime_prefetch::Target::Forge {
             loader_version: &loader,
         },
-        game_version,
+        game: game_version,
         cancel,
         feedback,
-    )
+    })
     .await?;
     run_installer(java, &installer, out_dir, Loader::Forge, cancel, progress).await?;
     let runtime = prefer_installer_cause(
@@ -569,25 +670,28 @@ async fn install_neoforge(
     let cancel = cancellation.as_ref();
     let client = build_client()?;
 
-    // 先算前缀。1.20.1 及更早走的是 Forge 的分支版本线，无论用户是否
-    // 手填了版本号，这里都不该继续——拼出来的地址必然 404。
-    let prefix = neoforge_prefix(game_version)?;
-
-    let loader = if let Some(v) = loader_version {
-        v.to_string()
-    } else {
+    if loader_version.is_none() {
         progress(&format!(
             "正在查询 NeoForge 为 Minecraft {game_version} 发布的版本…"
         ));
-        resolve_neoforge_version(&client, game_version, &prefix, cancel).await?
-    };
+    }
+    let loader = resolve_install_loader(
+        &client,
+        Loader::NeoForge,
+        game_version,
+        loader_version,
+        cancel,
+    )
+    .await?;
 
     warn_if_reinstall(out_dir, progress);
 
-    let url = neoforge_installer_url(&loader);
+    let url = maven_installer_url(Loader::NeoForge, game_version, &loader);
     let installer = out_dir.join(format!("neoforge-{loader}-installer.jar"));
 
-    let digest = resolve_maven_digest(&client, &url, cancel).await?;
+    progress("正在校验 NeoForge 官方安装器摘要…");
+    let digest =
+        require_neoforge_official_digest(resolve_maven_digest(&client, &url, cancel).await)?;
     progress(&format!("正在下载 NeoForge {loader} 安装器…"));
     let bytes = download_to(
         &client,
@@ -612,17 +716,17 @@ async fn install_neoforge(
         "NeoForge 安装器下载完成"
     );
 
-    runtime_prefetch::prepare(
-        &client,
-        &installer,
-        out_dir,
-        runtime_prefetch::Target::NeoForge {
+    runtime_prefetch::prepare(runtime_prefetch::PrepareRequest {
+        client: &client,
+        installer: &installer,
+        root: out_dir,
+        target: runtime_prefetch::Target::NeoForge {
             loader_version: &loader,
         },
-        game_version,
+        game: game_version,
         cancel,
         feedback,
-    )
+    })
     .await?;
     run_installer(
         java,
@@ -759,38 +863,125 @@ async fn resolve_maven_digest(
     url: &str,
     cancel: CancelFn<'_>,
 ) -> Result<ExpectedDigest, InstallError> {
-    for sha256 in [true, false] {
-        let suffix = if sha256 { "sha256" } else { "sha1" };
-        let checksum_url = format!("{url}.{suffix}");
-        let response = tokio::select! {
-            result = client.get(&checksum_url).send() => result.map_err(|e| format!("获取官方文件摘要失败：{e}"))?,
-            () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled("已取消获取官方文件摘要。".to_string())),
-        };
-        if sha256 && response.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err((format!(
-                "官方文件摘要不可用（HTTP {}），已拒绝安装。",
-                response.status()
-            ))
-            .into());
-        }
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = tokio::select! {
-            result = response.chunk() => result.map_err(|e| format!("读取官方文件摘要失败：{e}"))?,
-            () = wait_for_cancel(cancel) => return Err(InstallError::Cancelled("已取消获取官方文件摘要。".to_string())),
-        } {
-            if chunk.len() > 256usize.saturating_sub(bytes.len()) {
-                return Err(("官方文件摘要响应超限，已拒绝安装。".to_string()).into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| "官方文件摘要编码无效。".to_string())?;
-        return ExpectedDigest::parse(text, sha256).map_err(InstallError::from);
+    if let Some(digest) = get_maven_checksum(client, url, true, true, cancel).await? {
+        return Ok(digest);
     }
-    Err(("官方文件摘要缺失，已拒绝安装。".to_string()).into())
+    // 主站只有 SHA-256 明确返回 404 时才使用旧版 SHA-1。
+    get_maven_checksum(client, url, false, false, cancel)
+        .await?
+        .ok_or_else(|| "官方文件摘要缺失，已拒绝安装。".to_owned().into())
+}
+
+async fn get_maven_checksum(
+    client: &reqwest::Client,
+    url: &str,
+    sha256: bool,
+    allow_not_found: bool,
+    cancel: CancelFn<'_>,
+) -> Result<Option<ExpectedDigest>, InstallError> {
+    let cancelled = || InstallError::Cancelled("已取消获取官方文件摘要。".to_owned());
+    let policy = InstallError::Failed;
+    if cancel() {
+        return Err(cancelled());
+    }
+    let suffix = if sha256 { "sha256" } else { "sha1" };
+    let checksum_url = format!("{url}.{suffix}");
+    let transport = |error: reqwest::Error| policy(checksum_transport_error(&checksum_url, &error));
+    let mut response = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => return Err(cancelled()),
+        result = client.get(&checksum_url).timeout(CHECKSUM_REQUEST_TIMEOUT).send() => result.map_err(transport)?,
+    };
+    let status = response.status();
+    if allow_not_found && status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(policy(format!(
+            "官方文件摘要不可用（HTTP {}），已拒绝安装。地址：{checksum_url}。请核对所选版本及官方仓库状态；镜像不能替代官方校验。",
+            status.as_u16()
+        )));
+    }
+    let limit = || {
+        policy(format!(
+            "官方文件摘要响应超限，已拒绝安装。地址：{checksum_url}。"
+        ))
+    };
+    if response.content_length().is_some_and(|length| length > 256) {
+        return Err(limit());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => return Err(cancelled()),
+        result = response.chunk() => result.map_err(transport)?,
+    } {
+        if chunk.len() > 256usize.saturating_sub(bytes.len()) {
+            return Err(limit());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if cancel() {
+        return Err(cancelled());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| policy(format!("官方文件摘要编码无效。地址：{checksum_url}。")))?;
+    ExpectedDigest::parse(text, sha256)
+        .map(Some)
+        .map_err(|error| policy(format!("{error} 地址：{checksum_url}。")))
+}
+
+fn checksum_transport_error(url: &str, error: &reqwest::Error) -> String {
+    // 仅在底层确实提供相应证据时细分；不把所有连接错误都当作 DNS 或代理问题。
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut reset = false;
+    while let Some(current) = cause {
+        if current
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset)
+        {
+            reset = true;
+        }
+        cause = current.source();
+    }
+    let reason = if error.is_timeout() {
+        "请求超时"
+    } else if checksum_tls_error(error) {
+        "证书或 TLS 握手失败"
+    } else if reset {
+        "连接被重置"
+    } else if error.is_connect() {
+        "无法建立连接"
+    } else if error.is_body() {
+        "响应未完整收到"
+    } else {
+        "网络请求未完成"
+    };
+    format!(
+        "获取官方文件摘要失败：{reason}。地址：{url}。请检查到该官方域名的网络、代理或系统时间后重试；镜像不能替代官方校验。"
+    )
+}
+
+fn checksum_tls_error(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        let detail = current.to_string().to_ascii_lowercase();
+        if [
+            "certificate",
+            "certvalid",
+            "tls alert",
+            "invalid peer",
+            "invalidcertificate",
+            "unknownissuer",
+        ]
+        .iter()
+        .any(|hint| detail.contains(hint))
+        {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
 }
 
 async fn digest_matches(
@@ -829,15 +1020,6 @@ async fn digest_matches(
     Ok(&actual == expected)
 }
 
-fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(&mut text, "{byte:02x}");
-    }
-    text
-}
-
 fn fabric_install_args(
     game_version: &str,
     loader: &str,
@@ -863,18 +1045,23 @@ fn fabric_install_args(
 /// 证书校验保持默认（不关），整体超时 600 秒、连接超时 15 秒：
 /// 加载器安装包不大，卡住超过十分钟基本可以判定网络已经死了。
 fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_gzip()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("modtriage/", env!("CARGO_PKG_VERSION")))
+    installer_client_builder()
+        .https_only(true)
         .build()
         .map_err(|e| {
             format!(
                 "创建 HTTP 客户端失败：{e}。下一步：这通常是系统证书库或网络代理配置有问题，处理后重试。"
             )
         })
+}
+
+fn installer_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_gzip()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("modtriage/", env!("CARGO_PKG_VERSION")))
 }
 
 /// 校验文件头是不是 zip/jar 的魔数。
@@ -1055,6 +1242,8 @@ async fn run_installer_args(
     }));
 
     let mut cmd = crate::proc::hidden_tokio(java);
+    #[cfg(windows)]
+    cmd.args(WINDOWS_INSTALL_CONSOLE_ENCODING);
     cmd.arg("-jar")
         .arg(installer)
         .args(args)
@@ -1202,13 +1391,13 @@ async fn run_installer_args(
     let code = status
         .code()
         .map_or_else(|| "未知（进程被强制终止）".to_string(), |c| c.to_string());
-    let log_path = install_log_path(out_dir).map_or(log_path, PathBuf::from);
-    let tail = read_log_tail(&log_path).await;
-    let diagnosis = certificate_failure(&log_path).await.unwrap_or_default();
+    let primary_log = install_log_path(out_dir).map_or_else(|| log_path.clone(), PathBuf::from);
+    let tail = install_log_excerpt(&primary_log, &log_path).await;
+    let diagnosis = certificate_failure(&primary_log).await.unwrap_or_default();
 
     tracing::warn!(
         code = %code,
-        log = %log_path.display(),
+        log = %primary_log.display(),
         loader = loader.label(),
         "加载器安装器执行失败"
     );
@@ -1216,7 +1405,7 @@ async fn run_installer_args(
     Err((format!(
         "{} 安装器执行失败：Java 进程退出码 {code}。{diagnosis}日志：{}{log_detail}\n—— 日志末尾 ——\n{tail}\n—— 下一步 ——\n{}",
         loader.label(),
-        log_path.display(),
+        primary_log.display(),
         installer_failure_advice(loader)
     )).into())
 }
@@ -1367,52 +1556,81 @@ where
     })
 }
 
-/// 取日志末尾若干行，只读文件尾部，不把整份日志读进内存。
-async fn read_log_tail(path: &Path) -> String {
-    // let-else：打不开就直接给一个用户能看懂的说明，
-    // 不需要为「打不开」这件事单独走一个 match 分支。
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
-        return "（无法读取安装日志）".to_string();
-    };
+async fn install_log_excerpt(primary: &Path, console: &Path) -> String {
+    let result = read_log_tail(primary).await;
+    if primary != console
+        && (result.is_err() || result.as_ref().is_ok_and(|tail| tail.incomplete))
+        && let Ok(console_tail) = read_log_tail(console).await
+        && (result.is_err() || !console_tail.incomplete)
+    {
+        let reason = match result {
+            Ok(_) => "首选安装日志含有非 UTF-8 内容",
+            Err(reason) => reason,
+        };
+        return format!(
+            "（{reason}；以下为控制台安装日志：{}）\n{}",
+            console.display(),
+            console_tail.text
+        );
+    }
+    result.map_or_else(|reason| format!("（{reason}）"), |tail| tail.text)
+}
 
-    let len = match file.metadata().await {
-        Ok(m) => m.len(),
-        Err(_) => 0,
-    };
+struct InstallLogTail {
+    text: String,
+    incomplete: bool,
+}
+
+/// 只读有界的尾部，用完整行解码；原始日志不改写。
+async fn read_log_tail(path: &Path) -> Result<InstallLogTail, &'static str> {
+    const READ_ERROR: &str = "无法读取安装日志";
+    if !ordinary_log(path) {
+        return Err(READ_ERROR);
+    }
+    let mut file = tokio::fs::File::open(path).await.map_err(|_| READ_ERROR)?;
+    let len = file.metadata().await.map_err(|_| READ_ERROR)?.len();
     let start = len.saturating_sub(LOG_TAIL_BYTES);
-    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
-        return "（无法读取安装日志）".to_string();
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|_| READ_ERROR)?;
     }
 
     let mut buf = Vec::new();
-    if file
-        .take(LOG_TAIL_BYTES)
+    file.take(LOG_TAIL_BYTES)
         .read_to_end(&mut buf)
         .await
-        .is_err()
-    {
-        return "（无法读取安装日志）".to_string();
-    }
+        .map_err(|_| READ_ERROR)?;
 
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    // 从中间开始读时第一行多半是半截的，丢掉
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-
-    let tail = &lines[lines.len().saturating_sub(LOG_TAIL_LINES)..];
-    let joined = tail.join("\n").trim().to_string();
-    if joined.is_empty() {
-        "（安装器没有向控制台输出任何内容）".to_string()
+    let complete = if start > 0 {
+        let first_end = buf
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or("安装日志尾部超出摘录长度，未找到可读取的完整行")?;
+        &buf[first_end + 1..]
     } else {
-        joined
+        buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf)
+    };
+    let lines: Vec<_> = complete
+        .rsplit(|&byte| byte == b'\n')
+        .filter_map(|line| match std::str::from_utf8(line).map(str::trim_end) {
+            Ok("") => None,
+            Ok(line) => Some(Ok(line)),
+            Err(error) => Some(Err(error)),
+        })
+        .take(LOG_TAIL_LINES)
+        .collect();
+    if lines.is_empty() {
+        return Err("安装日志尾部没有可摘录的内容");
     }
+    let incomplete = lines.iter().any(Result::is_err);
+    let text = lines
+        .into_iter()
+        .rev()
+        .map(|line| line.unwrap_or("（本行不是有效的 UTF-8，请用原编码查看日志文件）"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(InstallLogTail { text, incomplete })
 }
 
 async fn retain_official_log(installer: &Path, out_dir: &Path) {
@@ -1555,6 +1773,25 @@ async fn drop_installer(installer: &Path) {
 }
 
 /* ───────────────────────── 校验 ───────────────────────── */
+
+/// 只校验本地版本输入，不创建目录，也不查询官方版本。
+pub(crate) fn validate_install_versions<'a>(
+    loader: Loader,
+    game_version: &'a str,
+    loader_version: Option<&'a str>,
+) -> Result<(&'a str, Option<&'a str>), String> {
+    let game_version = game_version.trim();
+    let loader_version = loader_version.map(str::trim);
+    validate_version(game_version, "Minecraft 版本")?;
+    if let Some(version) = loader_version {
+        validate_version(version, "加载器版本")?;
+    }
+    // 手填加载器版本也不能跨进旧 Forge 游戏版本线。
+    if loader == Loader::NeoForge {
+        neoforge_prefix(game_version)?;
+    }
+    Ok((game_version, loader_version))
+}
 
 /// 版本白名单校验。
 ///
@@ -1726,7 +1963,7 @@ impl InstalledRuntime {
                 let jar = PathBuf::from(FABRIC_LAUNCH_JAR);
                 record(jar.clone(), true)?;
                 record(PathBuf::from("server.jar"), true)?;
-                record(PathBuf::from("fabric-server-launcher.properties"), false)?;
+                record(PathBuf::from(FABRIC_LAUNCHER_PROPERTIES_NAME), false)?;
                 RuntimeLaunch::FabricJar(jar)
             }
             Loader::Forge | Loader::NeoForge => {
@@ -1736,15 +1973,15 @@ impl InstalledRuntime {
                 } else {
                     Path::new("libraries/net/neoforged/neoforge").join(loader_version)
                 };
-                let windows = base.join("win_args.txt");
-                let unix = base.join("unix_args.txt");
+                let windows = base.join(WIN_ARGS_NAME);
+                let unix = base.join(UNIX_ARGS_NAME);
                 record(windows.clone(), true)?;
                 let has_unix = record(unix.clone(), false)?;
-                let has_bat = record(PathBuf::from("run.bat"), false)?;
-                let has_sh = record(PathBuf::from("run.sh"), false)?;
+                let has_bat = record(PathBuf::from(LOADER_BAT_NAME), false)?;
+                let has_sh = record(PathBuf::from(LOADER_SH_NAME), false)?;
                 if !has_bat && !has_sh {
                     return Err(InstallError::Failed(format!(
-                        "加载器安装未完成：缺少 run.bat 或 run.sh。请检查「{INSTALL_LOG_NAME}」并重新生成。"
+                        "加载器安装未完成：缺少 {LOADER_BAT_NAME} 或 {LOADER_SH_NAME}。请检查「{INSTALL_LOG_NAME}」并重新生成。"
                     )));
                 }
                 RuntimeLaunch::ArgFiles {
@@ -1845,10 +2082,10 @@ fn runtime_fingerprint(
 
 /// 目录里已经有加载器文件时提醒一句：这次安装会覆盖它们。
 fn warn_if_reinstall(out_dir: &Path, progress: ProgressFn<'_>) {
-    let present = out_dir.join("run.bat").is_file()
-        || out_dir.join("run.sh").is_file()
+    let present = out_dir.join(LOADER_BAT_NAME).is_file()
+        || out_dir.join(LOADER_SH_NAME).is_file()
         || out_dir.join("libraries").is_dir()
-        || out_dir.join("fabric-server-launch.jar").is_file();
+        || out_dir.join(FABRIC_LAUNCH_JAR).is_file();
     if present {
         progress("输出目录里已经有加载器文件，本次安装会覆盖加载器自身的文件");
     }
@@ -2114,6 +2351,11 @@ mod tests {
             r#"
 fn main() {
     use std::io::Write;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    assert_eq!(&args[..5], &[
+        "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+        "-Dsun.stdout.encoding=UTF-8", "-Dsun.stderr.encoding=UTF-8", "-jar",
+    ]);
     std::fs::write("pid", std::process::id().to_string()).unwrap();
     println!("受控安装器已启动");
     std::io::stdout().flush().unwrap();
@@ -2169,6 +2411,54 @@ fn main() {
         );
         let pid: u32 = std::fs::read_to_string(ready).unwrap().parse().unwrap();
         assert!(crate::proc::hidden("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; exit 0")]).status().unwrap().success(), "直接子进程未回收");
+    }
+
+    #[tokio::test]
+    async fn 安装日志摘录优先使用可读内容并保留原始字节() {
+        let dir = TestDirectory::new();
+        let primary = dir.0.join(OFFICIAL_LOG_NAME);
+        let console = dir.0.join(INSTALL_LOG_NAME);
+        let legacy = b"PKIX path building failed\r\n\xb0\xb2\xd7\xb0\xb4\xed\xce\xf3\r\n";
+        std::fs::write(&primary, legacy).unwrap();
+        std::fs::write(&console, "安装错误：依赖缺失\r\n").unwrap();
+        let excerpt = install_log_excerpt(&primary, &console).await;
+        assert!(excerpt.contains("首选安装日志含有非 UTF-8 内容"));
+        assert!(excerpt.contains(&console.display().to_string()));
+        assert!(excerpt.contains("安装错误：依赖缺失"));
+        assert!(!excerpt.contains('\u{fffd}'));
+
+        let excerpt = install_log_excerpt(&primary, &primary).await;
+        assert!(excerpt.contains("PKIX path building failed"));
+        assert!(excerpt.contains("请用原编码查看日志文件"));
+        assert!(!excerpt.contains('\u{fffd}'));
+        assert_eq!(std::fs::read(&primary).unwrap(), legacy);
+
+        std::fs::write(&primary, "\u{feff}安装器官方日志\r\n").unwrap();
+        assert_eq!(
+            install_log_excerpt(&primary, &console).await,
+            "安装器官方日志"
+        );
+    }
+
+    #[tokio::test]
+    async fn 安装日志摘录不解码切断的字符且只保留最后十二行() {
+        let dir = TestDirectory::new();
+        let console = dir.0.join(INSTALL_LOG_NAME);
+        use std::fmt::Write as _;
+        let mut lines = String::new();
+        for i in 0..13 {
+            write!(lines, "中文第 {i:02} 行\r\n\r\n").unwrap();
+        }
+        // 摘录起点恰好在中文字符的最后一个字节上，不能因此误判后续完整行的编码。
+        let mut body = vec![b'x'; (LOG_TAIL_BYTES as usize) - 1 - "\n".len() - lines.len()];
+        body.extend_from_slice("段\n".as_bytes());
+        body.extend_from_slice(lines.as_bytes());
+        std::fs::write(&console, body).unwrap();
+        let excerpt = install_log_excerpt(&console, &console).await;
+        let kept: Vec<_> = excerpt.lines().collect();
+        assert_eq!(kept.len(), 12);
+        assert_eq!(kept.first(), Some(&"中文第 01 行"));
+        assert_eq!(kept.last(), Some(&"中文第 12 行"));
     }
 
     #[tokio::test]
@@ -2498,6 +2788,29 @@ fn main() {
     }
 
     #[tokio::test]
+    async fn neoforge仅在取得官方证据后允许校验普通工件() {
+        let unavailable =
+            require_neoforge_official_digest(Err(InstallError::Failed("官方服务不可达".into())));
+        assert!(
+            matches!(unavailable, Err(InstallError::Failed(message)) if message.contains("未下载安装器") && message.contains("手动安装"))
+        );
+        assert!(matches!(
+            require_neoforge_official_digest(Err(InstallError::Cancelled("取消".into()))),
+            Err(InstallError::Cancelled(_))
+        ));
+        let directory = TestDirectory::new();
+        let path = directory.0.join("静态字节.bin");
+        let bytes = b"ordinary bytes for digest verification";
+        std::fs::write(&path, bytes).unwrap();
+        let digest = ExpectedDigest::parse(&digest_hex(&sha2::Sha256::digest(bytes)), true)
+            .map_err(Into::into);
+        let digest = require_neoforge_official_digest(digest).ok().unwrap();
+        assert!(digest_matches(&path, &digest, &|| false).await.unwrap());
+        std::fs::write(&path, b"different ordinary bytes").unwrap();
+        assert!(!digest_matches(&path, &digest, &|| false).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn 官方摘要缺失与畸形均失败且仅404兼容sha1() {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -2582,9 +2895,19 @@ fn main() {
     }
 
     #[tokio::test]
-    async fn 安装下载客户端不跟随非官方重定向() {
+    async fn 安装下载客户端只允许_https且不跟随重定向() {
         let (url, server) = simulate_http(vec![b"HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:1/not-official\r\nConnection: close\r\n\r\n".to_vec()]);
-        let response = build_client().unwrap().get(&url).send().await.unwrap();
+        let error = build_client().unwrap().get(&url).send().await.unwrap_err();
+        assert!(error.is_builder());
+        // 本地夹具不使用 TLS；只放开测试客户端的协议限制，沿用生产的跳转策略。
+        let response = installer_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FOUND);
         server.join().unwrap();
     }
@@ -3052,6 +3375,14 @@ fn main() {
         assert!(err.contains("请使用 Forge"), "实际提示：{err}");
         assert!(neoforge_prefix("1.19.2").is_err());
         assert!(neoforge_prefix("1.16.5").is_err());
+        assert_eq!(
+            validate_install_versions(Loader::NeoForge, " 1.20.1 ", Some(" 47.2.0 ")).unwrap_err(),
+            err
+        );
+        assert_eq!(
+            validate_install_versions(Loader::NeoForge, " 1.20.2 ", Some(" 20.2.82 ")).unwrap(),
+            ("1.20.2", Some("20.2.82"))
+        );
     }
 
     #[test]
@@ -3174,8 +3505,6 @@ fn main() {
         ] {
             let actual = LoaderCapabilities::for_loader(loader);
             assert_eq!(actual.auto_install, capability);
-            assert_eq!(actual.recognized, loader != Loader::Unknown);
-            assert!(actual.can_classify);
             assert_eq!(
                 unsupported_loader_error(loader).is_none(),
                 capability == AutoInstallCapability::Supported

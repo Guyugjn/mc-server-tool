@@ -116,6 +116,13 @@ fn open_with_default_handler(raw: &str) -> Result<(), String> {
     if url.is_none() && !std::path::Path::new(target).exists() {
         return Err(format!("这个位置不存在了：{path}"));
     }
+    // 「打开」只服务于查看：可执行/脚本类目标交给系统默认处理器等价于执行，
+    // 这里在 spawn 之前就拒绝，并给出「去资源管理器里手动打开」的下一步。
+    if url.is_none() && is_executable_target(std::path::Path::new(target)) {
+        return Err(format!(
+            "出于安全考虑，程序不会直接运行本地可执行文件：{path}。下一步：在资源管理器里手动打开它，或只查看它所在目录。"
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -146,7 +153,12 @@ fn open_with_default_handler(raw: &str) -> Result<(), String> {
 }
 
 fn web_url(path: &str) -> Result<Option<reqwest::Url>, String> {
-    if !path.starts_with("https://") && !path.starts_with("http://") {
+    if !path.starts_with("https://") {
+        if path.starts_with("http://") {
+            return Err(
+                "只允许打开 https 链接：明文 http 可能被中间人替换，请改用 https 地址。".into(),
+            );
+        }
         return Ok(None);
     }
     if path.chars().any(char::is_control) || path.contains('\\') {
@@ -157,6 +169,37 @@ fn web_url(path: &str) -> Result<Option<reqwest::Url>, String> {
         .filter(|url| url.host_str().is_some())
         .map(Some)
         .ok_or_else(|| "无法打开：网址格式不正确。".into())
+}
+
+/// 交给系统默认处理器等价于执行的后缀。命中即拒绝直接打开。
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "msi", "msp", "scr", "pif", "cpl", "lnk", "ps1", "psm1", "vbs",
+    "vbe", "js", "jse", "wsf", "wsh", "hta", "reg", "jar", "appx", "msix",
+];
+
+fn is_executable_target(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXECUTABLE_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+/// 一次 IPC 取回「可见 / 最小化」两个状态。
+///
+/// 前端的视觉生命周期每秒要兜底检查一次；分成两个 JS 侧调用就是每秒两条
+/// IPC，合并成一条能让这条常驻轮询的固定开销减半。
+#[tauri::command]
+pub fn window_visual_state(window: tauri::WebviewWindow) -> Result<(bool, bool), String> {
+    let visible = window
+        .is_visible()
+        .map_err(|e| format!("读取窗口可见状态失败：{e}"))?;
+    let minimized = window
+        .is_minimized()
+        .map_err(|e| format!("读取窗口最小化状态失败：{e}"))?;
+    Ok((visible, minimized))
 }
 
 #[cfg(target_os = "windows")]
@@ -189,91 +232,232 @@ mod open_tests {
         assert!(web_url("https://").is_err());
         assert!(web_url("https://example.com/\npage").is_err());
     }
+
+    #[test]
+    fn 明文网址被拒绝而不是静默交给浏览器() {
+        let error = web_url("http://example.com/a").unwrap_err();
+        assert!(error.contains("https"), "{error}");
+        assert!(web_url("http://bg.localhost/壁纸.png").is_err());
+    }
+
+    #[test]
+    fn 可执行后缀在启动系统处理器之前被拒绝() {
+        let 目录 = std::env::temp_dir().join(format!(
+            "modtriage_open_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&目录).unwrap();
+        for 文件名 in ["payload.exe", "run.bat", "click.lnk", "tool.JAR"] {
+            let path = 目录.join(文件名);
+            std::fs::write(&path, b"placeholder").unwrap();
+            let error = open_with_default_handler(&path.display().to_string()).unwrap_err();
+            assert!(error.contains("不会直接运行"), "{文件名}: {error}");
+        }
+        // 普通日志与压缩包仍按「查看」处理，只做后缀判定。
+        assert!(!is_executable_target(&目录.join("server.log")));
+        assert!(!is_executable_target(&目录.join("batch.zip")));
+        assert!(is_executable_target(&目录.join("x.EXE")));
+        std::fs::remove_dir_all(目录).unwrap();
+    }
 }
 
 /// 把文本放进剪贴板。
 ///
-/// 用命令写而不是用前端 API，是为了不引入额外插件依赖——
-/// Windows 上通过 `clip` 实现，够用且零依赖。
-///
-/// **两个坑都必须处理，缺一不可**：
-///
-/// 1. `clip` 在文本包含非法字符时会失败退出。只看 spawn 成功就返回 `Ok`，
-///    界面会提示「已复制」而剪贴板是空的。
-/// 2. `clip` 按**控制台代码页**解码 stdin，而代码页默认是 GBK（936）。
-///    直接把 UTF-8 字节喂进去，`clip` 不报错、退出码是 0，但剪贴板里
-///    是乱码——`D:\我的世界` 变成 `D:\鎴戠殑涓栫晫`。只检查退出码
-///    完全抓不到这个错误，而本项目处理的恰恰全是中文路径。
-///
-/// 所以：先 `chcp 65001` 把代码页切到 UTF-8，再跑 `clip`。
+/// Windows 在单个 STA 进程中直接访问剪贴板；标准输入显式按 UTF-8 解码。
+/// 文本只经标准输入传递，不组成命令或参数。
 #[tauri::command]
-pub fn copy_to_clipboard(text: String) -> Result<(), String> {
+pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
     #[cfg(target_os = "windows")]
-    {
-        write_to_stdin_command(
-            crate::proc::hidden_output("cmd").args(["/C", "chcp 65001 >nul & clip"]),
-            &text,
-        )?;
-    }
+    let mut command = {
+        let mut command = crate::proc::hidden_tokio("powershell.exe");
+        command.args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; $reader=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false,$true),$false); $text=$reader.ReadToEnd(); if ($text.Length -eq 0) { [Windows.Forms.Clipboard]::Clear() } else { [Windows.Forms.Clipboard]::SetText($text) }",
+        ]);
+        command
+    };
     #[cfg(target_os = "macos")]
-    {
-        write_to_stdin_command(crate::proc::hidden_output("pbcopy"), &text)?;
-    }
+    let mut command = crate::proc::hidden_tokio("pbcopy");
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        write_to_stdin_command(
-            crate::proc::hidden_output("xclip").args(["-selection", "clipboard"]),
-            &text,
-        )?;
-    }
-    Ok(())
+    let mut command = {
+        let mut command = crate::proc::hidden_tokio("xclip");
+        command.args(["-selection", "clipboard"]);
+        command
+    };
+    write_to_stdin_command(&mut command, &text, LIMIT).await
 }
 
-/// 把文本写进子进程的 stdin，并确认它真的成功了。
-///
-/// 收 `&mut Command` 而不是 `Command`：调用点普遍是
-/// `hidden_output("x").args([..])` 这种链式形式，它返回的就是 `&mut Command`。
-#[cfg(any(target_os = "windows", target_os = "macos", unix))]
-pub(super) fn write_to_stdin_command(
-    cmd: &mut std::process::Command,
+/// 写入输入、排空错误输出和等待退出共享同一截止时间。
+async fn write_to_stdin_command(
+    cmd: &mut tokio::process::Command,
     text: &str,
+    limit: std::time::Duration,
 ) -> Result<(), String> {
-    use std::io::Write;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let deadline = tokio::time::Instant::now() + limit;
     let mut child = cmd
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("无法启动剪贴板程序：{e}"))?;
 
-    // 写 stdin 失败时也必须把子进程回收掉，不能直接 `?` 走人。
-    // `std::process::Child` 的 Drop 不会 wait，留下的是孤儿进程 +
-    // 泄漏的管道句柄。这里先把错误记下来，继续走到 wait_with_output。
-    let write_error = match child.stdin.take() {
-        Some(mut stdin) => {
-            // 写完要 drop，否则子进程等不到 EOF 会一直挂在那里
-            stdin.write_all(text.as_bytes()).err()
+    let input = child.stdin.take();
+    let errors = child.stderr.take();
+    let outcome = tokio::time::timeout_at(deadline, async {
+        let send = async move {
+            let mut input = input.ok_or("无法打开剪贴板输入管道。")?;
+            input
+                .write_all(text.as_bytes())
+                .await
+                .map_err(|e| format!("写入剪贴板失败：{e}"))
+        };
+        let receive = async move {
+            let mut errors = errors.ok_or("无法打开剪贴板错误输出管道。")?;
+            let mut message = Vec::new();
+            (&mut errors)
+                .take(8192)
+                .read_to_end(&mut message)
+                .await
+                .map_err(|e| format!("读取剪贴板程序输出失败：{e}"))?;
+            tokio::io::copy(&mut errors, &mut tokio::io::sink())
+                .await
+                .map_err(|e| format!("读取剪贴板程序输出失败：{e}"))?;
+            Ok::<_, String>(message)
+        };
+        let wait = async {
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("等待剪贴板程序失败：{e}"))
+        };
+        // 输入错误不抢先丢掉非零退出码和系统诊断；三个分支都受同一截止时间约束。
+        tokio::join!(send, receive, wait)
+    })
+    .await;
+
+    let (write, stderr, status) = match outcome {
+        Ok((write, stderr, Ok(status))) => (write, stderr?, status),
+        Ok((_, _, Err(error))) => {
+            reap_clipboard_process(&mut child).await;
+            return Err(error);
         }
-        None => None,
+        Err(_) => {
+            return Err(if reap_clipboard_process(&mut child).await {
+                "剪贴板操作超时，已结束剪贴板程序。".into()
+            } else {
+                "剪贴板操作超时，未能确认剪贴板程序已退出。".into()
+            });
+        }
     };
 
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待剪贴板程序失败：{e}"))?;
-
-    if let Some(e) = write_error {
-        return Err(format!("写入剪贴板失败：{e}"));
-    }
-
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if detail.is_empty() {
-            format!("剪贴板程序退出码 {:?}", out.status.code())
+            format!("剪贴板程序退出码 {:?}", status.code())
         } else {
             format!("复制失败：{detail}")
         });
     }
 
-    Ok(())
+    write
+}
+
+async fn reap_clipboard_process(child: &mut tokio::process::Child) -> bool {
+    let cleanup = tokio::time::timeout(std::time::Duration::from_secs(1), child.kill()).await;
+    if matches!(cleanup, Ok(Ok(()))) {
+        true
+    } else {
+        tracing::warn!(?cleanup, "剪贴板程序回收未得到确认");
+        false
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "仅由剪贴板回归启动的本地测试进程"]
+    fn 剪贴板夹具() {
+        use std::io::{Read, Write};
+        match std::env::var("MODTRIAGE_CLIPBOARD_FIXTURE").as_deref() {
+            Ok("慢进程") => std::thread::sleep(Duration::from_secs(10)),
+            Ok("正常") => {
+                std::io::stderr()
+                    .write_all(&vec![b'-'; 128 * 1024])
+                    .unwrap();
+                let mut input = String::new();
+                std::io::stdin().read_to_string(&mut input).unwrap();
+                assert_eq!(input, "中文剪贴板\r\n文字".repeat(32 * 1024));
+            }
+            Ok("失败") => {
+                std::io::stderr()
+                    .write_all("合成剪贴板故障".as_bytes())
+                    .unwrap();
+                std::process::exit(3);
+            }
+            _ => (),
+        }
+    }
+
+    fn clipboard_fixture(mode: &str) -> tokio::process::Command {
+        let mut command = crate::proc::hidden_tokio(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "commands::system::clipboard_tests::剪贴板夹具",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MODTRIAGE_CLIPBOARD_FIXTURE", mode);
+        command
+    }
+
+    #[tokio::test]
+    async fn 剪贴板同时排空错误流并传输完整的中文文本() {
+        write_to_stdin_command(
+            &mut clipboard_fixture("正常"),
+            &"中文剪贴板\r\n文字".repeat(32 * 1024),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn 剪贴板非零退出保留诊断() {
+        let message = write_to_stdin_command(
+            &mut clipboard_fixture("失败"),
+            "只读回归用文字",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(message.contains("合成剪贴板故障"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn 剪贴板不读取输入或不退出均按期回收() {
+        for text in [String::new(), "大块剪贴板输入".repeat(128 * 1024)] {
+            let before = std::time::Instant::now();
+            let message = write_to_stdin_command(
+                &mut clipboard_fixture("慢进程"),
+                &text,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+            assert!(message.contains("超时，已结束"), "{message}");
+            assert!(before.elapsed() < Duration::from_secs(3));
+        }
+    }
 }

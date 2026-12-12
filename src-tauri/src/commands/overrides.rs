@@ -109,7 +109,7 @@ pub fn set_override(
                     .and_then(|digests| digests.get(&profile.file_name))
                     .filter(|digest| Some(digest.as_str()) == profile.file_sha256.as_deref())
                     .ok_or("当前扫描缺少可信文件摘要，请重新扫描后再使用文件作用域。")?;
-                let actual = crate::scanner::checked_file_digest(
+                let actual = crate::scan_files::checked_file_digest(
                     std::path::Path::new(&profile.file_path),
                     profile.file_size,
                     &|| false,

@@ -49,6 +49,19 @@ beforeEach(() => {
 });
 
 describe("背景参数保存", () => {
+  it("正值只模糊图片，切回零时关闭滤镜并保持其他参数", async () => {
+    vi.mocked(api.updateBackgroundOptions).mockImplementation(async (参数) => ({ ...初始, ...参数 }));
+    const 根 = document.documentElement.style;
+    await useApp.getState().updateBackground({ backdrop_blur: 0.5 });
+    expect(根.getPropertyValue("--app-bg-filter")).toBe("blur(var(--app-bg-blur))");
+    expect(根.getPropertyValue("--app-bg-blur")).toBe("20px");
+    await useApp.getState().updateBackground({ backdrop_blur: 0 });
+    expect(根.getPropertyValue("--app-bg-filter")).toBe("none");
+    expect(根.getPropertyValue("--app-bg-blur")).toBe("0px");
+    expect(根.getPropertyValue("--app-bg-opacity")).toBe("0.85");
+    expect(根.getPropertyValue("--app-bg-dim")).toBe("0.28");
+  });
+
   it("不同参数连续修改即时可见，旧请求完成不能覆盖新值", async () => {
     const 首次 = 延迟<BackgroundConfig>();
     const 第二次 = 延迟<BackgroundConfig>();

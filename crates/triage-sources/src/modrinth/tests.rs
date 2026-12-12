@@ -1,91 +1,9 @@
+use super::test_fixture::{Server, client, source};
 use super::*;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
-use std::time::Duration;
-use triage_net::{Cache, SiteLimiter, ThrottleConfig};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct Server {
-    base: String,
-    paths: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Server {
-    fn new(reply: impl Fn(&str) -> (u16, Value) + Send + 'static) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let paths = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_paths = Arc::clone(&paths);
-        let thread_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut bytes = Vec::new();
-                        let mut buffer = [0; 2048];
-                        loop {
-                            let count = stream.read(&mut buffer).unwrap_or(0);
-                            if count == 0 {
-                                break;
-                            }
-                            bytes.extend_from_slice(&buffer[..count]);
-                            if bytes.windows(4).any(|part| part == b"\r\n\r\n")
-                                || bytes.len() > 8192
-                            {
-                                break;
-                            }
-                        }
-                        let request = String::from_utf8_lossy(&bytes);
-                        let path = request.split_whitespace().nth(1).unwrap_or("");
-                        thread_paths.lock().unwrap().push(path.to_string());
-                        let (status, value) = reply(path);
-                        let body = value.to_string();
-                        let response = format!(
-                            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            base,
-            paths,
-            stop,
-            handle: Some(handle),
-        }
-    }
-    fn paths(&self) -> Vec<String> {
-        self.paths.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            handle.join().unwrap();
-        }
-    }
-}
 
 struct Sample {
     path: std::path::PathBuf,
@@ -127,21 +45,6 @@ impl Drop for Sample {
     }
 }
 
-fn client() -> HttpClient {
-    HttpClient::new_loopback_fixture(
-        SiteLimiter::new(ThrottleConfig {
-            concurrency: 3,
-            min_interval: Duration::ZERO,
-        }),
-        Cache::with_default_ttl(),
-    )
-    .unwrap()
-}
-fn source(mirror: &Server, official: &Server) -> ModrinthSource {
-    ModrinthSource {
-        bases: [mirror.base.clone(), official.base.clone()],
-    }
-}
 #[test]
 fn 生产查询与探活均按镜像再官方的顺序() {
     let source = ModrinthSource::default();
@@ -313,20 +216,23 @@ fn 文件哈希流式一致且取消大小变化与超限不产生身份() {
 }
 
 #[tokio::test]
-async fn 镜像版本身份吻合直接使用且不访问官方() {
+async fn 镜像版本身份吻合但官方失败时只保留提示() {
     let sample = Sample::new();
     let version = sample.version("client_only");
-    let mirror = Server::new(move |_| (200, version.clone()));
-    let official = Server::new(|_| (500, json!({})));
+    let mirror = Server::for_paths(move |_| (200, version.clone()));
+    let official = Server::for_paths(|_| (500, json!({})));
     let evidence = source(&mirror, &official)
         .probe(&sample.profile(), &client())
         .await;
     assert_eq!(evidence.len(), 1);
-    assert_eq!(evidence[0].supports, Some(SideRequirement::DisplayOnly));
+    assert_eq!(evidence[0].supports, None);
+    assert_eq!(evidence[0].confidence, Confidence::Hint);
+    assert_eq!(evidence[0].kind, EvidenceKind::NetworkError);
+    assert!(evidence[0].rationale.contains("未获官方侧别确认"));
     assert_eq!(evidence[0].provider, "modrinth");
     assert_eq!(
         evidence[0].scope,
-        triage_core::model::EvidenceScope::Archive
+        triage_core::model::EvidenceScope::Unspecified
     );
     assert!(
         evidence[0]
@@ -335,8 +241,23 @@ async fn 镜像版本身份吻合直接使用且不访问官方() {
             .unwrap()
             .starts_with(&mirror.base)
     );
-    assert_eq!(official.paths().len(), 0, "镜像完整时不得访问官方");
+    assert_eq!(official.paths(), mirror.paths());
     assert!(mirror.paths()[0].contains(&sample.hash));
+}
+
+#[tokio::test]
+async fn 同一文件的侧别冲突不产生分类票() {
+    let sample = Sample::new();
+    let mirrored = sample.version("client_only");
+    let official_version = sample.version("server_only");
+    let mirror = Server::for_paths(move |_| (200, mirrored.clone()));
+    let official = Server::for_paths(move |_| (200, official_version.clone()));
+    let evidence = source(&mirror, &official)
+        .probe(&sample.profile(), &client())
+        .await;
+    assert_eq!(evidence[0].supports, None);
+    assert!(evidence[0].rationale.contains("不一致"));
+    assert_eq!(official.paths(), mirror.paths());
 }
 
 #[tokio::test]
@@ -347,8 +268,8 @@ async fn 镜像缺环境时官方版本优先且不计双票() {
     old.as_object_mut().unwrap().remove("environment");
     old["server_side"] = json!("unsupported");
     old["client_side"] = json!("required");
-    let mirror = Server::new(move |_| (200, old.clone()));
-    let official = Server::new(move |_| (200, official_version.clone()));
+    let mirror = Server::for_paths(move |_| (200, old.clone()));
+    let official = Server::for_paths(move |_| (200, official_version.clone()));
     let evidence = source(&mirror, &official)
         .probe(&sample.profile(), &client())
         .await;
@@ -377,8 +298,8 @@ async fn 镜像故障回退官方且旧字段仍可兼容() {
     let mut version = sample.version("server_only");
     version.as_object_mut().unwrap().remove("environment");
     version["server_side"] = json!("required");
-    let mirror = Server::new(|_| (503, json!({})));
-    let official = Server::new(move |_| (200, version.clone()));
+    let mirror = Server::for_paths(|_| (503, json!({})));
+    let official = Server::for_paths(move |_| (200, version.clone()));
     let evidence = source(&mirror, &official)
         .probe(&sample.profile(), &client())
         .await;
@@ -403,8 +324,8 @@ async fn 哈希大小或加载器错配不得采信也不降级名称误判() {
             _ => version["loaders"] = json!(["forge"]),
         }
         let mirror_value = version.clone();
-        let mirror = Server::new(move |_| (200, mirror_value.clone()));
-        let official = Server::new(move |_| (200, version.clone()));
+        let mirror = Server::for_paths(move |_| (200, mirror_value.clone()));
+        let official = Server::for_paths(move |_| (200, version.clone()));
         let evidence = source(&mirror, &official)
             .probe(&sample.profile(), &client())
             .await;
@@ -421,7 +342,7 @@ async fn 哈希大小或加载器错配不得采信也不降级名称误判() {
 #[tokio::test]
 async fn 哈希未收录才退回项目数组并标明版本未核验() {
     let sample = Sample::new();
-    let mirror = Server::new(|path| {
+    let mirror = Server::for_paths(|path| {
         if path.starts_with("/version_file/") {
             (404, json!({}))
         } else {
@@ -431,7 +352,16 @@ async fn 哈希未收录才退回项目数组并标明版本未核验() {
             )
         }
     });
-    let official = Server::new(|_| (404, json!({})));
+    let official = Server::for_paths(|path| {
+        if path.starts_with("/version_file/") {
+            (404, json!({}))
+        } else {
+            (
+                200,
+                json!({"slug":"jei","title":"Just Enough Items","environment":["client_only"]}),
+            )
+        }
+    });
     let mut profile = sample.profile();
     profile.mod_id = "jei".into();
     profile.display_name = "Just Enough Items".into();
@@ -450,7 +380,7 @@ async fn 哈希未收录才退回项目数组并标明版本未核验() {
 
 #[tokio::test]
 async fn 相近首词不阻断后续精确词且提示不投票() {
-    let mirror = Server::new(|path| {
+    let mirror = Server::for_paths(|path| {
         if path.starts_with("/search?query=Create&") {
             (
                 200,
@@ -468,7 +398,12 @@ async fn 相近首词不阻断后续精确词且提示不投票() {
             )
         }
     });
-    let official = Server::new(|_| (500, json!({})));
+    let official = Server::for_paths(|_| {
+        (
+            200,
+            json!({"slug":"jei","title":"Just Enough Items","environment":["client_and_server"]}),
+        )
+    });
     let sample = Sample::new();
     let mut profile = sample.profile();
     profile.mod_id = "jei".into();
@@ -487,14 +422,14 @@ async fn 相近首词不阻断后续精确词且提示不投票() {
     );
     assert!(evidence[0].supports.is_none());
     assert_eq!(evidence[1].supports, Some(SideRequirement::BothSides));
-    assert_eq!(official.paths().len(), 0);
+    assert_eq!(official.paths(), ["/project/jei"]);
 }
 
 #[tokio::test]
 async fn 取消后不读档也不访问任一端点() {
     let sample = Sample::new();
-    let mirror = Server::new(|_| (200, json!({})));
-    let official = Server::new(|_| (200, json!({})));
+    let mirror = Server::for_paths(|_| (200, json!({})));
+    let official = Server::for_paths(|_| (200, json!({})));
     let http = client();
     http.inflight().close();
     let evidence = source(&mirror, &official)
@@ -539,13 +474,13 @@ fn 原始可选侧别与新环境冲突不产生剔除结论() {
 
 #[tokio::test]
 async fn 镜像项目身份不符时仍核查官方身份() {
-    let mirror = Server::new(|_| {
+    let mirror = Server::for_paths(|_| {
         (
             200,
             json!({"slug":"jei-fork","title":"JEI Fork","environment":["client_only"]}),
         )
     });
-    let official = Server::new(|_| {
+    let official = Server::for_paths(|_| {
         (
             200,
             json!({"slug":"jei","title":"Just Enough Items","environment":["client_and_server"]}),
@@ -572,9 +507,105 @@ async fn 镜像项目身份不符时仍核查官方身份() {
 }
 
 #[tokio::test]
+async fn 直查预算按不同有效路径计数且第三个能命中() {
+    let mirror = Server::for_paths(|path| match path {
+        "/project/aurora_rig" => (
+            200,
+            json!({"slug":"aurora_rig","title":"Nebula-Rig","environment":["client_only"]}),
+        ),
+        _ if path.starts_with("/search?") => (200, json!({"hits":[]})),
+        _ => (404, json!({})),
+    });
+    let official = Server::for_paths(|_| (404, json!({})));
+    let sample = Sample::new();
+    let mut profile = sample.profile();
+    profile.mod_id = "aurora_rig".into();
+    profile.display_name = "Nebula-Rig".into();
+    let http = client();
+    let ticket = http.inflight().ticket();
+    let evidence = source(&mirror, &official)
+        .by_name(&http, &profile, &ticket)
+        .await;
+
+    assert_eq!(
+        mirror.paths(),
+        [
+            "/project/nebula-rig",
+            "/project/aurora-rig",
+            "/project/aurora_rig"
+        ]
+    );
+    assert_eq!(
+        official.paths(),
+        [
+            "/project/nebula-rig",
+            "/project/aurora-rig",
+            "/project/aurora_rig"
+        ]
+    );
+    assert_eq!(evidence[0].supports, None);
+    assert_eq!(evidence[0].confidence, Confidence::Hint);
+}
+
+#[tokio::test]
+async fn 名称未命中时仍遵守直查和搜索上限() {
+    let mirror = Server::for_paths(|path| {
+        if path.starts_with("/search?") {
+            (200, json!({"hits":[]}))
+        } else {
+            (404, json!({}))
+        }
+    });
+    let official = Server::for_paths(|_| (404, json!({})));
+    let sample = Sample::new();
+    let mut profile = sample.profile();
+    profile.mod_id = "aurora_rig".into();
+    profile.display_name = "Nebula Physics v2 API".into();
+    profile.file_name = "[额外候选甲][额外候选乙] another-copy.jar".into();
+    let http = client();
+    let ticket = http.inflight().ticket();
+    let evidence = source(&mirror, &official)
+        .by_name(&http, &profile, &ticket)
+        .await;
+
+    assert_eq!(mirror.count_with_prefix("GET /project/"), 3);
+    assert_eq!(mirror.count_with_prefix("GET /search?"), 4);
+    assert_eq!(official.count_with_prefix("GET /project/"), 3);
+    assert_eq!(official.count_with_prefix("GET /search?"), 0);
+    assert!(evidence.iter().all(|item| item.supports.is_none()));
+    assert_eq!(evidence.last().unwrap().kind, EvidenceKind::NotFound);
+}
+
+#[tokio::test]
+async fn 直查中文名称按路径段编码且仍验证原始身份() {
+    let mirror = Server::for_paths(|path| match path {
+        "/project/%E6%98%9F%E4%BA%91" => (
+            200,
+            json!({"slug":"nebula","title":"星云","environment":["client_only"]}),
+        ),
+        _ if path.starts_with("/search?") => (200, json!({"hits":[]})),
+        _ => (404, json!({})),
+    });
+    let official = Server::for_paths(|_| (404, json!({})));
+    let sample = Sample::new();
+    let mut profile = sample.profile();
+    profile.display_name = "星云".into();
+    let http = client();
+    let ticket = http.inflight().ticket();
+    let evidence = source(&mirror, &official)
+        .by_name(&http, &profile, &ticket)
+        .await;
+
+    assert_eq!(mirror.paths(), ["/project/%E6%98%9F%E4%BA%91"]);
+    assert_eq!(official.paths(), mirror.paths());
+    assert_eq!(evidence[0].supports, None);
+    assert_eq!(evidence[0].confidence, Confidence::Hint);
+}
+
+#[tokio::test]
 async fn 旧扫描票据在重建后仍禁止哈希及名称查询() {
-    let mirror = Server::new(|_| (200, json!({})));
-    let official = Server::new(|_| (200, json!({})));
+    let mirror = Server::for_paths(|_| (200, json!({})));
+    let official = Server::for_paths(|_| (200, json!({})));
     let sample = Sample::new();
     let http = client();
     let ticket = http.inflight().ticket();

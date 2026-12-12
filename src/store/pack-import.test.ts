@@ -6,7 +6,7 @@ import type { ClientInstance, PackImportProgress, PackImportResult } from "../li
 import { t } from "../i18n";
 
 vi.mock("../lib/bridge", () => ({
-  IN_TAURI: true, NOT_IN_TAURI_HINT: "", formatUserError: String, reportActionError: vi.fn(),
+  IN_TAURI: true, NOT_IN_TAURI_HINT: "", formatUserError: String,
   onPackImportProgress: vi.fn(), importPack: vi.fn(), cancelPackImport: vi.fn(),
   probeClientInstance: vi.fn(), pickJavaFor: vi.fn(async () => null),
 }));
@@ -30,7 +30,7 @@ let handlers: ((payload: PackImportProgress) => void)[];
 let stops: ReturnType<typeof vi.fn>[];
 function instance(root: string): ClientInstance {
   return { root, loader: "fabric", loader_version: "0.16.0", game_version: "1.20.1", mods_count: 10,
-    required_java: 17, dirs: [], loader_capabilities: { recognized: true, can_classify: true, auto_install: "supported" }, warnings: [] };
+    required_java: 17, dirs: [], loader_capabilities: { auto_install: "supported" }, warnings: [] };
 }
 
 beforeEach(() => {
@@ -45,7 +45,7 @@ beforeEach(() => {
   useApp.setState({ importPack: originalImport, cancelPackImport: originalCancel, clientInstance: null, config: null,
     importBusy: false, importTask: idleTask(), importArchivePath: null, importResult: null, importError: null,
     importInstance: { status: "idle" }, importCancelError: null,
-    scanning: false, building: false, applyTask: idleTask(), notices: [] });
+    scanning: false, building: false, notices: [] });
 });
 
 describe("整合包导入状态隔离", () => {

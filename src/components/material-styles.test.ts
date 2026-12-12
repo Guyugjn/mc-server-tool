@@ -152,7 +152,8 @@ describe("十套皮肤", () => {
     expect(块).toContain(`color-scheme: ${isLightSkin(名) ? "light" : "dark"};`);
   });
 
-  it("主按钮与正文保持同一套纯黑白文字", () => {
+  it("皮肤正文、弹层与基础品牌文字保留纯黑白，实心操作独立使用反色", () => {
+    expect(样式).toContain("--control-primary-ink: var(--control-paper)");
     for (const 名 of 皮肤) {
       const 块 = 取块(`html[data-skin="${名}"]`) ?? "";
       const 字色 = isLightSkin(名) ? "#000000" : "#ffffff";
@@ -187,9 +188,10 @@ describe("统一毛玻璃", () => {
     expect(样式).not.toContain("liquid-refraction");
     expect(readFileSync("src/App.tsx", "utf8")).not.toContain("GlassRefraction");
   });
-  it("有壁纸时磨砂和柔和边缘用于真实内容卡片", () => {
+  it("壁纸下的内容卡不重复采样图片，仍保留边界", () => {
     const 实际卡片 = /html\.panel-glass\.has-bg \.card-module,\s*html\.panel-glass\.has-bg \.surface-data\s*\{([^}]+)\}/.exec(样式)?.[1] ?? "";
-    for (const 值 of ["blur(var(--glass-base-blur))", "saturate(var(--glass-saturate))", "brightness(var(--glass-brightness))", "var(--glass-sheen)"]) expect(实际卡片).toContain(值);
+    expect(实际卡片).toContain("backdrop-filter: none;");
+    expect(实际卡片).toContain("var(--color-hairline-strong)");
   });
 });
 
@@ -334,12 +336,20 @@ describe("完整皮肤与局部效果防线", () => {
   });
 
   it("主按钮误用高比例强调色时，极端手选黑白色必须让门禁失败", () => {
-    const 变异 = 样式.replace("--control-primary-hover: color-mix(in srgb, var(--color-brand) 30%", "--control-primary-hover: color-mix(in srgb, var(--color-brand) 80%");
+    const 变异 = 样式.replace("--control-primary: color-mix(in srgb, var(--color-brand) 30%", "--control-primary: color-mix(in srgb, var(--color-brand) 80%");
     expect(变异).not.toBe(样式);
     const 结果 = 运行对比度(变异);
     expect(结果.状态).toBe(1);
-    expect(结果.输出).toContain("白字壁纸 · #FFFFFF 主按钮文字 / 悬停");
-    expect(结果.输出).toContain("黑字壁纸 · #000000 主按钮文字 / 悬停");
+    expect(结果.输出).toContain("白字壁纸 · #000000 主按钮文字 / 悬停");
+    expect(结果.输出).toContain("黑字壁纸 · #FFFFFF 主按钮文字 / 悬停");
+  });
+
+  it("皮肤实心操作基底退化时，不可用根节点兜底掩盖", () => {
+    const 变异 = 样式.replace("--control-primary-base: #22262a", "--control-primary-base: #ffffff");
+    expect(变异).not.toBe(样式);
+    const 结果 = 运行对比度(变异);
+    expect(结果.状态).toBe(1);
+    expect(结果.输出).toContain("paper · 皮肤默认 主按钮文字 / 常态");
   });
 
   it("壁纸的双边被改成同色时，焦点和输入边界的门禁必须失败", () => {
@@ -400,7 +410,7 @@ describe("完整皮肤与局部效果防线", () => {
 describe("玻璃合成层契约", () => {
   it("壁纸只使用图片模糊参数，零值不叠加固定面板磨砂", () => {
     const 背景 = 取块("html.has-bg .bg-layer::before");
-    expect(背景).toContain("filter: blur(var(--app-bg-blur, 0px))");
+    expect(背景).toContain("filter: var(--app-bg-filter, none)");
     expect(背景).not.toContain("--user-blur");
     expect(背景).not.toMatch(/filter:\s*blur\([^;]*--surface-blur/);
     expect(背景).not.toMatch(/filter:\s*blur\([^;]*--glass-base-blur/);
@@ -411,21 +421,19 @@ describe("玻璃合成层契约", () => {
     expect(样式).not.toContain("is-dragging");
   });
 
-  it("原图托底不扩大图片定位盒，模糊副本继承同一壁纸与压暗", () => {
+  it("壁纸只绘制一次，铺排盒不缩放；压暗与模糊在不同层，透明图不会重复叠加", () => {
     const 背景 = 取块(".bg-layer") ?? "";
-    expect(背景).toContain("filter: none;");
+    expect(背景).not.toContain("background-image:");
     expect(背景).toContain("inset: 0;");
     expect(背景).toContain("clip-path: inset(0 round var(--window-radius))");
-    expect(背景).toContain("background-position: center");
     expect(背景).not.toMatch(/transform\s*:/);
     const 图片 = 取块("html.has-bg .bg-layer") ?? "";
-    expect(图片).toContain("background-image: var(--bg-image-dim), var(--app-bg-image, none)");
-    expect(图片).toContain("background-size: 100% 100%, var(--app-bg-size, cover)");
-    expect(图片).toContain("background-repeat: no-repeat, var(--app-bg-repeat, no-repeat)");
+    expect(图片).not.toContain("background-image:");
     expect(图片).toContain("opacity: var(--app-bg-opacity");
-    const 副本 = 取块("html.has-bg .bg-layer::before") ?? "";
-    expect(副本).toContain("background: inherit;");
-    expect(副本).not.toMatch(/opacity\s*:/);
+    const 原图 = 取块("html.has-bg .bg-layer::before") ?? "";
+    for (const 声明 of ["background-image: var(--app-bg-image, none)", "background-size: var(--app-bg-size, cover)", "background-position: var(--app-bg-position, center)", "background-repeat: var(--app-bg-repeat, no-repeat)"]) expect(原图).toContain(声明);
+    expect(原图).not.toContain("--bg-image-dim");
+    expect(取块("html.has-bg .bg-layer::after")).toContain("background: var(--bg-image-dim)");
     expect(取块("html.is-maximized .bg-layer")).toContain("clip-path: none");
   });
 

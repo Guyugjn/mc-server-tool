@@ -29,15 +29,15 @@ export function PathCheckDialog() {
   const { result, path } = current;
   const canContinue = result.severity === "warning" && result.can_continue;
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-canvas/85 p-6" role="presentation">
-      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="path-check-title" aria-describedby="path-check-message" className="surface-card max-h-[calc(100dvh-48px)] w-full max-w-xl overflow-y-auto rounded-[var(--radius-panel)] p-5 shadow-2xl">
+    <div className="ui-dialog-overlay fixed inset-0 z-[100]" role="presentation">
+      <div ref={dialogRef} role="alertdialog" aria-modal="true" aria-labelledby="path-check-title" aria-describedby="path-check-message" className="surface-card ui-dialog-panel">
         <h2 id="path-check-title" className="text-title font-semibold text-ink">{t("pathCheck.title")}</h2>
-        <p id="path-check-message" className="mt-3 whitespace-pre-wrap break-all text-meta text-ink-muted">{result.message}</p>
-        <p className="mt-2 break-all font-mono text-micro text-ink-muted">{path}</p>
-        {result.suggested_path && <p className="mt-2 break-all text-meta text-ink">{t("pathCheck.suggestion", { path: result.suggested_path })}</p>}
-        <div className="mt-4 flex justify-end gap-2">
-          <Button size="sm" onClick={() => answerPathPrompt(false)}>{canContinue ? t("pathCheck.chooseAgain") : t("common.close")}</Button>
-          {canContinue && <Button size="sm" variant="primary" onClick={() => answerPathPrompt(true)}>{t("pathCheck.continue")}</Button>}
+        <p id="path-check-message" className="mt-3 whitespace-pre-wrap text-body text-ink-muted">{result.message}</p>
+        <p className="selectable mt-2 rounded-[var(--radius-control)] bg-faint px-3 py-2 font-mono text-meta text-ink-muted">{path}</p>
+        {result.suggested_path && <p className="selectable mt-2 text-meta text-ink">{t("pathCheck.suggestion", { path: result.suggested_path })}</p>}
+        <div className="ui-dialog-actions">
+          <Button onClick={() => answerPathPrompt(false)}>{canContinue ? t("pathCheck.chooseAgain") : t("common.close")}</Button>
+          {canContinue && <Button variant="primary" onClick={() => answerPathPrompt(true)}>{t("pathCheck.continue")}</Button>}
         </div>
       </div>
     </div>

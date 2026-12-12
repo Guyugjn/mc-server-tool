@@ -100,7 +100,7 @@ export function readReleaseConfig(projectRoot, cargoVersion) {
 }
 
 /** 只归集调用方指定的工件；不按默认目录或同名文件猜测构建来源。 */
-export function collectArtifacts({ projectRoot = defaultRoot, source, dryRun = false, log = console } = {}) {
+export function collectArtifacts({ projectRoot = defaultRoot, source, dryRun = false, log = console, cleanup = rmSync } = {}) {
   if (!source) throw new Error("必须用 --source 指定本次构建的免安装 exe");
   projectRoot = realpathSync(projectRoot);
   const releaseDir = resolve(projectRoot, "release");
@@ -131,6 +131,7 @@ export function collectArtifacts({ projectRoot = defaultRoot, source, dryRun = f
   const srcHash = sha256Of(portablePath, buffer);
   const same = destinationInfo?.size === sourceInfo.size
     && sha256Of(releasePortable, buffer) === srcHash;
+  let cleanupWarning;
   log.log(`[归集] 构建来源：${portablePath}`);
   log.log(`[归集] sha256：${srcHash}`);
 
@@ -157,12 +158,17 @@ export function collectArtifacts({ projectRoot = defaultRoot, source, dryRun = f
       }
       renameSync(stagedPortable, releasePortable);
     } finally {
-      rmSync(stagingDir, { recursive: true, force: true });
+      try {
+        cleanup(stagingDir, { recursive: true, force: true });
+      } catch (error) {
+        cleanupWarning = `无法清理归集暂存目录 ${stagingDir}：${error.message ?? error}`;
+        log.warn(`[归集] ${cleanupWarning}`);
+      }
     }
     log.log(`[归集] 已复制：${releasePortable}`);
   }
   log.log(`[归集] ${dryRun ? "预演完成" : "完成"}，交付目录为 ${releaseDir}`);
-  return { projectRoot, releaseDir, portablePath, releasePortable, sha256: srcHash, copied: !dryRun && !same };
+  return { projectRoot, releaseDir, portablePath, releasePortable, sha256: srcHash, copied: !dryRun && !same, cleanupWarning };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

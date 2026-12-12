@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClassifyLogEntry, ClassifyLogSnapshot } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import { useApp } from "./app";
+import { classifyLogView } from "./classify-log";
 
 vi.mock("../lib/bridge", () => ({ onClassifyLog: vi.fn(), readClassifyLog: vi.fn(), formatUserError: String }));
 
@@ -28,7 +29,7 @@ beforeEach(async () => {
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
-function seqs() { return useApp.getState().classifyLog.map(({ seq }) => seq); }
+function seqs() { return classifyLogView(useApp.getState().classifyLog).latest().map(({ seq }) => seq).reverse(); }
 
 describe("分类日志按轮补齐", () => {
   it("高频倒序事件和重复事件只发布一个有序批次", async () => {
@@ -41,7 +42,8 @@ describe("分类日志按轮补齐", () => {
       expect(published).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(published).toHaveBeenCalledOnce();
-      expect(seqs()).toEqual(Array.from({ length: 1000 }, (_, seq) => seq));
+      expect(classifyLogView(useApp.getState().classifyLog).count).toBe(1000);
+      expect(seqs()).toEqual(Array.from({ length: 500 }, (_, seq) => seq + 500));
     } finally { unsubscribe(); }
   });
 
@@ -50,7 +52,8 @@ describe("分类日志按轮补齐", () => {
     vi.mocked(api.readClassifyLog).mockResolvedValue(snapshot(0, 15_000));
     await useApp.getState().refreshClassifyLog(run);
     expect(api.readClassifyLog).toHaveBeenCalledExactlyOnceWith({ runId: run, metadataOnly: true });
-    expect(seqs()).toHaveLength(15_000);
+    expect(classifyLogView(useApp.getState().classifyLog).count).toBe(15_000);
+    expect(seqs()).toEqual(Array.from({ length: 500 }, (_, seq) => seq + 14_500));
   });
 
   it("仅补中段和末段缺口，保留元数据在途时到达的事件", async () => {

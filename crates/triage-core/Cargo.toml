@@ -14,9 +14,9 @@ publish = false
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 # 属性测试：用不变量代替逐例枚举，专门覆盖「输入空间太大、手写用例挑不全」
 # 的那几个纯函数（归一化、匹配打分、名称关系）。
 proptest = { workspace = true }

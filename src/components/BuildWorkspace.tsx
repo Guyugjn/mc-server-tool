@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, Info } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Info } from "lucide-react";
 import { Button } from "./ui";
 import { BuildSteps, type BuildWorkspaceStep } from "./BuildSteps";
 import { t } from "../i18n";
@@ -17,6 +17,10 @@ export function BuildWorkspace({
   stageIdPrefix,
   fillContent = false,
   showFooter = true,
+  footerHint,
+  nextLabel,
+  nextStep,
+  focusStageHeading = true,
   context,
   children,
 }: {
@@ -29,18 +33,37 @@ export function BuildWorkspace({
   stageIdPrefix?: string;
   fillContent?: boolean;
   showFooter?: boolean;
+  footerHint?: string;
+  nextLabel?: string;
+  nextStep?: number;
+  focusStageHeading?: boolean;
   context?: ReactNode;
   children: ReactNode;
 }) {
-  const next = steps[activeStep];
+  const target = nextStep ?? activeStep + 1;
+  const next = steps[target - 1];
   const scrollArea = useRef<HTMLDivElement>(null);
+  const requestedFocus = useRef<number | null>(null);
 
   useEffect(() => {
-    if (scrollArea.current) scrollArea.current.scrollTop = 0;
-  }, [activeStep]);
+    const area = scrollArea.current;
+    if (!area) return;
+    area.scrollTop = 0;
+    if (requestedFocus.current === activeStep) {
+      const headingId = `${stageIdPrefix ?? "build-stage"}-${activeStep}-heading`;
+      const heading = area.ownerDocument.getElementById(headingId);
+      if (heading && area.contains(heading)) heading.focus({ preventScroll: true });
+    }
+    requestedFocus.current = null;
+  }, [activeStep, stageIdPrefix]);
+
+  function selectFromFooter(step: number) {
+    requestedFocus.current = focusStageHeading ? step : null;
+    onSelect(step);
+  }
 
   return (
-    <div className="build-workspace-root build-launcher-workspace flex min-h-0 flex-1 flex-col">
+    <div className="build-workspace-root build-launcher-workspace flex min-h-0 flex-1 flex-col" data-workspace-layout={fillContent ? "fill" : "guide"}>
       <BuildSteps
         steps={steps}
         activeStep={activeStep}
@@ -56,36 +79,38 @@ export function BuildWorkspace({
             {fillContent ? children : <div ref={scrollArea} className="build-workspace-scroll">
               {children}
               <details className="build-context-bar">
-                <summary className="flex cursor-pointer items-center gap-2 text-meta font-medium text-ink-muted">
-                  <Info size={14} aria-hidden />
-                  {t("build.workspace.helpTitle")}
-                </summary>
-                <div className="mt-3 grid gap-3 text-meta leading-relaxed text-ink-muted sm:grid-cols-2">
+                 <summary className="build-guide-disclosure">
+                   <Info size={14} aria-hidden />
+                   {t("build.workspace.helpTitle")}
+                   <ChevronDown className="build-guide-chevron" size={14} aria-hidden />
+                 </summary>
+                 <div className="build-context-copy text-meta leading-relaxed text-ink-muted">
                   <p>{t("build.workspace.safeHint")}</p>
                   <p>{t("build.workspace.stepHint")}</p>
                   {context}
                 </div>
               </details>
             </div>}
-            {showFooter && <footer className="build-workspace-footer flex flex-wrap items-center justify-between gap-3">
+            {showFooter && <footer className="build-workspace-footer">
               <Button
                 variant="ghost"
                 icon={<ChevronLeft size={14} />}
                 disabled={activeStep === 1}
                 disabledReason={t("build.workspace.stepHint")}
-                onClick={() => onSelect(activeStep - 1)}
+                 onClick={() => selectFromFooter(activeStep - 1)}
               >
                 {t("build.workspace.back")}
               </Button>
+              {footerHint && <p className="build-workspace-footer-hint">{footerHint}</p>}
               {next && (
                 <Button
-                  variant="secondary"
+                  variant={target <= reachableStep ? "primary" : "secondary"}
                   trailing={<ChevronRight size={14} />}
-                  disabled={activeStep >= reachableStep}
+                  disabled={target > reachableStep}
                   disabledReason={blockedReason}
-                  onClick={() => onSelect(activeStep + 1)}
+                  onClick={() => selectFromFooter(target)}
                 >
-                  {t("build.workspace.next", { step: next.title })}
+                  {nextLabel ?? t("build.workspace.next", { step: next.title })}
                 </Button>
               )}
             </footer>}

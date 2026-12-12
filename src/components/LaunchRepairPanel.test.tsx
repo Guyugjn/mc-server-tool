@@ -7,7 +7,7 @@ import type { BuildResult, LaunchAttempt, LaunchRepairView } from "../lib/types"
 vi.hoisted(() => { Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, writable: true, value: {} }); });
 import { LaunchRepairPanel } from "./LaunchRepairPanel";
 import { idleTask } from "../lib/types";
-import { waitForBuildShutdown } from "../lib/build-shutdown";
+import { waitForBuildShutdown } from "../store/build-shutdown";
 import { useApp } from "../store/app";
 
 function attempt(id: string, reason: LaunchAttempt["termination_reason"] = "abnormal-exit"): LaunchAttempt {
@@ -40,7 +40,7 @@ function intercept(...responses: Array<LaunchRepairView | Promise<LaunchRepairVi
 
 beforeEach(() => {
   useApp.setState({ buildResult: initial, building: false, buildTask: idleTask(), launchRepair: null,
-    scanning: false, importBusy: false, applyTask: idleTask() });
+    scanning: false, importBusy: false });
 });
 afterEach(() => { cleanup(); clearMocks(); });
 
@@ -58,6 +58,32 @@ describe("启动修复的用户授权与逐轮记录", () => {
     click("本轮不处理");
     expect(screen.queryByText("确认应用并重新验证")).toBeNull();
     expect(calls).toEqual([["preview_launch_repair", { runId: 51, attemptId: "原始" }]]);
+  });
+
+  it("预览让键盘焦点落到候选说明，拒绝后返回预览按钮", async () => {
+    const calls = intercept(view());
+    render(<LaunchRepairPanel result={initial} />);
+    screen.getByRole("button", { name: "预览本轮修复" }).focus();
+    click("预览本轮修复");
+    const heading = await screen.findByRole("heading", { name: /客户端界面.jar/ });
+    expect(document.activeElement).toBe(heading);
+    screen.getByRole("button", { name: "本轮不处理" }).focus();
+    click("本轮不处理");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "预览本轮修复" }));
+    expect(calls).toHaveLength(1);
+  });
+
+  it("等待预览时已转向其他控件，不在回执到达时强抢焦点", async () => {
+    let finish!: (value: LaunchRepairView) => void;
+    intercept(new Promise<LaunchRepairView>((resolve) => { finish = resolve; }));
+    render(<><button>另一个入口</button><LaunchRepairPanel result={initial} /></>);
+    screen.getByRole("button", { name: "预览本轮修复" }).focus();
+    click("预览本轮修复");
+    const other = screen.getByRole("button", { name: "另一个入口" });
+    other.focus();
+    await act(async () => finish(view()));
+    expect(screen.getByRole("heading", { name: /客户端界面.jar/ })).toBeTruthy();
+    expect(document.activeElement).toBe(other);
   });
 
   it("申请仅含标识；失败后的下一轮必须手动预览，切页保留历史与撤销入口", async () => {

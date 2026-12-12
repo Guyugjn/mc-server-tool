@@ -52,7 +52,9 @@ beforeEach(() => {
 afterEach(cleanup);
 
 function row(note: string) {
-  return screen.getByText(note).closest(".flex.items-center.gap-2.px-4.py-2") as HTMLElement;
+  const item = screen.getAllByRole("listitem").find((node) => within(node).queryByText(note));
+  if (!item) throw new Error(`未找到改判记录：${note}`);
+  return item;
 }
 
 describe("改判作用域设置页", () => {
@@ -93,5 +95,18 @@ describe("改判作用域设置页", () => {
     const legacy = { mod_id: "legacy", requirement: "both-sides" } as OverrideEntry;
     expect(overrideRecordKey(legacy)).toBe(JSON.stringify(["legacy", "all"]));
     expect(overrideRecordKey({ ...entries[2]!, file_sha256: hash.toUpperCase() })).toBe(overrideRecordKey(entries[2]!));
+  });
+
+  it("清空确认先聚焦取消，说明影响范围，取消后恢复入口焦点", () => {
+    const clearAll = useApp.getState().clearAllOverrides;
+    render(<OverridesSettings />);
+    fireEvent.click(screen.getByRole("button", { name: "ov.clearAll" }));
+    const 取消 = screen.getByRole("button", { name: "common.cancel" });
+    expect(document.activeElement).toBe(取消);
+    const 确认 = screen.getByRole("button", { name: "ov.confirmClear" });
+    expect(document.getElementById(确认.getAttribute("aria-describedby")!)?.textContent).toContain("ov.confirmClearScope");
+    fireEvent.keyDown(取消, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "ov.clearAll" }));
+    expect(clearAll).not.toHaveBeenCalled();
   });
 });

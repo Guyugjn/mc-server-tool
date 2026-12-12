@@ -1,14 +1,12 @@
 /**
  * 应用状态与目录切换回归。
  *
- * 断言目录切换、结果复用和复制动作的状态边界。
+ * 断言目录切换、结果复用和任务的状态边界。
  * 关键防线应在对应错误行为出现时失败，不能只验证调用次数。
  *
  * 覆盖：
  * 1. 换目录要清掉旧结果（否则「新目录 + 旧结果」同时在场）
  * 2. 换目录时同一路径不误清（点两次「浏览」选同一个文件夹）
- * 3. 落地成功后目标目录仍然可用（否则「打开目录」永远置灰）
- * 4. 落地失败的返回值必须如实（否则按钮显示「已复制 0」）
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +17,6 @@ vi.mock("../lib/bridge", () => {
     NOT_IN_TAURI_HINT: "",
     formatUserError: (e: unknown) =>
       typeof e === "string" ? e : e instanceof Error ? e.message : String(e),
-    reportActionError: () => {},
     getAppInfo: vi.fn(),
     loadConfig: vi.fn(),
     saveConfig: vi.fn(async () => {}),
@@ -32,7 +29,7 @@ vi.mock("../lib/bridge", () => {
     cancelScan: vi.fn(async () => true),
     clearLastResult: vi.fn(async () => {}),
     onScanProgress: vi.fn(async () => () => {}),
-    onScanRow: vi.fn(async () => () => {}),
+    onScanRows: vi.fn(async () => () => {}),
     onClassifyLog: vi.fn(async () => () => {}),
     readClassifyLog: vi.fn(async () => ({ entries: [], dropped: 0 })),
     onBuildProgress: vi.fn(async () => () => {}),
@@ -41,8 +38,6 @@ vi.mock("../lib/bridge", () => {
     setOverride: vi.fn(),
     clearOverride: vi.fn(async () => {}),
     clearAllOverrides: vi.fn(async () => {}),
-    previewOutput: vi.fn(),
-    applyOutput: vi.fn(),
     exportReport: vi.fn(),
     setBackground: vi.fn(),
     resetAppearanceConfig: vi.fn(async () => ({
@@ -188,7 +183,7 @@ describe("扫描行更新与进度", () => {
   it("乱序和重复行更新不应改变阶段进度", async () => {
     let onRow: ((event: never) => void) | undefined;
     let onProgress: ((event: never) => void) | undefined;
-    vi.mocked(api.onScanRow).mockImplementationOnce(async (callback) => {
+    vi.mocked(api.onScanRows).mockImplementationOnce(async (callback) => {
       onRow = callback;
       return () => {};
     });
@@ -206,9 +201,9 @@ describe("扫描行更新与进度", () => {
     try {
       onProgress?.({ run_id: 3, stage: { kind: "online-progress", done: 1, total: 3 } } as never);
       vi.advanceTimersByTime(SCAN_PROGRESS_BATCH_MS);
-      onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);
-      onRow?.({ run_id: 3, index: 0, total: 3, profile: makeProfile("a") } as never);
-      onRow?.({ run_id: 3, index: 2, total: 3, profile: makeProfile("c") } as never);
+      onRow?.([{ run_id: 3, index: 2, total: 3, profile: makeProfile("c") }] as never);
+      onRow?.([{ run_id: 3, index: 0, total: 3, profile: makeProfile("a") }] as never);
+      onRow?.([{ run_id: 3, index: 2, total: 3, profile: makeProfile("c") }] as never);
       vi.advanceTimersByTime(SCAN_ROW_BATCH_MS);
       expect(useApp.getState().scanTask.done).toBe(1);
       expect(useApp.getState().scanTask.total).toBe(3);
@@ -247,9 +242,6 @@ describe("setSelectedDir：换目录必须清掉旧结果", () => {
       } as never,
       restored: true,
       inspectingId: "a",
-      outputPreview: null,
-      outputReport: null,
-      lastApplyTargets: null,
       scanError: null,
       scanTask: idleTask,
     });
@@ -283,209 +275,6 @@ describe("setSelectedDir：换目录必须清掉旧结果", () => {
     useApp.getState().setSelectedDir("D:\\整合包A\\mods");
 
     expect(useApp.getState().result).not.toBeNull();
-  });
-});
-
-describe("落地：目标目录与成败判定", () => {
-  const targets = {
-    root: "D:/便携/data/输出/分类模组/本批",
-    server: "D:/整合包A/mods/服务端",
-    optional: "D:/整合包A/mods/服务端可选",
-    client: "D:/整合包A/mods/客户端",
-    pending: "D:/整合包A/mods/待确认",
-  };
-
-  beforeEach(() => {
-    useApp.setState({
-      config: baseConfig() as never,
-      selectedDir: "D:/整合包A/mods",
-      live: [makeProfile("a")] as never,
-      result: null,
-      outputPreview: null,
-      outputReport: null,
-      lastApplyTargets: null,
-      applyTask: idleTask,
-    });
-    vi.mocked(api.previewOutput).mockReset().mockResolvedValue({
-      items: [], total_bytes: 0, conflicts: 0, targets,
-    } as never);
-    vi.mocked(api.applyOutput).mockReset();
-  });
-
-  it("预览与执行提交同一来源及覆盖授权，不提交目标目录", async () => {
-    await useApp.getState().previewOutput(false);
-    expect(await useApp.getState().applyOutput(true)).toBe(false);
-    expect(api.applyOutput).not.toHaveBeenCalled();
-    await useApp.getState().applyOutput(false);
-    const [previewPlan, previewProfiles] = vi.mocked(api.previewOutput).mock.calls[0]!;
-    const [applyPlan, applyProfiles] = vi.mocked(api.applyOutput).mock.calls[0]!;
-    expect(applyPlan).toEqual(previewPlan);
-    expect(applyPlan).toEqual({ mods_dir: "D:/整合包A/mods", overwrite: false });
-    expect(applyProfiles).toEqual(previewProfiles);
-  });
-
-  it("修改扫描路径或分类后旧预览失效，不能执行", async () => {
-    await useApp.getState().previewOutput(false);
-    useApp.setState({ selectedDir: "D:/新实例/mods" });
-    expect(useApp.getState().outputPreview).toBeNull();
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-    await useApp.getState().previewOutput(false);
-    useApp.setState({ live: [makeProfile("b")] as never });
-    expect(useApp.getState().outputPreview).toBeNull();
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-    expect(api.applyOutput).not.toHaveBeenCalled();
-  });
-
-  it("在途预览期间修改目录会丢弃响应", async () => {
-    let finish!: (value: never) => void;
-    vi.mocked(api.previewOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    const pending = useApp.getState().previewOutput(false);
-    useApp.getState().setSelectedDir("D:/新实例/mods");
-    finish({ items: [], total_bytes: 1, conflicts: 0, targets } as never);
-    await pending;
-    expect(useApp.getState().outputPreview).toBeNull();
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-    expect(api.applyOutput).not.toHaveBeenCalled();
-  });
-
-  it("在途预览过期或乱序返回时不会恢复旧预览", async () => {
-    let finish!: (value: never) => void;
-    vi.mocked(api.previewOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    const old = useApp.getState().previewOutput(false);
-    useApp.getState().invalidateOutputPreview();
-    await useApp.getState().previewOutput(true);
-    const latest = useApp.getState().outputPreview;
-    finish({ items: [], total_bytes: 9, conflicts: 9, targets } as never);
-    await old;
-    expect(useApp.getState().outputPreview).toBe(latest);
-    expect(useApp.getState().outputPreview?.total_bytes).toBe(0);
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-  });
-
-  it("复制期间修改输入记忆不被回执覆盖", async () => {
-    await useApp.getState().previewOutput(false);
-    let finish!: (value: never) => void;
-    vi.mocked(api.applyOutput).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    const applying = useApp.getState().applyOutput(false);
-    const config = structuredClone(useApp.getState().config!);
-    config.paths.last_mods_dir = "D:/新输入/mods";
-    useApp.setState({ config });
-    finish({ copied: [], skipped: [], failed: [], total_bytes: 0, cancelled: false } as never);
-    await applying;
-    expect(useApp.getState().config?.paths.last_mods_dir).toBe("D:/新输入/mods");
-  });
-
-  it("预览算出来后目标目录被留住——复制成功后仍然可用", async () => {
-    vi.mocked(api.previewOutput).mockResolvedValue({
-      items: [],
-      total_bytes: 0,
-      conflicts: 0,
-      targets,
-    } as never);
-    vi.mocked(api.applyOutput).mockResolvedValue({
-      copied: [{ file_name: "a.jar", file_size: 1024, from: "x", to: "y", requirement: "both-sides" }],
-      skipped: [],
-      failed: [],
-      total_bytes: 1024,
-      cancelled: false,
-    } as never);
-
-    await useApp.getState().previewOutput(false);
-    expect(useApp.getState().lastApplyTargets).toEqual(targets);
-
-    const ok = await useApp.getState().applyOutput(false);
-
-    // 预览按设计被清空（它是「将要发生什么」的快照）
-    expect(useApp.getState().outputPreview).toBeNull();
-    // 但目标目录必须还在，否则「打开服务端目录」按钮永远置灰
-    expect(useApp.getState().lastApplyTargets).toEqual(targets);
-    expect(ok).toBe(true);
-  });
-
-  it("整批失败时返回 false——按钮不能显示「已复制」", async () => {
-    vi.mocked(api.applyOutput).mockResolvedValue({
-      copied: [],
-      skipped: [],
-      failed: [{ file_name: "a.jar", reason: "磁盘已满" }],
-      total_bytes: 0,
-      cancelled: false,
-    } as never);
-
-    await useApp.getState().previewOutput(false);
-    const ok = await useApp.getState().applyOutput(false);
-
-    // 原来这里是 Promise<void>，调用方 await 之后无条件点亮「已复制」，
-    // 于是界面上同时出现「红色失败条」与「已复制 0」
-    expect(ok).toBe(false);
-    expect(useApp.getState().applyTask.status).toBe("failed");
-  });
-
-  it("取消后即使已经复制部分文件也不显示成功", async () => {
-    vi.mocked(api.applyOutput).mockResolvedValue({
-      copied: [{ file_name: "a.jar", file_size: 1, from: "x", to: "y", requirement: "both-sides" }],
-      skipped: [], failed: [], total_bytes: 1, cancelled: true,
-    } as never);
-    await useApp.getState().previewOutput(false);
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-    expect(useApp.getState().applyTask.status).toBe("cancelled");
-  });
-
-  it("一个文件都没复制（空成功）也不算成功", async () => {
-    vi.mocked(api.applyOutput).mockResolvedValue({
-      copied: [],
-      skipped: [],
-      failed: [],
-      total_bytes: 0,
-      cancelled: false,
-    } as never);
-
-    await useApp.getState().previewOutput(false);
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-  });
-
-  it("抛异常时返回 false，而不是让异常冒出去", async () => {
-    vi.mocked(api.applyOutput).mockRejectedValue(new Error("目标目录不可写"));
-
-    await useApp.getState().previewOutput(false);
-    expect(await useApp.getState().applyOutput(false)).toBe(false);
-    // 失败原因要落到任务状态里，页面才有的可显示
-    expect(useApp.getState().applyTask.status).toBe("failed");
-  });
-
-  it("只把本批实际目录放进回执，不把自动目录固化成自定义路径", async () => {
-    vi.mocked(api.applyOutput).mockResolvedValue({
-      copied: [{ file_name: "a.jar", file_size: 1, from: "x", to: "y", requirement: "both-sides" }],
-      skipped: [],
-      failed: [],
-      total_bytes: 1,
-      cancelled: false,
-    } as never);
-
-    await useApp.getState().previewOutput(false);
-    await useApp.getState().applyOutput(false);
-
-    const paths = useApp.getState().config?.paths;
-    expect(paths).not.toHaveProperty("server_out_dir");
-    expect(paths).not.toHaveProperty("client_out_dir");
-    expect(paths).not.toHaveProperty("pending_out_dir");
-    expect(useApp.getState().lastApplyTargets?.server).toContain("服务端");
-  });
-
-  /**
-   * 落地失败**不该**污染 `scanError`。
-   *
-   * `scanError` 是全局红条（渲染在 `<main>` 顶部），语义是「扫描失败」。
-   * 往里写落地错误，红条会跟着用户切到设置页、下载页、生成服务端页，
-   * 一直挂到下次扫描——位置错了，而且与页面内的任务条重复。
-   */
-  it("落地失败只写任务状态，不污染全局 scanError", async () => {
-    vi.mocked(api.applyOutput).mockRejectedValue(new Error("磁盘已满"));
-
-    await useApp.getState().previewOutput(false);
-    await useApp.getState().applyOutput(false);
-
-    expect(useApp.getState().scanError).toBeNull();
-    expect(useApp.getState().applyTask.status).toBe("failed");
   });
 });
 
@@ -643,6 +432,14 @@ describe("自动 Java 推荐不能覆盖用户后选的运行时", () => {
     await useApp.getState().startBuild(params);
     expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
       copy_dirs: [], copy_dirs_resolved: true, copy_specs: [],
+    }));
+  });
+
+  it("将已审阅高级规格原样交给真实生成动作，不回落整目录", async () => {
+    const copySpecs = [{ source: "配置/子目录", destination: "服务器配置", include: ["toml"], exclude: ["客户端"], recursive: false }];
+    await useApp.getState().startBuild({ ...params, copySpecs });
+    expect(api.startBuild).toHaveBeenCalledWith(expect.objectContaining({
+      copy_dirs: [], copy_dirs_resolved: true, copy_specs: copySpecs,
     }));
   });
 

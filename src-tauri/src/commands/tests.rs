@@ -46,6 +46,9 @@ fn 受控安装器(request: crate::installer::InstallRequest<'_>) -> InstallFutu
         .unwrap();
         std::fs::write(request.out_dir.join("server.jar"), b"controlled minecraft").unwrap();
         std::fs::write(request.out_dir.join("mode"), mode).unwrap();
+        if mode == "healthy" && request.loader_version.is_some_and(|v| v.ends_with("_zip")) {
+            std::fs::write(request.out_dir.join("加载器安装日志.txt"), "受控安装日志").unwrap();
+        }
         if mode == "bad_log" {
             // 让固定的JVM参数文件成为目录，制造可见的启动基础设施失败。
             std::fs::create_dir(request.out_dir.join("user_jvm_args.txt")).unwrap();
@@ -88,7 +91,17 @@ async fn 运行受控构建(
     std::fs::create_dir_all(client.join("config")).unwrap();
     std::fs::create_dir_all(client.join("mods")).unwrap();
     std::fs::write(client.join("config/a.toml"), b"keep=1").unwrap();
+    if mode == "copy_specs" {
+        std::fs::create_dir(client.join("config/sub")).unwrap();
+        std::fs::write(client.join("config/sub/nested.toml"), b"nested=1").unwrap();
+        std::fs::write(client.join("config/excluded.toml"), b"skip=1").unwrap();
+        std::fs::write(client.join("config/not-included.txt"), b"skip").unwrap();
+    }
     let out = root.join("out");
+    let delivery = mode.ends_with("_zip").then(|| root.join("delivery"));
+    if let Some(path) = &delivery {
+        std::fs::create_dir(path).unwrap();
+    }
     let mut json = 构建请求_json();
     json["client_root"] = serde_json::json!(client);
 
@@ -97,6 +110,12 @@ async fn 运行受控构建(
     json["loader_version"] = serde_json::json!(mode);
     json["copy_dirs"] = serde_json::json!(["config"]);
     json["copy_dirs_resolved"] = serde_json::json!(true);
+    if mode == "copy_specs" {
+        json["copy_specs"] = serde_json::json!([
+            {"source": "config", "destination": "转换/配置", "include": [".toml"], "exclude": ["excluded"], "recursive": false},
+            {"source": "config/missing", "destination": "转换/不存在"}
+        ]);
+    }
     json["accept_eula"] = serde_json::json!(true);
     json["verify_launch"] = serde_json::json!(verify);
     json["check_launch"] = serde_json::json!(check);
@@ -127,25 +146,55 @@ async fn 运行受控构建(
         }
         events.lock().unwrap().push(kind);
     };
-    let result = build_server_inner_with_services(
+    let build = build_server_inner_with_services(
         request,
         emit,
         Arc::new(|_| {}),
         1,
         Arc::new(move || cancel_flag.load(Ordering::SeqCst)),
-        None,
+        delivery.as_deref(),
         BuildServices {
             install: 受控安装器,
-            launch_budget: Some(if mode == "timeout" {
-                std::time::Duration::from_millis(700)
-            } else {
-                std::time::Duration::from_secs(10)
-            }),
+            launch_budget: Some(std::time::Duration::from_secs(30)),
+            record_launch_failure: None,
         },
-    )
-    .await;
+    );
+    let result = if mode == "timeout" {
+        crate::launch::TIME_OUT_AFTER_LOG
+            .scope("[Server thread/INFO]: preparing world", build)
+            .await
+    } else {
+        build.await
+    };
     let recorded = stages.lock().unwrap().clone();
     (result, recorded, root)
+}
+
+#[tokio::test]
+async fn 生产编排_复制规格优先并保留过滤改落点与缺失提示() {
+    let (result, _, root) = 运行受控构建("copy_specs", None, false, false).await;
+    let result = result.unwrap();
+    assert_eq!(result.copied_configs, 1);
+    assert!(result.warnings.iter().any(|warning| warning.contains("来源目录不存在") && warning.contains("config/missing")));
+    let out = root.join("out");
+    assert_eq!(
+        std::fs::read(out.join("转换/配置/a.toml")).unwrap(),
+        b"keep=1"
+    );
+    for omitted in [
+        "config/a.toml",
+        "转换/配置/excluded.toml",
+        "转换/配置/not-included.txt",
+        "转换/配置/sub/nested.toml",
+        "转换/不存在",
+    ] {
+        assert!(!out.join(omitted).exists(), "复制规格不应写出 {omitted}");
+    }
+    assert_eq!(
+        std::fs::read(root.join("client/config/excluded.toml")).unwrap(),
+        b"skip=1"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -232,20 +281,10 @@ async fn 生产编排_预建配置保留且首次默认补齐后仍做二次验�
 }
 
 fn 确认验证监听(text: &str) {
-    for setting in [
-        "server-ip=127.0.0.1",
-        "server-port=0",
-        "enable-query=false",
-        "enable-rcon=false",
-        "enable-jmx-monitoring=false",
-        "management-server-enabled=false",
-    ] {
-        assert!(
-            text.lines().any(|line| line == setting),
-            "缺少{setting}：{text}"
-        );
-    }
-    assert!(!text.contains("server-port=25577"));
+    // 验证按正式配置启动：服务端看到的必须是正式端口，不能有回环或临时端口注入。
+    assert!(text.contains("server-port=25577"), "缺少正式端口：{text}");
+    assert!(!text.contains("server-ip=127.0.0.1"), "{text}");
+    assert!(!text.lines().any(|line| line == "server-port=0"), "{text}");
 }
 
 fn 确认正式监听(out: &std::path::Path) {
@@ -271,13 +310,27 @@ async fn 生产编排_首轮次轮失败和超时均返回诊断而非完成() {
             result.launch_attempts.len(),
             if mode == "fail_second" { 2 } else { 1 }
         );
-        assert!(result.launch_attempts.last().unwrap().failure.is_some());
+        let last = result.launch_attempts.last().unwrap();
+        assert!(last.failure.is_some());
         let diagnosis = result.diagnosis.unwrap();
-        assert_ne!(diagnosis.log_text, "", "失败诊断必须保留实际日志");
-        assert!(std::path::Path::new(result.launch_log.as_ref().unwrap()).is_file());
+        let log = std::fs::read_to_string(result.launch_log.as_ref().unwrap()).unwrap();
+        assert_eq!(diagnosis.log_text, log, "诊断必须读取已收尾的本轮日志");
         if mode == "timeout" {
+            assert_eq!(
+                last.termination_reason,
+                crate::launch::TerminationReason::TimedOut
+            );
+            assert!(
+                diagnosis
+                    .log_text
+                    .contains("[Server thread/INFO]: preparing world")
+            );
             assert!(diagnosis.summary.contains("没有报告就绪"));
         } else {
+            assert_eq!(
+                last.termination_reason,
+                crate::launch::TerminationReason::ExitedBeforeReady
+            );
             assert_eq!(diagnosis.kind, "MissingDependency");
             assert!(diagnosis.log_text.contains("examplelib"));
         }
@@ -372,24 +425,27 @@ async fn 生产编排_失败打包后压缩包收尾保留可打开的日志诊�
 
 #[tokio::test]
 async fn 生产编排_首轮次轮零码无就绪均不能被后续启动掩盖() {
-    for mode in ["zero_first", "zero_second"] {
+    for mode in ["zero_first", "zero_second", "task_done_only"] {
         let (result, stages, root) = 运行受控构建(mode, None, true, false).await;
         let result = result.unwrap();
-        assert!(result.launch_failed, "{mode}零码退出但无Done仍必须失败");
+        assert!(
+            result.launch_failed,
+            "{mode} 零码退出但未整服就绪仍必须失败"
+        );
         assert!(!result.launch_verified);
         let diagnosis = result.diagnosis.unwrap();
         assert!(diagnosis.summary.contains("退出码 0"));
-        assert!(
-            diagnosis
-                .log_text
-                .contains("startup ended before readiness")
-        );
+        assert!(diagnosis.log_text.contains(if mode == "task_done_only" {
+            "Recipe loading Done (0.3s)!"
+        } else {
+            "startup ended before readiness"
+        }));
         assert!(std::path::Path::new(result.launch_log.as_ref().unwrap()).is_file());
         assert_eq!(
             std::fs::read_to_string(root.join("out/runs")).unwrap(),
-            if mode == "zero_first" { "1" } else { "2" }
+            if mode == "zero_second" { "2" } else { "1" }
         );
-        if mode == "zero_first" {
+        if mode != "zero_second" {
             assert!(
                 !stages.iter().any(|stage| stage == "verify-launch"),
                 "首轮失败后不可再启动第二轮"
@@ -529,7 +585,7 @@ fn 内容身份拒绝等长替换与预检后变化() {
     let jar = mods.join("测试.jar");
     let dest = root.join("输出.jar");
     std::fs::write(&jar, b"abcd").unwrap();
-    let identity = crate::scanner::jar_snapshot(&mods, &|| false).unwrap();
+    let identity = crate::scan_files::jar_snapshot(&mods, &|| false).unwrap();
     validate_snapshot(&mods, &identity, &|| false).unwrap();
     std::fs::write(&jar, b"wxyz").unwrap();
     assert!(
@@ -568,7 +624,7 @@ fn 复制中途取消不会发布目标或更改已有文件() {
     let other = root.join("用户.jar");
     std::fs::write(&src, vec![42; 200_000]).unwrap();
     std::fs::write(&other, b"external").unwrap();
-    let digest = crate::scanner::digest_file(&src, &|| false).unwrap();
+    let digest = crate::scan_files::digest_file(&src, &|| false).unwrap();
     let checks = AtomicUsize::new(0);
     let error = copy_verified_mod(&src, &target, &digest, &|| {
         checks.fetch_add(1, Ordering::SeqCst) >= 1
@@ -636,10 +692,12 @@ fn 构建启动事件在哈希前发送且不是完成事件() {
     let body = &source[start..end];
     let reset = body.find("state.build_cancel().store(false").unwrap();
     let event = body.find("emit(BuildStage::Precheck {").unwrap();
-    let hash = body
-        .find("build_snapshot::validate_current(&mods_dir")
-        .unwrap();
-    assert!(reset < event && event < hash);
+    let check_inputs = body.find("validate_local_build_inputs(&req)").unwrap();
+    let hash_event = body.find("message: \"检查模组身份\"").unwrap();
+    let hash = body.find("build_snapshot::validate_current(").unwrap();
+    let allocate = body.find("batch::BuildBatch::allocate(").unwrap();
+    assert!(reset < event && event < check_inputs);
+    assert!(check_inputs < hash_event && hash_event < hash && hash < allocate);
     assert!(!body[event..hash].contains("BuildStage::Done"));
 }
 
@@ -693,6 +751,32 @@ fn 构建或扫描期间不能修改分类() {
     assert!(crate::ScanRunningGuard::try_acquire(&flag).is_none());
     drop(change);
     assert!(crate::ScanRunningGuard::try_acquire(&flag).is_some());
+}
+
+#[test]
+fn eula_改写同意时保留用户注释与换行风格() {
+    let root = 临时目录("eula_keep_comments");
+    let path = root.join("eula.txt");
+    std::fs::write(&path, "# 我的注释\r\nmotd=hello\r\neula = false\r\n").unwrap();
+    accept_eula(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# 我的注释\r\nmotd=hello\r\neula=true\r\n"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn eula_缺少同意行时追加而不是覆盖整份文件() {
+    let root = 临时目录("eula_append");
+    let path = root.join("eula.txt");
+    std::fs::write(&path, "# 只写了注释\n").unwrap();
+    accept_eula(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# 只写了注释\neula=true\n"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -807,7 +891,7 @@ fn 存档预检拒绝目标冲突并兼容旧请求() {
 #[test]
 fn 首次渲染与合并属性对相同标语字节一致() {
     let root = 修复回归目录("属性一致性");
-    let path = root.join("server.properties");
+    let path = root.path().join("server.properties");
     for motd in [r"中文\n\t\u1234", "  前导空格'\"", "换行\n回车\r制表\t", ""] {
         let settings = triage_config::ServerPropertiesDefaults {
             motd: motd.into(),
@@ -818,22 +902,10 @@ fn 首次渲染与合并属性对相同标语字节一致() {
         merge_properties(&path, &settings, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), rendered);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
-fn 修复回归目录(name: &str) -> PathBuf {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../.tmp-test/logi-fixes-20261118/backend")
-        .join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
+fn 修复回归目录(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(name).tempdir().unwrap()
 }
 
 #[cfg(any(unix, windows))]
@@ -874,6 +946,7 @@ fn 创建配置目录链接(target: &std::path::Path, link: &std::path::Path) {
 #[test]
 fn 配置复制拒绝实例外真实源且普通中文配置可复制() {
     let root = 修复回归目录("配置真实源");
+    let root = root.path();
     let client = root.join("客户端");
     let output = root.join("服务端");
     let source = client.join("配置目录/中文子目录");
@@ -916,7 +989,6 @@ fn 配置复制拒绝实例外真实源且普通中文配置可复制() {
     );
     assert!(!output.join("外部").exists());
     assert_eq!(std::fs::read(outside.join("隐私.txt")).unwrap(), b"private");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -924,6 +996,7 @@ fn 配置复制拒绝实例外真实源且普通中文配置可复制() {
 fn 配置复制拒绝根及祖先和子项链接_外部文件不进入输出() {
     for variant in ["根", "祖先", "子项", "客户端"] {
         let root = 修复回归目录(&format!("配置链接{variant}"));
+        let root = root.path();
         let client = root.join("client");
         let output = root.join("server");
         let outside = root.join("outside");
@@ -977,7 +1050,6 @@ fn 配置复制拒绝根及祖先和子项链接_外部文件不进入输出() {
         std::fs::remove_dir(&link)
             .or_else(|_| std::fs::remove_file(&link))
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2514,20 +2586,62 @@ fn 依赖预检与生成候选使用相同精确作用域() {
 }
 
 #[tokio::test]
-async fn 生产编排_成功仅压缩包清理逐轮失效路径() {
+async fn 生产编排_成功仅压缩包将逐轮证据保留在批次且不入包() {
     let (result, _, root) = 运行受控构建("healthy_zip", None, true, false).await;
     let mut result = result.unwrap();
     assert_eq!(result.launch_attempts.len(), 2);
-    finalize_zip_only_result(&mut result, &root.join("out"), &root.join("delivery")).unwrap();
-    assert!(result.launch_log.is_none());
+    let staging = root.join("out");
+    let delivery = root.join("delivery");
+    let mut diagnostic_names: Vec<_> = result
+        .launch_attempts
+        .iter()
+        .flat_map(|attempt| [&attempt.log_path, &attempt.observation_path])
+        .chain(result.install_log.iter())
+        .map(|path| {
+            std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    diagnostic_names.sort_unstable();
+    diagnostic_names.dedup();
+    assert_eq!(diagnostic_names.len(), 5);
+
+    finalize_zip_only_result(&mut result, &staging, &delivery).unwrap();
+    assert!(!staging.exists());
+    let launch_log = std::path::Path::new(result.launch_log.as_deref().unwrap());
+    let install_log = std::path::Path::new(result.install_log.as_deref().unwrap());
+    assert!(launch_log.starts_with(&delivery) && launch_log.is_file());
+    assert!(install_log.starts_with(&delivery) && install_log.is_file());
+    assert_eq!(
+        std::fs::read_to_string(install_log).unwrap(),
+        "受控安装日志"
+    );
     for attempt in result.launch_attempts {
-        assert_eq!(attempt.log_path.len(), 0, "清理后不再暴露失效日志路径");
-        assert_eq!(
-            attempt.observation_path.len(),
-            0,
-            "清理后不再暴露失效观察路径"
-        );
-        assert_ne!(attempt.attempt_id, "", "清理路径不能清掉逐轮身份");
+        let log = std::path::Path::new(&attempt.log_path);
+        let record = std::path::Path::new(&attempt.observation_path);
+        assert!(log.starts_with(&delivery) && log.is_file());
+        assert!(record.starts_with(&delivery) && record.is_file());
+        let observation: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        assert_ne!(attempt.attempt_id, "");
+        assert_eq!(observation["attempt_id"], attempt.attempt_id);
+        assert_eq!(observation["log_path"], attempt.log_path);
+        assert_eq!(observation["observation_path"], attempt.observation_path);
+    }
+    {
+        let zip =
+            zip::ZipArchive::new(std::fs::File::open(result.zip_path.as_deref().unwrap()).unwrap())
+                .unwrap();
+        let names = zip.file_names().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(names.iter().any(|name| name.ends_with("server.jar")));
+        assert!(!names.iter().any(|name| {
+            diagnostic_names
+                .iter()
+                .any(|diagnostic| name.ends_with(diagnostic))
+        }));
     }
     std::fs::remove_dir_all(root).unwrap();
 }

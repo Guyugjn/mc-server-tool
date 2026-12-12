@@ -39,7 +39,8 @@ describe("CurseForge 本机凭据", () => {
     expect((saveButton() as HTMLButtonElement).disabled).toBe(true);
     expect((removeButton() as HTMLButtonElement).disabled).toBe(false);
     expect(api.clearCurseForgeCredential).not.toHaveBeenCalled();
-    fireEvent.click(removeButton());
+    // 横幅内必须直接给出可点的清理入口，用户不必自己去找下面的「移除」。
+    fireEvent.click(screen.getByRole("button", { name: "src.credential.legacyRemove" }));
     await screen.findByText("src.credential.removed");
     expect(screen.queryByText("src.credential.legacyNotice")).toBeNull();
     expect(input().disabled).toBe(false);

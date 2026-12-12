@@ -1,6 +1,7 @@
 //! 跨扫描复用明确的本地判定。历史结果、远程响应、依赖救援、人工改判从不作为输入。
 
-use super::{ScanRequest, id_for_path};
+use super::ScanRequest;
+use crate::scan_files::{digest_open_file, id_for_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -346,6 +347,7 @@ impl Session {
         path: &Path,
         context: Option<&triage_sources::ProbeContext>,
         cancel: &super::CancelFn,
+        file: &mut File,
     ) -> Option<(ModProfile, u64)> {
         let record = self.hits.get(path.file_name()?.to_str()?)?;
         let age_ms = now().ok()?.checked_sub(record.confirmed)?;
@@ -362,7 +364,7 @@ impl Session {
             .flatten()
         {
             Some(hash) => hash,
-            None => super::checked_file_digest(path, profile.file_size, cancel.as_ref()).ok()?,
+            None => digest_open_file(file, profile.file_size, cancel.as_ref()).ok()?,
         };
         (Some(&hash) == profile.file_sha256.as_ref()).then_some((profile, age_ms / 60_000))
     }

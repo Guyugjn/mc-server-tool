@@ -71,7 +71,7 @@ async fn 第二次扫描跳过解析且不添票不延长确认时间() {
     let hot = Arc::new(Session::open(&cache, policy.clone(), &before, 60).unwrap());
     let mut scanner = Scanner::new(make_http()).with_decision_memory(Some(hot.clone()));
     // 真正重读时没有任何探测器可产出确定判定，故能区分热命中和重复解析。
-    scanner.probes.clear();
+    scanner.probes = std::sync::Arc::default();
     let repeated = run(&dir, &scanner).await;
     assert_eq!(
         serde_json::to_value(&repeated.profiles).unwrap(),
@@ -90,7 +90,7 @@ async fn 第二次扫描跳过解析且不添票不延长确认时间() {
     ] {
         let mut scanner =
             Scanner::new(make_http()).with_decision_memory(Some(Arc::new(ttl_policy)));
-        scanner.probes.clear();
+        scanner.probes = std::sync::Arc::default();
         assert_eq!(
             run(&dir, &scanner).await.profiles[0].verdict.requirement,
             SideRequirement::Unresolved
@@ -104,7 +104,7 @@ async fn 第二次扫描跳过解析且不添票不延长确认时间() {
         Arc::new(Session::open(&cache, policy, &changed, 60).unwrap()),
     ] {
         let mut scanner = Scanner::new(make_http()).with_decision_memory(Some(session));
-        scanner.probes.clear();
+        scanner.probes = std::sync::Arc::default();
         assert_eq!(
             run(&dir, &scanner).await.profiles[0].verdict.requirement,
             SideRequirement::Unresolved
@@ -205,51 +205,87 @@ fn 锁文件硬链接不写目标且竞争超时可退出() {
     fs::remove_file(&lock).unwrap();
     let held = fs::File::create(&lock).unwrap();
     held.lock().unwrap();
-    let start = std::time::Instant::now();
-    assert!(Session::open(&cache, "测试".into(), &BTreeMap::new(), 60).is_err());
-    assert!(start.elapsed() < Duration::from_secs(5));
+    let result = Session::open(&cache, "测试".into(), &BTreeMap::new(), 60);
+    assert!(matches!(result, Err(ref error) if lock_would_block(error)));
     drop(held);
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn lock_would_block(error: &std::io::Error) -> bool {
+    matches!(
+        error.get_ref().and_then(|cause| cause.downcast_ref()),
+        Some(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+fn retry_test_lock<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        match operation() {
+            Err(error) if lock_would_block(&error) && start.elapsed() < Duration::from_secs(30) => {
+                std::thread::yield_now();
+            }
+            other => return other,
+        }
+    }
 }
 
 #[test]
 fn 两个独立进程合并不同档案不丢失() {
     const CHILD: &str = "MODTRIAGE_MEMORY_TEST_CHILD";
     if let Some(name) = std::env::var_os(CHILD) {
+        use std::io::Read as _;
+        let mut start = [0; 1];
+        std::io::stdin().read_exact(&mut start).unwrap();
         let cache = PathBuf::from(std::env::var_os("MODTRIAGE_MEMORY_TEST_DIR").unwrap());
-        let session = Session::open(&cache, "进程测试".into(), &BTreeMap::new(), 60).unwrap();
-        // 两个进程各自持有独立会话，并多次竞争同一快照。
+        let session =
+            retry_test_lock(|| Session::open(&cache, "进程测试".into(), &BTreeMap::new(), 86_400))
+                .unwrap();
+        // 保留生产锁的超时；本用例验证获得锁后的合并，不以一次超时代表数据丢失。
         for i in 0..8 {
-            session
-                .commit(
+            retry_test_lock(|| {
+                session.commit(
                     &cache,
                     vec![
                         LocalFact::capture(&candidate(&format!("{}-{i}", name.display()))).unwrap(),
                     ],
                 )
-                .unwrap();
+            })
+            .unwrap();
         }
         return;
     }
-    let dir = root("process");
-    let cache = dir.join("cache");
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
     let mut children = vec![];
     for name in ["甲", "乙"] {
-        children.push(
-            crate::proc::hidden(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg("scanner::tests::decision_memory_tests::两个独立进程合并不同档案不丢失")
-                .env(CHILD, name)
-                .env("MODTRIAGE_MEMORY_TEST_DIR", &cache)
-                .spawn()
-                .unwrap(),
-        );
+        let child = crate::proc::hidden(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("scanner::tests::decision_memory_tests::两个独立进程合并不同档案不丢失")
+            .env(CHILD, name)
+            .env("MODTRIAGE_MEMORY_TEST_DIR", &cache)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((name, child));
     }
-    for mut child in children {
-        assert!(child.wait().unwrap().success());
+    for (_, child) in &mut children {
+        use std::io::Write as _;
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    }
+    for (name, mut child) in children {
+        let status = child.wait().unwrap();
+        assert!(status.success(), "判定记忆子进程 {name} 失败：{status}");
     }
     let value: BTreeMap<String, serde_json::Value> =
         serde_json::from_slice(&fs::read(cache.join("local-decisions-v1.json")).unwrap()).unwrap();
-    assert_eq!(value.len(), 16);
-    fs::remove_dir_all(dir).unwrap();
+    let actual: std::collections::BTreeSet<_> = value
+        .values()
+        .map(|entry| entry["fact"]["file_name"].as_str().unwrap().to_owned())
+        .collect();
+    let expected = ["甲", "乙"]
+        .into_iter()
+        .flat_map(|name| (0..8).map(move |i| format!("{name}-{i}.jar")))
+        .collect();
+    assert_eq!(actual, expected);
 }

@@ -23,12 +23,14 @@ function show(activeStep = 2, reachableStep = 2) {
 afterEach(cleanup);
 
 describe("生成服务端五步导航", () => {
-  it("完成、当前、未开始都有可见文字且只有正在查看的步骤带aria-current", () => {
+  it("可见步骤只列标题，辅助名称仍含阶段状态且只有查看中的步骤带 aria-current", () => {
     const { nav, buttons } = show();
     expect(buttons).toHaveLength(5);
-    expect(buttons[0]!.textContent).toContain(t("build.status.done"));
-    expect(buttons[1]!.textContent).toContain(t("build.status.current"));
-    for (const button of buttons.slice(2)) expect(button.textContent).toContain(t("build.steps.pending"));
+    expect(buttons[0]!.getAttribute("aria-label")).toContain(t("build.status.done"));
+    expect(buttons[0]!.querySelector(".build-steps-number svg")).toBeTruthy();
+    expect(buttons[1]!.getAttribute("aria-label")).toContain(t("build.status.current"));
+    for (const button of buttons.slice(2)) expect(button.getAttribute("aria-label")).toContain(t("build.steps.pending"));
+    expect(buttons.map((button) => button.querySelector(".build-steps-title")?.textContent)).toEqual(steps.map((step) => step.title));
     expect(nav.querySelectorAll('[aria-current="step"]')).toHaveLength(1);
     expect(buttons[1]!.getAttribute("aria-current")).toBe("step");
     expect(buttons.map((button) => button.getAttribute("aria-controls"))).toEqual([1, 2, 3, 4, 5].map((n) => `build-stage-${n}`));
@@ -40,10 +42,9 @@ describe("生成服务端五步导航", () => {
   it("查看已完成步骤时保留完成事实与真正的当前阶段", () => {
     const { buttons } = show(1);
     expect(buttons[0]!.getAttribute("aria-current")).toBe("step");
-    expect(buttons[0]!.textContent).toContain(t("build.status.done"));
-    expect(buttons[0]!.textContent).toContain(t("build.steps.viewing"));
+    expect(buttons[0]!.getAttribute("aria-label")).toContain(t("build.status.done"));
     expect(buttons[1]!.getAttribute("aria-current")).toBeNull();
-    expect(buttons[1]!.textContent).toContain(t("build.status.current"));
+    expect(buttons[1]!.getAttribute("aria-label")).toContain(t("build.status.current"));
     expect(buttons[0]!.getAttribute("aria-label")).toContain(t("build.steps.viewing"));
   });
 
@@ -81,23 +82,26 @@ describe("生成服务端五步导航", () => {
 
   it("全部完成时仍保留五个阶段入口且不展示失效的阻断原因", () => {
     const allDone = steps.map((step) => ({ ...step, state: "done" as const }));
-    const { container } = render(<BuildSteps steps={allDone} activeStep={5} reachableStep={5} onSelect={vi.fn()} blockedReason="旧原因" />);
+    render(<BuildSteps steps={allDone} activeStep={5} reachableStep={5} onSelect={vi.fn()} blockedReason="旧原因" />);
     const buttons = screen.getAllByRole("button") as HTMLButtonElement[];
     expect(buttons.every((button) => !button.disabled)).toBe(true);
-    expect(buttons.every((button) => button.textContent?.includes(t("build.status.done")))).toBe(true);
-    expect(container.querySelector(".build-steps-blocked")).toBeNull();
+    expect(buttons.every((button) => button.getAttribute("aria-label")?.includes(t("build.status.done")))).toBe(true);
+    expect(screen.queryByText("旧原因")).toBeNull();
   });
 
-  it("连接轨道不再使用五张步骤卡，紧凑布局仍保持轻量尺寸", () => {
+  it("阶段共用底线，当前状态可辨认，窄容器切换为图文上下排列", () => {
     const css = readFileSync("src/components/build-steps.css", "utf8");
     const { container } = show();
-    expect(container.querySelectorAll(".build-steps-copy")).toHaveLength(5);
+    expect(container.querySelectorAll(".build-steps-title")).toHaveLength(5);
     expect(container.querySelectorAll(".build-steps-topline")).toHaveLength(0);
-    expect(css).toContain('.build-steps-cell:not(:last-child)::after');
-    expect(css).toContain('html[data-compact-layout] .build-steps .build-steps-button { min-height: 52px;');
-    expect(css).toContain('html[data-compact-layout] .build-steps .build-steps-number { width: 24px; height: 24px; }');
+    expect(css).toMatch(/\.build-steps-list\s*\{[^}]*border-block-end:/);
+    expect(css).toMatch(/\.build-steps-button\[data-active="true"\]::after\s*\{[^}]*background: var\(--control-primary\)/);
+    expect(css).toMatch(/@container workflow-steps[^\n]*\{\s*\.build-steps-button\s*\{[^}]*flex-direction: column/);
     expect(css).not.toMatch(/min-height:\s*(?:68|80)px/);
-    expect(Array.from(css.matchAll(/box-shadow:\s*([^;]+);/g), (match) => match[1]!.trim()).every((shadow) => shadow === "none")).toBe(true);
+    const 步骤样式 = Array.from(css.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+      .filter((match) => /\.build-steps-(?:list|cell|button|number|title)\b/.test(match[1]!));
+    expect(步骤样式.length).toBeGreaterThan(0);
+    expect(步骤样式.every((match) => !/box-shadow:/.test(match[2]!))).toBe(true);
     expect(css).not.toMatch(/transform:\s*(?:translate|scale)/);
   });
 

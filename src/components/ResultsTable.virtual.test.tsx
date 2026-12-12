@@ -18,6 +18,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Profiler } from "react";
+import { t } from "../i18n";
 import { useApp } from "../store/app";
 import type { ModProfile, ScanResult } from "../lib/types";
 
@@ -226,5 +227,32 @@ describe("结果表：虚拟滚动", () => {
     const firstRow = document.querySelector("tbody tr[data-active], tbody tr");
     expect(firstRow).not.toBeNull();
     expect(firstRow!.textContent).toContain("模组000");
+  }, SLOW_RENDER_TIMEOUT);
+
+  it("本地关键词搜索与分类叠加，保留已有次序和虚拟窗口，按 Escape 只清搜索", async () => {
+    stubLayout();
+    const { ResultsTable } = await import("./ResultsTable");
+    const result = makeResult(600);
+    result.profiles = [...result.profiles].reverse().map((profile, index) => index < 100 ? {
+      ...profile, verdict: { ...profile.verdict, requirement: "display-only" },
+    } : profile);
+    act(() => useApp.setState({ result, filter: "both-sides" }));
+    const { container } = render(<ResultsTable compactEmpty />);
+    const 搜索 = screen.getByRole<HTMLInputElement>("textbox", { name: t("table.searchLabel") });
+    fireEvent.change(搜索, { target: { value: " 模组、Ｆａｂｒｉｃ，Ｍｏｄｒｉｎｔｈ " } });
+    expect(screen.getByText(t("table.searchMatches", { count: 500 }))).toBeTruthy();
+    expect(screen.getByRole("table").getAttribute("aria-rowcount")).toBe("501");
+    expect(screen.getAllByRole("button", { name: /展开详情/ }).length).toBeLessThanOrEqual(60);
+    expect(container.querySelector("tr[data-index='0']")?.textContent).toContain("模组000");
+    expect(container.querySelector("tr[data-index='1']")?.textContent).toContain("模组001");
+    fireEvent.change(搜索, { target: { value: "模组599" } });
+    expect(screen.getByText(t("table.noMatch.title"))).toBeTruthy();
+    fireEvent.keyDown(搜索, { key: "Escape", isComposing: true });
+    expect(搜索.value).toBe("模组599");
+    fireEvent.keyDown(搜索, { key: "Escape" });
+    expect(搜索.value).toBe("");
+    expect(document.activeElement).toBe(搜索);
+    expect(useApp.getState().filter).toBe("both-sides");
+    expect(screen.getByRole("table").getAttribute("aria-rowcount")).toBe("501");
   }, SLOW_RENDER_TIMEOUT);
 });

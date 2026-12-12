@@ -13,7 +13,7 @@ use std::path::Path;
 pub const ICON_SIZE: u32 = 64;
 
 /// 图标的文件名，固定放在服务端目录根下。
-pub const ICON_NAME: &str = "server-icon.png";
+pub(crate) use crate::diagnostic_names::SERVER_ICON_NAME as ICON_NAME;
 
 /// 从用户选的图片生成 `server-icon.png`。
 ///

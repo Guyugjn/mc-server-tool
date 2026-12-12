@@ -1,38 +1,7 @@
-/**
- * 左侧主导航。
- *
- * 三个模块是平级的独立功能，用竖向列表而不是顶部标签：
- * 点击目标更大，窄窗口下也不会挤成一行。
- *
- * 底部放主题切换与状态摘要——这两样每个模块都要用，
- * 放这里就不用每个页面重复实现。
- *
- * ── 这一版的核心改动：设置模式切换侧栏内容 ──
- * 进入设置模块后，侧栏从「三个模块」换成「设置分区 + 返回入口」，
- * 顶部标签栏因此整条去掉，纵向空间全部留给表单控件。
- *
- * 为什么把分区导航放侧栏而不是继续放顶部：
- * 顶部标签占一整行（36px），而这一行在设置页里**什么也没做**——
- * 它只是把「你在哪一页」再说一遍。侧栏本来就有一整列竖向空间，
- * 把设置分区放进去既不额外占地方，又能一眼看到各分区
- * （顶部标签在 1100px 以下会挤到换行）。
- *
- * ⚠ 设置模式下**品牌与主题切换保留在底部**，只换中间的导航列表。
- * 整条侧栏换掉会让「切进设置」这件事看起来像换了个程序。
- *
- * ── 历史改动（保留说明）──
- * 1. 宽度走 `--sidebar-w` 变量（默认 200，窄窗口 176 由 CSS 断点改）；
- * 2. 导航项带 `aria-current="page"`；
- * 3. 选中项的**图标与文字同时变主色**，左侧竖线保留；
- * 4. 待确认数量用数字徽标，完整说明保留在悬停提示和无障碍描述中；
- * 5. 底部摘要改成明确的状态区（「上次扫描 / 128 个模组 · 12 个待确认」）；
- * 6. **品牌区搬到标题栏**。窗口改成无边框之后，标题栏是应用自己的，
- *    品牌（图标 + 名称 + 版本）放那里最自然；侧栏再放一遍会让同一屏
- *    出现两个 Logo，视线没有落点。侧栏因此直接从窗口顶端开始。
- */
+/** 主导航与设置分区共用左侧栏。 */
 
 import "../pages/settings/settings-layout.css";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
 import { motion, useReducedMotion } from "motion/react";
 import {
@@ -51,7 +20,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useApp, type Module, type SettingsTab } from "../store/app";
-import { IconButton } from "./ui";
+import type { SettingsSection } from "../store/navigation-state";
 import { t } from "../i18n";
 import { 导航过渡 } from "../lib/motion";
 import { indicatorGeometry } from "../lib/indicator-geometry";
@@ -75,41 +44,62 @@ const NAV_ITEMS: { id: Module; label: string; icon: LucideIcon; hint: string }[]
   { id: "settings", label: t("sidebar.nav.settings"), icon: SlidersHorizontal, hint: t("sidebar.nav.settingsHint") },
 ];
 
-/**
- * 设置分区导航项。
- *
- * 顺序与 `SettingsTab` 的类型声明一致。
- *
- * `desc` 是搜索用的长描述：用户记得的是「缓存」「Java」这类词，
- * 不是「扫描行为」这个标签名。搜索同时匹配 label 与 desc。
- */
-const SETTINGS_NAV: {
-  id: SettingsTab;
+type SettingsItem<Id extends string = SettingsTab | SettingsSection | "build"> = {
+  id: Id;
   label: string;
   desc: string;
+  keywords: string;
   icon: LucideIcon;
-}[] = [
-  { id: "sources", label: t("settings.tab.sources"), desc: t("settings.desc.sources"), icon: Database },
-  { id: "scan", label: t("settings.tab.scan"), desc: t("settings.desc.scan"), icon: ScanLine },
-  { id: "overrides", label: t("settings.tab.overrides"), desc: t("settings.desc.overrides"), icon: PenLine },
-  { id: "paths", label: t("settings.tab.paths"), desc: t("settings.desc.paths"), icon: FolderCog },
-  { id: "appearance", label: t("settings.tab.appearance"), desc: t("settings.desc.appearance"), icon: Palette },
-  { id: "about", label: t("settings.tab.about"), desc: t("settings.desc.about"), icon: Info },
+};
+
+const SETTINGS_NAV: SettingsItem<SettingsTab>[] = [
+  { id: "sources", label: t("settings.tab.sources"), desc: t("settings.desc.sources"), keywords: t("settings.search.sources"), icon: Database },
+  { id: "scan", label: t("settings.tab.scan"), desc: t("settings.desc.scan"), keywords: t("settings.search.scan"), icon: ScanLine },
+  { id: "overrides", label: t("settings.tab.overrides"), desc: t("settings.desc.overrides"), keywords: t("settings.search.overrides"), icon: PenLine },
+  { id: "paths", label: t("settings.tab.paths"), desc: t("settings.desc.paths"), keywords: t("settings.search.paths"), icon: FolderCog },
+  { id: "appearance", label: t("settings.tab.appearance"), desc: t("settings.desc.appearance"), keywords: t("settings.search.appearance"), icon: Palette },
+  { id: "about", label: t("settings.tab.about"), desc: t("settings.desc.about"), keywords: t("settings.search.about"), icon: Info },
 ];
+
+const SETTINGS_DESTINATIONS: SettingsItem[] = [
+  { id: "environment", label: t("ap.check.title"), desc: t("settings.tab.paths"), keywords: t("settings.search.environment"), icon: FolderCog },
+  { id: "rules", label: t("rules.title"), desc: t("classify.tab.about"), keywords: t("settings.search.rules"), icon: ScanLine },
+  { id: "logs", label: t("paths.logs.title"), desc: t("paths.logs.open"), keywords: t("settings.search.logs"), icon: FolderCog },
+  { id: "build", label: t("settings.search.buildLabel"), desc: t("sidebar.nav.buildHint"), keywords: t("settings.search.build"), icon: Server },
+];
+
+const normalizeQuery = (value: string) => value.normalize("NFKC").toLowerCase().trim();
+const SETTINGS_SEARCH = [...SETTINGS_DESTINATIONS, ...SETTINGS_NAV].map((item) => ({
+  item, text: normalizeQuery(`${item.label} ${item.desc} ${item.keywords}`),
+}));
 
 export function Sidebar() {
   const module = useApp((s) => s.module);
   const setModule = useApp((s) => s.setModule);
   const setSettingsTab = useApp((s) => s.setSettingsTab);
   const settingsTab = useApp((s) => s.settingsTab);
-  const result = useApp((s) => s.result);
-  const config = useApp((s) => s.config);
+  const settingsSection = useApp((s) => s.settingsTarget?.section);
+  const goToSettingsSection = useApp((s) => s.goToSettingsSection);
+  const returnModule = useApp((s) => s.settingsReturnModule);
+  const unresolved = useApp((s) => s.result?.summary.unresolved ?? 0);
+  const overrideCount = useApp((s) => s.config?.overrides.length ?? 0);
   const reduce = useReducedMotion();
 
-  const unresolved = result?.summary.unresolved ?? 0;
-  const overrideCount = config?.overrides.length ?? 0;
-
   const inSettings = module === "settings";
+  const sidebar = useRef<HTMLElement>(null);
+  const transferFocus = useRef(false);
+
+  function pickModule(next: Module) {
+    if (next !== module && (inSettings || next === "settings")) transferFocus.current = true;
+    setModule(next);
+  }
+
+  useLayoutEffect(() => {
+    if (!transferFocus.current) return;
+    const selector = inSettings ? 'input[type="search"]' : '[data-nav-active="true"]';
+    sidebar.current?.querySelector<HTMLElement>(selector)?.focus();
+    transferFocus.current = false;
+  }, [inSettings]);
 
   /*
    * 主导航的选中竖线：与设置导航同一套「单元素 + 测量」做法。
@@ -169,17 +159,24 @@ export function Sidebar() {
        * 左右两块硬边矩形。现在侧栏与内容区靠底色差异（chrome 比卡片深）
        * 与留白区分，边界是一条**看不见的线**。
        */
+      ref={sidebar}
       className="app-navigation surface-chrome flex w-[var(--sidebar-w,200px)] shrink-0 flex-col"
     >
       {inSettings ? (
         <SettingsNav
           current={settingsTab}
-          onPick={setSettingsTab}
-          onBack={() => setModule("classify")}
+          section={settingsSection}
+          onPick={(id) => {
+            if (id === "build") pickModule("build");
+            else if (id === "rules" || id === "environment" || id === "logs") goToSettingsSection(id);
+            else setSettingsTab(id);
+          }}
+          onBack={() => pickModule(returnModule)}
           overrideCount={overrideCount}
         />
       ) : (
         <nav ref={导航} className="relative flex flex-col gap-0.5 px-2 pt-2" aria-label={t("launcher.navigation")}>
+          <p aria-hidden="true" className="workspace-nav-label">{t("launcher.navigation")}</p>
           {指示器 && (
             <motion.span
               aria-hidden
@@ -204,7 +201,8 @@ export function Sidebar() {
                   <button
                     key={id}
                     type="button"
-                    onClick={() => setModule(id)}
+                    data-module={id}
+                    onClick={() => pickModule(id)}
                     title={hint}
                     aria-description={pendingDescription}
                     /*
@@ -268,47 +266,65 @@ export function Sidebar() {
         </nav>
       )}
 
-      {/* 设置导航独占剩余空间，主导航使用弹性占位。 */}
-      {!inSettings && <div className="flex-1" />}
-
-      {!inSettings && (
-        <div className="px-3 pb-2">
-          <IconButton
-            className="appearance-shortcut"
-            icon={<><Palette size={14} aria-hidden /><span className="launcher-appearance-label">{t("settings.tab.appearance")}</span></>}
-            label={t("sidebar.openAppearance")}
-            size="sm"
-            onClick={() => {
-              setSettingsTab("appearance");
-              setModule("settings");
-            }}
-          />
-        </div>
-      )}
-
     </aside>
   );
 }
 
 /* ───────────────────────── 设置分区导航 ───────────────────────── */
 
-/** 设置导航支持返回、按名称与说明搜索，以及空结果提示。 */
 function SettingsNav({
   current,
+  section,
   onPick,
   onBack,
   overrideCount,
 }: {
   current: SettingsTab;
-  onPick: (t: SettingsTab) => void;
+  section?: SettingsSection;
+  onPick: (id: SettingsItem["id"]) => void;
   onBack: () => void;
   overrideCount: number;
 }) {
   const [query, setQuery] = useState("");
   const reduce = useReducedMotion();
   const 导航 = useRef<HTMLElement | null>(null);
+  const search = useRef<HTMLInputElement>(null);
 
-  const q = query.trim().toLowerCase();
+  const q = normalizeQuery(query);
+  const matched = useMemo(() => {
+    if (!q) return SETTINGS_NAV;
+    const terms = q.split(/\s+/);
+    return SETTINGS_SEARCH.filter(({ text }) => terms.every((part) => text.includes(part))).map(({ item }) => item);
+  }, [q]);
+
+  function clearSearch() {
+    setQuery("");
+    search.current?.focus();
+  }
+
+  function handleSearchKeys(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "Escape" && query) {
+      event.preventDefault();
+      clearSearch();
+      return;
+    }
+    if (!q) return;
+    const buttons = Array.from(导航.current?.querySelectorAll<HTMLButtonElement>("[data-settings-result]") ?? []);
+    if (event.key === "Enter" && event.target === search.current && buttons[0]) {
+      event.preventDefault();
+      buttons[0].focus();
+      if (matched.length === 1 && matched[0]?.id !== "build") buttons[0].click();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const index = buttons.findIndex((button) => button === event.target);
+    if (index < 0 && (event.target !== search.current || event.key !== "ArrowDown")) return;
+    const target = event.key === "ArrowDown" ? buttons[index + 1] : buttons[index - 1] ?? search.current;
+    if (!target) return;
+    event.preventDefault();
+    target.focus();
+  }
 
   // 选中竖线的位置相对于可滚动的导航区域。
   const [指示器, set指示器] = useState<{ top: number; height: number } | null>(null);
@@ -344,23 +360,12 @@ function SettingsNav({
       if (group) ro.observe(group);
     }
     return () => ro.disconnect();
-    // 搜索过滤会改变列表高度与顺序，所以 q 也在依赖里
-  }, [current, q]);
+  }, [current, section, q]);
 
-  const matched = useMemo(() => {
-    if (!q) return SETTINGS_NAV;
-    return SETTINGS_NAV.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.desc.toLowerCase().includes(q),
-    );
-  }, [q]);
-
+  const activeId = q && section && matched.some((item) => item.id === section) ? section : current;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* 返回入口。高度从 h-9 收到 h-8：它与下面的分区列表同属导航，
-          视觉上不该比导航项更重 */}
       <div className="px-2 pt-2">
         <button
           type="button"
@@ -381,6 +386,8 @@ function SettingsNav({
       <nav
         ref={导航}
         className="relative mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2"
+        aria-label={t("settings.nav.label")}
+        onKeyDown={handleSearchKeys}
       >
         {/*
           唯一的选中竖线。在列表**之前**渲染，靠绝对定位贴左。
@@ -409,75 +416,59 @@ function SettingsNav({
             />
             <input
               type="search"
+              ref={search}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("settings.nav.search")}
               aria-label={t("settings.nav.search")}
               className={clsx(
                 "h-9 w-full rounded-[var(--radius-control)] bg-transparent text-micro text-ink",
-                "pl-6.5 pr-6 placeholder:text-ink-faint",
+                "pl-6.5 pr-8 placeholder:text-ink-faint",
                 "transition-colors duration-150 focus:outline-none",
               )}
             />
             {query && (
               <button
                 type="button"
-                onClick={() => setQuery("")}
+                onClick={clearSearch}
                 aria-label={t("common.clearSearch")}
-                className="absolute top-1/2 right-1 -translate-y-1/2 rounded-[4px] p-0.5 text-ink-faint hover:text-ink"
+                className="absolute top-1/2 right-1 grid size-6 -translate-y-1/2 place-items-center rounded-[var(--radius-control)] text-ink-muted hover:bg-faint-strong hover:text-ink"
               >
                 <X size={11} aria-hidden />
               </button>
             )}
           </div>
           {matched.length === 0 ? (
-            <p className="px-2 py-1.5 text-micro text-ink-faint">
+            <p role="status" className="px-2 py-1.5 text-meta text-ink-muted">
               {t("settings.nav.searchEmpty")}
             </p>
-          ) : (
-              matched.map(({ id, label, desc, icon: Icon }) => {
-                const active = current === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => onPick(id)}
-                    title={desc}
-                    aria-current={active ? "page" : undefined}
-                    /* 供外层那条唯一的竖线定位（见 SettingsNav 顶部的测量逻辑） */
-                    data-nav-active={active ? "true" : undefined}
-                    /*
-                     * 与主导航同一套选中态：左侧 3px 竖线 + 极淡底色。
-                     * 原来是 `bg-brand-soft`（整块主色填充）——一列七项里
-                     * 有一项被涂成紫色块，在侧栏里非常抢眼，也破坏了
-                     * 「同一屏只有一条导航」的一致性。
-                     */
-                    className={clsx(
-                      "group relative flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2",
-                      "text-meta font-medium transition-colors duration-150",
-                      active
-                        ? "bg-faint text-ink"
-                        : "text-ink-muted hover:bg-faint hover:text-ink",
-                    )}
-                  >
-                    <Icon
-                      size={12}
-                      strokeWidth={2}
-                      aria-hidden
-                      className={active ? "shrink-0 text-brand" : "shrink-0 text-current"}
-                    />
-                    <span className="flex-1 truncate text-left">{label}</span>
-
-                    {/* 改判记录数量：与模块导航里的待确认徽章同一套语言 */}
-                    {id === "overrides" && overrideCount > 0 && (
-                      <span className="shrink-0 rounded-full bg-faint-strong px-1.5 py-px font-mono text-micro text-ink-faint">
-                        {overrideCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })
-          )}
+          ) : matched.map(({ id, label, desc, icon: Icon }) => {
+            const active = activeId === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onPick(id)}
+                title={desc}
+                aria-current={active ? "page" : undefined}
+                data-settings-result=""
+                data-nav-active={active ? "true" : undefined}
+                className={clsx(
+                  "group relative flex min-h-8 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 py-1",
+                  "text-meta font-medium transition-colors duration-150",
+                  active ? "bg-faint text-ink" : "text-ink-muted hover:bg-faint hover:text-ink",
+                )}
+              >
+                <Icon size={12} strokeWidth={2} aria-hidden className={active ? "shrink-0 text-brand" : "shrink-0 text-current"} />
+                <span className="min-w-0 flex-1 break-words text-left">{label}</span>
+                {id === "overrides" && overrideCount > 0 && (
+                  <span className="shrink-0 rounded-full bg-faint-strong px-1.5 py-px font-mono text-micro text-ink-faint">
+                    {overrideCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </nav>
     </div>

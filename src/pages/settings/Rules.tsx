@@ -12,15 +12,18 @@
 
 import { useEffect, useState } from "react";
 import { AlertTriangle, ListOrdered, Info } from "lucide-react";
-import { Badge, Callout, Section } from "../../components/ui";
+import { Badge, Button, Callout } from "../../components/ui";
 import { defaultRules, IN_TAURI, formatUserError } from "../../lib/bridge";
-import { SIDE_META, type RuleSetView } from "../../lib/types";
+import type { RuleSetView } from "../../lib/types";
+import { SIDE_META } from "../../lib/ui-meta";
 import { t } from "../../i18n";
+import { SettingGroup } from "./SettingGroup";
 
 export function RulesSettings() {
   const [view, setView] = useState<RuleSetView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
 
   // 进页面读一次。放在 effect 里而不是渲染期：渲染期取数据会在
   // StrictMode 下请求两次，且 setState 会触发额外的重渲染。
@@ -50,68 +53,64 @@ export function RulesSettings() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [attempt]);
 
   if (error) {
     return (
-      <div className="module-stack">
-        {/* `panel={false}`：内容就是一个 Callout，它自带内边距。
-            套上卡片会让提示语紧贴卡片边缘，多出一层用不上的框。 */}
-        <Section
+        <SettingGroup
           title={t("rules.title")}
           description={t("rules.desc")}
-          panel={false}
+          headingLevel={3}
+          action={IN_TAURI && <Button size="sm" onClick={() => {
+            setError(null);
+            setLoading(true);
+            setAttempt((value) => value + 1);
+          }}>{t("common.retry")}</Button>}
         >
-          <Callout tone="danger" icon={<AlertTriangle size={12} />}>
+          <div className="settings-block" role="alert"><Callout tone="danger" icon={<AlertTriangle size={12} />}>
             {t("rules.loadFailed", { detail: error })}
-          </Callout>
-        </Section>
-      </div>
+          </Callout></div>
+        </SettingGroup>
     );
   }
 
   if (loading || !view) {
     return (
-      <div className="card-module px-4 py-2.5 text-meta text-ink-muted">
+      <div role="status" className="settings-group settings-block text-meta text-ink-muted">
         {t("common.loading")}
       </div>
     );
   }
 
   return (
-    <div className="module-stack">
-      <Section
+      <SettingGroup
         title={t("rules.title")}
         description={t("rules.desc")}
+        headingLevel={3}
         action={
           <span className="shrink-0 font-mono text-micro text-ink-faint tabular-nums">
             {t("rules.count", { count: view.rows.length })}
           </span>
         }
-        panel={false}
       >
-        {/* ── 只读说明：贴在标题下方，不占卡片 ──
-            它是「这一页不能改」的前提说明，属于节的元信息。 */}
-        <Callout tone="info" icon={<Info size={12} />}>
+        <div className="settings-block"><Callout tone="info" icon={<Info size={12} />}>
           {t("rules.readonly")}
-        </Callout>
+        </Callout></div>
 
-        {/* ── 规则表：模块卡 + 扁平表格 ──
-            外框是这一节唯一的卡片（`Section panel={false}` + 这里自己画）。 */}
-        <div className="card-module overflow-hidden">
+        <div className="settings-rule-table" tabIndex={0} role="region" aria-label={t("rules.title")}>
           <table className="table-flat w-full text-meta">
             <thead>
               <tr className="border-b border-hairline-strong text-left">
-                <th className="w-12 px-3 py-1.5">
+                <th scope="col" className="w-12 px-2 py-1.5">
                   {t("rules.col.order")}
                 </th>
-                <th className="w-[150px] px-2 py-1.5">
+                <th scope="col" className="w-[26%] px-2 py-1.5">
                   {t("rules.col.id")}
                 </th>
-                <th className="px-2 py-1.5">
+                <th scope="col" className="px-2 py-1.5">
                   {t("rules.col.condition")}
                 </th>
-                <th className="w-24 px-3 py-1.5">
+                <th scope="col" className="w-24 px-2 py-1.5">
                   {t("rules.col.verdict")}
                 </th>
               </tr>
@@ -122,7 +121,7 @@ export function RulesSettings() {
                   key={`${row.order}-${row.id}`}
                   className="align-top"
                 >
-                  <td className="px-3 py-2 font-mono text-micro text-ink-faint tabular-nums">
+                  <td className="px-2 py-2 font-mono text-micro text-ink-faint tabular-nums">
                     {row.order}
                   </td>
                   <td className="px-2 py-2">
@@ -138,7 +137,7 @@ export function RulesSettings() {
                   <td className="px-2 py-2 leading-relaxed text-ink-muted">
                     {row.condition}
                   </td>
-                  <td className="px-3 py-2">
+                  <td className="px-2 py-2">
                     <Badge tone={SIDE_META[row.requirement]?.badge ?? "neutral"} dot>
                       {row.verdict}
                     </Badge>
@@ -148,23 +147,15 @@ export function RulesSettings() {
             </tbody>
           </table>
         </div>
-      </Section>
-
-      {/* 三块说明：表格本身看不出「为什么」，缺了它们用户会误以为程序判错了。
-          不套 Section —— 那会多出一个和卡片标题重复的标题。
-          ⚠ 这一版三块说明**不再各套一张卡**：改成一张模块卡里三条，
-          用发丝线分隔。三张独立卡片在窄窗口下会显得特别碎。
-          行内 `px-4 py-2.5`：与全站行式列表同一套内边距，不再用 `p-4`
-          ——四个方向各 16px 会让三条说明比上面的表格还占高度。 */}
-      <div className="card-module divide-y divide-hairline">
-        <div className="space-y-0.5 px-4 py-2.5">
+      <div className="divide-y divide-hairline">
+        <div className="space-y-0.5 py-2.5">
           <p className="text-meta font-medium text-ink">{t("rules.why.main")}</p>
           <p className="text-micro leading-relaxed text-ink-muted">
             {t("rules.why.mainBody")}
           </p>
         </div>
 
-        <div className="space-y-0.5 px-4 py-2.5">
+        <div className="space-y-0.5 py-2.5">
           <p className="text-meta font-medium text-ink">
             {t("rules.why.fallback")}
           </p>
@@ -173,7 +164,7 @@ export function RulesSettings() {
           </p>
         </div>
 
-        <div className="space-y-1 px-4 py-2.5">
+        <div className="space-y-1 py-2.5">
           <p className="flex items-center gap-1.5 text-meta font-medium text-ink">
             <ListOrdered size={12} className="text-ink-faint" />
             {t("rules.hints.title")}
@@ -194,6 +185,6 @@ export function RulesSettings() {
           )}
         </div>
       </div>
-    </div>
+      </SettingGroup>
   );
 }

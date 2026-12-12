@@ -228,18 +228,29 @@ pub enum AutoInstallCapability {
     UnknownLoader,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub struct LoaderCapabilities {
-    pub recognized: bool,
-    pub can_classify: bool,
     pub auto_install: AutoInstallCapability,
+}
+
+impl Serialize for LoaderCapabilities {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut wire = serializer.serialize_struct("LoaderCapabilities", 3)?;
+        // 兼容旧界面字段；运行时决策只依赖实际自动安装能力。
+        wire.serialize_field(
+            "recognized",
+            &(self.auto_install != AutoInstallCapability::UnknownLoader),
+        )?;
+        wire.serialize_field("can_classify", &true)?;
+        wire.serialize_field("auto_install", &self.auto_install)?;
+        wire.end()
+    }
 }
 
 impl LoaderCapabilities {
     pub(crate) fn for_loader(loader: Loader) -> Self {
         Self {
-            recognized: loader != Loader::Unknown,
-            can_classify: true,
             auto_install: match loader {
                 Loader::Fabric | Loader::Forge | Loader::NeoForge => {
                     AutoInstallCapability::Supported
@@ -280,7 +291,8 @@ pub struct ClientInstance {
     pub loader_version: Option<String>,
     pub game_version: Option<String>,
     pub warnings: Vec<String>,
-    pub mods_count: usize,
+    /// 目录无法完整核对时为空；缺失目录则为零。
+    pub mods_count: Option<usize>,
     /// 该实例需要的主 Java 版本
     pub required_java: Option<u32>,
     pub dirs: Vec<CopyableDir>,
@@ -1064,7 +1076,9 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
     // 它们仍然是用户眼里的实例，而且 PCL 配置里版本信息齐全；
     // 只按「mods / versions / options.txt」判会把这 4 个直接拒掉，
     // 用户看到的是「这不像 Minecraft 目录」——既不对，也不可操作。
-    let has_mods = root.join("mods").is_dir();
+    let mods_path = root.join("mods");
+    let mods_metadata = std::fs::metadata(&mods_path);
+    let has_mods = mods_metadata.as_ref().is_ok_and(std::fs::Metadata::is_dir);
     let has_versions = root.join("versions").is_dir();
     let has_pcl_config = root.join("PCL").join("config.v1.yml").is_file();
     let looks_like_mc =
@@ -1104,21 +1118,23 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
         None => detect_loader(root),
     };
 
-    // 数 mods 里的 jar
-    let mods_count = if has_mods {
-        std::fs::read_dir(root.join("mods")).map_or(0, |entries| {
-            entries
-                .flatten()
-                .filter(|e| {
-                    e.path()
-                        .extension()
-                        .and_then(|x| x.to_str())
-                        .is_some_and(|x| x.eq_ignore_ascii_case("jar"))
-                })
-                .count()
-        })
-    } else {
-        0
+    let counted = match mods_metadata {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(&mods_path).and_then(|entries| {
+            count_mod_paths(entries.map(|entry| entry.map(|value| value.path())))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::other("mods 不是目录")),
+    };
+    let mods_count = match counted {
+        Ok(count) => Some(count),
+        Err(error) => {
+            warnings.push(format!(
+                "无法完整统计模组目录 {}：{error}。请核对目录和访问权限。",
+                mods_path.display()
+            ));
+            None
+        }
     };
 
     let required_java = game_version.as_deref().and_then(required_java_for);
@@ -1172,6 +1188,21 @@ pub fn probe_with_confirmation(root: &Path, confirmed: bool) -> Result<ClientIns
         required_java,
         dirs,
     })
+}
+
+fn count_mod_paths(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in entries {
+        if entry?
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// 从 mods 里推断加载器。
@@ -1302,15 +1333,18 @@ fn decisive_marker(path: &Path) -> Option<Loader> {
 
 /// 生成服务端目录结构里需要的路径。
 pub fn server_paths(out_dir: &Path) -> ServerPaths {
+    use crate::diagnostic_names::{
+        BAT_NAME, EULA_NAME, JVM_ARGS_NAME, SERVER_PROPERTIES_NAME, VARIABLES_NAME,
+    };
     ServerPaths {
         out_dir: out_dir.to_path_buf(),
         mods: out_dir.join("mods"),
         config: out_dir.join("config"),
-        eula: out_dir.join("eula.txt"),
-        properties: out_dir.join("server.properties"),
-        jvm_args: out_dir.join("user_jvm_args.txt"),
-        launch_bat: out_dir.join("启动服务器.bat"),
-        variables: out_dir.join("variables.txt"),
+        eula: out_dir.join(EULA_NAME),
+        properties: out_dir.join(SERVER_PROPERTIES_NAME),
+        jvm_args: out_dir.join(JVM_ARGS_NAME),
+        launch_bat: out_dir.join(BAT_NAME),
+        variables: out_dir.join(VARIABLES_NAME),
     }
 }
 
@@ -1329,21 +1363,28 @@ pub struct ServerPaths {
 
 /// 把服务端目录打包成一个 zip。
 ///
-/// 目标是「用户拿到就能解压开服」，把 `out_dir` 下除本次压缩包以外的内容
-/// 按相对路径原样收进去，不只是 jar。用 deflate 压缩——
-/// jar 本身就是压缩过的，再压收益不大，但配置文件、日志文本能压不少。
+/// 服务端文件按相对路径收录，排除本机诊断。模组、配置等仍需用户在分享前核对。
 ///
 /// 返回 zip 的完整路径。同名 zip 已存在时自动加数字后缀，
 /// 不覆盖——覆盖掉用户上一份可开服包是危险的。
-pub(crate) fn pack_zip(out_dir: &Path, cancel: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+pub(crate) fn pack_zip(
+    out_dir: &Path,
+    cancel: &dyn Fn() -> bool,
+    replacements: &std::collections::BTreeMap<&str, Vec<u8>>,
+) -> Result<PathBuf, String> {
     let name = out_dir.file_name().ok_or("输出目录缺少名称。")?;
-    pack_zip_named_cancellable(out_dir, &out_dir.join(name), cancel)
+    pack_zip_named_cancellable(out_dir, &out_dir.join(name), cancel, replacements)
 }
 
 /// 将目录内容打包到指定输出目录名对应的 ZIP，不覆盖已有文件。
 #[cfg(test)]
 pub fn pack_zip_named(out_dir: &Path, output_name: &Path) -> Result<PathBuf, String> {
-    pack_zip_named_cancellable(out_dir, output_name, &|| false)
+    pack_zip_named_cancellable(
+        out_dir,
+        output_name,
+        &|| false,
+        &std::collections::BTreeMap::new(),
+    )
 }
 
 fn report_zip_failure(zip_path: &Path, error: &str) -> String {
@@ -1360,6 +1401,7 @@ pub(crate) fn pack_zip_named_cancellable(
     out_dir: &Path,
     output_name: &Path,
     cancel: &dyn Fn() -> bool,
+    replacements: &std::collections::BTreeMap<&str, Vec<u8>>,
 ) -> Result<PathBuf, String> {
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
@@ -1411,9 +1453,15 @@ pub(crate) fn pack_zip_named_cancellable(
                 if p == zip_path {
                     continue;
                 }
+                let rel = p
+                    .strip_prefix(out_dir)
+                    .map_err(|e| format!("计算压缩路径失败：{e}"))?;
+                if crate::diagnostic_names::is_local_diagnostic(rel) {
+                    continue;
+                }
                 let kind = std::fs::symlink_metadata(&p)
                     .map_err(|e| format!("读取文件信息失败 {}：{e}", p.display()))?;
-                if kind.file_type().is_symlink() {
+                if crate::path_safety::is_link_or_reparse(&kind) {
                     return Err(format!("不能打包符号链接：{}", p.display()));
                 }
                 if kind.is_dir() {
@@ -1426,13 +1474,21 @@ pub(crate) fn pack_zip_named_cancellable(
                 if !kind.is_file() {
                     return Err(format!("不能打包特殊文件：{}", p.display()));
                 }
-                let rel = p
-                    .strip_prefix(out_dir)
-                    .map_err(|e| format!("计算压缩路径失败：{e}"))?;
                 let rel_str = rel
                     .to_str()
                     .ok_or_else(|| format!("文件路径不是有效文本：{}", p.display()))?;
                 let entry_name = rel_str.replace('\\', "/");
+                if let Some(replacement) = replacements.get(entry_name.as_str()) {
+                    if cancel() {
+                        return Err("打包已取消。".into());
+                    }
+                    zw.start_file(&entry_name, options)
+                        .map_err(|e| format!("打开压缩包条目失败 {entry_name}：{e}"))?;
+                    zw.write_all(replacement)
+                        .map_err(|e| format!("写入压缩包条目失败 {entry_name}：{e}"))?;
+                    written += 1;
+                    continue;
+                }
 
                 let mut src = std::fs::File::open(&p)
                     .map_err(|e| format!("打开文件失败 {}：{e}", p.display()))?;
@@ -1481,6 +1537,28 @@ pub(crate) fn pack_zip_named_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 加载器能力只依据安装能力且保留旧协议字段() {
+        for (loader, recognized, auto_install) in [
+            (Loader::Fabric, true, "supported"),
+            (Loader::Forge, true, "supported"),
+            (Loader::NeoForge, true, "supported"),
+            (Loader::Quilt, true, "unsupported-quilt"),
+            (Loader::Unknown, false, "unknown-loader"),
+        ] {
+            let capabilities = LoaderCapabilities::for_loader(loader);
+            let wire = serde_json::to_value(capabilities).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({
+                    "recognized": recognized, "can_classify": true, "auto_install": auto_install,
+                })
+            );
+            let parsed: LoaderCapabilities = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed.auto_install, capabilities.auto_install);
+        }
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -1698,7 +1776,7 @@ mod tests {
         let output = root.join("服务端");
         std::fs::create_dir(&output).unwrap();
         std::fs::write(output.join("文件.txt"), b"content").unwrap();
-        let zip_path = pack_zip(&output, &|| false).unwrap();
+        let zip_path = pack_zip(&output, &|| false, &std::collections::BTreeMap::new()).unwrap();
         assert_eq!(zip_path, output.join("服务端.zip"));
         let archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
         assert_eq!(archive.len(), 1);
@@ -1728,9 +1806,12 @@ mod tests {
         let old = root.join("服务端.zip");
         std::fs::write(&old, b"old").unwrap();
         let calls = AtomicUsize::new(0);
-        let error = pack_zip_named_cancellable(&source, &root.join("服务端"), &|| {
-            calls.fetch_add(1, Ordering::SeqCst) >= 2
-        })
+        let error = pack_zip_named_cancellable(
+            &source,
+            &root.join("服务端"),
+            &|| calls.fetch_add(1, Ordering::SeqCst) >= 2,
+            &std::collections::BTreeMap::new(),
+        )
         .unwrap_err();
         assert!(error.contains("取消"), "{error}");
         assert_eq!(std::fs::read(source.join("文件")).unwrap(), contents);
@@ -1875,7 +1956,7 @@ mod tests {
         std::fs::write(dir.join("mods").join("a.jar"), b"x").unwrap();
 
         let inst = probe(&dir).unwrap();
-        assert_eq!(inst.mods_count, 1);
+        assert_eq!(inst.mods_count, Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1923,6 +2004,26 @@ mod tests {
         assert_eq!(Path::new(&custom.path), dir.join("自定义数据"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 模组目录缺失或真实空目录是零且逐项失败不是部分计数() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            probe_with_confirmation(root.path(), true)
+                .unwrap()
+                .mods_count,
+            Some(0)
+        );
+        let mods = root.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        assert_eq!(probe(root.path()).unwrap().mods_count, Some(0));
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let entries = [Ok(mods.join("可见.jar")), Err(error)].into_iter();
+        assert_eq!(
+            count_mod_paths(entries).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
@@ -2404,7 +2505,7 @@ mod tests {
         assert_eq!(inst.game_version.as_deref(), Some("1.20.1"));
         assert_eq!(inst.loader, Loader::Fabric);
         assert_eq!(inst.loader_version.as_deref(), Some("0.19.3"));
-        assert_eq!(inst.mods_count, 0);
+        assert_eq!(inst.mods_count, Some(0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

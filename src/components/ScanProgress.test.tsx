@@ -82,7 +82,9 @@ describe("扫描进度显示", () => {
     act(() => useApp.setState({ stage: { kind: "finished", total: 4 } }));
     expect(screen.getByText(t("task.scanFinalizing"))).toBeTruthy();
     act(() => useApp.setState({ stage: { kind: "finalizing", total: 4 } }));
-    expect(bar.getAttribute("aria-valuenow")).toBe("99");
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    expect(fill(bar).classList.contains("ui-progress-indeterminate")).toBe(true);
+    expect(screen.queryByText("99%")).toBeNull();
     act(() => useApp.setState({ scanTask: { ...idleTask(), status: "cancelling", percent: 100 } }));
     expect(bar.getAttribute("aria-valuenow")).toBe("99");
     expect(fill(bar).classList.contains("bg-unsure")).toBe(true);

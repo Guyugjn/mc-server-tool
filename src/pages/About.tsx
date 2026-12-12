@@ -7,8 +7,9 @@
  */
 
 import { RulesSettings } from "./settings/Rules";
-import { Badge, Section } from "../components/ui";
-import { SIDE_META } from "../lib/types";
+import { Badge } from "../components/ui";
+import { SettingGroup } from "./settings/SettingGroup";
+import { SIDE_META } from "../lib/ui-meta";
 import { t } from "../i18n";
 
 const STEPS = [
@@ -36,14 +37,12 @@ const STEPS = [
 
 export function About() {
   return (
-    <div className="module-stack pb-3">
-      <p className="text-meta text-ink-muted">{t("about.description")}</p>
-      <Section title={t("about.flow.title")} panel={false}>
-        <div className="card-module divide-y divide-hairline">
+    <div className="settings-sections settings-guide-content">
+      <SettingGroup title={t("about.flow.title")} description={t("about.description")} headingLevel={3}>
+        <ol className="divide-y divide-hairline">
           {STEPS.map((s, i) => (
-            <div key={s.title} className="flex gap-2 px-3 py-2">
-              {/* 序号：与「生成服务端」页的步骤轴同一套语言——圆点而非方框 */}
-              <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-faint-strong font-mono text-micro font-semibold text-ink-muted">
+            <li key={s.title} className="flex gap-2 py-2">
+              <span aria-hidden className="settings-order-number">
                 {i + 1}
               </span>
               <div className="min-w-0">
@@ -52,14 +51,14 @@ export function About() {
                   {s.desc}
                 </p>
               </div>
-            </div>
+            </li>
           ))}
-        </div>
-      </Section>
+        </ol>
+      </SettingGroup>
 
       {/* 各分类的含义 */}
-      <Section title={t("about.classes.title")} panel={false}>
-        <div className="card-module space-y-2 px-3 py-2">
+      <SettingGroup title={t("about.classes.title")} headingLevel={3}>
+        <div className="settings-block space-y-2">
           <p className="text-body leading-relaxed text-ink-muted">
             {t("about.classes.p1")}
           </p>
@@ -71,11 +70,11 @@ export function About() {
             {(["both-sides", "display-only", "server-optional", "unresolved"] as const).map((k) => {
               const m = SIDE_META[k];
               return (
-                <div key={k} className="grid grid-cols-[88px_1fr] items-baseline gap-2">
+              <div key={k} className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                   <Badge tone={m.badge} dot>
                     {m.label()}
                   </Badge>
-                  <span className="text-meta leading-relaxed text-ink-muted">
+                  <span className="min-w-0 flex-1 basis-48 text-meta leading-relaxed text-ink-muted">
                     {m.advice()}
                   </span>
                 </div>
@@ -83,7 +82,7 @@ export function About() {
             })}
           </div>
         </div>
-      </Section>
+      </SettingGroup>
 
       <RulesSettings />
 

@@ -145,7 +145,7 @@ fn 升级已发布的三表库后保留时间正文及迁移凭条() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(QUERY_DATABASE_FILE);
     let ttl = Duration::from_hours(1);
-    let (sec, nanos) = stamp(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let (sec, nanos) = stamp(SystemTime::now() - Duration::from_mins(1)).unwrap();
     let original = "旧库实存正文".as_bytes();
     let first = builder().create(&path).unwrap();
     let tx = begin_write(&first).unwrap();
@@ -278,6 +278,31 @@ fn 事务取消后正文索引和用量一同回滚() {
     核对磁盘用量(&second, (1, "原值".len() as u64));
     second.invalidate(1, "原值", ttl).unwrap();
     核对磁盘用量(&second, (0, 0));
+}
+
+#[test]
+fn 批写按顺序更新同一条目且失败不会提交前半批() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writing = Store::open(dir.path(), true).unwrap().unwrap();
+    let reading = Store::open(dir.path(), false).unwrap().unwrap();
+    let now = SystemTime::now();
+    let ttl = Duration::from_hours(1);
+    writing
+        .put_batch([(1, "旧值", now), (2, "保留", now), (1, "新值", now)], ttl)
+        .unwrap();
+    assert_eq!(reading.get(1, ttl).unwrap().unwrap().value, "新值");
+    assert_eq!(reading.get(2, ttl).unwrap().unwrap().value, "保留");
+    核对磁盘用量(&reading, (2, ("新值".len() + "保留".len()) as u64));
+
+    let invalid = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+    assert!(
+        writing
+            .put_batch([(1, "不能提交", now), (3, "无效写入", invalid)], ttl)
+            .is_err()
+    );
+    assert_eq!(reading.get(1, ttl).unwrap().unwrap().value, "新值");
+    assert!(reading.get(3, ttl).unwrap().is_none());
+    核对磁盘用量(&reading, (2, ("新值".len() + "保留".len()) as u64));
 }
 
 #[test]

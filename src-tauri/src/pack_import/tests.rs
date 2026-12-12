@@ -301,6 +301,35 @@ fn 清单体积超限无需下载即拒绝() {
     assert!(archive::prepare(&path, &|| false).is_err());
 }
 
+#[tokio::test]
+async fn 缺少清单或同时带两种清单时必须换包() {
+    for entries in [
+        vec![("说明.txt", b"test".as_slice())],
+        vec![
+            ("modrinth.index.json", MR),
+            ("manifest.json", b"{}".as_slice()),
+        ],
+    ] {
+        let temp = TestDir::new();
+        let path = temp.pack(&entries);
+        let data = temp.0.join("data");
+        let failure = super::import_pack(
+            ImportRequest {
+                archive_path: path.display().to_string(),
+            },
+            data.clone(),
+            triage_config::Config::default(),
+            ImportCredentials::default(),
+            callbacks(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!failure.retryable && !failure.cancelled);
+        assert!(failure.message.contains("选择另一份"));
+        assert!(!data.exists());
+    }
+}
+
 #[test]
 fn 逐跳来源边界不允许跨来源() {
     assert!(
@@ -371,6 +400,11 @@ fn 官方工件身份固定项目文件分发与官方地址() {
             serde_json::json!("https://mod.mcimirror.top/a"),
         ),
         ("hashes", serde_json::json!([])),
+        ("fileLength", serde_json::json!(0)),
+        (
+            "hashes",
+            serde_json::json!([{"algo": 2, "value": "a".repeat(32)}]),
+        ),
         (
             "hashes",
             serde_json::json!([{"algo": 1, "value": "a".repeat(40)}, {"algo": 1, "value": "b".repeat(40)}]),
@@ -391,6 +425,20 @@ fn 官方工件身份固定项目文件分发与官方地址() {
         changed["data"][field] = value;
         assert!(parse(&file, &changed).is_err(), "应拒绝 {field}");
     }
+}
+
+#[test]
+fn 官方下载计划明确告知弱摘要限制() {
+    let temp = TestDir::new();
+    let mut manifest: serde_json::Value = serde_json::from_slice(CF).unwrap();
+    manifest["files"] = serde_json::json!([{"projectID": 12, "fileID": 21, "required": true}]);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let path = temp.pack(&[("manifest.json", &bytes)]);
+    let prepared = archive::prepare(&path, &|| false).unwrap();
+    assert_eq!(
+        prepared.plan.warnings,
+        [super::download::CURSEFORGE_INTEGRITY_NOTICE],
+    );
 }
 
 #[tokio::test]
@@ -444,9 +492,16 @@ async fn 不用官方弱摘要复用旧网络副本即使字节完全匹配() {
     let client = super::download::client().unwrap();
     let staging = safety::Staging::begin(&temp.0).unwrap();
     assert!(
-        super::download::obtain(&client, &temp.0, &staging, &file, &callbacks())
-            .await
-            .is_err()
+        super::download::obtain(
+            &client,
+            &temp.0,
+            &staging,
+            &file,
+            &callbacks(),
+            tokio::time::Instant::now() + super::download::DOWNLOAD_BUDGET
+        )
+        .await
+        .is_err()
     );
     assert_eq!(std::fs::read(old_file).unwrap(), b"old");
 }
@@ -510,15 +565,29 @@ async fn 已验证下载文件可离线复用而同大小坏文件不复用() {
     let client = super::download::client().unwrap();
     let staging = safety::Staging::begin(&temp.0).unwrap();
     assert!(
-        super::download::obtain(&client, &temp.0, &staging, &file, &callbacks())
-            .await
-            .unwrap()
+        super::download::obtain(
+            &client,
+            &temp.0,
+            &staging,
+            &file,
+            &callbacks(),
+            tokio::time::Instant::now() + super::download::DOWNLOAD_BUDGET
+        )
+        .await
+        .unwrap()
     );
     std::fs::write(&target, b"bad").unwrap();
     assert!(
-        super::download::obtain(&client, &temp.0, &staging, &file, &callbacks())
-            .await
-            .is_err()
+        super::download::obtain(
+            &client,
+            &temp.0,
+            &staging,
+            &file,
+            &callbacks(),
+            tokio::time::Instant::now() + super::download::DOWNLOAD_BUDGET
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -771,7 +840,7 @@ async fn 准备阶段零计数事件可以在开始哈希前取消() {
 fn 后到的取消不改写已经取得的普通失败() {
     let mut state = super::ProgressState::new(callbacks());
     state.callbacks.cancel = Arc::new(|| true);
-    let error = state.failure("受控文件核验失败".into());
+    let error = state.failure("受控文件核验失败");
     assert!(!error.cancelled);
     assert_eq!(error.message, "受控文件核验失败");
 }

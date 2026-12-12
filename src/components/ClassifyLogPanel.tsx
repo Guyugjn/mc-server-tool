@@ -1,15 +1,15 @@
 /** 分类日志默认显示所有级别，最新在上；列表检索仅覆盖最近 500 条。 */
 
-import { useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle, FileDown, FileText, FolderOpen, Info, Maximize2, Minimize2, Search } from "lucide-react";
-import { Badge, Button, Callout, Checkbox, IconButton, Input, Section } from "./ui";
+import { memo, useContext, useId, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ChevronDown, FileDown, FileText, FolderOpen, Info, Maximize2, Minimize2, Search, SlidersHorizontal } from "lucide-react";
+import { Badge, Button, Callout, Checkbox, IconButton, Input } from "./ui";
 import { useApp } from "../store/app";
+import { useVisibleSelection } from "../store/visible-selection";
+import { CLASSIFY_LOG_RENDER_LIMIT, EMPTY_CLASSIFY_LOG, classifyLogView } from "../store/classify-log";
+import { WorkspaceActiveContext } from "./WorkspaceHost";
 import type { ClassifyLogEntry, ClassifyLogLevel, ExportMode, ExportResult } from "../lib/bridge";
 import { formatUserError, IN_TAURI } from "../lib/bridge";
 import { t } from "../i18n";
-
-/** 一次最多渲染多少条。超出的部分只提示、不渲染。 */
-const RENDER_LIMIT = 500;
 
 type LevelFilter = "problems" | "all";
 
@@ -35,10 +35,25 @@ function entryText(e: ClassifyLogEntry): string {
   return `${head}${e.message}`;
 }
 
+const LogRow = memo(function LogRow({ entry }: { entry: ClassifyLogEntry }) {
+  return (
+    <li className="classify-log-entry" data-level={entry.level}>
+      <span className="font-mono text-micro text-ink-faint tabular-nums">
+        {(entry.elapsed_ms / 1000).toFixed(1)}s
+      </span>
+      <Badge tone={levelTone(entry.level)} mono>{levelLabel(entry.level)}</Badge>
+      <span className="classify-log-entry-text text-meta text-ink-muted">{entryText(entry)}</span>
+    </li>
+  );
+});
+
 export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean } = {}) {
-  const log = useApp((s) => s.classifyLog);
-  const dropped = useApp((s) => s.classifyLogDropped);
-  const droppedAtLeast = useApp((s) => s.classifyLogDroppedAtLeast);
+  const active = useContext(WorkspaceActiveContext);
+  const selection = useVisibleSelection(active, (s) => s.classifyLog, EMPTY_CLASSIFY_LOG);
+  const log = useMemo(() => classifyLogView(selection), [selection]);
+  const problems = useVisibleSelection(active, (s) => s.classifyLogProblems, 0);
+  const dropped = useVisibleSelection(active, (s) => s.classifyLogDropped, 0);
+  const droppedAtLeast = useVisibleSelection(active, (s) => s.classifyLogDroppedAtLeast, false);
   const exportLog = useApp((s) => s.exportClassifyLog);
   const notify = useApp((s) => s.notify);
   const openPathSafe = useApp((s) => s.openPathSafe);
@@ -51,10 +66,10 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
   const [error, setError] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const scrollId = useId();
+  const headingId = useId();
   const focusButton = useRef<HTMLButtonElement>(null);
 
-  // 缓冲区按序号升序发布；只反转尾部窗口，不修改原始日志顺序。
-  const recent = useMemo(() => log.slice(-RENDER_LIMIT).reverse(), [log]);
+  const recent = useMemo(() => log.latest(), [log]);
   const shown = useMemo(() => {
     const needle = keyword.trim().toLowerCase();
     return recent.filter((e) => {
@@ -68,12 +83,10 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
     });
   }, [recent, filter, keyword]);
 
-  const problems = useMemo(() => log.filter((e) => e.level !== "info").length, [log]);
-
   async function doExport() {
-    if (exporting || log.length === 0 || !IN_TAURI) return;
+    if (exporting || log.count === 0 || !IN_TAURI) return;
     const mode: ExportMode = diagnostic ? "diagnostic" : "share";
-    const runId = log.at(-1)?.run_id ?? undefined;
+    const runId = recent[0]?.run_id ?? undefined;
     setDiagnostic(false);
     setExporting(true);
     setError(null);
@@ -98,12 +111,13 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
   }
 
   return (
-    <Section
-      title={t("log.title")}
-      description={t("log.desc")}
-      panel={false}
-      className={standalone ? "classify-log-panel classify-log-panel-fill" : "classify-log-panel"}
-      action={standalone && <IconButton
+    <section aria-labelledby={headingId} className={standalone ? "classify-log-panel classify-log-panel-fill" : "classify-log-panel"}>
+      <header className="classify-log-heading">
+        <div className="min-w-0">
+          <h2 id={headingId} className="text-title font-semibold">{t("log.title")}</h2>
+          <p className="text-meta text-ink-muted">{t("log.desc")}</p>
+        </div>
+        {standalone && <IconButton
         ref={focusButton}
         type="button"
         className="classify-log-focus"
@@ -118,8 +132,8 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
           event.stopPropagation();
           setFocused(false);
         }}
-      />}
-    >
+        />}
+      </header>
       <div className="classify-log-card" data-log-focused={focused || undefined}
         onKeyDown={(event) => {
           if (!focused || event.defaultPrevented || event.key !== "Escape") return;
@@ -139,7 +153,7 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
               onClick={() => setFilter("all")}
             >
               <FileText size={12} aria-hidden />
-              {t("log.filter.all", { count: log.length })}
+              {t("log.filter.all", { count: log.count })}
             </Button>
             <Button
               variant="ghost"
@@ -156,52 +170,54 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
           <div className="classify-log-actions">
             <Input
               dense
-              ghost
               aria-controls={scrollId}
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               placeholder={t("log.searchPlaceholder")}
               aria-label={t("log.searchPlaceholder")}
               leading={<Search size={12} aria-hidden />}
-              wrapperClassName="search-field min-w-0 max-w-full basis-44"
+              wrapperClassName="classify-log-search search-field min-w-0 max-w-full"
             />
-            <Button size="sm" variant="ghost" icon={<FileDown size={12} aria-hidden />} loading={exporting}
-              onClick={() => void doExport()} disabled={log.length === 0 || !IN_TAURI} disabledReason={!IN_TAURI ? t("results.exportNeedDesktop") : undefined}>
+            <Button size="sm" variant="secondary" icon={<FileDown size={12} aria-hidden />} loading={exporting}
+              onClick={() => void doExport()} disabled={log.count === 0 || !IN_TAURI} disabledReason={!IN_TAURI ? t("results.exportNeedDesktop") : undefined}>
               {t("log.export")}
             </Button>
+            {IN_TAURI && <details className="classify-log-export-options" onKeyDown={(event) => {
+              if (!event.currentTarget.open || event.key !== "Escape" || event.defaultPrevented) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector("summary")?.focus();
+            }}>
+              <summary>
+                <SlidersHorizontal size={13} aria-hidden />
+                {t(diagnostic ? "log.exportDiagnostic" : "log.exportOptions")}
+                <ChevronDown size={13} aria-hidden />
+              </summary>
+              <div className="classify-log-diagnostic">
+                <Checkbox checked={diagnostic} disabled={exporting || log.count === 0} onChange={setDiagnostic}
+                  label={t("log.exportDiagnostic")} hint={t("log.exportDiagnosticHint")} />
+                <p className="text-micro text-ink-muted">{t("log.exportShareHint")}</p>
+              </div>
+            </details>}
           </div>
         </div>
 
-        {IN_TAURI && <div className="classify-log-diagnostic">
-          <Checkbox checked={diagnostic} disabled={exporting || log.length === 0} onChange={setDiagnostic}
-            label={t("log.exportDiagnostic")} hint={t("log.exportDiagnosticHint")} />
-          <p className="text-micro text-ink-muted">{t("log.exportShareHint")}</p>
-        </div>}
-
-        {log.length > RENDER_LIMIT && (
+        {log.count > CLASSIFY_LOG_RENDER_LIMIT && (
           <p className="classify-log-window-hint text-micro text-ink-faint">
-            {t("log.windowHint", { shown: recent.length, total: log.length })}
+            {t("log.windowHint", { shown: recent.length, total: log.count })}
           </p>
         )}
 
         <div id={scrollId} role="region" aria-label={t("log.entries")} tabIndex={0} className="classify-log-scroll selectable">
           {shown.length === 0 ? (
-            <p className="classify-log-empty text-meta text-ink-muted">{t(log.length === 0 ? "log.empty" : "log.noMatch")}</p>
+            <div className="classify-log-empty text-meta text-ink-muted">
+              {log.count === 0 ? <FileText size={18} aria-hidden /> : <Search size={18} aria-hidden />}
+              <p>{t(log.count === 0 ? "log.empty" : "log.noMatch")}</p>
+            </div>
           ) : (
             <ul className="divide-y divide-hairline">
-              {shown.map((e) => (
-                <li key={e.seq} className="classify-log-entry">
-                  <span className="font-mono text-micro text-ink-faint tabular-nums">
-                    {(e.elapsed_ms / 1000).toFixed(1)}s
-                  </span>
-                  <Badge tone={levelTone(e.level)} mono>
-                    {levelLabel(e.level)}
-                  </Badge>
-                  <span className="classify-log-entry-text text-meta text-ink-muted">
-                    {entryText(e)}
-                  </span>
-                </li>
-              ))}
+              {shown.map((e) => <LogRow key={`${e.run_id}:${e.seq}`} entry={e} />)}
             </ul>
           )}
         </div>
@@ -235,6 +251,6 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
           {error && <Callout tone="warning">{error}</Callout>}
         </div>
       </div>
-    </Section>
+    </section>
   );
 }

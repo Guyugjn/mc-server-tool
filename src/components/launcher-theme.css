@@ -49,55 +49,86 @@ html[data-compact-layout="true"] .app-navigation .app-module-nav > button {
   height: 16px;
   stroke-width: 1.75;
 }
-.app-navigation .appearance-shortcut {
-  width: 100%;
-  justify-content: flex-start;
-  padding-inline: 8px;
-  gap: 8px;
-  border-radius: var(--radius-panel);
-}
-.launcher-appearance-label { font-size: var(--text-meta); font-weight: 400; }
-/* 平面操作按钮：主操作实色，次操作细线，轻量操作保持透明。 */
+/* 实心主操作反相；次操作只画轮廓，幽灵操作不占用一块表面。 */
 .ui-button { background-color: transparent; }
 .ui-button[data-variant="primary"] {
-  border-color: var(--control-edge);
+  --global-text-ink: var(--control-primary-ink);
+  border-color: var(--control-primary-edge);
   background-color: var(--control-primary);
-  font-weight: 600;
+  font-weight: 650;
 }
+/* 翻转黑白墨色时不经过灰底灰字的中间帧。 */
+.ui-button[data-variant="primary"],
+.ui-button[data-variant="primary"] *,
+.ui-switch, .ui-checkbox, .ui-checkbox * { transition: none; }
+.ui-switch-thumb { transition-property: translate; }
 .ui-button[data-variant="secondary"] { border-color: var(--control-edge); }
 html.has-bg .ui-button[data-variant="secondary"]::after {
   position: absolute;
-  inset: 0 0 1px;
+  inset: 0;
   border: 1px solid var(--control-focus-back);
   border-radius: inherit;
   content: "";
   pointer-events: none;
 }
 .ui-button[data-variant="soft"] { background-color: var(--control-hover); }
-.ui-button[data-variant="danger"] { border-color: var(--color-danger); border-style: dashed; }
+.ui-button[data-variant="danger"] {
+  border-color: var(--color-danger);
+  border-style: dashed;
+  background-color: color-mix(in srgb, var(--color-danger) 7%, transparent);
+}
 .ui-button[data-variant="primary"]:not(:disabled):hover { background-color: var(--control-primary-hover); }
 .ui-button[data-variant="primary"]:not(:disabled):active { background-color: var(--control-primary-active); }
 
 .app-page-header .page-heading {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 2px 14px;
+  gap: 4px 12px;
   min-block-size: 40px;
   padding-block: 8px;
 }
+.workspace-page-name {
+  display: flex;
+  min-inline-size: 0;
+  align-items: center;
+  gap: 9px;
+}
+.workspace-page-icon { flex: none; }
 .app-page-header .page-heading h1 {
-  flex: 0 0 auto;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   line-height: 1.4;
   font-weight: 650;
 }
-.app-page-header .page-heading > p {
-  flex: 1 1 16rem;
-  min-inline-size: 0;
+.app-page-header .page-section-name {
+  max-inline-size: 100%;
+  border: 1px solid var(--surface-line);
+  border-radius: var(--radius-control);
+  padding: 2px 8px;
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
 }
 .app-shell .app-navigation {
   border-inline-end: 1px solid var(--surface-line);
   background-color: var(--surface-inset);
+}
+.app-navigation .workspace-nav-label {
+  padding: 3px 12px 9px;
+  font-size: var(--text-micro);
+  font-weight: 550;
+  letter-spacing: .045em;
+}
+.app-navigation .app-module-nav > button[data-module="settings"] { margin-block-start: 10px; }
+.app-navigation .app-module-nav > button[data-module="settings"]::before {
+  content: "";
+  position: absolute;
+  inset: -7px 8px auto;
+  border-block-start: 1px solid var(--surface-line);
+  pointer-events: none;
+}
+@media (max-width: 760px) {
+  .app-shell { --sidebar-w: clamp(126px, 23vw, 156px); }
 }
 
 /* 每组只绘制一条轻边界，内嵌区域以轻底色区分。 */
@@ -264,8 +295,28 @@ html.has-bg .search-field input {
 }
 select,
 select option {
+  background-color: var(--control-field-fill);
+}
+
+/* 控件状态用位置、勾形和轨道长度表达，填充不依赖壁纸背后的像素。 */
+.ui-switch,
+.ui-checkbox,
+.ui-radio-mark {
+  border: 1px solid var(--control-edge);
+  background-color: var(--control-field-fill);
+}
+.ui-switch[data-state="checked"],
+.ui-checkbox[data-state="checked"] {
+  --global-text-ink: var(--control-primary-ink);
+  border-color: var(--control-primary-edge);
   background-color: var(--control-primary);
 }
+.ui-switch-thumb { background-color: var(--control-edge); }
+.ui-switch[data-state="checked"] .ui-switch-thumb { background-color: var(--control-primary-ink); }
+.ui-radio-mark > span,
+.ui-slider-range { background-color: var(--control-edge); }
+.ui-slider-track { background-color: var(--control-field-fill); border: 1px solid var(--control-edge); }
+.ui-slider-thumb { background-color: var(--control-field-fill); border: 2px solid var(--control-edge); }
 
 /* 键盘焦点优先于选中和悬停。相邻深浅轮廓不依赖壁纸取色。 */
 :is(button, a, summary, input, select, textarea, [tabindex="0"]):focus-visible,
@@ -304,6 +355,38 @@ html .window-btn:focus-visible {
   border-radius: var(--radius-control);
   box-shadow: inset 0 0 0 1px var(--surface-line), 0 4px 14px rgb(0 0 0 / .13);
 }
+.ui-dialog-overlay {
+  --dialog-offset: clamp(12px, 3vw, 28px);
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  padding: var(--dialog-offset);
+  background-color: rgb(0 0 0 / .43);
+}
+.ui-dialog-panel {
+  inline-size: min(100%, var(--dialog-size, 34rem));
+  max-block-size: 100%;
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: clamp(16px, 3vw, 24px);
+  border: 1px solid var(--surface-line);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-card);
+  overflow-wrap: anywhere;
+}
+.ui-dialog-panel > h2 { font-size: var(--text-page); line-height: 1.35; }
+.ui-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  margin-block-start: 16px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--surface-line);
+  gap: 8px;
+}
+.ui-dialog-panel[data-dialog-size="compact"] { --dialog-size: 28rem; }
 
 .ui-progress-track { position: relative; }
 .ui-progress-fill { display: none; }
@@ -325,12 +408,21 @@ html .window-btn:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .ui-button,
   .ui-icon-button,
+  .ui-switch-thumb,
   .ui-progress-value,
   .ui-segmented > button { transition: none; }
   .ui-progress-indeterminate { animation: none; }
 }
 @media (forced-colors: active) {
-  .ui-button[data-variant="primary"] { border-color: ButtonText; }
+  .ui-dialog-panel { border-color: CanvasText; }
+  .ui-button[data-variant="primary"],
+  .ui-switch, .ui-switch-thumb, .ui-checkbox, .ui-radio-mark, .ui-radio-mark > span,
+  .ui-slider-track, .ui-slider-thumb, .ui-slider-range {
+    forced-color-adjust: none;
+    --control-field-fill: Canvas;
+  }
+  .ui-button[data-variant="primary"]:disabled,
+  .ui-switch:disabled, .ui-checkbox:disabled { border-color: GrayText; }
   .ui-progress-track {
     forced-color-adjust: none;
     background: Canvas;

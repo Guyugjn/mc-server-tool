@@ -12,8 +12,11 @@
 //! 下载几百 MB 的运行时是个重操作，且用户可能已经有自己的版本管理方案。
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::proc;
 
@@ -21,6 +24,7 @@ use crate::proc;
 ///
 /// 走 `crate::proc::hidden_output`：`java -version` 是控制台程序，
 /// 不加隐藏标志会在屏幕上闪黑框。所有外部进程调用都统一从那里走。
+#[cfg(windows)]
 fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     proc::hidden_output(program)
 }
@@ -118,47 +122,86 @@ fn parse_arch(output: &str) -> String {
     }
 }
 
-/// 验证一个 java 可执行文件，拿到真实版本信息。
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
+const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+/// 这个路径看起来是不是 Java 可执行文件。
 ///
-/// 会实际启动一次进程。这也是唯一的可信判据：
-/// 目录里躺着一个叫 `java.exe` 的文件不代表它能跑。
-pub fn inspect(java_exe: &Path, source: &str) -> Option<JavaRuntime> {
-    if !java_exe.is_file() {
-        return None;
-    }
+/// 只做「启动前」的廉价判定：文件名必须是 `java` 或 `java.exe`（大小写不敏感）。
+/// 目的不是证明它一定是 Java，而是把「执行任意本地程序」收窄成
+/// 「执行一个自称 java 的程序」——`cmd.exe`、`notepad.exe` 这类目标
+/// 在进程启动之前就会被拒掉。真正的版本判定仍由 [`inspect`] 完成。
+pub(crate) fn looks_like_java_executable(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("java") || name.eq_ignore_ascii_case("java.exe")
+        })
+}
 
-    // `java -version` 把版本信息输出到 stderr，不是 stdout。这是历史遗留行为
-    let mut child = hidden_command(java_exe).arg("-version").spawn().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JavaProbeError {
+    #[error("Java 版本检测超时")]
+    Timeout,
+    #[error("Java 版本命令未正常退出或未返回有效版本信息")]
+    Invalid,
+    #[error("无法读取 Java 可执行文件信息：{0}")]
+    Metadata(#[source] std::io::Error),
+    #[error("无法启动 Java 版本检测进程：{0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("无法读取 Java 版本检测进程的状态：{0}")]
+    Wait(#[source] std::io::Error),
+    #[error("无法读取 Java 版本检测进程的输出：{0}")]
+    Read(#[source] std::io::Error),
+    #[error("Java 版本检测进程的输出超过上限")]
+    OutputLimit,
+}
+
+impl JavaProbeError {
+    pub(crate) fn user_message(&self, path: &Path) -> String {
+        let advice = match self {
+            Self::Timeout => {
+                "请确认 Java 未被安全软件或网络磁盘延迟，等待片刻后重试；超时不能用于判断 Java 是否有效。"
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+            Self::Invalid => {
+                "请选择 JDK 安装目录下的 bin/java 可执行文件，或先在系统终端确认它能正常显示版本。"
             }
-        }
+            Self::Metadata(_)
+            | Self::Spawn(_)
+            | Self::Wait(_)
+            | Self::Read(_)
+            | Self::OutputLimit => "请确认 Java 文件可运行、权限正常且未被其他程序阻止，再重试。",
+        };
+        format!("{self}：{}。{advice}", path.display())
     }
-    let output = child.wait_with_output().ok()?;
+}
 
-    if !output.status.success() {
-        return None;
+/// 验证一个 Java 可执行文件，不运行启动脚本或下载运行时。
+///
+/// 注意：调用方若是「用户手动指定的路径」，必须先过
+/// [`looks_like_java_executable`]，不要把任意二进制交给本函数——它在
+/// 校验输出之前就已经把进程启动了。
+pub(crate) async fn inspect(java_exe: &Path, source: &str) -> Result<JavaRuntime, JavaProbeError> {
+    let metadata = tokio::fs::metadata(java_exe)
+        .await
+        .map_err(JavaProbeError::Metadata)?;
+    if !metadata.is_file() {
+        return Err(JavaProbeError::Invalid);
     }
+    let mut command = proc::hidden_tokio(java_exe);
+    command.arg("-version");
+    let (stdout, stderr) = run_version_command(&mut command, PROBE_LIMIT).await?;
+    // 装配发行版通常写标准错误，但允许只向标准输出报告版本。
+    let text = String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr });
+    let version_line = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("openjdk version \"") || line.starts_with("java version \""))
+        .ok_or(JavaProbeError::Invalid)?;
+    let major = parse_major(version_line).ok_or(JavaProbeError::Invalid)?;
+    let version = parse_full_version(version_line).ok_or(JavaProbeError::Invalid)?;
 
-    let text = if output.stderr.is_empty() {
-        String::from_utf8_lossy(&output.stdout).to_string()
-    } else {
-        String::from_utf8_lossy(&output.stderr).to_string()
-    };
-
-    let major = parse_major(&text)?;
-    let version = parse_full_version(&text).unwrap_or_else(|| major.to_string());
-
-    Some(JavaRuntime {
+    Ok(JavaRuntime {
         path: java_exe.display().to_string(),
         version,
         major,
@@ -166,6 +209,56 @@ pub fn inspect(java_exe: &Path, source: &str) -> Option<JavaRuntime> {
         vendor: parse_vendor(&text),
         source: source.into(),
     })
+}
+
+async fn read_version_stream(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, JavaProbeError> {
+    let mut bytes = Vec::new();
+    stream
+        .take(PROBE_OUTPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(JavaProbeError::Read)?;
+    if bytes.len() as u64 > PROBE_OUTPUT_LIMIT {
+        return Err(JavaProbeError::OutputLimit);
+    }
+    Ok(bytes)
+}
+
+async fn run_version_command(
+    command: &mut tokio::process::Command,
+    limit: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), JavaProbeError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(JavaProbeError::Spawn)?;
+    let missing_pipe = || JavaProbeError::Read(std::io::Error::other("未取得检测进程的输出管道"));
+    let stdout = child.stdout.take().ok_or_else(missing_pipe)?;
+    let stderr = child.stderr.take().ok_or_else(missing_pipe)?;
+    let outcome = tokio::time::timeout(limit, async {
+        tokio::try_join!(
+            async { child.wait().await.map_err(JavaProbeError::Wait) },
+            read_version_stream(stdout),
+            read_version_stream(stderr),
+        )
+    })
+    .await;
+    let failure = match outcome {
+        Ok(Ok((status, stdout, stderr))) if status.success() => return Ok((stdout, stderr)),
+        Ok(Ok(_)) => return Err(JavaProbeError::Invalid),
+        Ok(Err(error)) => error,
+        Err(_) => JavaProbeError::Timeout,
+    };
+    // 清理失败单独记录，不覆盖原始探测失败，也不继续等待仍开放的输出管道。
+    match tokio::time::timeout(Duration::from_secs(1), child.kill()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "清理 Java 版本检测进程失败"),
+        Err(_) => tracing::warn!("等待 Java 版本检测进程退出超时"),
+    }
+    Err(failure)
 }
 
 /// 候选 java 路径的收集。
@@ -317,48 +410,82 @@ fn registry_java_homes() -> Vec<PathBuf> {
 /// **普通发现复用缓存。** 探测要跑十几次 `java -version`，每次几十到几百毫秒，
 /// 而且用户每次切进「生成服务端」页都会触发一次。缓存之后第二次是纯内存读取。
 /// 用户主动点「重新扫描」时走 `discover_fresh`。
-pub fn discover() -> Vec<JavaRuntime> {
-    cached_discovery(&JAVA_CACHE, false, scan_all)
+pub async fn discover() -> Result<Vec<JavaRuntime>, tokio::task::JoinError> {
+    cached_discovery(&JAVA_CACHE, false, scan_all()).await
 }
 
 /// 重新探测并替换同一份缓存，之后的自动选择能看到新安装或卸载的 Java。
-pub fn discover_fresh() -> Vec<JavaRuntime> {
-    cached_discovery(&JAVA_CACHE, true, scan_all)
+pub async fn discover_fresh() -> Result<Vec<JavaRuntime>, tokio::task::JoinError> {
+    cached_discovery(&JAVA_CACHE, true, scan_all()).await
 }
 
-type DiscoveryCache = std::sync::Mutex<Option<Vec<JavaRuntime>>>;
-static JAVA_CACHE: DiscoveryCache = std::sync::Mutex::new(None);
+type DiscoveryCache = tokio::sync::Mutex<Option<Vec<JavaRuntime>>>;
+static JAVA_CACHE: DiscoveryCache = tokio::sync::Mutex::const_new(None);
 
-fn cached_discovery(
+async fn cached_discovery<E>(
     cache: &DiscoveryCache,
     force: bool,
-    scan: impl FnOnce() -> Vec<JavaRuntime>,
-) -> Vec<JavaRuntime> {
-    let mut value = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scan: impl Future<Output = Result<Vec<JavaRuntime>, E>>,
+) -> Result<Vec<JavaRuntime>, E> {
+    let mut value = cache.lock().await;
     if force || value.is_none() {
-        *value = Some(scan());
+        *value = Some(scan.await?);
     }
-    value.as_deref().unwrap_or_default().to_vec()
+    Ok(value.as_deref().unwrap_or_default().to_vec())
 }
 
-/// 实际执行探测。
-fn scan_all() -> Vec<JavaRuntime> {
+/// 枚举与规范化路径在阻塞线程中执行，进程状态和输出由异步探测器处理。
+fn unique_candidates() -> Vec<(PathBuf, &'static str)> {
     let mut seen_path = std::collections::HashSet::new();
-    let mut found: Vec<JavaRuntime> = Vec::new();
+    candidate_paths()
+        .into_iter()
+        .filter(|(path, _)| {
+            path.canonicalize().is_ok_and(|canonical| {
+                seen_path.insert(canonical.display().to_string().to_lowercase())
+            })
+        })
+        .collect()
+}
 
-    for (path, source) in candidate_paths() {
-        // 先规整路径，避免反斜杠/正斜杠差异导致同一个文件被算两次
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
-        };
-        if !seen_path.insert(canonical.display().to_string().to_lowercase()) {
-            continue;
+async fn scan_all() -> Result<Vec<JavaRuntime>, tokio::task::JoinError> {
+    let candidates = tokio::task::spawn_blocking(unique_candidates).await?;
+    probe_candidates(candidates, |path, source| async move {
+        inspect(&path, source).await
+    })
+    .await
+}
+
+const DISCOVERY_CONCURRENCY: usize = 3;
+
+async fn probe_candidates<F, Fut>(
+    candidates: Vec<(PathBuf, &'static str)>,
+    probe: F,
+) -> Result<Vec<JavaRuntime>, tokio::task::JoinError>
+where
+    F: Fn(PathBuf, &'static str) -> Fut,
+    Fut: Future<Output = Result<JavaRuntime, JavaProbeError>> + Send + 'static,
+{
+    let mut pending = candidates.into_iter();
+    let mut active = tokio::task::JoinSet::new();
+    let mut found = Vec::new();
+    loop {
+        while active.len() < DISCOVERY_CONCURRENCY {
+            let Some((path, source)) = pending.next() else {
+                break;
+            };
+            let request = probe(path.clone(), source);
+            active.spawn(async move { (path, source, request.await) });
         }
-
-        if let Some(rt) = inspect(&path, source) {
-            found.push(rt);
+        let Some(completed) = active.join_next().await else {
+            break;
+        };
+        let (path, source, outcome) = completed?;
+        match outcome {
+            Ok(runtime) => found.push(runtime),
+            Err(JavaProbeError::Invalid) => {}
+            Err(error) => {
+                tracing::warn!(%error, source, candidate = %path.display(), "自动发现 Java：未能验证候选运行时");
+            }
         }
     }
 
@@ -379,7 +506,7 @@ fn scan_all() -> Vec<JavaRuntime> {
     let mut seen_major = std::collections::HashSet::new();
     found.retain(|rt| seen_major.insert(rt.major));
 
-    found
+    Ok(found)
 }
 
 /// 按模组要求挑选合适的 Java。
@@ -408,25 +535,163 @@ pub fn pick_for(major: u32, runtimes: &[JavaRuntime]) -> Option<&JavaRuntime> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn 强制发现后自动选择使用新结果且空集也能替换旧值() {
+    #[tokio::test]
+    async fn java探测并发上限为三且慢候选不改变结果顺序() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let candidates = || {
+            (0..10)
+                .map(|index| (PathBuf::from(index.to_string()), "path"))
+                .collect::<Vec<_>>()
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let probe = |path: PathBuf, source: &'static str| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            async move {
+                let index: usize = path.to_str().unwrap().parse().unwrap();
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                let ms = if index < 3 { 240 } else { 15 };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let major = if index < 3 { 17 } else { 21 };
+                Ok::<_, JavaProbeError>(JavaRuntime {
+                    path: path.display().to_string(),
+                    major,
+                    version: major.to_string(),
+                    arch: if index.is_multiple_of(2) { "64" } else { "32" }.into(),
+                    vendor: "测试".into(),
+                    source: source.into(),
+                })
+            }
+        };
+        let start = std::time::Instant::now();
+        for (path, source) in candidates() {
+            probe(path, source).await.unwrap();
+        }
+        let serial = start.elapsed();
+
+        let start = std::time::Instant::now();
+        let found = probe_candidates(candidates(), probe).await.unwrap();
+        let parallel = start.elapsed();
+        assert_eq!(peak.load(Ordering::SeqCst), DISCOVERY_CONCURRENCY);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            found
+                .iter()
+                .map(|it| (it.major, it.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(21, "4"), (17, "0")]
+        );
+        eprintln!(
+            "10 个合成候选，串行 {} ms，有界并发 {} ms，峰值 {}",
+            serial.as_millis(),
+            parallel.as_millis(),
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn 强制发现后自动选择使用新结果且空集也能替换旧值() {
         let cache = DiscoveryCache::default();
-        let scan = |major: u32| {
-            vec![JavaRuntime {
+        let scan = |major: u32| async move {
+            Ok::<_, ()>(vec![JavaRuntime {
                 path: "示例".into(),
                 version: major.to_string(),
                 major,
                 arch: "64".into(),
                 vendor: "测试".into(),
                 source: "path".into(),
-            }]
+            }])
         };
-        assert_eq!(cached_discovery(&cache, false, || scan(17))[0].major, 17);
-        assert_eq!(cached_discovery(&cache, true, || scan(25))[0].major, 25);
-        let current = cached_discovery(&cache, false, || panic!("普通发现不应再次执行"));
+        assert_eq!(
+            cached_discovery(&cache, false, scan(17)).await.unwrap()[0].major,
+            17
+        );
+        assert_eq!(
+            cached_discovery(&cache, true, scan(25)).await.unwrap()[0].major,
+            25
+        );
+        let refuse_scan = || async { Err::<Vec<JavaRuntime>, _>("不应再次执行") };
+        let current = cached_discovery(&cache, false, refuse_scan())
+            .await
+            .unwrap();
         assert_eq!(pick_for(25, &current).unwrap().major, 25);
-        assert!(cached_discovery(&cache, true, Vec::new).is_empty());
-        assert!(cached_discovery(&cache, false, || panic!("空集也是有效缓存")).is_empty());
+        assert!(
+            cached_discovery(&cache, true, async { Ok::<_, ()>(Vec::new()) })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cached_discovery(&cache, false, refuse_scan())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "仅供版本检测超时测试启动隔离进程"]
+    fn 慢速版本检测夹具() {
+        if std::env::var_os("MODTRIAGE_TEST_SLOW_JAVA").is_some() {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    }
+
+    #[tokio::test]
+    async fn 慢速版本检测实际超时且提示不是无效判断() {
+        let mut command = proc::hidden_tokio(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "java::tests::慢速版本检测夹具", "--ignored"])
+            .env("MODTRIAGE_TEST_SLOW_JAVA", "1");
+        let error = run_version_command(&mut command, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, JavaProbeError::Timeout));
+        let message = error.user_message(Path::new("慢速Java"));
+        assert!(message.contains("超时"));
+        assert!(message.contains("不能用于判断"));
+    }
+
+    #[tokio::test]
+    async fn 启动失败无效退出和输出读取错误各有独立分类() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("不存在的 Java");
+        let mut nonexistent = proc::hidden_tokio(&missing);
+        assert!(matches!(
+            run_version_command(&mut nonexistent, PROBE_LIMIT).await,
+            Err(JavaProbeError::Spawn(_))
+        ));
+
+        let mut invalid = proc::hidden_tokio(std::env::current_exe().unwrap());
+        invalid.arg("--modtriage-invalid-version-probe-option");
+        assert!(matches!(
+            run_version_command(&mut invalid, PROBE_LIMIT).await,
+            Err(JavaProbeError::Invalid)
+        ));
+
+        struct BrokenReader;
+        impl AsyncRead for BrokenReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("合成输出读取故障")))
+            }
+        }
+        assert!(matches!(
+            read_version_stream(BrokenReader).await,
+            Err(JavaProbeError::Read(_))
+        ));
+        assert!(matches!(
+            read_version_stream(tokio::io::repeat(0)).await,
+            Err(JavaProbeError::OutputLimit)
+        ));
     }
 
     #[test]
@@ -473,9 +738,14 @@ Java(TM) SE Runtime Environment (build 1.8.0_401-b10)"#;
         assert_eq!(parse_vendor("乱七八糟"), "未知");
     }
 
-    #[test]
-    fn 不存在的路径返回_none() {
-        assert!(inspect(Path::new("C:/绝对不存在的/java.exe"), "manual").is_none());
+    #[tokio::test]
+    async fn 不存在的路径返回明确的文件读取错误() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("不存在的 Java");
+        let error = inspect(&missing, "manual").await.unwrap_err();
+        assert!(
+            matches!(error, JavaProbeError::Metadata(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
     }
 
     #[test]

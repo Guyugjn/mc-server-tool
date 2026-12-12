@@ -64,21 +64,44 @@ pub(super) struct OverrideFile {
     pub size: u64,
 }
 
-pub(super) fn prepare(path: &Path, cancel: &dyn Fn() -> bool) -> Result<PreparedImport, String> {
-    safety::reject_links(path)?;
+pub(super) fn prepare(
+    path: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<PreparedImport, super::model::ImportError> {
+    use super::model::ImportError;
+    safety::reject_links(path).map_err(|message| {
+        ImportError::ActionRequired(format!("{message}。请检查路径或重新选择整合包。"))
+    })?;
     let meta = std::fs::symlink_metadata(path).map_err(|_| "无法读取整合包文件".to_string())?;
     if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err("整合包必须为不超过 512 MiB 的普通文件".into());
+        return Err(ImportError::replace_archive(
+            "整合包必须为不超过 512 MiB 的普通文件".into(),
+        ));
     }
     let file = std::fs::File::open(path).map_err(|_| "无法打开整合包".to_string())?;
     let archive_sha256 = safety::hash_reader::<sha2::Sha256>(file, MAX_FILE, cancel)?;
-    let mut archive = open_pack(path)?;
-    let names = inspect(&mut archive, cancel)?;
+    let file = std::fs::File::open(path).map_err(|_| "无法打开整合包".to_string())?;
+    let mut archive = open_limited_archive(file)
+        .map_err(|error| ImportError::replace_archive(format!("整合包归档检查失败：{error}")))?;
+    let plan = plan_archive(&mut archive, cancel).map_err(ImportError::replace_archive)?;
+    let after = std::fs::symlink_metadata(path).map_err(|_| "无法复核整合包文件".to_string())?;
+    if meta.len() != after.len() || meta.modified().ok() != after.modified().ok() {
+        return Err("整合包读取期间已变化，请重试".to_string().into());
+    }
+    Ok(PreparedImport {
+        archive_path: path.to_path_buf(),
+        archive_sha256,
+        plan,
+    })
+}
+
+fn plan_archive(archive: &mut PackZip, cancel: &dyn Fn() -> bool) -> Result<ImportPlan, String> {
+    let names = inspect(archive, cancel)?;
     let mr = names.iter().position(|name| name == "modrinth.index.json");
     let cf = names.iter().position(|name| name == "manifest.json");
     let mut plan = match (mr, cf) {
-        (Some(index), None) => parse_mr(&read_entry(&mut archive, index, MANIFEST_LIMIT)?)?,
-        (None, Some(index)) => parse_cf(&read_entry(&mut archive, index, MANIFEST_LIMIT)?)?,
+        (Some(index), None) => parse_mr(&read_entry(archive, index, MANIFEST_LIMIT)?)?,
+        (None, Some(index)) => parse_cf(&read_entry(archive, index, MANIFEST_LIMIT)?)?,
         (Some(_), Some(_)) => return Err("整合包同时含有两种清单，无法安全确定格式".into()),
         (None, None) => return Err("未找到 MRPACK 或 CurseForge 格式清单".into()),
     };
@@ -86,7 +109,7 @@ pub(super) fn prepare(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Prepared
         ImportFormat::Mrpack => "overrides".to_owned(),
         ImportFormat::Curseforge => {
             let manifest: CfManifest = serde_json::from_slice(&read_entry(
-                &mut archive,
+                archive,
                 cf.ok_or("缺少清单")?,
                 MANIFEST_LIMIT,
             )?)
@@ -99,7 +122,7 @@ pub(super) fn prepare(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Prepared
     for (index, name) in names.iter().enumerate() {
         let target = name.strip_prefix(&format!("{prefix}/"));
         if let Some(relative) = target.filter(|p| !p.is_empty() && !name.ends_with('/')) {
-            add_override(&mut archive, &mut destinations, index, relative)?;
+            add_override(archive, &mut destinations, index, relative)?;
         }
     }
     if plan.format == ImportFormat::Mrpack {
@@ -109,21 +132,13 @@ pub(super) fn prepare(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Prepared
                 .filter(|p| !p.is_empty() && !name.ends_with('/'))
             {
                 // MRPACK 规定客户端覆盖目录优先于通用覆盖目录。
-                add_override(&mut archive, &mut destinations, index, relative)?;
+                add_override(archive, &mut destinations, index, relative)?;
             }
         }
     }
     plan.overrides = destinations.into_values().collect();
     check_plan(&plan)?;
-    let after = std::fs::symlink_metadata(path).map_err(|_| "无法复核整合包文件".to_string())?;
-    if meta.len() != after.len() || meta.modified().ok() != after.modified().ok() {
-        return Err("整合包读取期间已变化，请重试".into());
-    }
-    Ok(PreparedImport {
-        archive_path: path.to_path_buf(),
-        archive_sha256,
-        plan,
-    })
+    Ok(plan)
 }
 
 fn open_pack(path: &Path) -> Result<PackZip, String> {
@@ -426,6 +441,11 @@ fn parse_cf(bytes: &[u8]) -> Result<ImportPlan, String> {
             file_id: file.file_id,
         });
     }
+    let warnings = if files.is_empty() {
+        Vec::new()
+    } else {
+        vec![super::download::CURSEFORGE_INTEGRITY_NOTICE.into()]
+    };
     Ok(ImportPlan {
         format: ImportFormat::Curseforge,
         name: bounded_name(&manifest.name)?,
@@ -434,7 +454,7 @@ fn parse_cf(bytes: &[u8]) -> Result<ImportPlan, String> {
         loader_version: token(&loader_version)?,
         files,
         overrides: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
     })
 }
 

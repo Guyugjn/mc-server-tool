@@ -2,7 +2,9 @@
 
 use crate::{
     AppState,
-    output::{OutputPlan, OutputPreview, OutputReport, PreparedCopy, RequestedProfile},
+    output::{
+        CopySnapshot, OutputPlan, OutputPreview, OutputReport, PreparedCopy, RequestedProfile,
+    },
 };
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
@@ -15,6 +17,16 @@ pub struct OutputRequest {
 }
 
 static PREVIEW_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(super) fn copy_snapshot(saved: &crate::store::SavedResult) -> CopySnapshot<'_> {
+    CopySnapshot {
+        directory: &saved.directory,
+        run_id: saved.run_id,
+        cancelled: saved.cancelled,
+        profiles: &saved.profiles,
+        jar_digests: saved.jar_digests.as_ref(),
+    }
+}
 
 /* ───────────────────────── 分类落地 ───────────────────────── */
 
@@ -31,16 +43,17 @@ fn prepare_batch(
         .load_effective_result(&state.config().overrides)
         .map_err(|error| format!("读取完整分类结果失败：{error}。请重新完整分类后再复制。"))?
         .ok_or("没有可用的完整分类结果，请重新完整分类后再复制。")?;
+    let snapshot = copy_snapshot(&saved);
     let plan = OutputPlan::managed(
         state.data_dir(),
-        &saved,
+        snapshot,
         request.mods_dir,
         request.overwrite,
         dry_run,
     )?;
     let batch = crate::output::prepare_requested(
         &plan,
-        &saved,
+        snapshot,
         requested,
         super::scan::current_scan_run_id(),
     )?;

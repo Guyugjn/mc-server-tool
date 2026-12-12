@@ -15,7 +15,12 @@
 #[allow(dead_code)]
 mod builder;
 
+#[path = "../src/diagnostic_names.rs"]
+#[allow(dead_code)]
+mod diagnostic_names;
+
 #[path = "../src/path_safety.rs"]
+#[allow(dead_code)]
 mod path_safety;
 
 use std::path::{Path, PathBuf};
@@ -89,6 +94,7 @@ fn report(dir: &Path) -> Option<builder::ClientInstance> {
                 inst.required_java
                     .map_or_else(|| "?".to_string(), |j| j.to_string()),
                 inst.mods_count
+                    .map_or_else(|| "无法统计".to_string(), |n| n.to_string())
             );
             Some(inst)
         }

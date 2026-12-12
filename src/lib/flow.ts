@@ -31,7 +31,7 @@
  * 不依赖用户是否先走过功能一。
  */
 
-import type { Module } from "../store/app";
+import type { Module } from "../store/app-types";
 import type { ScanResult } from "./types";
 import { normalizeDirPath } from "./paths";
 
