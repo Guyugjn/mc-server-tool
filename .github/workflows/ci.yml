@@ -145,6 +145,11 @@ jobs:
       # ── 门禁 5：已知漏洞 ────────────────────────────────────────────────
       # 从 GitHub Releases 装二进制并校验 SHA256，比 cargo install 快一个数量级，
       # 也避免为装一个检查工具去编译几百个依赖。
+      # Windows 运行器不带 unzip，而 install-action 解压预编译包时需要它；
+      # 先补上解压工具，避免安装步骤在 bash 里直接失败。
+      - name: 安装解压工具（预编译工具安装器需要）
+        run: choco install unzip -y --no-progress
+
       - name: 安装 cargo-audit 与 cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2；已核验上游标签
         with:

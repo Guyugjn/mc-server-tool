@@ -170,8 +170,14 @@ pub fn openable_path(raw: &str) -> Result<String, PathError> {
     }
 
     // 系统关键目录：按 Windows 规则规范化每个分量后再比较，且不绑定盘符。
-    let (segments, short_name) = segments_for_compare(path);
-    if cfg!(windows) && short_name {
+    // 只把「根目录下可能代表系统目录的 8.3 短名」视为风险；用户目录本身
+    // 使用短名（如 CI 的 RUNNER~1）是正常路径，不能整条拒绝。
+    let segments = segments_for_compare(path);
+    if cfg!(windows)
+        && segments
+            .first()
+            .is_some_and(|segment| is_system_short_alias(segment))
+    {
         return Err(PathError::SystemDir {
             path: trimmed.to_string(),
             matched: "Windows 8.3 短名路径".to_string(),
@@ -248,15 +254,14 @@ pub fn existing_file(raw: &str) -> Result<PathBuf, String> {
 }
 
 /// 把路径拆成用于比较的分量：按 Windows 规则去掉末尾点和空格、小写，
-/// 处理 `.` 与 `..`，并忽略盘符。返回 `(分量, 是否含 8.3 短名特征)`。
+/// 处理 `.` 与 `..`，并忽略盘符。
 ///
 /// **不用 `canonicalize`**：它会解析符号链接、要求路径存在，
 /// 而这里要判断的恰恰是「即使不存在，这个路径是不是指向系统目录」——
 /// 用户完全可能传一个不存在的 `C:\Windows\xxx` 进来。
-fn segments_for_compare(path: &Path) -> (Vec<String>, bool) {
+fn segments_for_compare(path: &Path) -> Vec<String> {
     let raw = path.display().to_string().replace('/', r"\");
     let mut segments: Vec<String> = Vec::new();
-    let mut short_name = false;
     let mut first = true;
     for part in raw.split('\\') {
         if part.is_empty() {
@@ -281,16 +286,26 @@ fn segments_for_compare(path: &Path) -> (Vec<String>, bool) {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed
-            .as_bytes()
-            .windows(2)
-            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
-        {
-            short_name = true;
-        }
         segments.push(trimmed.to_ascii_lowercase());
     }
-    (segments, short_name)
+    segments
+}
+
+/// 判断根目录分量是否是可能指向系统目录的 8.3 短名。
+///
+/// `PROGRA~1`、`WINDOW~1` 这类短名的前缀来自系统目录名，必须拒绝；
+/// `RUNNER~1` 这类用户目录短名不属于系统目录，放行。
+fn is_system_short_alias(part: &str) -> bool {
+    let base = part.split('.').next().unwrap_or(part);
+    let Some((prefix, digits)) = base.rsplit_once('~') else {
+        return false;
+    };
+    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    SYSTEM_DIR_COMPONENTS
+        .iter()
+        .any(|group| group.iter().any(|name| name.starts_with(prefix)))
 }
 
 /// 判断是不是盘符根（`C:\` 或 `C:`）。
@@ -579,6 +594,25 @@ mod tests {
                 "Windows 路径别名/短名必须被拒绝：{p}"
             );
         }
+    }
+
+    #[test]
+    fn 用户目录短名不被误判为系统目录() {
+        if !cfg!(windows) {
+            return;
+        }
+        assert!(
+            openable_path(r"C:\Users\RUNNER~1\AppData\Local\Temp\payload.exe").is_ok(),
+            "用户目录的 8.3 短名是正常路径，不能整条拒绝"
+        );
+        assert!(openable_path(r"D:\work\RUNNER~1\data\file.txt").is_ok());
+        assert!(
+            matches!(
+                openable_path(r"C:\WINDOW~1\System32\cmd.exe"),
+                Err(PathError::SystemDir { .. })
+            ),
+            "可能指向系统目录的根级短名仍必须拒绝"
+        );
     }
 
     #[test]
