@@ -193,7 +193,8 @@ mod tests {
         staged.write_all(b"new").unwrap();
         staged.publish(&dest, PublishMode::Replace).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
-        assert!(暂存残留(&dir).is_empty());
+        let 残留 = 暂存残留(&dir);
+        assert!(残留.is_empty(), "替换发布后不应残留暂存文件: {残留:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -228,7 +229,8 @@ mod tests {
             // 故意不发布，模拟中途失败或取消。
         }
         assert_eq!(fs::read(&dest).unwrap(), b"untouched");
-        assert!(暂存残留(&dir).is_empty());
+        let 残留 = 暂存残留(&dir);
+        assert!(残留.is_empty(), "放弃发布后不应残留暂存文件: {残留:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

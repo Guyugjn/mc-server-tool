@@ -3,7 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Minecraft 模组分类：判断模组在服务端是否必需",
+  "description": "MC服务器工具：把 Minecraft Java 版客户端整合包整理成服务端，含模组分类、服务端生成、整合包导入与开服验证",
+  "author": "guyuGY",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

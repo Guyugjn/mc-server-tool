@@ -25,7 +25,7 @@ edition = "2024"
 # 要么同步抬这里，要么换掉那个依赖，不要留着不一致。
 rust-version = "1.93"
 license = "MIT"
-authors = ["模组分类 contributors"]
+authors = ["guyuGY"]
 # repository 暂时不填：项目还没上传到任何公开仓库，填一个空的
 # `https://github.com/` 等于给出一句假话——UA 与包元数据里都会带上它，
 # 而对方顺着这个地址什么也找不到。等有了真实地址再加回来。
