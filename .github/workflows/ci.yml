@@ -290,8 +290,19 @@ jobs:
       - name: Windows 分类与自动归档
         id: native-classification
         shell: powershell
+        # ⚠ 这个 throw 必须保持纯 ASCII，不要翻译成中文。
+        #
+        # 原因：本步骤用 shell: powershell（Windows PowerShell 5.1），Actions 会把
+        # run: 的内联脚本写成**无 BOM** 的临时文件，5.1 按 ANSI 解码其中的非 ASCII
+        # 字符。中文会被解成乱码并产生控制字符，引号不再配对，直接 ParseException，
+        # 冒烟根本没跑到脚本就红了（2026-12-12 的 CI 正是这样失败的，报错形如
+        # ``throw 'ä¸Šä¸€æ­¥æœªæ...``）。
+        #
+        # 相比之下 scripts/smoke-windows.ps1 自身**带 BOM**，所以文件里的中文
+        # 提示信息不受影响；只有内联脚本这一段要守 ASCII。
+        # 若将来改写成 pwsh（PowerShell 7，默认 UTF-8），这条限制才可以解除。
         run: |
-          if (!$env:SMOKE_EXECUTABLE) { throw '上一步未提供构建产物路径，不重新构建。' }
+          if (!$env:SMOKE_EXECUTABLE) { throw 'previous step did not provide the built executable path' }
           .\scripts\smoke-windows.ps1 -BuiltExecutable $env:SMOKE_EXECUTABLE -ScanProgress -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'mcservertool-smoke-evidence')
         env:
           SMOKE_EXECUTABLE: ${{ steps.native-smoke.outputs.built_executable }}
