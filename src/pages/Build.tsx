@@ -677,9 +677,8 @@ export function Build() {
             ? t("common.loading")
             : javaRisky && !javaRiskAccepted
               ? blockers[0] ?? t("build.needJava")
-               : blockers[0] ?? (!IN_TAURI ? t("error.browserPreview")
-                 : importBusy || building || pickingInstance ? t("task.running")
-                   : t("build.workspace.stepHint"));
+               : blockers[0] ?? (importBusy || building || pickingInstance ? t("task.running")
+                  : t("build.workspace.stepHint"));
 
   const footerHint = currentStep === 1 ? t("build.guide.instance")
     : currentStep === 2 ? (scanning ? t("task.running") : t("build.guide.scan"))
@@ -906,7 +905,7 @@ export function Build() {
                 aria-busy={pickingInstance}
                 aria-describedby={hasInstance ? undefined : instanceHintId}
                 disabled={!IN_TAURI || building || scanning || importBusy || pickingInstance}
-                disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
+                disabledReason={t("task.running")}
                 onClick={() => void pickInstance()}
               >
                 {t("build.workspace.browse")}
@@ -1029,7 +1028,7 @@ export function Build() {
                 icon={<ScanPlay size={14} aria-hidden />}
                 loading={scanning && selectedInstanceMods}
                 disabled={scanning || clearingResult || building || importBusy || pickingInstance || !IN_TAURI}
-                disabledReason={!IN_TAURI ? t("error.browserPreview") : t("task.running")}
+                disabledReason={t("task.running")}
                 onClick={() => void scanInstanceMods()}
               >
                 {instanceResult ? t("build.classify.rerun") : t("build.classify.run")}

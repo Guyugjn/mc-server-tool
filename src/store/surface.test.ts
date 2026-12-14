@@ -109,10 +109,10 @@ describe("实际应用的配色只接受当前请求", () => {
   });
 });
 
-describe("十套皮肤", () => {
+describe("十三套皮肤", () => {
   const 全部 = [
-    "graphite", "harbor", "moss", "clay", "carbon",
-    "paper", "frost", "blush", "cream", "lavender",
+    "void", "graphite", "harbor", "moss", "clay", "carbon", "aurora",
+    "paper", "frost", "blush", "cream", "lavender", "sakura",
   ] as const satisfies readonly Skin[];
 
   it.each(全部)("%s 在 DOM、状态和落盘中一致", async (皮肤) => {
@@ -140,10 +140,10 @@ describe("十套皮肤", () => {
    * 皮肤是整套配色，选了浅色皮肤而主题还停在深色，会得到
    * 深色标题栏 + 浅色内容区这种只坏一半的界面。所以 setSkin 必须
    * 把 theme 一起拨过去。判断依据与 Rust `Skin::is_light()` 一致：
-   * 前五套深色、后五套浅色。
+    * 七套深色、六套浅色。
    */
   it.each(全部)("%s 会把明暗主题同步到该皮肤的归属", async (皮肤) => {
-    const 期望 = ["paper", "frost", "blush", "cream", "lavender"].includes(皮肤) ? "light" : "dark";
+    const 期望 = ["paper", "frost", "blush", "cream", "lavender", "sakura"].includes(皮肤) ? "light" : "dark";
     const 切换 = useApp.getState().setSkin(皮肤);
     await vi.advanceTimersByTimeAsync(300);
     await 切换;

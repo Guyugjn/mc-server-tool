@@ -179,7 +179,7 @@ export function ClassifyLogPanel({ standalone = false }: { standalone?: boolean 
               wrapperClassName="classify-log-search search-field min-w-0 max-w-full"
             />
             <Button size="sm" variant="secondary" icon={<FileDown size={12} aria-hidden />} loading={exporting}
-              onClick={() => void doExport()} disabled={log.count === 0 || !IN_TAURI} disabledReason={!IN_TAURI ? t("results.exportNeedDesktop") : undefined}>
+              onClick={() => void doExport()} disabled={log.count === 0}>
               {t("log.export")}
             </Button>
             {IN_TAURI && <details className="classify-log-export-options" onKeyDown={(event) => {

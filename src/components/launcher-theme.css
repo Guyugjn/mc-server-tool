@@ -116,7 +116,7 @@ html.has-bg .ui-button[data-variant="secondary"]::after {
 .app-navigation .workspace-nav-label {
   padding: 3px 12px 9px;
   font-size: var(--text-micro);
-  font-weight: 550;
+  font-weight: 500;
   letter-spacing: .045em;
 }
 .app-navigation .app-module-nav > button[data-module="settings"] { margin-block-start: 10px; }
@@ -318,9 +318,9 @@ select option {
 .ui-slider-track { background-color: var(--control-field-fill); border: 1px solid var(--control-edge); }
 .ui-slider-thumb { background-color: var(--control-field-fill); border: 2px solid var(--control-edge); }
 
-/* 键盘焦点优先于选中和悬停。相邻深浅轮廓不依赖壁纸取色。 */
+/* 键盘焦点优先于选中和悬停。相邻深浅轮廓不依赖壁纸取色。
+   ⚠ 文本输入不在这组里：见下面那条。 */
 :is(button, a, summary, input, select, textarea, [tabindex="0"]):focus-visible,
-:is(input:not([type="radio"], [type="checkbox"], [type="file"], [type="hidden"]), textarea, select):not(.sr-only):focus,
 .ui-button[aria-pressed]:focus-visible,
 .ui-icon-button[aria-pressed]:focus-visible,
 html .appearance-settings .appearance-choice-buttons > .ui-button[aria-pressed]:focus-visible,
@@ -328,6 +328,18 @@ input[type="radio"].sr-only:focus-visible + span {
   --control-focus-shadow: 0 0 0 2px var(--control-focus-back);
   outline: 2px solid var(--control-focus-edge);
   outline-offset: 2px;
+  box-shadow: var(--field-edge, 0 0 transparent), var(--control-focus-shadow);
+}
+
+/* 文本输入用更轻的一套聚焦语汇：1px 边线 + 一圈 14% 柔光。
+
+   ⚠ 可输入元素的 `:focus-visible` 与 `:focus` 是同一时刻（浏览器恒把它
+   当作键盘焦点），所以「只在键盘聚焦时出粗环」这条区分对文本框不成立。
+   只能整体降强度：点进输入框时不该出现一圈 2px 实描边，
+   那是搜索框、路径框、密钥框一起被投诉的那道粗黑边。 */
+:is(input, textarea, select):not([type="hidden"], .sr-only):focus {
+  outline: none;
+  --control-focus-shadow: 0 0 0 3px color-mix(in srgb, var(--control-focus-edge) 14%, transparent);
   box-shadow: var(--field-edge, 0 0 transparent), var(--control-focus-shadow);
 }
 html .window-btn:focus-visible {
@@ -415,6 +427,11 @@ html .window-btn:focus-visible {
 }
 @media (forced-colors: active) {
   .ui-dialog-panel { border-color: CanvasText; }
+  /* 高对比度下 box-shadow 不渲染，文本输入的焦点指示必须回到描边。 */
+  :is(input, textarea, select):not([type="hidden"], .sr-only):focus {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
   .ui-button[data-variant="primary"],
   .ui-switch, .ui-switch-thumb, .ui-checkbox, .ui-radio-mark, .ui-radio-mark > span,
   .ui-slider-track, .ui-slider-thumb, .ui-slider-range {

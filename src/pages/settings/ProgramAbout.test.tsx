@@ -21,13 +21,10 @@ it("展示作者与版本，进入页面不自动查询", () => {
   fireEvent.click(screen.getByRole("button", { name: "打开仓库" }));
   expect(openPath).toHaveBeenCalledWith("https://github.com/Guyugjn/mc-server-tool");
 });
-it("内置字体的完整许可随关于页展示且默认折叠", () => {
+it("界面字体来自系统，关于页不再出现字体许可区块", () => {
   const { container } = render(<ProgramAbout />);
-  const 展开 = screen.getByText("查看完整字体许可");
-  const 折叠 = 展开.closest("details");
-  expect(折叠?.open).toBe(false);
-  expect(container.querySelector("pre")?.textContent).toContain("SIL OPEN FONT LICENSE Version 1.1");
-  expect(container.querySelector("pre")?.textContent).toContain("Copyright 2014-2021 Adobe");
+  expect(screen.queryByText("字体与开源许可")).toBeNull();
+  expect(container.querySelector("pre")).toBeNull();
 });
 it("仅点击检查，期间不能重复发起，结果提示新版本", async () => {
   let finish!: (r: {current_version: string; latest_version: string; has_update: boolean}) => void;

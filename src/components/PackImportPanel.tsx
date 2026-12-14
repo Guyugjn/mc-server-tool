@@ -80,7 +80,7 @@ export function PackImportPanel({ embedded = false }: { embedded?: boolean } = {
             icon={<PackageOpen size={14} aria-hidden />}
             loading={picking}
             disabled={!IN_TAURI || locked || picking}
-            disabledReason={!IN_TAURI ? t("error.browserPreview") : t("packImport.locked")}
+            disabledReason={t("packImport.locked")}
             onClick={() => void chooseArchive()}
           >{t("packImport.choose")}</Button>
           {archive && <span className="selectable min-w-0 break-all font-mono text-micro text-ink-muted" title={archive}>{archive}</span>}

@@ -35,7 +35,7 @@
  *    热区），按钮图标要切成「还原」。Tauri 没有专门的 maximize 事件，
  *    监听 `onResized` 后查一次 `isMaximized()` 是可靠的做法。
  *
- * 浏览器预览（`npm run dev`）里没有窗口 API，全部降级为静态外观，不报错。
+ * 窗口 API 不可用（权限缺失或调用失败）时，全部降级为静态外观，不报错。
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -163,7 +163,7 @@ export function TitleBar({ onClose }: { onClose?: () => void } = {}) {
     };
   }, [backgroundUrl, wallpaperVisible, toneKey, visualPaused]);
 
-  /** 窗口是否最大化。拿不到窗口（浏览器预览）时恒为 false */
+  /** 窗口是否最大化。拿不到窗口时恒为 false */
   const syncMaximized = useCallback(async () => {
     if (!IN_TAURI || isVisualPaused()) return;
     try {
@@ -242,7 +242,7 @@ export function TitleBar({ onClose }: { onClose?: () => void } = {}) {
         if (disposed) unFocus();
         else unlistenFocus = unFocus;
       } catch {
-        // 浏览器预览：没有窗口 API，静态外观即可
+        // 拿不到窗口 API：静态外观即可
       }
     })();
 
@@ -264,7 +264,7 @@ export function TitleBar({ onClose }: { onClose?: () => void } = {}) {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         await getCurrentWindow().minimize();
       } catch {
-        // 浏览器预览里点最小化没有意义，静默即可
+        // 窗口 API 不可用时点最小化没有意义，静默即可
       }
     })();
   };
@@ -530,7 +530,7 @@ function ResizeHandles() {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         await getCurrentWindow().startResizeDragging(edge);
       } catch {
-        // 浏览器预览 / 权限缺失：缩放手柄不生效，但窗口本身照常可用
+        // 窗口 API 不可用或权限缺失：缩放手柄不生效，但窗口本身照常可用
       }
     })();
   };

@@ -51,7 +51,7 @@ export default function App({ loadBuildPage = loadBuild }: { loadBuildPage?: Loa
   const initialLoadSettled = useRef(!loadingConfig);
   if (!loadingConfig) initialLoadSettled.current = true;
   const showInitialLoading = !initialLoadSettled.current;
-  const [noticeSettled, setNoticeSettled] = useState(!IN_TAURI);
+  const [noticeSettled, setNoticeSettled] = useState(false);
   const finishDataNotice = useCallback(() => setNoticeSettled(true), []);
 
   // 只初始化一次。
@@ -127,24 +127,21 @@ export default function App({ loadBuildPage = loadBuild }: { loadBuildPage?: Loa
 
               {/*
                 ── 内容区：唯一负责留白的地方 ──
-                三条全局提示（浏览器预览 / 扫描错误 / 配置错误）从「各自
+                全局提示（任务进行中 / 扫描错误 / 日志提示 / 配置错误）从「各自
                 `px-5 pt-3`」改成统一在 `.page-pad` 容器里纵向排列，
                 与下面的页面共用同一条左右对齐线。
                 原来三处各自写 padding，窗口一窄就和页面内容错开。
               */}
               <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {(!IN_TAURI || scanError || loggingWarning || scanning || building || (configError && IN_TAURI)) && (
+                {(scanError || loggingWarning || scanning || building || configError) && (
                   <div className="page-pad shrink-0 space-y-2 pb-0">
-                    {!IN_TAURI && (
-                      <Callout tone="warning">{t("error.browserPreview")}</Callout>
-                    )}
                     {scanning && <Callout tone="warning"><span role="status">{t("task.warning.scanRunning")}</span></Callout>}
                     {building && <Callout tone="warning"><span role="status">{t("task.warning.buildRunning")}</span></Callout>}
                     {scanError && <Callout tone="danger">{scanError}</Callout>}
                     {loggingWarning && (
                       <Callout tone="warning" className="break-words"><span role="status">{t("error.loggingUnavailable", { detail: loggingWarning })}</span></Callout>
                     )}
-                    {configError && IN_TAURI && (
+                    {configError && (
                       <Callout tone="warning">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="min-w-0">

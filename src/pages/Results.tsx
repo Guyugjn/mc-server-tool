@@ -9,7 +9,6 @@ import { WorkspaceActiveContext } from "../components/WorkspaceHost";
 import { useApp } from "../store/app";
 import { summaryStats, tallyProfiles } from "../store/selectors";
 import { useVisibleSelection } from "../store/visible-selection";
-import { IN_TAURI } from "../lib/bridge";
 import * as api from "../lib/bridge";
 import type { ModProfile, OutputConfig as ExportFormats } from "../lib/types";
 import { t } from "../i18n";
@@ -238,10 +237,6 @@ export function Results({ embedded = false, viewOnly = false, classification = f
 
   async function handleExport() {
     if (viewOnly || !result || scanning || exporting) return;
-    if (!IN_TAURI) {
-      setExportError(t("results.exportNeedDesktop"));
-      return;
-    }
     const formats = draftFormats ?? config?.output;
     if (!formats || !Object.values(formats).some(Boolean)) return;
     const revision = ++exportRevision.current;

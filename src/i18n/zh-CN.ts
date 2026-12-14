@@ -192,7 +192,6 @@ export const zhCN = {
   "src.credential.removeFailed": "移除本机密钥失败，请检查数据目录权限后重试。",
   "src.credential.readFailed": "无法读取本机凭据状态，可重试或重新保存、移除本机凭据。",
   "src.credential.invalid": "密钥应为 16 至 2559 字节的可见 ASCII 字符，不得含空格、换行或控制字符。",
-  "src.credential.desktopOnly": "仅桌面程序可以设置本机凭据。",
   "src.credential.retry": "重新读取状态",
 
   /* ═══════════════ 通用 ═══════════════ */
@@ -220,10 +219,7 @@ export const zhCN = {
 
   /* ═══════════════ 通用：错误与提示 ═══════════════ */
 
-  "error.browserPreview":
-    "当前处于网页预览环境，无法读取本地文件与导出。请使用桌面版。",
   "error.configIo": "配置读写异常：{detail}",
-  "error.notInTauri": "当前处于网页预览环境，无法读取本地文件。",
   "error.withNextStep": "{detail}。请参考下方建议。",
   "error.saveFailed": "保存失败：{detail}",
   "error.loadFailed": "读取失败：{detail}",
@@ -395,7 +391,6 @@ export const zhCN = {
   "results.exportNow": "导出报告",
   "results.exportLocation": "报告自动保存到 data/输出/分类报告。",
   "results.exported": "已导出 {count} 个文件：",
-  "results.exportNeedDesktop": "导出需要在桌面版中使用。",
   "results.exportConfigUnavailable": "设置未就绪，暂时不能导出。",
   "results.exportNeedFormat": "请至少选择一种报告格式。",
 
@@ -921,9 +916,6 @@ export const zhCN = {
   "build.java32Badge": "32 位 · 内存受限",
   "program.title": "关于 MC服务器工具",
   "program.description": "分类模组、整理服务端包，并保留可追溯的判定依据。",
-  "program.fontLicense": "字体与开源许可",
-  "program.fontDescription": "内置 Noto Sans SC 可变中文字体，支持离线显示，使用 SIL 开源字体许可证 1.1。",
-  "program.fontLicenseExpand": "查看完整字体许可",
   "program.author": "作者",
   "program.repository": "项目仓库",
   "program.openRepository": "打开仓库",
@@ -1155,7 +1147,9 @@ export const zhCN = {
   "ap.skin.title": "皮肤",
   "ap.skin.darkGroup": "黑色系",
   "ap.skin.lightGroup": "白色系",
-  "ap.skin.desc": "五个系列，各有深浅两款。切换界面配色、边缘与高光，不改变已选择的壁纸及图片参数。",
+  "ap.skin.desc": "十三套主题，涵盖和风樱色、星渊夜空与极光科技。切换配色、边缘与高光，不改变壁纸设置。",
+  "ap.skin.void": "星渊",
+  "ap.skin.voidDesc": "深夜星空 · 深色，蓝紫夜幕与清亮星辉。",
   "ap.skin.graphite": "石墨",
   "ap.skin.graphiteDesc": "极简黑白 · 深色，冷静的墨面与利落银边。",
   "ap.skin.harbor": "深海",
@@ -1166,6 +1160,8 @@ export const zhCN = {
   "ap.skin.clayDesc": "温润砂陶 · 深色，陶土暖面与铜色轮廓。",
   "ap.skin.carbon": "紫晶",
   "ap.skin.carbonDesc": "个性紫晶 · 深色，深紫晶面与清晰紫光。",
+  "ap.skin.aurora": "极光",
+  "ap.skin.auroraDesc": "赛博极光 · 深色，蓝绿深海与荧光薄荷。",
   "ap.skin.paper": "纸白",
   "ap.skin.paperDesc": "极简黑白 · 浅色，干净纸面与克制灰阶。",
   "ap.skin.frost": "冰湾",
@@ -1176,6 +1172,8 @@ export const zhCN = {
   "ap.skin.creamDesc": "温润砂陶 · 浅色，砂岩白面与温暖陶色。",
   "ap.skin.lavender": "浅晶",
   "ap.skin.lavenderDesc": "个性紫晶 · 浅色，淡紫白面与轻盈晶边。",
+  "ap.skin.sakura": "樱色",
+  "ap.skin.sakuraDesc": "现代和风 · 浅色，暖粉花瓣与轻盈樱白。",
   "ap.skin.hint": "缩略图用的是该皮肤本身的配色，所见即所得。",
 
   "ap.reset": "恢复默认外观",

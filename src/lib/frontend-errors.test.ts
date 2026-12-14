@@ -35,7 +35,7 @@ it("只向后端记录固定来源、类别和场景；捕获上报失败并在�
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 
-it("浏览器预览不调用诊断 IPC，也不读取非错误对象的消息", async () => {
+it("没有桌面 IPC 时不调用诊断通道，也不读取非错误对象的消息", async () => {
   const { invoke } = await import("@tauri-apps/api/core");
   const { captureFrontendError } = await import("./frontend-errors");
   const get = vi.fn();

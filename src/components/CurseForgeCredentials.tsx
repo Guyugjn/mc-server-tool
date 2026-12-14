@@ -123,7 +123,7 @@ export function CurseForgeCredentials() {
       <div className="space-y-3 px-4 py-2.5">
         <p className="text-micro leading-relaxed text-ink-faint">{t("src.credential.notice")}</p>
         <p role="status" aria-live="polite" className="text-meta text-ink-muted">
-          {!IN_TAURI ? t("src.credential.desktopOnly") : reading ? t("src.credential.reading") : !storageSupported ? t("src.credential.unsupported") : configured === null ? t("src.credential.readFailed") : configured ? t("src.credential.configured") : t("src.credential.missing")}
+          {reading ? t("src.credential.reading") : !storageSupported ? t("src.credential.unsupported") : configured === null ? t("src.credential.readFailed") : configured ? t("src.credential.configured") : t("src.credential.missing")}
         </p>
         {legacyPresent && (
           <Callout tone="warning">

@@ -31,7 +31,7 @@ export function createUiScaleApplier(applyFactor: (factor: number) => Promise<vo
 }
 
 export const applyUiScale = createUiScaleApplier(async (factor) => {
-  // 网页预览没有原生 WebView，不采用 CSS transform 伪造缩放或改变固定定位语义。
+  // 没有原生 WebView 时不动缩放：CSS transform 伪造缩放会改掉固定定位语义。
   if (!IN_TAURI || !("__TAURI_INTERNALS__" in window)) return;
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   await getCurrentWebview().setZoom(factor);

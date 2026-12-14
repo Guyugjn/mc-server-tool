@@ -1,12 +1,15 @@
 {
-  "graphite": { "order": 0, "scheme": "dark" },
-  "harbor": { "order": 1, "scheme": "dark" },
-  "moss": { "order": 2, "scheme": "dark" },
-  "clay": { "order": 3, "scheme": "dark" },
-  "carbon": { "order": 4, "scheme": "dark" },
-  "paper": { "order": 5, "scheme": "light" },
-  "frost": { "order": 6, "scheme": "light" },
-  "blush": { "order": 7, "scheme": "light" },
-  "cream": { "order": 8, "scheme": "light" },
-  "lavender": { "order": 9, "scheme": "light" }
+  "void": { "order": 0, "scheme": "dark" },
+  "graphite": { "order": 1, "scheme": "dark" },
+  "harbor": { "order": 2, "scheme": "dark" },
+  "moss": { "order": 3, "scheme": "dark" },
+  "clay": { "order": 4, "scheme": "dark" },
+  "carbon": { "order": 5, "scheme": "dark" },
+  "aurora": { "order": 6, "scheme": "dark" },
+  "paper": { "order": 7, "scheme": "light" },
+  "frost": { "order": 8, "scheme": "light" },
+  "blush": { "order": 9, "scheme": "light" },
+  "cream": { "order": 10, "scheme": "light" },
+  "lavender": { "order": 11, "scheme": "light" },
+  "sakura": { "order": 12, "scheme": "light" }
 }

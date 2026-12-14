@@ -37,16 +37,19 @@ import { DEFAULT_UI_SCALE, normalizeUiScale, UI_SCALE_OPTIONS } from "../../lib/
 import "./launcher-appearance.css";
 
 const SKIN_COPY = {
+  void: { name: "ap.skin.void", desc: "ap.skin.voidDesc" },
   graphite: { name: "ap.skin.graphite", desc: "ap.skin.graphiteDesc" },
   harbor: { name: "ap.skin.harbor", desc: "ap.skin.harborDesc" },
   moss: { name: "ap.skin.moss", desc: "ap.skin.mossDesc" },
   clay: { name: "ap.skin.clay", desc: "ap.skin.clayDesc" },
   carbon: { name: "ap.skin.carbon", desc: "ap.skin.carbonDesc" },
+  aurora: { name: "ap.skin.aurora", desc: "ap.skin.auroraDesc" },
   paper: { name: "ap.skin.paper", desc: "ap.skin.paperDesc" },
   frost: { name: "ap.skin.frost", desc: "ap.skin.frostDesc" },
   blush: { name: "ap.skin.blush", desc: "ap.skin.blushDesc" },
   cream: { name: "ap.skin.cream", desc: "ap.skin.creamDesc" },
   lavender: { name: "ap.skin.lavender", desc: "ap.skin.lavenderDesc" },
+  sakura: { name: "ap.skin.sakura", desc: "ap.skin.sakuraDesc" },
 } as const satisfies { [Id in Skin]: { name: `ap.skin.${Id}` & ZhKey; desc: `ap.skin.${Id}Desc` & ZhKey } };
 
 const SKIN_GROUPS = [
@@ -321,7 +324,23 @@ export function AppearanceSettings() {
                       name="skin"
                       value={id}
                       checked={config.ui.skin === id}
-                      onChange={() => applySkin(id)}
+                      onChange={(event) => {
+                        const frame = document.querySelector<HTMLElement>(".app-frame");
+                        const root = document.documentElement;
+                        if (frame) {
+                          const bounds = frame.getBoundingClientRect();
+                          const pointer = event.nativeEvent instanceof MouseEvent ? event.nativeEvent : null;
+                          const x = pointer?.clientX ?? bounds.left + bounds.width / 2;
+                          const y = pointer?.clientY ?? bounds.top + bounds.height / 2;
+                          root.style.setProperty("--skin-reveal-x", `${Math.max(0, Math.min(100, (x - bounds.left) / bounds.width * 100))}%`);
+                          root.style.setProperty("--skin-reveal-y", `${Math.max(0, Math.min(100, (y - bounds.top) / bounds.height * 100))}%`);
+                        }
+                        root.classList.remove("skin-transition");
+                        void root.offsetWidth;
+                        root.classList.add("skin-transition");
+                        window.setTimeout(() => root.classList.remove("skin-transition"), 450);
+                        applySkin(id);
+                      }}
                       className="sr-only"
                       aria-labelledby={`skin-${id}-name`}
                       aria-describedby={`skin-${id}-desc`}
@@ -350,6 +369,7 @@ export function AppearanceSettings() {
                             </span>
                           </span>
                         </span>
+                        <span className="skin-preview-palette" aria-hidden="true"><i /><i /><i /><i /></span>
                       </span>
                       <span className="skin-option-heading">
                         <span id={`skin-${id}-name`}>{t(SKIN_COPY[id].name)}</span>

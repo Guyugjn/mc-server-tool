@@ -69,8 +69,8 @@ describe("卡片式按钮", () => {
   });
 
   it.each([
-    ["graphite", false], ["harbor", false], ["moss", false], ["clay", false], ["carbon", false],
-    ["paper", true], ["frost", true], ["blush", true], ["cream", true], ["lavender", true],
+    ["void", false], ["graphite", false], ["harbor", false], ["moss", false], ["clay", false], ["carbon", false], ["aurora", false],
+    ["paper", true], ["frost", true], ["blush", true], ["cream", true], ["lavender", true], ["sakura", true],
   ])("%s 皮肤默认按钮文字保持可读", (skin, light) => {
     const css = readFileSync("src/styles.css", "utf8");
     const block = css.match(new RegExp(`html\\[data-skin="${skin}"\\]\\s*\\{([\\s\\S]*?)\\n\\}`))?.[1];

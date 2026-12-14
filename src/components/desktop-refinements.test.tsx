@@ -10,9 +10,9 @@ afterEach(cleanup);
 
 describe("桌面排版与视觉层级", () => {
   it("从主样式接入统一视觉层与内置字体", () => {
-    expect(主题).toContain('@import "./fonts.css"');
     expect(主题).toContain('@import "./components/desktop-refinements.css"');
-    expect(主题).toContain('--font-sans: "Noto Sans SC"');
+    expect(主题).toContain('--font-sans: "Segoe UI", "Microsoft YaHei UI"');
+    expect(主题).not.toMatch(/@import "[^"]*fonts/);
     for (const [名称, 大小] of [["micro", 12], ["meta", 13], ["body", 14], ["title", 15], ["page", 20]]) {
       expect(主题).toContain(`--text-${名称}: ${大小}px`);
     }

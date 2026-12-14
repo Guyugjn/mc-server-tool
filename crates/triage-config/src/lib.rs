@@ -153,7 +153,7 @@ pub enum Theme {
 /// ── 命名口径 ──
 /// 按「工作场景的气质」取名，而不是按颜色描述：
 /// 这个工具是长时间盯着表格干活的，用户选的其实是**工作状态**，
-/// 不是「我喜欢紫色」。十套里有五套深色（长时间用）、五套浅色
+/// 不是「我喜欢紫色」。十三套里有七套深色（长时间用）、六套浅色
 /// （白天截图、演示、投影）。
 ///
 /// ── 为什么皮肤自己带明暗，而主题是独立字段 ──
@@ -181,6 +181,10 @@ pub enum Skin {
     Clay,
     /// 碳黑：近乎无彩，极简（深色）
     Carbon,
+    /// 星渊：深蓝紫与星光紫高光（深色）
+    Void,
+    /// 极光：深海蓝绿与荧光薄荷高光（深色）
+    Aurora,
     /// 纸白：暖白纸感，白天截图最干净（浅色，默认）
     ///
     /// ⚠ 默认值**必须与 `Theme::default()`（浅色）同属明色**。
@@ -197,21 +201,26 @@ pub enum Skin {
     Cream,
     /// 薰衣草：淡紫白（浅色）
     Lavender,
+    /// 樱色：暖粉白与樱花粉高光（浅色）
+    Sakura,
 }
 
 impl Skin {
-    /// 全部皮肤，顺序即设置页的展示顺序：先深色五套，再浅色五套。
-    pub const ALL: [Self; 10] = [
+    /// 全部皮肤，顺序即设置页的展示顺序：先深色，再浅色。
+    pub const ALL: [Self; 13] = [
+        Self::Void,
         Self::Graphite,
         Self::Harbor,
         Self::Moss,
         Self::Clay,
         Self::Carbon,
+        Self::Aurora,
         Self::Paper,
         Self::Frost,
         Self::Blush,
         Self::Cream,
         Self::Lavender,
+        Self::Sakura,
     ];
 
     /// 该皮肤属于明色还是暗色。皮肤切换时用它同步 `ui.theme`。
@@ -219,7 +228,7 @@ impl Skin {
     pub fn is_light(self) -> bool {
         matches!(
             self,
-            Self::Paper | Self::Frost | Self::Blush | Self::Cream | Self::Lavender
+            Self::Paper | Self::Frost | Self::Blush | Self::Cream | Self::Lavender | Self::Sakura
         )
     }
 
@@ -232,11 +241,14 @@ impl Skin {
             Self::Moss => "moss",
             Self::Clay => "clay",
             Self::Carbon => "carbon",
+            Self::Void => "void",
+            Self::Aurora => "aurora",
             Self::Paper => "paper",
             Self::Frost => "frost",
             Self::Blush => "blush",
             Self::Cream => "cream",
             Self::Lavender => "lavender",
+            Self::Sakura => "sakura",
         }
     }
 
@@ -2320,9 +2332,15 @@ mod tests {
     }
 
     #[test]
-    fn 新浅色皮肤使用准确的持久化标识() {
-        for (skin, id) in [(Skin::Cream, "cream"), (Skin::Lavender, "lavender")] {
-            assert!(skin.is_light());
+    fn 新增皮肤使用准确的持久化标识() {
+        for (skin, id, light) in [
+            (Skin::Cream, "cream", true),
+            (Skin::Lavender, "lavender", true),
+            (Skin::Void, "void", false),
+            (Skin::Aurora, "aurora", false),
+            (Skin::Sakura, "sakura", true),
+        ] {
+            assert_eq!(skin.is_light(), light);
             assert_eq!(skin.id(), id);
             assert_eq!(serde_json::to_string(&skin).unwrap(), format!("\"{id}\""));
             assert_eq!(

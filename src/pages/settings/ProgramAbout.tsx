@@ -7,7 +7,6 @@ import { useApp } from "../../store/app";
 import { checkForUpdates, formatUserError, IN_TAURI } from "../../lib/bridge";
 import type { UpdateCheck } from "../../lib/types";
 import { t } from "../../i18n";
-import 字体许可 from "../../assets/fonts/OFL.txt?raw";
 
 const REPOSITORY = "https://github.com/Guyugjn/mc-server-tool";
 const RELEASES = `${REPOSITORY}/releases`;
@@ -66,12 +65,6 @@ export function ProgramAbout() {
           {error && <Callout tone="warning">{t("program.checkFailed", { detail: error })}</Callout>}
           {result && <Callout tone={result.has_update ? "info" : "success"}>{result.has_update ? t("program.available", { current: result.current_version, latest: result.latest_version }) : t("program.current", { current: result.current_version, latest: result.latest_version })}</Callout>}
         </div>
-      </SettingGroup>
-      <SettingGroup title={t("program.fontLicense")} description={t("program.fontDescription")}>
-        <details className="settings-disclosure">
-          <summary>{t("program.fontLicenseExpand")}</summary>
-          <pre lang="en" className="selectable mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-micro leading-relaxed">{字体许可}</pre>
-        </details>
       </SettingGroup>
     </div>
   );

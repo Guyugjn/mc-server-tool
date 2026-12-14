@@ -20,12 +20,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  *
  * `store/app.ts` 顶层就 import 了 `../lib/bridge`，而 bridge 里
  * `IN_TAURI` 在模块加载时算出来是 false（jsdom 里没有 Tauri internals）。
- * 所以必须用 `vi.mock` 把它换掉，否则所有 IPC 都会走「浏览器预览」分支抛错。
+ * 所以必须用 `vi.mock` 把它换掉，否则所有 IPC 都会抛错。
  */
 vi.mock("../lib/bridge", () => {
   return {
     IN_TAURI: true,
-    NOT_IN_TAURI_HINT: "",
     formatUserError: (e: unknown) =>
       typeof e === "string" ? e : e instanceof Error ? e.message : String(e),
     getAppInfo: vi.fn(async () => ({

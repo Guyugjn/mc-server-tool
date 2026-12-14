@@ -138,7 +138,7 @@ export function Wizard() {
     }
   }
 
-  const disabledReason = !IN_TAURI ? t("error.browserPreview") : blocked ? t("classify.steps.busy") : undefined;
+  const disabledReason = blocked ? t("classify.steps.busy") : undefined;
 
   return (
     <motion.div

@@ -1,4 +1,9 @@
-/* 搜索框与导航项共用表面，但保留输入边界及清晰的焦点轮廓。 */
+/* 搜索框与导航项共用表面，但保留输入边界。
+
+   ⚠⚠ 这里原来写的是 `outline: 2px solid var(--color-ink)` + 2px 偏移。
+   浅色皮肤下 `--color-ink` 就是近黑，于是点进搜索框的一瞬间，
+   输入框外面套上了一圈 2px 黑框——正是被投诉的「粗黑边」。
+   聚焦状态改用「边线加深 + 一圈柔光」表达：够清楚，但不是硬描边。 */
 .settings-search-field {
   margin: 4px 4px 10px;
   border: 1px solid var(--color-line);
@@ -7,9 +12,19 @@
   box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.05);
 }
 .settings-search-field:focus-within {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 2px;
+  border-color: color-mix(in srgb, var(--global-text-ink) 34%, transparent);
   background: var(--color-faint-strong);
+  box-shadow:
+    inset 0 1px 2px rgb(0 0 0 / 0.05),
+    0 0 0 3px color-mix(in srgb, var(--global-text-ink) 10%, transparent);
+}
+/* 输入框不再自画内描边与焦点环：边界和焦点都归外层那个壳，
+   否则一个控件上会叠出两道线、两层环。 */
+.settings-search-field input,
+.settings-search-field input:focus,
+.settings-search-field input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 .settings-search-field input::-webkit-search-cancel-button { display: none; }
 .settings-disclosure {
@@ -189,7 +204,7 @@ html.has-bg :is(.settings-group, .settings-card-frame, .settings-credentials > .
 }
 .settings-override-record + .settings-override-record { border-block-start: 1px solid var(--surface-line); }
 .settings-override-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; min-inline-size: 0; }
-.settings-override-facts dt:not(.sr-only) { font-weight: 550; }
+.settings-override-facts dt:not(.sr-only) { font-weight: 500; }
 .settings-override-actions { display: flex; align-items: center; gap: 4px; }
 
 @container settings-group (max-width: 32rem) {

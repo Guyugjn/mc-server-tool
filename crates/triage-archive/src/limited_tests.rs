@@ -125,6 +125,7 @@ fn 已选外层之后不再检查资源内嵌归档的结束记录() {
 
 #[test]
 fn 真实条目上限在元数据分配之前拒绝且边界可读() {
+    assert_eq!(MAX_ARCHIVE_ENTRIES, 60_000);
     for count in [MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRIES + 1] {
         let result = open_limited_archive(Cursor::new(make_zip(count as usize, None, b"")));
         if count == MAX_ARCHIVE_ENTRIES {
@@ -135,6 +136,40 @@ fn 真实条目上限在元数据分配之前拒绝且边界可读() {
             );
         }
     }
+}
+
+#[test]
+fn 三万四千余条目的模组描述符仍可读取() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for index in 0..34_226 {
+        writer
+            .start_file(format!("assets/{index}.dat"), options)
+            .unwrap();
+    }
+    writer.start_file("fabric.mod.json", options).unwrap();
+    writer
+        .write_all(
+            r#"{"schemaVersion":1,"id":"large_mod","version":"1.0.0","name":"大型模组"}"#
+                .as_bytes(),
+        )
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    assert_eq!(
+        open_limited_archive(Cursor::new(&bytes)).unwrap().len(),
+        34_227
+    );
+    let parsed = crate::read_jar_from(
+        Cursor::new(bytes),
+        std::path::Path::new("large-mod.jar"),
+        &crate::default_probes(),
+    )
+    .unwrap();
+    assert_eq!(parsed.metadata.loader, triage_core::Loader::Fabric);
+    assert_eq!(parsed.metadata.mod_id, "large_mod");
+    assert_eq!(parsed.metadata.display_name, "大型模组");
+    assert_eq!(parsed.metadata.origin.as_deref(), Some("fabric.mod.json"));
 }
 
 #[test]

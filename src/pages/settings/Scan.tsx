@@ -292,8 +292,8 @@ export function ScanSettings() {
         ) : (
           <div className="settings-block settings-controls">
             <Button size="sm" variant="danger" icon={<Trash2 size={12} />}
-              ref={clearConfirmation.trigger} disabled={!IN_TAURI || scanBusy || cacheReading}
-              disabledReason={scanBusy ? t("scan.cache.busy") : !IN_TAURI ? t("error.browserPreview") : undefined}
+              ref={clearConfirmation.trigger} disabled={scanBusy || cacheReading}
+              disabledReason={scanBusy ? t("scan.cache.busy") : undefined}
               onClick={clearConfirmation.open}>
               {t("scan.cache.clear")}
             </Button>

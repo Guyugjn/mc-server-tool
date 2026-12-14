@@ -1,5 +1,4 @@
 @import "tailwindcss" source(none);
-@import "./fonts.css";
 @import "./components/desktop-refinements.css";
 @import "./components/compact-layout.css";
 @import "./components/launcher-theme.css";
@@ -184,8 +183,23 @@
   --radius-card: 12px;
   --radius-control: 8px;
 
-  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
+  /* ── 字体：只用系统自带的字族，不打包任何字体文件 ──
+
+     本项目只发行 Windows x64 版本，而中文界面字体在 Windows 上从未缺席：
+     `Microsoft YaHei UI`（Win8 起）→ `Microsoft YaHei`（Vista 起）→ `DengXian`
+     （Win10 起，前两者缺失时的兜底）。西文与数字排在前面，交给 `Segoe UI`：
+     系统界面的字形、数字宽度和标点都与资源管理器一致，看起来是同一个系统里的程序。
+
+     ⚠ 不要加回 `url()` 形式的 @font-face，也不要再引入字体包：
+     打包字体会带来许可随附义务、9 MB 以上的安装体积，以及每次改文案就要
+     重跑分片脚本的维护成本；系统字体全都不需要。
+
+     ⚠ 代价是**字重只有 Regular 与 Bold 两档**：Windows 不提供 500/600 这类中间字面。
+     所以字体梯子按「能落在哪一档」重新排过——`500` 落在 Regular（按钮、步骤标题、
+     定义项的说明文字），`600` 及以上落在 Bold（页面标题、表头、选中态、关键数字）。
+     设计上的「次级加粗」由字号、颜色和留白承担，不再靠 550 这种字重微差。 */
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "DengXian",
+    "PingFang SC", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace,
     monospace;
 
@@ -441,6 +455,19 @@ body {
   }
 }
 
+@keyframes skin-reveal {
+  from { clip-path: circle(0 at var(--skin-reveal-x, 50%) var(--skin-reveal-y, 50%)); }
+  to { clip-path: circle(150% at var(--skin-reveal-x, 50%) var(--skin-reveal-y, 50%)); }
+}
+
+html.skin-transition .app-shell {
+  animation: skin-reveal 420ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.skin-transition .app-shell { animation: none; }
+}
+
 /* 允许局部文本选中：body 关了 user-select，但路径、文件名、
    日志这类内容必须能复制。这是最常用的工具类之一，别删。
    进 utilities 层，让调用方的 `select-none` 等工具类仍可覆盖。 */
@@ -455,8 +482,8 @@ body {
    未分层时它会压过任何 `scrollbar-*` 工具类，机制与 17.3 那条完全相同。 */
 @layer base {
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
   }
 
   ::-webkit-scrollbar-track {
@@ -466,7 +493,7 @@ body {
   ::-webkit-scrollbar-thumb {
     background: rgb(255 255 255 / 0.1);
     border-radius: 999px;
-    border: 2px solid transparent;
+    border: 1px solid transparent;
     background-clip: content-box;
   }
 
@@ -575,7 +602,65 @@ html[data-material="frosted"] {
   --glass-sheen: rgb(255 255 255 / 0.06);
 }
 
-/* 五系列深浅皮肤；兼容已有配置标识，材质令牌独立。 */
+/* 皮肤令牌；兼容已有配置标识，材质令牌独立。 */
+/* 星渊 */
+html[data-skin="void"] {
+  color-scheme: dark;
+  --control-primary-base: #c3a4ff;
+  --surface-rgb: 29 25 58;
+  --color-canvas: #100d24;
+  --color-surface: #1d193a;
+  --color-surface-raised: #29234d;
+  --color-surface-hover: #332b60;
+  --color-surface-active: #403471;
+  --color-ink: #ffffff; --color-ink-muted: #ffffff; --color-ink-faint: #ffffff;
+  --color-progress-fill: #c3a4ff; --color-brand: var(--color-progress-fill);
+  --color-brand-solid: #55417f; --color-brand-hover: #674f96; --color-brand-dim: #403471;
+  --color-brand-soft: rgb(195 164 255 / .2); --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1; --color-drop: #a8d8ff; --color-unsure: #ffdc8a; --color-danger: #ffb1aa;
+  --color-line: rgb(195 164 255 / .22); --color-line-strong: rgb(195 164 255 / .34);
+  --color-hairline: rgb(195 164 255 / .1); --color-hairline-strong: rgb(195 164 255 / .17);
+  --color-faint: rgb(255 255 255 / .06); --color-faint-strong: rgb(255 255 255 / .12); --color-sunken: rgb(0 0 0 / .22);
+  --bg-solid: #100d24; --bg-chrome-solid: #100d24; --bg-card-solid: #1d193a;
+  --bg-hover-solid: #332b60; --bg-active-solid: #403471;
+  --popup-ink: #ffffff; --popup-ink-muted: #ffffff; --popup-ink-faint: #ffffff;
+  --radius-card: 14px; --radius-control: 9px; --radius-panel: 18px;
+  --surface-highlight: rgb(195 164 255 / .16); --surface-shadow: 0 2px 8px rgb(0 0 0 / .28);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .2), 0 8px 22px -16px rgb(195 164 255 / .28);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .6);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(145 107 255 / .18), transparent 66%);
+  --glass-saturate: 1.34;
+}
+
+/* 极光 */
+html[data-skin="aurora"] {
+  color-scheme: dark;
+  --control-primary-base: #82f5da;
+  --surface-rgb: 15 48 54;
+  --color-canvas: #071d24;
+  --color-surface: #0f3036;
+  --color-surface-raised: #174149;
+  --color-surface-hover: #1c5056;
+  --color-surface-active: #246267;
+  --color-ink: #ffffff; --color-ink-muted: #ffffff; --color-ink-faint: #ffffff;
+  --color-progress-fill: #82f5da; --color-brand: var(--color-progress-fill);
+  --color-brand-solid: #176254; --color-brand-hover: #207764; --color-brand-dim: #246267;
+  --color-brand-soft: rgb(130 245 218 / .2); --color-brand-ink: #ffffff;
+  --color-keep: #a5e1b1; --color-drop: #a8d8ff; --color-unsure: #ffdc8a; --color-danger: #ffb1aa;
+  --color-line: rgb(130 245 218 / .2); --color-line-strong: rgb(130 245 218 / .34);
+  --color-hairline: rgb(130 245 218 / .09); --color-hairline-strong: rgb(130 245 218 / .17);
+  --color-faint: rgb(255 255 255 / .06); --color-faint-strong: rgb(255 255 255 / .12); --color-sunken: rgb(0 0 0 / .22);
+  --bg-solid: #071d24; --bg-chrome-solid: #071d24; --bg-card-solid: #0f3036;
+  --bg-hover-solid: #1c5056; --bg-active-solid: #246267;
+  --popup-ink: #ffffff; --popup-ink-muted: #ffffff; --popup-ink-faint: #ffffff;
+  --radius-card: 12px; --radius-control: 8px; --radius-panel: 16px;
+  --surface-highlight: rgb(130 245 218 / .15); --surface-shadow: 0 2px 8px rgb(0 0 0 / .28);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .2), 0 8px 22px -16px rgb(130 245 218 / .24);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .6);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(74 238 205 / .16), transparent 66%);
+  --glass-saturate: 1.42;
+}
+
 /* 石墨 */
 html[data-skin="graphite"] {
   color-scheme: dark;
@@ -623,6 +708,7 @@ html[data-skin="graphite"] {
   --shadow-card: 0 1px 2px rgb(0 0 0 / .16), 0 8px 22px -16px rgb(255 255 255 / .22);
   --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .55);
   --app-glow: radial-gradient(ellipse at 90% 0%, rgb(255 255 255 / .04), transparent 66%);
+  --glass-saturate: 1.08;
 }
 
 /* 纸白 */
@@ -672,6 +758,36 @@ html[data-skin="paper"] {
   --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(0 0 0 / .22);
   --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
   --app-glow: radial-gradient(ellipse at 90% 0%, rgb(0 0 0 / .04), transparent 66%);
+  --glass-saturate: 1.08;
+}
+
+/* 樱色 */
+html[data-skin="sakura"] {
+  color-scheme: light;
+  --control-primary-base: #281019;
+  --surface-rgb: 255 241 245;
+  --color-canvas: #f7e5eb;
+  --color-surface: #fff1f5;
+  --color-surface-raised: #fffafd;
+  --color-surface-hover: #f7e0e8;
+  --color-surface-active: #efceda;
+  --color-ink: #000000; --color-ink-muted: #000000; --color-ink-faint: #000000;
+  --color-progress-fill: #a94f70; --color-brand: var(--color-progress-fill);
+  --color-brand-solid: #efc6d4; --color-brand-hover: #e5adc1; --color-brand-dim: #efceda;
+  --color-brand-soft: rgb(169 79 112 / .14); --color-brand-ink: #000000;
+  --color-keep: #155b2e; --color-drop: #164f8a; --color-unsure: #6b4900; --color-danger: #982b2b;
+  --color-line: rgb(139 61 87 / .2); --color-line-strong: rgb(139 61 87 / .32);
+  --color-hairline: rgb(139 61 87 / .09); --color-hairline-strong: rgb(139 61 87 / .16);
+  --color-faint: rgb(0 0 0 / .05); --color-faint-strong: rgb(0 0 0 / .1); --color-sunken: rgb(0 0 0 / .04);
+  --bg-solid: #f7e5eb; --bg-chrome-solid: #f7e5eb; --bg-card-solid: #fff1f5;
+  --bg-hover-solid: #f7e0e8; --bg-active-solid: #efceda;
+  --popup-ink: #000000; --popup-ink-muted: #000000; --popup-ink-faint: #000000;
+  --radius-card: 14px; --radius-control: 9px; --radius-panel: 18px;
+  --surface-highlight: rgb(255 255 255 / .82); --surface-shadow: 0 2px 8px rgb(89 35 55 / .1);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / .05), 0 8px 22px -16px rgb(139 61 87 / .22);
+  --shadow-card-strong: 0 5px 24px -12px rgb(0 0 0 / .2);
+  --app-glow: radial-gradient(ellipse at 90% 0%, rgb(233 137 168 / .18), transparent 66%);
+  --glass-saturate: 1.28;
 }
 
 /* 深海 */
@@ -1018,7 +1134,7 @@ html[data-skin="carbon"] {
 }
 
 /* 浅晶 */
-html[data-skin="lavender"] {
+  html[data-skin="lavender"] {
   color-scheme: light;
   --control-primary-base: #3e2c55;
   --surface-rgb: 248 241 255;
@@ -1556,7 +1672,7 @@ html[data-skin="lavender"] {
      ⚠ `overflow: hidden` 必须保留：模糊层超出圆角会露出方角。 */
   html.panel-glass .app-shell {
     background: var(--surface-tint);
-    backdrop-filter: blur(var(--surface-blur));
+    backdrop-filter: blur(var(--surface-blur)) saturate(var(--glass-saturate, 1));
   }
 
   /* 无壁纸时让每套皮肤的弥散光进入界面，实色与自定义壁纸保持原有行为。 */
@@ -3222,7 +3338,7 @@ html.light:not([data-skin]) {
     position: relative;
     display: flex;
     gap: 5px;
-    height: 62px;
+    height: 80px;
     padding: 6px;
     overflow: hidden;
     border-radius: var(--skin-preview-radius, 5px);
@@ -3264,6 +3380,21 @@ html.light:not([data-skin]) {
     background: var(--skin-preview-brand, var(--color-brand));
   }
 
+  .skin-preview-palette {
+    display: flex;
+    gap: 3px;
+    height: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: height 180ms ease, opacity 180ms ease;
+  }
+  .skin-preview-palette i { flex: 1; border-radius: 999px; background: var(--skin-preview-brand); }
+  .skin-preview-palette i:nth-child(2) { background: var(--skin-preview-chrome); }
+  .skin-preview-palette i:nth-child(3) { background: var(--skin-preview-surface); }
+  .skin-preview-palette i:nth-child(4) { background: var(--skin-preview-ink); }
+  .skin-option input:checked + .skin-option-body .skin-preview { height: 104px; }
+  .skin-option input:checked + .skin-option-body .skin-preview-palette { height: 7px; opacity: 1; }
+
   /* 每套皮肤给缩略图四个值：弥散光、骨架色、卡片色、强调色。
      ⚠ 只覆盖缩略图需要的四个变量，不重复整份令牌表——
      那是「第二份配色来源」，改一处漏一处。 */
@@ -3274,6 +3405,30 @@ html.light:not([data-skin]) {
     --skin-preview-ink: #ffffff;
     --skin-preview-brand: #e5e5e5;
     --skin-preview-radius: 6px;
+  }
+  .skin-preview[data-skin-preview="void"] {
+    --skin-preview-glow: #100d24;
+    --skin-preview-chrome: #100d24;
+    --skin-preview-surface: #1d193a;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #c3a4ff;
+    --skin-preview-radius: 9px;
+  }
+  .skin-preview[data-skin-preview="aurora"] {
+    --skin-preview-glow: #071d24;
+    --skin-preview-chrome: #071d24;
+    --skin-preview-surface: #0f3036;
+    --skin-preview-ink: #ffffff;
+    --skin-preview-brand: #82f5da;
+    --skin-preview-radius: 8px;
+  }
+  .skin-preview[data-skin-preview="sakura"] {
+    --skin-preview-glow: #f7e5eb;
+    --skin-preview-chrome: #f7e5eb;
+    --skin-preview-surface: #fff1f5;
+    --skin-preview-ink: #000000;
+    --skin-preview-brand: #a94f70;
+    --skin-preview-radius: 9px;
   }
   .skin-preview[data-skin-preview="harbor"] {
     --skin-preview-glow: #071724;
@@ -3511,23 +3666,240 @@ html.has-bg.panel-glass .app-shell > div > [data-workspace-module] > :is(.app-pa
   background: transparent;
 }
 
-html.has-bg.panel-glass .app-page-header :is(.workspace-page-name, .page-section-name) {
-  border-radius: var(--radius-control);
-  background-color: var(--wallpaper-floating-surface);
-}
-
-html.has-bg.panel-glass .app-page-header .workspace-page-name {
-  padding: 2px 7px;
-}
-
 .titlebar.on-dark .titlebar-controls { --global-text-ink: #fff; }
 .titlebar.on-light .titlebar-controls { --global-text-ink: #000; }
 .titlebar-controls .window-btn-danger:is(:hover, :active) { --global-text-ink: #fff; }
 
-html.has-bg.panel-glass .build-steps-title {
-  border-radius: var(--radius-control);
-  padding: 2px 5px;
-  background-color: var(--wallpaper-floating-surface);
+/* ── 实色模式：品牌区、侧栏、顶栏必须是同一种表面 ──
+
+   ⚠⚠ 这里修的是「左上角接不上」：品牌区原来铺的是 `--bg-chrome-solid`
+   （皮肤基色，不透明），而侧栏铺的是 `--surface-inset`（基色上再叠 4% 墨）。
+   两者相差约 10 个亮度级，在 y=36 处形成一条横贯侧栏的硬缝；
+   极光这类深色皮肤上尤其明显——品牌区近黑、侧栏偏青，L 形直接断成两块。
+
+   口径：**品牌区与侧栏读同一个值**，任何一处单独改色都会再断一次。
+   顶栏反过来要让出底色：它铺的是内容宽度上的横带，一旦有底色，
+   就会在标题栏下方再压出一条横缝（深色皮肤上看起来像多了一道黑边）。
+
+   ⚠ 只在无壁纸（实色）时生效：有壁纸时这三处由 `--pane-tint` 统一，见下方规则。
+   ⚠ 竖线必须同时画在品牌区和侧栏上，否则侧栏的右边界会从 y=36 才开始。 */
+html.panel-glass:not(.has-bg) .app-shell :is(.titlebar-brand, .app-navigation) {
+  background-color: var(--surface-inset);
+  border-inline-end: 1px solid var(--surface-line);
+}
+html.panel-glass:not(.has-bg) .app-shell .app-page-header {
+  background-color: transparent;
+}
+
+/* 业务模块由侧栏标识，保留可访问的一级标题。设置页仍显示分区名。 */
+[data-workspace-module]:not([data-workspace-module="settings"]) > .app-page-header {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.app-shell .titlebar-brand {
+  inline-size: var(--sidebar-w, 200px);
+  min-inline-size: 0;
+  padding-inline: clamp(8px, 1.4vw, 16px);
+  gap: 8px;
+}
+.app-shell .titlebar-brand > .adaptive-ink-dim { display: none; }
+@media (max-width: 760px) {
+  .app-shell .titlebar-brand { gap: 6px; padding-inline: 8px; }
+  .app-shell .titlebar-brand > .text-meta { font-size: var(--text-micro); }
+}
+
+/* 阅读面只在承载内容的最外层采样。实色、无图和强制色模式不参与合成。 */
+@media (forced-colors: none) {
+  html {
+    --pane-edge: color-mix(in srgb, var(--control-primary) 16%, transparent);
+    --pane-depth: inset 0 1px var(--surface-highlight), 0 2px 5px rgb(0 0 0 / .04), 0 14px 32px -22px rgb(0 0 0 / .34);
+    --pane-round: max(14px, var(--radius-panel));
+    --accent-wash: color-mix(in srgb, var(--control-primary) 12%, transparent);
+    --reading-secondary: color-mix(in srgb, var(--global-text-ink) 86%, var(--control-paper));
+  }
+  /* body 已裁切窗口和门户。内框再裁切会隔离同级壁纸，导致磨砂采不到背景。 */
+  html.has-bg.panel-glass .app-frame { clip-path: none; }
+  html.has-bg.panel-glass {
+    --pane-frost: blur(18px) saturate(var(--glass-saturate, 1.55));
+    --pane-edge: color-mix(in srgb, var(--control-paper) 42%, var(--color-line));
+    --pane-sheen: linear-gradient(125deg, rgb(255 255 255 / .12), transparent 46%, var(--surface-inset));
+    --pane-depth: inset 0 1px var(--surface-highlight), 0 1px 2px rgb(0 0 0 / .06), 0 12px 30px -16px rgb(10 19 40 / .32);
+    --wallpaper-floating-surface: color-mix(in srgb, var(--control-paper) 75%, var(--bg-card-solid));
+    /* 衬底滑块保留 70% 到 100% 的读数；导航与入口让出更多壁纸色彩。 */
+    --pane-opacity: clamp(58%, calc(var(--wallpaper-content-opacity, 80%) * 1.4 - 40%), 100%);
+    --pane-tint: color-mix(in srgb, var(--wallpaper-floating-surface) var(--pane-opacity), transparent);
+  }
+  html.has-bg.panel-glass[data-global-ink="white"], html.has-bg.panel-glass:not(.light, [data-global-ink]) {
+    --pane-opacity: clamp(70%, var(--wallpaper-content-opacity, 80%), 100%);
+    --pane-sheen: linear-gradient(125deg, rgb(255 255 255 / .035), transparent 45%, rgb(0 0 0 / .08));
+  }
+  html.panel-glass:not(.has-bg) .app-shell {
+    background: var(--app-glow), radial-gradient(ellipse at 12% 110%, var(--accent-wash), transparent 68%), var(--bg-solid);
+  }
+  html.has-bg.panel-glass .app-shell :is(.titlebar-brand, .app-navigation) {
+    background: var(--pane-tint);
+    backdrop-filter: var(--pane-frost);
+    border-inline-end: 1px solid var(--pane-edge);
+  }
+  html.has-bg.panel-glass .app-shell :is(.page-heading, .build-steps-list,
+      [data-workspace-layout="fill"] .workspace-entry,
+      [data-workspace-layout="guide"] .build-workspace-main:has(.workspace-entry[data-empty="true"])) {
+    background: var(--pane-sheen), var(--pane-tint);
+    border: 1px solid var(--pane-edge);
+    box-shadow: var(--pane-depth);
+  }
+  html.has-bg.panel-glass :is(.page-heading, .build-steps-list, .classify-scan-controls,
+      .classify-log-panel, .classify-log-toggle, .classify-results .results-status-row,
+      .classify-results .results-frame, [data-workspace-layout="fill"] .workspace-entry,
+      [data-workspace-layout="guide"] .build-workspace-main,
+      .settings-sections > .settings-disclosure, .settings-credentials > .ui-section,
+      .appearance-settings > .appearance-section, .appearance-settings > .appearance-notes,
+      .settings-group, .settings-card-frame):not([data-workspace-layout="guide"] .build-workspace-main *, .settings-disclosure *, .settings-group *) {
+    backdrop-filter: var(--pane-frost);
+  }
+  html .app-shell :is(.classify-scan-controls, .classify-log-panel, .classify-results .results-frame,
+      [data-workspace-layout="fill"] .workspace-entry, [data-workspace-layout="guide"] .build-workspace-main,
+      .appearance-settings > .appearance-section, .settings-group, .settings-card-frame,
+      .settings-credentials > .ui-section):not([data-workspace-layout="guide"] .build-workspace-main *, .settings-disclosure *, .settings-group *) {
+    border-radius: var(--pane-round);
+    border-block-color: var(--pane-edge);
+    border-inline-end-color: var(--pane-edge);
+    box-shadow: var(--pane-depth);
+  }
+  /* 留出双线焦点环；次要文字和图标不改变实心按钮的反相墨色。 */
+  .app-shell :is(p.text-ink-muted, .settings-description, .workspace-nav-label,
+    .appearance-setting-copy > p + p, .build-steps-button:disabled .build-steps-title,
+    .build-workspace-footer-hint, .classify-scan-guidance, .skin-option-desc) {
+    --global-text-ink: var(--reading-secondary);
+  }
+  .app-shell :is(.workspace-page-icon, .app-navigation button[aria-current="page"] > svg,
+      .classify-task-mark, .classify-directory-path-mark, .skin-option-check) {
+    --global-text-ink: var(--control-primary);
+  }
+  html .app-navigation nav > .nav-position-marker[aria-hidden="true"] {
+    background-color: var(--control-primary);
+    border-radius: 6px;
+  }
+  html .app-shell .app-navigation nav .button-group-surface > button[aria-current="page"]:not(:hover, :active) {
+    background-color: var(--accent-wash);
+    border-color: color-mix(in srgb, var(--control-primary) 18%, transparent);
+    font-weight: 680;
+  }
+  .app-shell .app-navigation .app-module-nav > button {
+    min-block-size: 42px;
+    border-radius: max(9px, var(--radius-control));
+  }
+  html[data-compact-layout="true"] .app-shell .app-navigation .app-module-nav > button { min-block-size: 36px; }
+  .app-shell .app-navigation .workspace-nav-label { padding-block: 8px 14px; letter-spacing: .12em; }
+  .app-shell .app-navigation .app-module-nav > button > svg { width: 18px; height: 18px; }
+  .app-shell .app-page-header .page-heading {
+    margin-inline: 24px;
+    padding: 12px 16px;
+    border-radius: var(--pane-round);
+  }
+  @media (max-width: 1279px) { .app-shell .app-page-header .page-heading { margin-inline: 20px; } }
+  @media (max-width: 1099px) { .app-shell .app-page-header .page-heading { margin-inline: 16px; } }
+  .app-shell .app-page-header .page-section-name {
+    padding: 0 0 0 12px;
+    border: 0;
+    border-inline-start: 1px solid var(--surface-line);
+    border-radius: 0;
+    font-weight: 500;
+  }
+  .app-shell .build-steps-list {
+    background-color: var(--color-surface);
+    border-radius: var(--pane-round);
+    border-block-end: 0;
+    padding: 6px;
+    box-shadow: var(--pane-depth);
+  }
+  .app-shell .build-steps-button {
+    justify-content: center;
+    padding-block: 6px;
+    border-radius: calc(var(--pane-round) - 5px);
+    min-height: 40px;
+  }
+  .app-shell .build-steps-button[data-active="true"]:not(:hover) {
+    background: color-mix(in srgb, var(--control-primary) 14%, var(--control-paper) 44%);
+  }
+  .app-shell .build-steps-button[data-active="true"]:not(:focus-visible) {
+    box-shadow: inset 0 0 0 1px var(--surface-line), inset 0 1px var(--surface-highlight);
+  }
+  .app-shell .build-steps-button[data-active="true"]::after {
+    content: none;
+  }
+  .app-shell .build-steps-button .build-steps-number { border-radius: 50%; }
+  html.has-bg.panel-glass .app-shell .build-steps-button:not([data-active="true"]) .build-steps-number {
+    background-color: transparent;
+  }
+  .ui-button[data-variant="primary"]:not(:disabled, :focus-visible, :active) {
+    box-shadow: inset 0 1px rgb(255 255 255 / .18), 0 4px 12px -5px color-mix(in srgb, var(--control-primary) 70%, transparent);
+  }
+  html .ui-button[data-variant="primary"] { border-radius: max(9px, var(--radius-control)); }
+  html .ui-button[data-variant="danger"] { border-style: solid; }
+  html .ui-slider-range, html .ui-radio-mark > span { background: var(--control-primary); }
+  html .ui-slider-thumb { border-color: var(--control-primary); }
+  html .ui-dialog-overlay { background-color: rgb(8 15 29 / .38); backdrop-filter: blur(5px); }
+  html .surface-card.ui-dialog-panel, html .detail-modal-card {
+    border-radius: var(--pane-round);
+    box-shadow: inset 0 1px var(--surface-highlight), 0 20px 64px -16px rgb(0 0 0 / .38);
+  }
+  html .ui-toast { border-radius: var(--radius-card); border-inline-start: 3px solid var(--control-primary); }
+  .launcher-scene .rack-lid { fill: color-mix(in srgb, var(--color-brand) 42%, white); }
+  .launcher-scene .rack-face { fill: color-mix(in srgb, var(--color-brand) 78%, #23304a); }
+  .launcher-scene .rack-side { fill: color-mix(in srgb, var(--color-brand) 48%, #101b34); }
+  .launcher-scene .rack-light { fill: #f5fcff; }
+  .launcher-scene .rack-block { opacity: .88; }
+  html .app-shell .settings-group-title { font-weight: 680; letter-spacing: .025em; }
+  .app-shell .settings-group-heading { padding-block: 14px; }
+  .app-shell .settings-row:not(:focus-within):hover { background-color: var(--surface-inset); }
+  html .app-shell .appearance-settings .skin-option .skin-option-body {
+    border-radius: var(--radius-card);
+  }
+  html .app-shell .appearance-settings .skin-option:not(:hover, :active) .skin-option-body {
+    background-color: var(--surface-inset);
+  }
+  html .app-shell .appearance-settings .skin-option:not(:active) input:checked + .skin-option-body {
+    background-color: var(--accent-wash);
+    border-color: var(--control-primary);
+  }
+  html .app-shell .appearance-settings .skin-preview {
+    background: radial-gradient(ellipse at 94% 0, color-mix(in srgb, var(--skin-preview-brand) 24%, transparent), transparent 80%), var(--skin-preview-glow);
+    box-shadow: inset 0 0 0 1px var(--surface-line);
+  }
+  html .app-shell .skin-preview-nav { border-inline-end: 2px solid var(--skin-preview-brand); }
+  html .app-shell .skin-preview-main { border-radius: var(--skin-preview-radius); }
+  html .app-shell .results-table .toolbar-row .button-group-surface > button[aria-selected="true"]:not(:hover, :active) {
+    background-color: var(--accent-wash);
+  }
+  html .classify-results .results-table [role="tab"] > .results-filter-marker { background-color: var(--control-primary); }
+  html .app-shell .table-flat th { font-weight: 650; letter-spacing: .03em; }
+  .app-shell .classify-log-entry:hover { background: var(--surface-inset); }
+  .app-shell .build-option-group { border-radius: var(--radius-card); }
+  .app-shell .build-guide-disclosure { background-color: var(--surface-inset); }
+}
+
+html[data-skin="graphite"] { --glass-saturate: 1.08; }
+html[data-skin="harbor"] { --glass-saturate: 1.24; }
+html[data-skin="moss"] { --glass-saturate: 1.18; }
+html[data-skin="clay"] { --glass-saturate: 1.16; }
+html[data-skin="carbon"] { --glass-saturate: 1.30; }
+html[data-skin="paper"] { --glass-saturate: 1.08; }
+html[data-skin="frost"] { --glass-saturate: 1.22; }
+html[data-skin="blush"] { --glass-saturate: 1.16; }
+html[data-skin="cream"] { --glass-saturate: 1.12; }
+html[data-skin="lavender"] { --glass-saturate: 1.26; }
+/* 壁纸玻璃由应用内衬底设置控制，浮层遵循系统偏好。 */
+@media (prefers-reduced-transparency: reduce) {
+  html .ui-dialog-overlay { backdrop-filter: none; }
+}
+@supports not (backdrop-filter: blur(1px)) {
+  html.has-bg.panel-glass { --pane-tint: var(--wallpaper-floating-surface); }
 }
 
 @media (forced-colors: active) {
@@ -3537,5 +3909,49 @@ html.has-bg.panel-glass .build-steps-title {
     --wallpaper-reading-surface: Canvas;
     --surface-line: GrayText;
     background: Canvas !important;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   滚动视口顶端柔化
+
+   ⚠⚠ 这里修的是「往下滚动时被切一半」：视口是硬边裁切，
+   任何一行文字滚到顶边都会被拦腰截断，露出半行灰字。
+   侧栏导航、分类、生成、设置四个滚动区都有这个问题。
+
+   做法：给视口加一层**只在滚动之后才生长**的顶部蒙版。
+   停在顶部时蒙版长度为 0（内容一个像素都不透明），
+   往下滚 40px 后长到 20px，被截断的那半行随之淡出。
+
+   ⚠ 为什么用滚动驱动动画而不是常驻渐变：
+   常驻渐变在 `scrollTop=0` 时会把第一块卡片的顶边一起淡化，
+   那等于用一个新的瑕疵换掉旧的。
+
+   ⚠ 为什么用 `@supports` 包住：
+   不支持滚动驱动动画的内核里 `mask-image` 会退化成常驻蒙版，
+   所以在外面加闸门——不支持就完全不启用，保持原样。
+   ⚠ `animation-timeline` 必须写在 `animation` 简写**之后**，
+   简写会把它重置成 `auto`。
+   ⚠ 不给 `.results-body` / `.detail-modal-body` 用它：
+   那两个视口的顶部是粘性表头，淡化表头属于倒退。 */
+@property --scroll-veil {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes scroll-veil-in {
+  from { --scroll-veil: 0px; }
+  to { --scroll-veil: 20px; }
+}
+
+@supports (animation-timeline: scroll()) {
+  :is(.settings-scroll, .build-workspace-scroll, .classify-scan-stage, .app-navigation nav) {
+    --scroll-veil: 0px;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 var(--scroll-veil));
+    mask-image: linear-gradient(to bottom, transparent 0, #000 var(--scroll-veil));
+    animation: scroll-veil-in linear both;
+    animation-timeline: scroll(self block);
+    animation-range: 0px 40px;
   }
 }

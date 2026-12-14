@@ -64,10 +64,10 @@ describe("启动器风外观布局", () => {
     expect(根?.querySelector(".appearance-notes")?.textContent).toContain("紧凑布局");
   });
 
-  it("十套皮肤各有完整工作台缩略，装饰不进入读屏名称", () => {
+  it("十三套皮肤各有完整工作台缩略，装饰不进入读屏名称", () => {
     const { container } = render(<AppearanceSettings />);
     const 预览 = container.querySelectorAll(".skin-preview");
-    expect(预览).toHaveLength(10);
+    expect(预览).toHaveLength(13);
     for (const 项 of 预览) {
       expect(项.getAttribute("aria-hidden")).toBe("true");
       expect(项.querySelectorAll(".skin-preview-nav-item")).toHaveLength(3);
@@ -246,11 +246,11 @@ describe("背景预览与提示", () => {
 });
 
 describe("皮肤设置", () => {
-  it("呈现十套皮肤，每项都有可读说明", () => {
+  it("呈现十三套皮肤，每项都有可读说明", () => {
     render(<AppearanceSettings />);
     const 皮肤组 = screen.getByRole("group", { name: "皮肤" });
     const 选项 = Array.from(皮肤组.querySelectorAll('input[name="skin"]')) as HTMLInputElement[];
-    expect(选项).toHaveLength(10);
+    expect(选项).toHaveLength(13);
     for (const 输入 of 选项) {
       const 说明 = 输入.getAttribute("aria-describedby");
       expect(说明).toMatch(/^skin-/);
@@ -259,14 +259,14 @@ describe("皮肤设置", () => {
     }
   });
 
-  it("黑色系与白色系各五套，不再显示独立明暗切换", () => {
+  it("深色七套与浅色六套，不再显示独立明暗切换", () => {
     render(<AppearanceSettings />);
     const 黑色系 = screen.getByRole("group", { name: "黑色系" });
     const 白色系 = screen.getByRole("group", { name: "白色系" });
     expect(within(黑色系).getAllByRole("radio").map((输入) => (输入 as HTMLInputElement).value))
-      .toEqual(["graphite", "harbor", "moss", "clay", "carbon"]);
+      .toEqual(["void", "graphite", "harbor", "moss", "clay", "carbon", "aurora"]);
     expect(within(白色系).getAllByRole("radio").map((输入) => (输入 as HTMLInputElement).value))
-      .toEqual(["paper", "frost", "blush", "cream", "lavender"]);
+      .toEqual(["paper", "frost", "blush", "cream", "lavender", "sakura"]);
     expect(within(白色系).getByRole("radio", { name: /砂岩/ })).toBeTruthy();
     expect(within(白色系).getByRole("radio", { name: /浅晶/ })).toBeTruthy();
     expect(screen.queryByText("明暗主题")).toBeNull();
@@ -288,7 +288,7 @@ describe("皮肤设置", () => {
     expect(摘要?.textContent).not.toContain("纸白");
   });
 
-  it.each<Skin>(["graphite", "harbor", "moss", "clay", "carbon", "paper", "frost", "blush", "cream", "lavender"])(
+  it.each<Skin>(["void", "graphite", "harbor", "moss", "clay", "carbon", "aurora", "paper", "frost", "blush", "cream", "lavender", "sakura"])(
     "恢复 %s 配置时选中状态准确",
     (皮肤) => {
       准备配置(皮肤);
@@ -301,7 +301,7 @@ describe("皮肤设置", () => {
     },
   );
 
-  it("切换十套皮肤时同时设置对应明暗主题与 DOM 标识", () => {
+  it("切换十三套皮肤时同时设置对应明暗主题与 DOM 标识", () => {
     render(<AppearanceSettings />);
     const 皮肤组 = screen.getByRole("group", { name: "皮肤" });
     const 选项 = within(皮肤组).getAllByRole("radio") as HTMLInputElement[];

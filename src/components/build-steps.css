@@ -4,7 +4,7 @@ html[data-compact-layout] .build-steps.build-steps {
   container: workflow-steps / inline-size;
   flex-shrink: 0;
   min-width: 0;
-  padding: 0 24px 14px;
+  padding: 12px 24px 14px;
 }
 
 .build-steps-list {
@@ -16,6 +16,12 @@ html[data-compact-layout] .build-steps.build-steps {
   padding: 0;
   border-block-end: 1px solid var(--surface-line);
   list-style: none;
+}
+
+/* 分类结果自身有内边距，让步骤轨道和结果卡片保持同一条边线。 */
+.build-launcher-workspace[data-workspace-layout="fill"] .build-steps-list {
+  width: calc(100% - 48px);
+  margin-inline: 24px;
 }
 
 .build-steps-cell { min-width: 0; }
@@ -54,7 +60,7 @@ html[data-compact-layout] .build-steps.build-steps {
 
 html[data-compact-layout="true"] .build-steps-button { min-height: 44px; }
 
-.build-steps-title { min-width: 0; font-size: var(--text-body); font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
+.build-steps-title { min-width: 0; font-size: var(--text-body); font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
 .build-steps-button[data-state="done"] .build-steps-number { border-color: var(--color-keep); }
 .build-steps-button[data-state="current"] .build-steps-number { border-color: var(--control-primary); }
 .build-steps-button:not(:disabled):hover { background: var(--surface-hover); }
@@ -160,7 +166,7 @@ html.has-bg.panel-glass .build-steps-button:not([data-active="true"]) .build-ste
   padding: 4px 10px;
   border-radius: var(--radius-control);
   font-size: var(--text-meta);
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1.45;
   overflow-wrap: anywhere;
   cursor: pointer;
@@ -182,11 +188,13 @@ details[open] > .build-guide-disclosure > .build-guide-chevron { rotate: 180deg;
 @media (max-width: 1279px) {
   .build-steps,
   html[data-compact-layout] .build-steps.build-steps { padding-inline: 20px; }
+  .build-launcher-workspace[data-workspace-layout="fill"] .build-steps-list { width: calc(100% - 40px); margin-inline: 20px; }
 }
 
 @media (max-width: 1099px) {
   .build-steps,
   html[data-compact-layout] .build-steps.build-steps { padding-inline: 16px; }
+  .build-launcher-workspace[data-workspace-layout="fill"] .build-steps-list { width: calc(100% - 32px); margin-inline: 16px; }
   .build-steps-list { gap: 4px; }
   .build-steps-button { gap: 6px; padding-inline: 7px; }
 }

@@ -72,4 +72,21 @@ describe("图标与工作区衔接", () => {
     expect(readFileSync("src/components/BuildWorkspace.tsx", "utf8")).not.toContain("border-t border-hairline pt-4");
     expect(readFileSync("src/components/Sidebar.tsx", "utf8")).not.toContain("launcher-sidebar-status");
   });
+  it("分类结果的磨砂落在圆角状态卡，步骤轨道与结果使用一致的分档边距", () => {
+    const 全局样式 = readFileSync("src/styles.css", "utf8");
+    const 步骤样式 = readFileSync("src/components/build-steps.css", "utf8");
+    const 磨砂规则 = 全局样式.match(/html\.has-bg\.panel-glass :is\(\.page-heading,[\s\S]*?\{\s*backdrop-filter: var\(--pane-frost\)/)?.[0] ?? "";
+    expect(磨砂规则).toContain(".classify-results .results-status-row");
+    expect(磨砂规则).not.toContain(".classify-results .results-toolbar");
+    expect(步骤样式).toMatch(/data-workspace-layout="fill"\] \.build-steps-list\s*\{\s*width: calc\(100% - 48px\);\s*margin-inline: 24px/);
+    expect(步骤样式).toContain("width: calc(100% - 40px); margin-inline: 20px");
+    expect(步骤样式).toContain("width: calc(100% - 32px); margin-inline: 16px");
+  });
+  it("步骤轨道与标题栏保持顶部安全间距，不再将入口推到底部", () => {
+    const 步骤样式 = readFileSync("src/components/build-steps.css", "utf8");
+    const 入口样式 = readFileSync("src/components/workspace-entry.css", "utf8");
+    expect(步骤样式).toMatch(/html\[data-compact-layout\] \.build-steps\.build-steps\s*\{[^}]*padding: 12px 24px 14px/);
+    expect(入口样式).not.toContain("margin-block-start: auto");
+    expect(入口样式).not.toContain("align-items: end");
+  });
 });

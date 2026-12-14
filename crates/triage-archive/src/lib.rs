@@ -209,7 +209,7 @@ const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 /// 单个归档的压缩体积上限。
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 /// 单个归档最多包含的条目数。
-pub const MAX_ARCHIVE_ENTRIES: u64 = 32 * 1024;
+pub const MAX_ARCHIVE_ENTRIES: u64 = 60_000;
 const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 兼容校验入口；生产消费应直接使用 [`open_limited_archive`]，

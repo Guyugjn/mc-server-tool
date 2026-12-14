@@ -13,12 +13,14 @@
 }
 
 @layer components {
-  .ui-button {
+.ui-button {
     position: relative;
     border: 1px solid transparent;
     font-weight: 500;
-    font-variant-numeric: tabular-nums;
-  }
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .ui-button { font-weight: 500; }
 
   .ui-empty-state {
     gap: 16px;

@@ -30,13 +30,6 @@ export function RulesSettings() {
   useEffect(() => {
     let alive = true;
 
-    // 浏览器预览模式没有后端，直接给出可读原因，而不是让页面永远停在「加载中」
-    if (!IN_TAURI) {
-      setError(t("error.notInTauri"));
-      setLoading(false);
-      return;
-    }
-
     void (async () => {
       try {
         const data = await defaultRules();

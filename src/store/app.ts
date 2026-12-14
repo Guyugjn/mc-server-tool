@@ -316,7 +316,7 @@ export function clearConfigSaveError(): void {
 // ⚠ 这里只是**兜底**，不是主路径。`beforeunload` 里调异步函数，窗口不会
 // 等 Promise 完成——300ms 合并窗口内的修改仍可能丢。
 // 真正的保障在 App.tsx 里：拦 Tauri 的 CloseRequested，await 完才放行。
-// 保留这一句是因为浏览器预览模式（`npm run dev`）没有 Tauri 关闭事件。
+// 保留这一句是因为进程被外部结束时不会有 Tauri 的关闭事件。
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
     void flushConfigSave();
@@ -410,15 +410,15 @@ function emptySummary(): ScanSummary {
   // 用户切到浅色模式后，窗口内容是浅色的，而最顶部那条标题栏仍是黑的——
   // 浅色模式下唯一一块漏出来的深色，而且位置最显眼。
   //
-  // 必须包在 try/catch 里：`npm run dev` 直接在浏览器打开时没有 Tauri 运行时，
-  // 这个 API 不存在，不兜住会让整个界面白屏。
-  // 用动态 import 而不是顶层 import，同样是为了浏览器预览环境不报错。
+  // 必须包在 try/catch 里：窗口 API 在某些运行环境下不存在，
+  // 不兜住会让整个界面白屏。
+  // 用动态 import 而不是顶层 import，避免它在模块加载期就把界面拖挂。
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().setTheme(theme === "light" ? "light" : "dark");
     } catch {
-      // 浏览器预览、或该平台不支持设置标题栏主题——都不该影响界面本身
+      // 该平台不支持设置标题栏主题——不该影响界面本身
     }
   })();
 }

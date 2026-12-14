@@ -51,7 +51,9 @@ html[data-compact-layout="true"] .build-workspace-body { padding: 0 20px 12px; }
 html[data-compact-layout="true"] .ui-setting-row { gap: 8px; padding-block: 8px; }
 
 html[data-compact-layout="true"] .skin-option-body { padding: 8px; gap: 6px; }
-html[data-compact-layout="true"] .skin-preview { height: 52px; }
+html[data-compact-layout="true"] .skin-preview { height: 68px; }
+html[data-compact-layout="true"] .skin-option input:checked + .skin-option-body .skin-preview { height: 92px; }
+html[data-compact-layout="true"] .skin-option input:checked + .skin-option-body .skin-preview-palette { height: 6px; }
 html[data-compact-layout="true"] .ui-empty-state { padding-block: 28px; }
 
 @media (max-width: 1099px) {

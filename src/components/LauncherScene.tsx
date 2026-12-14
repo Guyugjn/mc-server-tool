@@ -1,27 +1,34 @@
 import { t } from "../i18n";
 
-/** 本地矢量地形，不依赖图片下载或字体图标。 */
+/** 等距机架与浮空方块，所有明暗面跟随当前皮肤。 */
 export function LauncherScene({ className = "" }: { className?: string }) {
   return (
     <svg className={`launcher-scene ${className}`} viewBox="0 0 280 180" fill="none" aria-hidden="true" focusable="false">
-      <ellipse cx="142" cy="156" rx="105" ry="12" className="terrain-shadow" />
-      <path d="m38 94 78-39 93 46-78 40z" className="terrain-top" />
-      <path d="m38 94 93 47v25l-93-47z" className="terrain-side" />
-      <path d="m131 141 78-40v25l-78 40z" className="terrain-front" />
-      <path d="m116 55 38-19 56 28-38 19z" className="terrain-top" />
-      <path d="m116 55 56 28v37l-56-28z" className="terrain-side" />
-      <path d="m172 83 38-19v37l-38 19z" className="terrain-front" />
-      <path d="m68 80 29-15 39 20-29 15z" className="terrain-grass" />
-      <path d="m68 80 39 20v9L68 89z" className="terrain-grass-side" />
-      <path d="m107 100 29-15v9l-29 15z" className="terrain-grass-front" />
-      <path d="m144 34 13-7 13 7v39l-13 7-13-7z" className="terrain-trunk" />
-      <path d="m115 24 42-21 42 21-42 22z" className="terrain-leaf-top" />
-      <path d="m115 24 42 22v32l-42-21z" className="terrain-leaf-side" />
-      <path d="m157 46 42-22v33l-42 21z" className="terrain-leaf-front" />
-      <path d="m214 113 15-8 15 8-15 8z" className="terrain-top" />
-      <path d="m214 113 15 8v14l-15-8z" className="terrain-side" />
-      <path d="m229 121 15-8v14l-15 8z" className="terrain-front" />
-      <path d="m49 51 5-3 5 3-5 3zM229 61l4-2 4 2-4 2z" className="terrain-detail" />
+      <path d="M20 110 144 48l120 60-124 62z" className="terrain-shadow" />
+      <path d="M34 103 144 48l108 54-110 55z" className="terrain-top" />
+      <path d="m34 103 108 54v10L34 113z" className="terrain-side" />
+      <path d="m142 157 110-55v10l-110 55z" className="terrain-front" />
+      <path d="m52 104 92-46 88 44-90 45z" className="terrain-detail" opacity=".12" />
+      <path d="m88 105 60-30 60 30-60 30z" className="terrain-shadow" />
+      {[54, 27, 0].map((y) => (
+        <g key={y} transform={`translate(0 ${y})`}>
+          <path d="m91 34 54-27 54 27-54 27z" className="rack-lid" />
+          <path d="m91 34 54 27v22L91 56z" className="rack-face" />
+          <path d="m145 61 54-27v22l-54 27z" className="rack-side" />
+          <path d="m91 34 54 27 54-27" stroke="white" strokeOpacity=".55" />
+          <path d="m99 45 5 2.5v6L99 51z" className="rack-light" />
+          <path d="m113 53 23 11.5v3L113 56z" className="rack-light" opacity=".58" />
+          <path d="M154 63v10m6-13v10m6-13v10m6-13v10" stroke="currentColor" strokeOpacity=".19" strokeWidth="2" />
+        </g>
+      ))}
+      <path d="m124 33 21-10 21 10-21 11z" className="rack-face" opacity=".52" />
+      <path d="m134 33 11-5 11 5-11 6z" className="rack-light" />
+      <g className="rack-block">
+        <path d="m43 76 20-10 20 10-20 10zM211 63l14-7 14 7-14 7z" className="rack-lid" />
+        <path d="m43 76 20 10v21L43 97zM211 63l14 7v15l-14-7z" className="rack-face" />
+        <path d="m63 86 20-10v21l-20 10zM225 70l14-7v15l-14 7z" className="rack-side" />
+      </g>
+      <path d="m61 44 7-3.5 7 3.5-7 3.5zM212 114l7-3.5 7 3.5-7 3.5zM211 29l5-2.5 5 2.5-5 2.5z" className="terrain-detail" />
     </svg>
   );
 }

@@ -98,7 +98,7 @@ function DirectoryGroup({ title, description, path, label, open, children }: {
   return (
     <SettingGroup title={title} description={description} action={(
       <Button size="sm" icon={<FolderOpen size={12} aria-hidden />} loading={opening}
-        disabled={!IN_TAURI || !open} disabledReason={!IN_TAURI ? t("error.browserPreview") : !open ? t("paths.unknownDir") : undefined}
+        disabled={!open} disabledReason={!open ? t("paths.unknownDir") : undefined}
         onClick={() => void handleOpen()}>{label}</Button>
     )}>
       <p className="settings-block settings-path-text selectable font-mono text-meta text-ink-muted">{path ?? t("paths.unknownDir")}</p>
@@ -144,7 +144,6 @@ function ResetPanel() {
     <SettingGroup title={t("reset.title")} description={t("reset.desc")}
       action={!confirmation.confirming && (
         <Button size="sm" variant="danger" icon={<Trash2 size={12} />}
-          disabled={!IN_TAURI} disabledReason={t("error.browserPreview")}
           ref={confirmation.trigger} onClick={confirmation.open}>
           {t("reset.button")}
         </Button>

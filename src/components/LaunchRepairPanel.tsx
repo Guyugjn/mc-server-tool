@@ -63,7 +63,7 @@ export function LaunchRepairPanel({ result }: { result: BuildResult }) {
     return <Callout tone="info">{t("repair.unavailable")}</Callout>;
   }
   const disabled = !IN_TAURI || locked || !!busy;
-  const disabledReason = IN_TAURI ? t("task.running") : t("error.browserPreview");
+  const disabledReason = t("task.running");
   const undoId = session?.error ? null : view?.undo_plan_id;
   const canPreview = !view?.stop_reason && (!view || view.round <= view.max_rounds);
 

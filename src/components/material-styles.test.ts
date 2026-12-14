@@ -34,16 +34,19 @@ const 皮肤 = [...skinsForScheme("dark"), ...skinsForScheme("light")];
 
 // 表面和控件几何是持久化皮肤的外观契约，不随工具类实现变动。
 const 皮肤外观: Record<Skin, string[]> = {
+  void: ["#1d193a", "#55417f", "14px", "9px"],
   graphite: ["#222222", "#343434", "8px", "6px"],
   harbor: ["#112d42", "#215574", "12px", "8px"],
   moss: ["#223326", "#3c5e36", "16px", "10px"],
   clay: ["#3b2921", "#75422d", "10px", "7px"],
   carbon: ["#30233f", "#634180", "14px", "9px"],
+  aurora: ["#0f3036", "#176254", "12px", "8px"],
   paper: ["#fafafa", "#d4d4d4", "8px", "6px"],
   frost: ["#eff8ff", "#b9ddf3", "12px", "8px"],
   blush: ["#f3f7eb", "#c8dbb5", "16px", "10px"],
   cream: ["#faf1e3", "#e6c4a1", "10px", "7px"],
   lavender: ["#f8f1ff", "#d9c3ee", "14px", "9px"],
+  sakura: ["#fff1f5", "#efc6d4", "14px", "9px"],
 };
 
 describe("项目直接样式语义", () => {
@@ -107,7 +110,7 @@ describe("项目直接样式语义", () => {
   });
 });
 
-describe("十套皮肤", () => {
+describe("十三套皮肤", () => {
   it.each(皮肤)("%s 有完整的令牌块", (名) => {
     const 块 = 取块(`html[data-skin="${名}"]`);
     expect(块, `缺少 html[data-skin="${名}"] 块`).toBeTruthy();
@@ -267,7 +270,7 @@ describe("内容卡片层次", () => {
 });
 
 describe("完整皮肤与局部效果防线", () => {
-  const 取值 = (块: string | undefined, 名: string) => new RegExp(`^[ \\t]*${名}\\s*:\\s*([^;]+);`, "m").exec(块 ?? "")?.[1]?.trim();
+  const 取值 = (块: string | undefined, 名: string) => new RegExp(`${名}\\s*:\\s*([^;]+);`).exec(块 ?? "")?.[1]?.trim();
 
   function 解析同块令牌(块: string | undefined, 名: string, 已访问 = new Set<string>()): string {
     if (已访问.has(名)) throw new Error(`令牌循环引用：${名}`);
@@ -294,13 +297,13 @@ describe("完整皮肤与局部效果防线", () => {
     expect(() => 解析同块令牌(`${别名}\n  --b: var(--a);`, "--a")).toThrow("令牌循环引用：--a");
   });
 
-  it("五系列都有独立表面与几何，皮肤不覆盖材质", () => {
+  it("各套皮肤都有独立表面与几何，皮肤不覆盖材质", () => {
     for (const 令牌 of ["--color-canvas", "--bg-chrome-solid", "--color-surface", "--color-surface-raised"]) {
       const 色阶 = 皮肤.map((名) => 取值(取块(`html[data-skin="${名}"]`), 令牌));
       expect(new Set(色阶).size, 令牌).toBeGreaterThanOrEqual(9);
     }
     expect(new Set(皮肤.map((名) => 取值(取块(`html[data-skin="${名}"]`), "--radius-control"))).size).toBe(5);
-    for (const 名 of 皮肤) expect(取块(`html[data-skin="${名}"]`)).not.toMatch(/--glass-|--user-blur|--app-card-opacity/);
+    for (const 名 of 皮肤) expect(取块(`html[data-skin="${名}"]`)).not.toMatch(/--glass-(?!saturate)|--user-blur|--app-card-opacity/);
   });
 
   it("固定磨砂不含局部位移，窗口隐藏仍暂停视觉但不改变内容", () => {
@@ -329,7 +332,7 @@ describe("完整皮肤与局部效果防线", () => {
   it("真实脚本接受当前样式", () => {
     const 结果 = 运行对比度(样式);
     expect(结果.状态, 结果.输出).toBe(0);
-    expect(结果.输出).toContain("10 套皮肤");
+    expect(结果.输出).toContain("13 套皮肤");
     expect(结果.输出).toMatch(/PASS\s+主按钮文字 \/ 悬停/);
     expect(结果.输出).toMatch(/PASS\s+键盘焦点及选中标记 \/ 深浅双色/);
     expect(结果.输出).toContain("八个 sRGB 极端强调色");

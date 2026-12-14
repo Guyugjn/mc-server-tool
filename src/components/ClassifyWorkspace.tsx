@@ -67,7 +67,7 @@ export function ClassifyWorkspace({ tab, children }: { tab: ClassifyTab; childre
     (activeStep === 2 ? scanStage.current : reviewStage.current)?.focus();
   }, [active, activeStep]);
 
-  const browseDisabled = !IN_TAURI ? t("error.browserPreview") : scanBusy || clearingResult ? t("task.running")
+  const browseDisabled = scanBusy || clearingResult ? t("task.running")
     : otherTasksActive ? t("classify.steps.busy") : undefined;
   const scanDisabled = browseDisabled ?? (!configReady ? t("common.loading") : undefined);
 
@@ -269,7 +269,6 @@ function ScanControls({ canStart, onReview, onPick, picking, browseDisabled }: {
   const started = scanning || cancelling || scanTask.status === "running";
   const copying = started && stage?.kind === "copying-output";
   const actionDisabledReason = copying ? t("classify.steps.copyingLocked") : cancelling ? t("task.cancelling") : started ? undefined
-    : !IN_TAURI ? t("error.browserPreview")
     : !canStart ? t("classify.steps.needDirectory") : clearingResult ? t("task.running") : busy ? t("classify.steps.busy") : !config ? t("common.loading") : undefined;
   const statusText = copying ? t("stage.copyingOutput") : cancelling ? t("task.cancelling")
     : started ? (stage?.kind === "finalizing" ? t("classify.steps.saving") : scanTask.stage || t("classify.preparing"))

@@ -303,7 +303,7 @@ html:not(.has-bg.panel-glass) .build-workspace-root.build-launcher-workspace[dat
 .launch-diagnosis-facts { display: grid; gap: 6px; min-inline-size: 0; }
 .launch-diagnosis-facts > div { display: grid; gap: 2px 8px; grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr); }
 .launch-diagnosis-facts dt { font-size: var(--text-meta); }
-.launch-diagnosis-facts dd { margin: 0; font-size: var(--text-body); font-weight: 550; }
+.launch-diagnosis-facts dd { margin: 0; font-size: var(--text-body); font-weight: 500; }
 .launch-diagnosis-part { display: grid; gap: 6px; min-inline-size: 0; }
 .launch-diagnosis-sharing { padding-block-start: 8px; border-block-start: 1px solid var(--surface-line); }
 .launch-diagnosis-code {

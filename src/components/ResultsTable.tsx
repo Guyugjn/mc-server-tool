@@ -876,7 +876,7 @@ const Row = memo(function Row({
               type="button"
               disabled={!IN_TAURI}
               aria-label={copyLabel}
-              title={IN_TAURI ? copyLabel : t("error.browserPreview")}
+              title={copyLabel}
               className="results-row-action flex items-center justify-center rounded-[var(--radius-control)] text-ink-muted enabled:hover:bg-faint enabled:hover:text-ink disabled:opacity-50"
               onClick={() => void useApp.getState().copyText(name)}
             >
@@ -886,7 +886,7 @@ const Row = memo(function Row({
               type="button"
               disabled={!IN_TAURI}
               aria-label={searchLabel}
-              title={IN_TAURI ? searchLabel : t("error.browserPreview")}
+              title={searchLabel}
               className="results-row-action flex items-center justify-center rounded-[var(--radius-control)] text-ink-muted enabled:hover:bg-faint enabled:hover:text-ink disabled:opacity-50"
               onClick={() => void searchMcmod(name)}
             >

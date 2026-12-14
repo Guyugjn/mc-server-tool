@@ -6,7 +6,7 @@ import type { ClientInstance, PackImportProgress, PackImportResult } from "../li
 import { t } from "../i18n";
 
 vi.mock("../lib/bridge", () => ({
-  IN_TAURI: true, NOT_IN_TAURI_HINT: "", formatUserError: String,
+  IN_TAURI: true, formatUserError: String,
   onPackImportProgress: vi.fn(), importPack: vi.fn(), cancelPackImport: vi.fn(),
   probeClientInstance: vi.fn(), pickJavaFor: vi.fn(async () => null),
 }));

@@ -14,7 +14,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../lib/bridge", () => {
   return {
     IN_TAURI: true,
-    NOT_IN_TAURI_HINT: "",
     formatUserError: (e: unknown) =>
       typeof e === "string" ? e : e instanceof Error ? e.message : String(e),
     getAppInfo: vi.fn(),

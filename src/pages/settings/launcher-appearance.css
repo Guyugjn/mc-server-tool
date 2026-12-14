@@ -108,7 +108,7 @@ html .appearance-settings .skin-preview {
   flex-direction: column;
   gap: 0;
   width: 100%;
-  height: 56px;
+  height: 80px;
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--skin-preview-ink) 20%, var(--skin-preview-glow));
   border-radius: var(--skin-preview-radius);

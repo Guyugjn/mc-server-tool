@@ -47,18 +47,16 @@ import type {
 import { t } from "../i18n";
 import { formatSize } from "./units";
 
-/** 是否运行在 Tauri 容器里。浏览器直接打开时为 false */
+/**
+ * 桌面运行时是否就绪（Tauri IPC 通道存在）。
+ *
+ * IPC 与窗口 API 都只在这个前提下调用：缺失时相关按钮保持禁用、
+ * 后台轮询直接返回，而不是抛一串栈。正式安装包里恒为 true。
+ */
 export const IN_TAURI =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-/** 浏览器里跑的时候用来提示用户 */
-export const NOT_IN_TAURI_HINT =
-  t("error.browserPreview");
-
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!IN_TAURI) {
-    throw new Error(NOT_IN_TAURI_HINT);
-  }
   return invoke<T>(cmd, args);
 }
 
