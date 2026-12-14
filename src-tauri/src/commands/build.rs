@@ -1822,18 +1822,6 @@ pub(super) async fn build_server_inner_with_services(
                 let mut prepared = Vec::with_capacity(total);
                 let mut verified_bytes = 0;
                 let mut buffer = vec![0; 65_536];
-                let verify_only = |src: &std::path::Path, expected: &str, buffer: &mut [u8]| {
-                    crate::scan_files::with_verified_jar(&source, src, |file, size| {
-                        stream_verified_mod(file, size, expected, cancel_copy.as_ref(), &mut std::io::sink(), buffer)
-                    })
-                };
-                let selected_paths: std::collections::HashSet<_> = selected.iter().collect();
-                for src in jars.iter().filter(|src| !selected_paths.contains(src)) {
-                    let key = src.file_name().and_then(|name| name.to_str())
-                        .ok_or("模组文件名不是有效 UTF-8。")?;
-                    let expected = expected_digests.get(key).ok_or("模组身份缺失，请重新分类。")?;
-                    verified_bytes += verify_only(src, expected, &mut buffer)?;
-                }
                 for (i, src) in selected.iter().enumerate() {
                     if cancel_copy() {
                         return Err("操作已取消，未清理旧模组。".into());
@@ -1848,7 +1836,6 @@ pub(super) async fn build_server_inner_with_services(
                     let expected = expected_digests.get(key).ok_or("模组身份缺失，请重新分类。")?;
                     launch_mods.insert(key.to_owned(), expected.clone());
                     if existing_mod_matches(&dst, expected, cancel_copy.as_ref())? {
-                        verified_bytes += verify_only(src, expected, &mut buffer)?;
                         skipped += 1;
                         continue;
                     }
@@ -1861,11 +1848,14 @@ pub(super) async fn build_server_inner_with_services(
                 // 本窗口所有源字节已校验；只有整个快照通过后才发布新文件。
                 build_snapshot::snapshot_files(&client_mods_for_copy, &source, &expected_digests)?;
                 let copied_mods = prepared.len();
+                if cancel_copy() { return Err("操作已取消，未清理旧模组。".into()); }
+                // 发布前对客户端 mods 做一次独立全量终检，替代对每个未选中文件
+                // 及既有目标重复读取源文件的旧流程；失败时暂存文件不会发布。
+                let final_verified_bytes = validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
+                if cancel_copy() { return Err("操作已取消，未清理旧模组。".into()); }
                 for (stage, dst) in prepared {
                     publish_verified_mod(stage, &dst, cancel_copy.as_ref())?;
                 }
-                if cancel_copy() { return Err("操作已取消，未清理旧模组。".into()); }
-                let final_verified_bytes = validate_snapshot(&client_mods_for_copy, &expected_digests, cancel_copy.as_ref())?;
                 tracing::debug!(verified_bytes, final_verified_bytes, copied_mods, "复制与独立终检的源模组读取字节");
                 Ok::<_, String>((copied_mods, skipped, mismatch, pruned, owned, launch_mods))
             },

@@ -63,6 +63,8 @@ export interface AppearanceState {
   refreshAdaptiveTextOnly: () => Promise<void>;
   /** 从磁盘选一张图并设为背景；传空字符串清除 */
   chooseBackground: (path: string) => Promise<void>;
+  /** 仅更新本次界面预览的 CSS 变量，不写配置、不触发后端采样。 */
+  previewBackgroundStyle: (patch: Partial<BackgroundConfig>) => void;
   updateBackground: (patch: Partial<BackgroundConfig>) => Promise<void>;
   updateWallpaperAppearance: (patch: Partial<WallpaperAppearance>) => Promise<void>;
 }

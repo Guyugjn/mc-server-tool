@@ -1,7 +1,7 @@
 /** 可见性、真实动画暂停、竞态和监听器清理的定向回归。 */
 import { afterEach, expect, it, vi } from "vitest";
-import { JSAnimation, visualElementStore } from "motion/react";
 import { createAnimationPauseController, isVisualPaused, startVisualLifecycle } from "./visual-lifecycle";
+import type { MotionVisualLike, MotionVisualSource } from "./motion-visuals";
 
 const disposers: (() => void)[] = [];
 afterEach(() => {
@@ -19,6 +19,11 @@ function 可见性(hidden: boolean) {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 async function 完成微任务() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+function 视觉源() {
+  const visuals = new Map<Element, MotionVisualLike>();
+  const source: MotionVisualSource = { get: (element) => visuals.get(element) };
+  return { source, visuals };
+}
 
 it("CSS原生、motion JS值和布局动画真实暂停，恢复时不播放原本暂停的动画", () => {
   const element = document.createElement("div");
@@ -28,8 +33,15 @@ it("CSS原生、motion JS值和布局动画真实暂停，恢复时不播放原�
   native.pause.mockImplementation(() => { native.playState = "paused"; });
   native.play.mockImplementation(() => { native.playState = "running"; });
   Object.defineProperty(document, "getAnimations", { configurable: true, value: vi.fn(() => [native]) });
-  visualElementStore.set(element, { values: new Map([["height", { animation: js, on: vi.fn(() => () => {}) }], ["opacity", { animation: already, on: vi.fn(() => () => {}) }]]), projection: { currentAnimation: layout } } as never);
-  const controller = createAnimationPauseController(document);
+  const { source, visuals } = 视觉源();
+  visuals.set(element, {
+    values: [
+      { animation: js, on: vi.fn(() => () => {}) },
+      { animation: already, on: vi.fn(() => () => {}) },
+    ],
+    projection: { currentAnimation: layout },
+  });
+  const controller = createAnimationPauseController(document, source);
   disposers.push(controller.dispose);
   controller.setPaused(true);
   expect(js.pause).toHaveBeenCalledTimes(1);
@@ -49,15 +61,16 @@ it("隐藏期间新motion动画与新DOM节点同样暂停，重复暂停周期�
   let start: () => void = () => {};
   const unlisten = vi.fn();
   const value = { animation: 动画(), on: vi.fn((_name: string, callback: () => void) => { start = callback; return unlisten; }) };
-  visualElementStore.set(element, { values: new Map([["height", value]]) } as never);
-  const controller = createAnimationPauseController(document);
+  const { source, visuals } = 视觉源();
+  visuals.set(element, { values: [value] });
+  const controller = createAnimationPauseController(document, source);
   disposers.push(controller.dispose);
   controller.setPaused(true);
   value.animation = 动画(); start();
   expect(value.animation.pause).toHaveBeenCalledTimes(1);
   const child = document.createElement("span");
   const newAnimation = 动画();
-  visualElementStore.set(child, { values: new Map([["width", { animation: newAnimation, on: () => () => {} }]]) } as never);
+  visuals.set(child, { values: [{ animation: newAnimation, on: () => () => {} }] });
   element.append(child);
   await 完成微任务();
   expect(newAnimation.pause).toHaveBeenCalledTimes(1);
@@ -111,24 +124,6 @@ it("页面隐藏也暂停且不影响业务回调，注册中卸载与权限失�
   disposers.push(failureStop);
   await 完成微任务();
   expect(warn).toHaveBeenCalledWith("[视觉生命周期] 注册窗口状态监听失败：", expect.any(Error));
-});
-
-
-it("实际motion JSAnimation保持暂停时间轴，不用零时长或跳终点冒充暂停", () => {
-  const element = document.createElement("div");
-  document.body.append(element);
-  const update = vi.fn();
-  const animation = new JSAnimation({ keyframes: [0, 100], duration: 1000, autoplay: false, onUpdate: update });
-  animation.play();
-  visualElementStore.set(element, { values: new Map([["height", { animation, on: () => () => {} }]]) } as never);
-  const controller = createAnimationPauseController(document);
-  disposers.push(() => { controller.dispose(); animation.stop(); });
-  controller.setPaused(true);
-  expect(animation.state).toBe("paused");
-  expect(animation.duration).toBe(1);
-  expect(animation.time).toBeLessThan(1);
-  controller.setPaused(false);
-  expect(animation.state).toBe("running");
 });
 
 

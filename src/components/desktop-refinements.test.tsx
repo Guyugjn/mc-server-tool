@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { Button, EmptyState, Section, SettingRow } from "./ui";
+import { Button, EmptyState, Section, SwitchField } from "./ui";
 
 const 样式 = readFileSync("src/components/desktop-refinements.css", "utf8");
 const 交互 = readFileSync("src/components/launcher-theme.css", "utf8");
@@ -44,11 +44,12 @@ describe("桌面排版与视觉层级", () => {
     expect(样式).not.toMatch(/#[\da-f]{3,8}\b/i);
   });
 
-  it("设置行在共享层控制密度并保留窄窗的控件区域", () => {
-    const { container } = render(<SettingRow label="运行环境" hint="指定路径" controlWidth="w-48"><Button>浏览</Button></SettingRow>);
-    expect(container.querySelector(".ui-setting-row > .ui-setting-control")?.classList.contains("w-48")).toBe(true);
+  it("共享开关行在共享层控制密度并保留窄窗样式", () => {
+    const { container } = render(<SwitchField label="运行环境" hint="指定路径" checked onChange={() => {}} />);
+    expect(container.querySelector(".ui-setting-row")).toBeTruthy();
+    expect(container.querySelector(".ui-setting-toggle")).toBeTruthy();
     expect(样式).toContain("grid-template-columns: minmax(0, 1fr) auto");
     expect(样式).toMatch(/@media \(max-width: 639px\)\s*\{\s*\.ui-setting-row:has/);
-    expect(screen.getByRole("button", { name: "浏览" })).toBeTruthy();
+    expect(screen.getByText("运行环境")).toBeTruthy();
   });
 });

@@ -84,7 +84,7 @@ fn eligible(profile: &ModProfile) -> bool {
 }
 
 /// 首次解析的档案，进入此类型前剔除路径、界面行标识和非确定性证据。
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct LocalFact(ModProfile);
 
 impl LocalFact {
@@ -100,7 +100,7 @@ impl LocalFact {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Revision {
     scope: String,
     side: SideRequirement,
@@ -108,7 +108,7 @@ struct Revision {
     confirmed: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     scope: String,
     fact: LocalFact,
@@ -297,6 +297,19 @@ pub(crate) struct Session {
     opened: u64,
     ttl_ms: u64,
     hits: HashMap<String, Record>,
+    records: Records,
+    signature: Option<(u64, Option<SystemTime>)>,
+}
+
+fn file_signature(dir: &Path) -> io::Result<Option<(u64, Option<SystemTime>)>> {
+    match fs::symlink_metadata(dir.join(FILE)) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Ok(Some((metadata.len(), metadata.modified().ok())))
+        }
+        Ok(_) => Err(io::Error::other("判定记忆不是普通文件")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl Session {
@@ -317,8 +330,10 @@ impl Session {
             result => result?,
         }
         let (_guard, generation) = locked(dir)?;
+        let records = load(dir)?;
+        let signature = file_signature(dir)?;
         let mut hits = HashMap::new();
-        for record in load(dir)?.into_values() {
+        for record in records.values() {
             let profile = &record.fact.0;
             if scope == record.scope
                 && opened
@@ -329,7 +344,7 @@ impl Session {
                     .is_some_and(|digest| Some(digest) == profile.file_sha256.as_ref())
                 && record.valid()
             {
-                hits.insert(profile.file_name.clone(), record);
+                hits.insert(profile.file_name.clone(), record.clone());
             }
         }
         Ok(Self {
@@ -338,6 +353,8 @@ impl Session {
             opened,
             ttl_ms,
             hits,
+            records,
+            signature,
         })
     }
 
@@ -377,7 +394,13 @@ impl Session {
         if generation != self.generation {
             return Ok(());
         }
-        let mut records = load(dir)?;
+        let mut records = if self.signature == file_signature(dir)? {
+            // open 之后没有其他进程改写记忆文件，直接复用已解析记录，
+            // 避免每次扫描收尾再次反序列化整份 JSON。
+            self.records.clone()
+        } else {
+            load(dir)?
+        };
         for fact in facts {
             let key = fingerprint(&(&fact.0.file_sha256, &fact.0.file_name))?;
             let checksum = fingerprint(&(&self.scope, &fact))?;

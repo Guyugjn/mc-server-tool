@@ -82,20 +82,6 @@ export const 导航过渡 = { duration: 时长.view, ease: 缓动.标准 } as co
 /* ───────────────────────── 常用变体 ───────────────────────── */
 
 /**
- * 大块内容淡入上浮：整页切换、模块首次渲染。
- *
- * ⚠ 只有 opacity + translateY，没有 scale。
- * 大块内容做缩放会让文字在动画期间重新排版（哪怕只缩 2%），
- * 表现是「文字先糊一下再清晰」——比不做动画更差。
- */
-export const 淡入上浮 = {
-  initial: { opacity: 0, y: 位移.大 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: 位移.小 },
-  transition: { duration: 时长.base, ease: 缓动.进入 },
-};
-
-/**
  * 纯淡入：只换内容、不做位移。
  *
  * 用于「静止的外框里换内容」——例如侧栏在「模块」与「设置分区」
@@ -162,19 +148,6 @@ export const 展开 = {
   transition: { duration: 时长.base, ease: 缓动.标准 },
 };
 
-/**
- * 列表项进入（用于表格行）。
- *
- * ⚠ 这个变体**故意没有 exit**：表格行在筛选时会整批消失，
- * 让几百行逐个播放退出动画既慢又晃眼，直接消失反而更清楚。
- * 只有「进入」值得做动画——它表达「这一行是新的」。
- */
-export const 行进入 = {
-  initial: { opacity: 0 },
-  animate: { opacity: 1 },
-  transition: { duration: 时长.fast, ease: 缓动.标准 },
-};
-
 /* ───────────────────────── 减少动效 ───────────────────────── */
 
 /**
@@ -189,12 +162,6 @@ export const 行进入 = {
  * 但那是有损的（它把 transform 全部去掉，可能让元素停在错误位置）。
  * 显式换成这套变体更可控。
  */
-export const 减少_淡入上浮 = {
-  ...淡入,
-  initial: { opacity: 0 },
-  exit: { opacity: 0 },
-};
-
 export const 减少_弹出 = {
   ...淡入,
   initial: { opacity: 0 },

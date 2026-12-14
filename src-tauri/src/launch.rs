@@ -680,20 +680,29 @@ fn verify_validation_jar(
         return Err(io::Error::other("不是合限的普通模组文件"));
     }
     let mut hash = Sha256::new();
-    let mut bytes = 0;
-    let mut buffer = vec![0; 64 * 1024];
-    let mut reader = file.take(meta.len() + 1);
-    loop {
-        if cancel() {
+    let reader = file.take(meta.len() + 1);
+    let bytes = match triage_sources::stream_hash::read_limited(
+        reader,
+        64 * 1024,
+        meta.len(),
+        cancel,
+        |chunk| {
+            hash.update(chunk);
+            Ok(())
+        },
+    ) {
+        Ok(bytes) => bytes,
+        Err(triage_sources::stream_hash::StreamError::Cancelled) => {
             return Err(io::Error::other("已取消模组摘要核验"));
         }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
+        Err(triage_sources::stream_hash::StreamError::LimitExceeded) => {
+            return Err(io::Error::other("内容摘要与本轮确认结果不符"));
         }
-        hash.update(&buffer[..read]);
-        bytes += read as u64;
-    }
+        Err(triage_sources::stream_hash::StreamError::Io(error)) => return Err(error),
+        Err(triage_sources::stream_hash::StreamError::Visit(error)) => {
+            return Err(io::Error::other(error));
+        }
+    };
     if bytes != meta.len()
         || !crate::output::digest_hex(&hash.finalize()).eq_ignore_ascii_case(expected)
     {

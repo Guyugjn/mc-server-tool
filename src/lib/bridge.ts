@@ -677,9 +677,7 @@ export function runSelfCheck(): Promise<SelfCheckReport> {
  * **界面不得硬编码这 10 条**：后端新增规则时这一页必须自动出现。
  * 返回的条件与结论已经是中文短语，前端只负责排版与着色。
  *
- * 后端同时提供 `default_rules` 与 `rule_set_view` 两个等价命令：
- * 前者是历史名字（早先返回原始 `RuleSet`，`when` 是带参枚举，前端渲染不了），
- * 后者是语义更清楚的新名字。**这里用新名字**，历史那个只为兼容旧调用保留。
+ * 后端命令名为 `rule_set_view`，返回渲染好的规则行。
  */
 export function defaultRules(): Promise<RuleSetView> {
   return call<RuleSetView>("rule_set_view");

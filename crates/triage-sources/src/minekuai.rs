@@ -168,13 +168,11 @@ impl RemoteSource for MinekuaiSource {
 
 /// 对中英文标题及项目标识做精确匹配；多个不同项目同时命中则不选择。
 fn pick_best<'a>(items: &'a [Item], query: &str) -> Option<&'a Item> {
-    let mut matching = items.iter().filter(|item| identity_matches(item, query));
-    let first = matching.next()?;
-    if first.slug.is_empty() || matching.any(|item| item.slug != first.slug) {
-        None
-    } else {
-        Some(first)
-    }
+    crate::unique_hit(
+        items,
+        |item| item.slug.as_str(),
+        |item| identity_matches(item, query),
+    )
 }
 
 fn identity_matches(item: &Item, query: &str) -> bool {

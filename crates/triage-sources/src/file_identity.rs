@@ -118,8 +118,6 @@ pub(crate) fn digest_path(
 pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {
     triage_core::digest_hex(bytes.as_ref())
 }
-use std::io::Read;
-
 pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(test)]
@@ -159,29 +157,31 @@ fn hash_pair(
     }
     let mut hasher = include_sha512.then(Sha512::new);
     let mut trusted = Sha256::new();
-    let mut read_bytes = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        if cancelled() {
+    let read_bytes = match crate::stream_hash::read_limited(
+        &mut file,
+        64 * 1024,
+        expected_size,
+        &cancelled,
+        |bytes| {
+            if let Some(hasher) = &mut hasher {
+                hasher.update(bytes);
+            }
+            trusted.update(bytes);
+            Ok(())
+        },
+    ) {
+        Ok(bytes) => bytes,
+        Err(crate::stream_hash::StreamError::Cancelled) => {
             return Err("本次扫描已取消，已停止文件哈希读取".into());
         }
-        let count = match file.read(&mut buffer) {
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("文件哈希读取失败：{error}")),
-        };
-        if count == 0 {
-            break;
-        }
-        read_bytes += count as u64;
-        if read_bytes > expected_size {
+        Err(crate::stream_hash::StreamError::LimitExceeded) => {
             return Err("文件在读取期间增长，未使用该哈希，请重新扫描".into());
         }
-        if let Some(hasher) = &mut hasher {
-            hasher.update(&buffer[..count]);
+        Err(crate::stream_hash::StreamError::Io(error)) => {
+            return Err(format!("文件哈希读取失败：{error}"));
         }
-        trusted.update(&buffer[..count]);
-    }
+        Err(crate::stream_hash::StreamError::Visit(error)) => return Err(error),
+    };
     let after = file
         .metadata()
         .map_err(|error| format!("无法复核文件属性：{error}"))?;

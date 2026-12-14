@@ -1,6 +1,14 @@
 /** 窗口视觉生命周期：仅暂停绘制与采样，业务事件及后台任务始终继续。 */
 import { useSyncExternalStore } from "react";
-import { visualElementStore, type AnimationPlaybackControls } from "motion/react";
+import { defaultMotionVisualSource, type MotionVisualSource } from "./motion-visuals";
+
+type PausableAnimation = {
+  pause(): void;
+  play(): void;
+  state?: unknown;
+  playState?: unknown;
+  finished?: Promise<unknown>;
+};
 
 type WindowState = { isVisible(): Promise<boolean>; isMinimized(): Promise<boolean>;
   onResized(cb: () => void): Promise<() => void>;
@@ -18,13 +26,16 @@ export function useVisualPaused() {
 export const VISUAL_WINDOW_STATE_EVENT = "visual-window-state-change";
 
 /** 真实暂停 motion 的 JS/原生动画、布局动画与浏览器动画；只恢复本模块暂停的实例。 */
-export function createAnimationPauseController(doc: Document) {
-  const owned = new Set<Pick<AnimationPlaybackControls, "pause" | "play" | "state"> | Animation>();
+export function createAnimationPauseController(
+  doc: Document,
+  visuals: MotionVisualSource = defaultMotionVisualSource(),
+) {
+  const owned = new Set<PausableAnimation>();
   const watched = new Map<Element, (() => void)[]>();
   let active = false;
   const pause = (candidate: unknown) => {
     if (!candidate || typeof candidate !== "object" || !("pause" in candidate) || !("play" in candidate) || typeof candidate.pause !== "function" || typeof candidate.play !== "function") return;
-    const animation = candidate as Pick<AnimationPlaybackControls, "pause" | "play" | "state"> | Animation;
+    const animation = candidate as PausableAnimation;
     if (owned.has(animation)) return;
     const state = "playState" in animation ? animation.playState : animation.state;
     if (state !== "running") return;
@@ -49,17 +60,19 @@ export function createAnimationPauseController(doc: Document) {
       });
     }
     for (const element of elements) {
-      const visual = visualElementStore.get(element);
+      const visual = visuals.get(element);
       if (!visual) continue;
       const cleanups = watched.get(element) ?? [];
       // 新值可能在同一节点上追加，重复扫描只处理尚未订阅的值。
-      visual.values.forEach((value) => {
+      for (const value of visual.values ?? []) {
         pause(value.animation);
         const key = value;
-        if (values.has(key)) return;
+        if (values.has(key)) continue;
         values.add(key);
-        cleanups.push(value.on("animationStart", () => { if (active) pause(value.animation); }));
-      });
+        if (value.on) {
+          cleanups.push(value.on("animationStart", () => { if (active) pause(value.animation); }));
+        }
+      }
       watched.set(element, cleanups);
       pause(visual.projection?.currentAnimation);
     }

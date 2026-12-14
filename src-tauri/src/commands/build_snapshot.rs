@@ -281,7 +281,7 @@ pub(super) fn validate_current(
     mods_dir: &Path,
     profiles: &[ModProfile],
     expected: &BTreeMap<String, String>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, String> {
     let sizes: BTreeMap<_, _> = profiles
         .iter()
@@ -328,7 +328,7 @@ pub(super) fn saved_digests(
 pub(super) fn validate_snapshot(
     dir: &Path,
     expected: &BTreeMap<String, String>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, String> {
     verify_snapshot_contents(dir, expected, None, cancel)
 }
@@ -337,26 +337,31 @@ fn verify_snapshot_contents(
     dir: &Path,
     expected: &BTreeMap<String, String>,
     sizes: Option<&BTreeMap<&str, u64>>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, String> {
     use crate::scan_files::{ScanDirectory, digest_open_file, with_verified_jar};
+    use rayon::prelude::*;
     let root =
         ScanDirectory::open(dir).map_err(|error| format!("无法检查客户端模组目录：{error}"))?;
     let files = snapshot_files(dir, &root, expected)?;
-    let mut bytes = 0u64;
-    for path in files {
-        let name = jar_name(&path)?;
-        let expected_hash = expected.get(name).ok_or(MODS_CHANGED)?;
-        let read = with_verified_jar(&root, &path, |file, size| {
-            if sizes.is_some_and(|sizes| sizes.get(name) != Some(&size))
-                || digest_open_file(file, size, cancel)? != *expected_hash
-            {
-                return Err(MODS_CHANGED.into());
-            }
-            Ok(size)
-        })?;
-        bytes = bytes.checked_add(read).ok_or("模组读取量超出计数范围。")?;
-    }
+    let rows = files
+        .par_iter()
+        .map(|path| {
+            let name = jar_name(path)?;
+            let expected_hash = expected.get(name).ok_or(MODS_CHANGED)?;
+            with_verified_jar(&root, path, |file, size| {
+                if sizes.is_some_and(|sizes| sizes.get(name) != Some(&size))
+                    || digest_open_file(file, size, cancel)? != *expected_hash
+                {
+                    return Err(MODS_CHANGED.into());
+                }
+                Ok(size)
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let bytes = rows.into_iter().try_fold(0_u64, |total, read| {
+        total.checked_add(read).ok_or("模组读取量超出计数范围。")
+    })?;
     Ok(bytes)
 }
 

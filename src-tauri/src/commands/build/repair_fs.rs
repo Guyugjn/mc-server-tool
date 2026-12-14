@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub(super) type Hashes = BTreeMap<String, String>;
@@ -343,25 +343,25 @@ fn stream(
     if size > LIMIT {
         return Err("文件超过单次修复 512 MiB 上限。".into());
     }
-    let mut total = 0u64;
     let mut hash = Sha256::new();
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        cancelled(cancel)?;
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("无法读取已固定的文件：{e}"))?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        if total > size {
-            return Err("文件在核验期间变长。".into());
-        }
-        hash.update(&buf[..n]);
-        to.write_all(&buf[..n])
-            .map_err(|e| format!("写入独立副本失败：{e}"))?;
-    }
+    let total =
+        match triage_sources::stream_hash::read_limited(f, 64 * 1024, size, cancel, |bytes| {
+            hash.update(bytes);
+            to.write_all(bytes)
+                .map_err(|error| format!("写入独立副本失败：{error}"))
+        }) {
+            Ok(total) => total,
+            Err(triage_sources::stream_hash::StreamError::Cancelled) => {
+                return Err("操作已取消".into());
+            }
+            Err(triage_sources::stream_hash::StreamError::LimitExceeded) => {
+                return Err("文件在核验期间变长。".into());
+            }
+            Err(triage_sources::stream_hash::StreamError::Io(error)) => {
+                return Err(format!("无法读取已固定的文件：{error}"));
+            }
+            Err(triage_sources::stream_hash::StreamError::Visit(error)) => return Err(error),
+        };
     if size != total || !crate::output::digest_hex(&hash.finalize()).eq_ignore_ascii_case(expected)
     {
         return Err("文件 SHA-256 与本轮记录不符。".into());

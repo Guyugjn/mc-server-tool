@@ -142,7 +142,7 @@ pub fn set_override(
     // 记进名单，下次扫描时直接给一条 Hint 提示。
     //
     // 只在**改判成仅客户端**时学：改判成「两端都需要」说明名单可能误伤了它，
-    // 那正是反向例外的场景，由用户显式标（`except_client_mod`），不自动做——
+    // 那正是反向例外的场景，应由用户显式处理，不自动做——
     // 自动标例外会把一个真的客户端模组从名单里永久踢出去。
     if requirement == SideRequirement::DisplayOnly && scope == OverrideScope::All {
         let learned = crate::clientlist::ClientModList::load_for_update(state.data_dir()).and_then(
@@ -330,24 +330,6 @@ pub fn client_list_status(state: State<'_, AppState>) -> ClientListStatus {
             .display()
             .to_string(),
     }
-}
-
-/// 把一个模组标为「名单误伤了它」，从此不再命中。
-///
-/// 这是误伤的唯一出口。没有它，一次误判会让用户永久不信这份名单。
-/// 保留条目而不是删除，是为了让它下次更新名单时不会被重新加回来。
-#[tauri::command]
-pub fn except_client_mod(state: State<'_, AppState>, mod_id: String) -> Result<(), String> {
-    if mod_id.trim().len() < 2 {
-        return Err("模组 ID 太短，标例外没有意义。".into());
-    }
-    let _scan_guard = lock_override_change(state.scan_running())?;
-    let mut list = crate::clientlist::ClientModList::load_for_update(state.data_dir())
-        .map_err(|error| format!("客户端名单不可用，原文件未修改：{error}"))?;
-    list.except(&mod_id);
-    list.save(state.data_dir())
-        .map(|_| ())
-        .map_err(|e| format!("写入客户端名单失败：{e}"))
 }
 
 /// 恢复内置名单：把用户的学习记录与例外全部清掉，回到出厂状态。

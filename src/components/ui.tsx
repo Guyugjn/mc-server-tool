@@ -1426,6 +1426,7 @@ export function SliderField({
   max,
   step,
   onChange,
+  onCommit,
   format,
   disabled,
   marks,
@@ -1437,6 +1438,7 @@ export function SliderField({
   max: number;
   step?: number;
   onChange: (v: number) => void;
+  onCommit?: (v: number) => void;
   /** 把原始数值转成展示文本，如百分比 */
   format?: (v: number) => string;
   disabled?: boolean;
@@ -1475,6 +1477,7 @@ export function SliderField({
             max={max}
             step={step}
             onChange={onChange}
+            onCommit={onCommit}
             disabled={disabled}
           />
         </div>
@@ -1561,64 +1564,6 @@ export function SwitchField({
 }
 
 /**
- * 通用设置行：左侧「标签 + 说明」，右侧控件，行间发丝线。
- *
- * ── 为什么需要它 ──
- *
- * 设置页原来是「一个设置项一个卡片」：每项自带圆角、描边、投影。
- * 一屏七八项就是七八个方框，正是用户说的「到处都是框」。
- *
- * 现在改成桌面应用设置页的通行做法：**一张卡片里若干行**，
- * 行与行之间一条发丝线。分组由线的连续性表达，比一个个框轻得多。
- *
- * `SwitchField` 早就是这个形态了；这里把同一套排版抽出来，
- * 让滑块、分段控件、下拉也能用，避免每个控件各写一套对齐。
- *
- * ⚠ `controlWidth` 用来给右侧控件一个统一宽度。
- * 不给时右侧按内容自适应——那会让「开关（38px）」与「分段控件（约 180px）」
- * 在同一列里左右跳动，扫视时右边界参差不齐。
- * 同一页里应当传同一个值。
- */
-export function SettingRow({
-  label,
-  hint,
-  children,
-  last,
-  disabled,
-  controlWidth,
-}: {
-  label: string;
-  hint?: string;
-  /** 右侧控件 */
-  children: ReactNode;
-  /** 最后一项：不画底线 */
-  last?: boolean;
-  disabled?: boolean;
-  /** 右侧控件容器宽度，如 `"w-48"`。同一页里应保持一致 */
-  controlWidth?: string;
-}) {
-  return (
-    <div
-      className={cn(
-        "ui-setting-row",
-        !last && "border-b border-hairline",
-        disabled && "opacity-60",
-      )}
-    >
-      <div className="min-w-0">
-        <p className="text-meta font-medium text-ink">{label}</p>
-        {hint && (
-          <p className="mt-0.5 text-micro leading-relaxed text-ink-faint">
-            {hint}
-          </p>
-        )}
-      </div>
-      <div className={cn("ui-setting-control", controlWidth)}>{children}</div>
-    </div>
-  );
-}
-
-/**
  * 说明文字超过两行时收纳到 `?` 图标后的 tooltip。
  *
  * ⚠ 为什么用 `title` 而不是自绘 tooltip：
@@ -1668,6 +1613,7 @@ export function Slider({
   max,
   step = 1,
   onChange,
+  onCommit,
   disabled,
 }: {
   label?: string;
@@ -1676,6 +1622,7 @@ export function Slider({
   max: number;
   step?: number;
   onChange: (v: number) => void;
+  onCommit?: (v: number) => void;
   disabled?: boolean;
 }) {
   return (
@@ -1689,6 +1636,10 @@ export function Slider({
         const first = next[0];
         // noUncheckedIndexedAccess：first 可能是 undefined，必须挡住
         if (typeof first === "number") onChange(first);
+      }}
+      onValueCommit={(next) => {
+        const first = next[0];
+        if (typeof first === "number") onCommit?.(first);
       }}
       className={cn(
         "relative flex h-5 w-full touch-none items-center select-none",

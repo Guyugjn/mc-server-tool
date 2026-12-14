@@ -7,8 +7,8 @@
 //! 忘了另一边，编译器一句都不会提醒——而这个项目是桌面程序，用户点下去
 //! 只会看到「点了没反应」，排障时连日志都不一定有。
 //!
-//! 这个漏洞是真实存在过的：审计时发现后端注册了 `default_rules`，
-//! 前端 26 个包装里没有它。那一次是「多注册了个没人用的命令」，无害；
+//! 这个漏洞是真实存在过的：审计时发现后端多注册了一个
+//! 前端包装里没有的命令。那一次是「多注册了个没人用的命令」，无害；
 //! 但只要方向反过来——前端调一个后端没注册的命令——就是一个静默的运行时失败。
 //!
 //! ## 它怎么工作
@@ -151,30 +151,6 @@ fn frontend_events(source: &str) -> BTreeSet<String> {
     out
 }
 
-/// 已知的「后端有、前端故意不用」的命令。
-///
-/// 每加一个都必须写清理由——这个名单会让对应命令**跳过**下面的检查，
-/// 所以它只登记有明确兼容理由的接口：
-///
-/// - `default_rules`：与 `rule_set_view` 完全等价的兼容别名，前端只用后者。
-/// - `set_cache_ttl`：保留旧调用方的入口；当前前端通过统一配置队列保存，避免双写。
-/// - `preview_output`、`apply_output`、`cancel_apply`：供兼容调用方使用；当前界面由扫描命令自动归档。
-/// - `except_client_mod`：兼容已有的本地名单单条例外调用；当前界面不提供逐条例外入口。
-///
-/// ⚠ `report_frontend_ready` / `init_status` / `retry_init` 曾在这份名单里，
-/// 理由是「Lead 在前端统一接线，包装稍后补上」。现在 `bridge.ts` 已经接上
-/// （`reportFrontendReady` / `initStatus` / `retryInit`），所以把它们移出——
-/// **留在名单里就等于放弃校验这三个命令的双向一致**，而它们正是启动链路
-/// 与初始化重试的唯一通路。
-const BACKEND_ONLY_INTENTIONAL: &[&str] = &[
-    "default_rules",
-    "set_cache_ttl",
-    "preview_output",
-    "apply_output",
-    "cancel_apply",
-    "except_client_mod",
-];
-
 #[test]
 fn 前端调用的每个命令后端都注册了() {
     let Some(root) = project_root() else {
@@ -209,7 +185,7 @@ fn 前端调用的每个命令后端都注册了() {
 }
 
 #[test]
-fn 后端注册的命令都在前端有对应包装或已登记为例外() {
+fn 后端注册的命令都在前端有对应包装() {
     let Some(root) = project_root() else {
         return;
     };
@@ -221,25 +197,12 @@ fn 后端注册的命令都在前端有对应包装或已登记为例外() {
     let backend = backend_commands(&backend_src);
     let frontend = frontend_commands(&frontend_src);
 
-    for name in BACKEND_ONLY_INTENTIONAL {
-        assert!(backend.contains(*name), "兼容命令 {name} 必须保持注册");
-        assert!(
-            !frontend.contains(*name),
-            "仅后端命令 {name} 不应有前端包装"
-        );
-    }
-
-    let unused: Vec<&String> = backend
-        .difference(&frontend)
-        .filter(|name| !BACKEND_ONLY_INTENTIONAL.contains(&name.as_str()))
-        .collect();
+    let unused: Vec<&String> = backend.difference(&frontend).collect();
 
     assert!(
         unused.is_empty(),
         "后端注册了但前端从未调用的命令：{unused:?}\n\
-         无害但会累积成死代码。二选一：\n\
-         - 确认无用 → 从 generate_handler! 里删掉；\n\
-         - 确认是预留接口 → 加进本测试的 BACKEND_ONLY_INTENTIONAL 并写明理由。"
+         无害但会累积成死代码；确认无用后从 generate_handler! 里删掉。"
     );
 }
 

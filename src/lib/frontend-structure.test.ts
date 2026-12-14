@@ -44,6 +44,25 @@ describe("前端结构回归", () => {
     expect(说明.some((模块) => /(?:store\/app|lib\/bridge)$/.test(模块))).toBe(false);
   });
 
+  it("store入口只组合各域动作，不直接承载动作实现", () => {
+    const 说明 = 导入来源("src/store/app.ts");
+    for (const 模块 of [
+      "./appearance-actions",
+      "./classify-log-actions",
+      "./config-actions",
+      "./generation-actions",
+      "./import-actions",
+      "./override-actions",
+      "./scan-actions",
+      "./utility-actions",
+    ]) {
+      expect(说明, 模块).toContain(模块);
+    }
+    // 动作实现留在各自域模块；入口不应重新长回直接调用后端或实现动作的单文件。
+    expect(说明).not.toContain("../lib/bridge");
+    expect(readFileSync("src/store/app.ts", "utf8")).not.toMatch(/\basync\s+(?:init|runScan|startBuild|importPack)\s*\(/);
+  });
+
   it("JVM生成与完整展示引用同一份策略声明", () => {
     const policy = JSON.parse(readFileSync("src/lib/jvm-policy.json", "utf8"));
     expect(policy).toEqual({ g1gc_args: ["-XX:+UseG1GC"] });

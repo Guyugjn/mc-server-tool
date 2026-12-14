@@ -309,7 +309,11 @@ pub async fn report_frontend_error(
 ) {
     if let Some(permit) = crate::logging::reserve_frontend_error() {
         // 日志文件写入可能阻塞。许可随任务存活，不因 IPC 等待方取消而提前释放。
-        let _ = tokio::task::spawn_blocking(move || permit.record(source, kind, context)).await;
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || permit.record(source, kind, context)).await
+        {
+            tracing::warn!(%error, "前端错误上报任务未执行完成");
+        }
     }
 }
 
@@ -367,22 +371,26 @@ fn init_status_snapshot(state: &AppState) -> InitStatus {
 /// 网络就绪后重新核验磁盘缓存；仍不可写时保持降级状态。
 #[tauri::command]
 pub async fn retry_init(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(retry_init_state(&state).await)
+}
+
+async fn retry_init_state(state: &AppState) -> bool {
     if let Err(error) = state.retry_config_load() {
         state.set_init_failure("读取配置", &error);
-        return Ok(false);
+        return false;
     }
     if let Err(error) = state.retry_http_init() {
         state.set_init_failure("初始化网络客户端", &error);
-        return Ok(false);
+        return false;
     }
     match state.prepare_query_cache().await {
         Ok(()) => {
             tracing::info!("手动重试初始化：网络客户端和磁盘缓存已就绪");
-            Ok(true)
+            true
         }
         Err(error) => {
             tracing::warn!(%error, "手动重试初始化：磁盘缓存仍不可用");
-            Ok(false)
+            false
         }
     }
 }
@@ -492,7 +500,7 @@ fn save_config_state(state: &AppState, config: triage_config::Config) -> Result<
     bg.opacity = crate::validate::clamp_f64(bg.opacity as f64, 0.0, 1.0) as f32;
     bg.backdrop_blur = crate::validate::clamp_f64(bg.backdrop_blur as f64, 0.0, 1.0) as f32;
 
-    // 缓存 TTL：与 `set_cache_ttl` 同一套区间，否则两条路径会给出不同结果——
+    // 缓存 TTL：与 `ttl_days_to_secs` 同一套区间，否则两条路径会给出不同结果——
     // 用户从设置页改是 [1,90] 天，从「保存配置」走却是任意值。
     config.cache_ttl_secs =
         crate::validate::clamp_u64(config.cache_ttl_secs, 60, CACHE_TTL_MAX_DAYS * 24 * 3600);
@@ -625,6 +633,41 @@ mod tests {
         assert_eq!(ready["cache_pending"], false);
         assert_eq!(ready["cache_warning"], serde_json::Value::Null);
         assert_eq!(ready["failed"], false);
+    }
+
+    #[tokio::test]
+    async fn 重试初始化按阶段记录失败且不误报成功() {
+        let root = 回归目录("重试初始化");
+        let path = root.path().join("config.json");
+        std::fs::write(&path, b"{broken").unwrap();
+        let state = crate::config_test_state(root.path());
+
+        assert!(!retry_init_state(&state).await);
+        let status = serde_json::to_value(init_status_snapshot(&state)).unwrap();
+        assert_eq!(status["stage"], "读取配置");
+        assert!(
+            status["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+
+        std::fs::write(&path, serde_json::to_vec(&Config::default()).unwrap()).unwrap();
+        let cache = state.cache_dir();
+        std::fs::write(&cache, "缓存目录被文件占用").unwrap();
+        assert!(!retry_init_state(&state).await);
+        let status = serde_json::to_value(init_status_snapshot(&state)).unwrap();
+        assert_eq!(status["cache_warning"]["stage"], "准备缓存目录");
+        assert!(
+            status["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+
+        std::fs::remove_file(&cache).unwrap();
+        assert!(retry_init_state(&state).await);
+        let status = serde_json::to_value(init_status_snapshot(&state)).unwrap();
+        assert_eq!(status["failed"], false);
+        assert_eq!(status["cache_warning"], serde_json::Value::Null);
     }
 
     #[test]

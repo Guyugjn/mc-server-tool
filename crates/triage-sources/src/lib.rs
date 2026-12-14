@@ -12,6 +12,7 @@ pub mod mcmod;
 pub mod minekuai;
 pub mod modrinth;
 mod probe_context;
+pub mod stream_hash;
 mod url_encoding;
 pub use probe_context::ProbeContext;
 
@@ -230,6 +231,23 @@ pub fn fetch_failure<T>(result: &Result<FetchOutcome<T>, FetchError>) -> Option<
     }
 }
 
+/// 只接受唯一命中的候选项：首个命中必须带非空 slug，
+/// 且后续不得出现不同 slug 的命中。各来源只负责提供候选和“是否命中”的判定。
+pub(crate) fn unique_hit<'a, T>(
+    candidates: &'a [T],
+    slug: impl Fn(&'a T) -> &'a str,
+    matches: impl Fn(&'a T) -> bool,
+) -> Option<&'a T> {
+    let mut matching = candidates.iter().filter(|item| matches(*item));
+    let first = matching.next()?;
+    let first_slug = slug(first);
+    if first_slug.is_empty() || matching.any(|item| slug(item) != first_slug) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +306,25 @@ mod tests {
         let e = inconclusive("x", "测试", "没查到");
         assert!(e.supports.is_none());
         assert_eq!(e.provider, "x");
+    }
+
+    #[test]
+    fn 唯一命中出现多个不同标识时不选择() {
+        let candidates = ["a", "b", "a"];
+        assert_eq!(
+            unique_hit(&candidates, |item| *item, |item| *item == "a"),
+            Some(&"a")
+        );
+        let candidates = ["a", "b"];
+        assert_eq!(
+            unique_hit(&candidates, |item| *item, |_| true),
+            None,
+            "多个不同 slug 同时命中时不能猜测"
+        );
+        assert_eq!(
+            unique_hit(&candidates, |item| *item, |item| *item == "missing"),
+            None
+        );
     }
 
     /// 四类抓取失败的归类只有一处定义。

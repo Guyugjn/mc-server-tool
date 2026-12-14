@@ -35,6 +35,9 @@ pub const HUMAN_LOG: &str = "modtriage.log";
 /// JSONL 日志的文件名。每行一个 JSON 对象。
 pub const JSONL_LOG: &str = "modtriage.jsonl";
 
+/// 单个日志文件超过该大小时，下次启动转入 `.1` 历史文件。
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FrontendErrorSource {
@@ -266,6 +269,8 @@ fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<F
     let directory_error = std::fs::create_dir_all(&log_dir).err();
     let human_path = log_dir.join(HUMAN_LOG);
     let jsonl_path = log_dir.join(JSONL_LOG);
+    rotate_log_if_needed(&human_path);
+    rotate_log_if_needed(&jsonl_path);
     let runtime_warning = RuntimeLogWarning::default();
     let human = FileWriter::open_with_warning(&human_path, "人类可读日志", runtime_warning.clone());
     let jsonl = FileWriter::open_with_warning(&jsonl_path, "结构化日志", runtime_warning.clone());
@@ -308,6 +313,29 @@ fn prepare_log_files(data_dir: &Path) -> (LogGuard, Option<FileWriter>, Option<F
         guard.failure_message = Some(failure);
     }
     (guard, human.ok(), jsonl.ok())
+}
+
+/// 启动时按大小轮转当前日志，只保留一份历史。
+///
+/// 轮转失败不影响启动：继续追加写旧文件，至少不丢日志。
+fn rotate_log_if_needed(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.len() <= MAX_LOG_BYTES {
+        return;
+    }
+    let history = rotated_log_path(path);
+    let _ = std::fs::remove_file(&history);
+    let _ = std::fs::rename(path, history);
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let file_name = path.file_name().map_or_else(
+        || "modtriage.log".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!("{file_name}.1"))
 }
 
 /// 初始化日志：控制台 + 人类可读文件 + JSONL 文件。
@@ -696,5 +724,34 @@ mod tests {
     fn 文件名常量符合约定() {
         assert_eq!(HUMAN_LOG, "modtriage.log");
         assert_eq!(JSONL_LOG, "modtriage.jsonl");
+    }
+
+    #[test]
+    fn 日志超过阈值后启动会轮转并保留一份历史() {
+        let dir = temp_dir("rotate");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let human = logs.join(HUMAN_LOG);
+        let jsonl = logs.join(JSONL_LOG);
+        std::fs::write(&human, vec![b'a'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        std::fs::write(&jsonl, b"old-jsonl").unwrap();
+
+        let (guard, human_writer, jsonl_writer) = prepare_log_files(&dir);
+        assert!(guard.human_ok && guard.jsonl_ok);
+        assert!(human_writer.is_some() && jsonl_writer.is_some());
+        let history = human.with_file_name(format!("{HUMAN_LOG}.1"));
+        assert!(history.is_file(), "超过阈值的主日志应转入 .1");
+        assert_eq!(
+            std::fs::metadata(&history).unwrap().len(),
+            MAX_LOG_BYTES + 1
+        );
+        assert_eq!(std::fs::metadata(&human).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read(&jsonl).unwrap(),
+            b"old-jsonl",
+            "未超过阈值的日志继续追加，不应被轮转"
+        );
+        drop((human_writer, jsonl_writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

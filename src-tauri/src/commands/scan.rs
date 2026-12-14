@@ -651,7 +651,12 @@ pub async fn start_scan(
             let state = app.state::<AppState>();
             let mut result = result;
             // 改判使用时间仍在确认取消/提交前批量记录，取消也保留实际命中记录。
-            record_override_usage(&state, &result.profiles);
+            if let Err(error) = record_override_usage(&state, &result.profiles) {
+                tracing::warn!(%error, "改判最近使用时刻保存失败");
+                result
+                    .warnings
+                    .push(format!("本轮命中改判的最近使用时间未能保存：{error}"));
+            }
             let (cancelled, output_at) = finish_scan(
                 state.scan_cancel(),
                 outcome.cancelled,
@@ -706,9 +711,7 @@ pub async fn start_scan(
                     .push(format!("本轮分类已完成，但本地判定记忆未更新：{error}"));
             }
 
-            state.mutate_config(|c| {
-                c.paths.last_mods_dir = Some(directory);
-            });
+            record_last_mods_dir(&state, &directory, &mut result.warnings);
             // 阻塞任务始终持有整轮守卫；成功后交还给副本阶段继续持有。
             Ok::<_, String>((result, automatic_snapshot, output_at, scan_running))
         })
@@ -744,9 +747,15 @@ fn finish_scan(
     processed: usize,
 ) -> (bool, Option<std::time::SystemTime>) {
     if scanner_cancelled || cancellation.cancelled() {
+        // 扫描已经终止：无论原因是外部取消还是扫描器自身中止，
+        // 都不能再让迟到的取消请求关闭共享在途信号量。
+        cancellation.commit();
         return (true, None);
     }
     if !requested || partial || processed == 0 {
+        // 即使本轮不创建自动副本，扫描已经正常结束，也必须封口，
+        // 否则迟到的取消请求会关闭共享在途信号量。
+        cancellation.commit();
         return (false, None);
     }
     // 取消请求与完整分类的提交只允许一个成功；防止已取消的分类创建输出目录。
@@ -871,7 +880,10 @@ fn needs_pending_scan(
 ///
 /// 「命中」的定义是：某个模组的 `mod_id` 在覆写表里，且它的结论确实来自改判
 /// （`overridden == true`）。只更新有变化的条目，**一次 `mutate_config` 写完**。
-pub(super) fn record_override_usage(state: &AppState, profiles: &[triage_core::ModProfile]) {
+pub(super) fn record_override_usage(
+    state: &AppState,
+    profiles: &[triage_core::ModProfile],
+) -> Result<(), String> {
     let config = state.config();
     let keys: std::collections::HashSet<String> = profiles
         .iter()
@@ -886,20 +898,30 @@ pub(super) fn record_override_usage(state: &AppState, profiles: &[triage_core::M
     let used: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
 
     if used.is_empty() {
-        return;
+        return Ok(());
     }
 
     let now = triage_config::now_iso8601();
     let touched = std::sync::atomic::AtomicUsize::new(0);
 
-    state.mutate_config(|c| {
+    state.try_mutate_config(|c| {
         c.overrides.touch_records(&used, &now, &touched);
-    });
+    })?;
 
     tracing::info!(
         count = touched.load(Ordering::SeqCst),
         "已更新命中改判的最近使用时刻"
     );
+    Ok(())
+}
+
+fn record_last_mods_dir(state: &AppState, directory: &str, warnings: &mut Vec<String>) {
+    if let Err(error) = state.try_mutate_config(|config| {
+        config.paths.last_mods_dir = Some(directory.to_owned());
+    }) {
+        tracing::warn!(%error, "上次分类目录保存失败");
+        warnings.push(format!("本轮分类已完成，但上次分类目录未能记住：{error}"));
+    }
 }
 
 /// 请求取消扫描。
@@ -917,6 +939,13 @@ pub(super) fn record_override_usage(state: &AppState, profiles: &[triage_core::M
 /// 拿不到客户端时只设标志。完整分类结论已提交自动复制后不再接受扫描取消。
 #[tauri::command]
 pub fn cancel_scan(state: State<'_, AppState>) -> bool {
+    cancel_scan_state(&state)
+}
+
+fn cancel_scan_state(state: &AppState) -> bool {
+    if !state.scan_running().load(Ordering::SeqCst) {
+        return false;
+    }
     if !state.scan_cancel().request() {
         return false;
     }
@@ -1133,6 +1162,10 @@ mod tests {
                 processed,
             );
             assert_eq!((cancelled, output_at.is_some()), expected);
+            assert!(
+                !cancellation.request(),
+                "扫描收尾后不允许迟到的取消请求再成功（requested={requested}, partial={partial}, processed={processed}）"
+            );
         }
     }
 
@@ -1150,6 +1183,116 @@ mod tests {
         assert!(output_at.is_some());
         assert!(!cancellation.request());
         assert!(!cancellation.cancelled());
+    }
+
+    #[test]
+    fn 没有扫描任务时取消请求不生效() {
+        let root = tempfile::Builder::new()
+            .prefix("无扫描取消-")
+            .tempdir()
+            .unwrap();
+        let state = crate::config_test_state(root.path());
+        assert!(!cancel_scan_state(&state));
+        assert!(
+            state.scan_cancel().request(),
+            "未在扫描时不应把取消状态封口"
+        );
+    }
+
+    #[test]
+    fn 命中改判时写回最近使用时刻() {
+        use triage_config::{Config, OverrideEntry, OverrideScope};
+        let root = tempfile::Builder::new()
+            .prefix("改判使用时刻-")
+            .tempdir()
+            .unwrap();
+        let state = crate::config_test_state(root.path());
+        let mut config = Config::default();
+        config.overrides.insert(OverrideEntry {
+            mod_id: "sample".into(),
+            requirement: SideRequirement::BothSides,
+            scope: OverrideScope::All,
+            mod_version: None,
+            loader: None,
+            file_sha256: None,
+            note: String::new(),
+            created_at: String::new(),
+            last_used_at: None,
+        });
+        state.update_config(config);
+        let profile = 快照档案(SideRequirement::BothSides, true, false);
+        record_override_usage(&state, &[profile]).unwrap();
+        let saved = state.config.try_load().unwrap();
+        assert!(
+            saved
+                .overrides
+                .get("sample")
+                .unwrap()
+                .last_used_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn 改判使用时刻写盘失败时返回可见错误且不改磁盘() {
+        use triage_config::{Config, OverrideEntry, OverrideScope};
+        let root = tempfile::Builder::new()
+            .prefix("改判使用时刻失败-")
+            .tempdir()
+            .unwrap();
+        let state = crate::config_test_state(root.path());
+        let mut config = Config::default();
+        config.overrides.insert(OverrideEntry {
+            mod_id: "sample".into(),
+            requirement: SideRequirement::BothSides,
+            scope: OverrideScope::All,
+            mod_version: None,
+            loader: None,
+            file_sha256: None,
+            note: String::new(),
+            created_at: String::new(),
+            last_used_at: None,
+        });
+        state.update_config(config);
+        let before = std::fs::read(state.config.path()).unwrap();
+        let lock_path = state.config.path().with_extension("json.write-lock");
+        let occupied = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        occupied.try_lock().unwrap();
+        let profile = 快照档案(SideRequirement::BothSides, true, false);
+        let error = record_override_usage(&state, &[profile]).unwrap_err();
+        assert!(error.contains("保存配置失败"), "实际错误：{error}");
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn 上次分类目录写盘失败时返回可见警告() {
+        let root = tempfile::Builder::new()
+            .prefix("上次目录保存失败-")
+            .tempdir()
+            .unwrap();
+        let state = crate::config_test_state(root.path());
+        state.config.save(&state.config()).unwrap();
+        let before = std::fs::read(state.config.path()).unwrap();
+        let lock_path = state.config.path().with_extension("json.write-lock");
+        let occupied = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        occupied.try_lock().unwrap();
+        let mut warnings = Vec::new();
+        record_last_mods_dir(&state, "D:/模组目录", &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("上次分类目录未能记住")),
+            "警告不可见：{warnings:?}"
+        );
+        assert_eq!(std::fs::read(state.config.path()).unwrap(), before);
     }
 
     #[test]
@@ -1354,6 +1497,7 @@ mod tests {
         let checks = AtomicUsize::new(0);
         let (reading_tx, reading_rx) = mpsc::channel();
         let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let cancelled_rx = std::sync::Mutex::new(cancelled_rx);
         std::thread::scope(|scope| {
             let flag = Arc::clone(&cancel);
             scope.spawn(move || {
@@ -1365,7 +1509,11 @@ mod tests {
                 let check = checks.fetch_add(1, Ordering::SeqCst) + 1;
                 if check == 3 {
                     reading_tx.send(()).unwrap();
-                    cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    cancelled_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
                 }
                 cancel.load(Ordering::SeqCst)
             });
@@ -1398,15 +1546,15 @@ mod tests {
         let all = scan_files::jar_snapshot(&dir, &|| false).unwrap();
         let names = scan_files::jar_file_names(&dir).unwrap();
         let selected = vec!["待确认.jar".to_owned()];
-        let mut reads = 0;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
         let before = scan_files::target_jar_snapshot(&dir, &selected, |path| {
-            reads += 1;
+            reads.fetch_add(1, Ordering::SeqCst);
             assert_eq!(path, target);
             scan_files::digest_file(path, &|| false)
         })
         .unwrap();
         assert_eq!(before.len(), 1);
-        assert_eq!(reads, 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
         std::fs::write(&other, b"123").unwrap();
         assert_eq!(scan_files::jar_file_names(&dir).unwrap(), names);
         assert_ne!(scan_files::jar_snapshot(&dir, &|| false).unwrap(), all);

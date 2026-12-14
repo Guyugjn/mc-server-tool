@@ -29,16 +29,7 @@ pub(super) fn relative(raw: &str) -> Result<PathBuf, String> {
         {
             return Err("整合包含不安全的路径组成部分".into());
         }
-        let stem = part
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
-        {
+        if crate::output::is_reserved_device_name(part) {
             return Err("整合包路径使用系统保留名称".into());
         }
         if part.eq_ignore_ascii_case(super::INSTANCE_DESCRIPTOR)
@@ -288,28 +279,26 @@ impl ExpectedHash {
 }
 
 pub(super) fn hash_reader<D: Digest + Default>(
-    mut reader: impl Read,
+    reader: impl Read,
     limit: u64,
     cancel: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let mut hasher = D::default();
-    let mut count = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        if cancel() {
+    match triage_sources::stream_hash::read_limited(reader, 64 * 1024, limit, cancel, |chunk| {
+        hasher.update(chunk);
+        Ok(())
+    }) {
+        Ok(_) => {}
+        Err(triage_sources::stream_hash::StreamError::Cancelled) => {
             return Err(super::pipeline::CANCELLED.into());
         }
-        let got = reader
-            .read(&mut buffer)
-            .map_err(|_| "读取文件以校验摘要失败".to_string())?;
-        if got == 0 {
-            break;
-        }
-        count = count.checked_add(got as u64).ok_or("文件大小溢出")?;
-        if count > limit {
+        Err(triage_sources::stream_hash::StreamError::LimitExceeded) => {
             return Err("导入文件超过大小上限".into());
         }
-        hasher.update(&buffer[..got]);
+        Err(triage_sources::stream_hash::StreamError::Io(_)) => {
+            return Err("读取文件以校验摘要失败".into());
+        }
+        Err(triage_sources::stream_hash::StreamError::Visit(error)) => return Err(error),
     }
     Ok(triage_core::digest_hex(&hasher.finalize()))
 }

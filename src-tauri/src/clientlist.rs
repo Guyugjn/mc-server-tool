@@ -317,6 +317,7 @@ impl ClientModList {
     /// 标一条反向例外：这个模组被名单误伤过。
     ///
     /// 不存在就新建一条 `excepted = true` 的条目；存在就翻成例外。
+    #[cfg(test)]
     pub fn except(&mut self, mod_id: &str) {
         let key = mod_id.trim().to_lowercase();
         if key.len() < 2 {

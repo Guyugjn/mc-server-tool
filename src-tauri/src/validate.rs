@@ -70,19 +70,20 @@ impl PathError {
     }
 }
 
-/// 系统关键目录的名单（小写、无末尾分隔符）。
+/// 系统关键目录的路径分量（小写）。
 ///
-/// **只列真正危险的那些**：Windows 目录、System32、Program Files、
-/// Program Files (x86)、ProgramData、以及盘符根。
+/// 不绑定盘符：Windows 可以装在任意盘，按 `c:\...` 字面匹配会漏掉
+/// `D:\Windows`。比较前会先按 Windows 规则去掉每个分量末尾的点和空格，
+/// 避免 `Windows.`、`Program Files ` 这样的别名绕过。
 ///
 /// 盘符根单独处理（`C:\` 这种形态），不在这张表里。
-const SYSTEM_DIRS: &[&str] = &[
-    r"c:\windows",
-    r"c:\windows\system32",
-    r"c:\windows\syswow64",
-    r"c:\program files",
-    r"c:\program files (x86)",
-    r"c:\programdata",
+const SYSTEM_DIR_COMPONENTS: &[&[&str]] = &[
+    &["windows", "system32"],
+    &["windows", "syswow64"],
+    &["windows"],
+    &["program files (x86)"],
+    &["program files"],
+    &["programdata"],
 ];
 
 /// 校验一个「要打开」的路径。
@@ -168,13 +169,24 @@ pub fn openable_path(raw: &str) -> Result<String, PathError> {
         return Err(PathError::NotAbsolute(trimmed.to_string()));
     }
 
-    // 系统关键目录
-    let normalized = normalize_for_compare(path);
-    for dir in SYSTEM_DIRS {
-        if normalized == *dir || normalized.starts_with(&format!("{dir}\\")) {
+    // 系统关键目录：按 Windows 规则规范化每个分量后再比较，且不绑定盘符。
+    let (segments, short_name) = segments_for_compare(path);
+    if cfg!(windows) && short_name {
+        return Err(PathError::SystemDir {
+            path: trimmed.to_string(),
+            matched: "Windows 8.3 短名路径".to_string(),
+        });
+    }
+    for prefix in SYSTEM_DIR_COMPONENTS {
+        if segments.len() >= prefix.len()
+            && prefix
+                .iter()
+                .zip(&segments)
+                .all(|(expected, actual)| *expected == actual)
+        {
             return Err(PathError::SystemDir {
                 path: trimmed.to_string(),
-                matched: (*dir).to_string(),
+                matched: prefix.join(r"\"),
             });
         }
     }
@@ -235,20 +247,50 @@ pub fn existing_file(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 把路径规范化成「小写、统一分隔符、无末尾分隔符」的字符串，用于比较。
+/// 把路径拆成用于比较的分量：按 Windows 规则去掉末尾点和空格、小写，
+/// 处理 `.` 与 `..`，并忽略盘符。返回 `(分量, 是否含 8.3 短名特征)`。
 ///
 /// **不用 `canonicalize`**：它会解析符号链接、要求路径存在，
 /// 而这里要判断的恰恰是「即使不存在，这个路径是不是指向系统目录」——
 /// 用户完全可能传一个不存在的 `C:\Windows\xxx` 进来。
-fn normalize_for_compare(path: &Path) -> String {
-    let mut s = path.display().to_string();
-    // 统一成反斜杠：`C:/Windows` 与 `C:\Windows` 必须被同样对待，
-    // 否则换一种写法就能绕过系统目录检查。
-    s = s.replace('/', r"\");
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
+fn segments_for_compare(path: &Path) -> (Vec<String>, bool) {
+    let raw = path.display().to_string().replace('/', r"\");
+    let mut segments: Vec<String> = Vec::new();
+    let mut short_name = false;
+    let mut first = true;
+    for part in raw.split('\\') {
+        if part.is_empty() {
+            continue;
+        }
+        if first {
+            first = false;
+            let bytes = part.as_bytes();
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                continue;
+            }
+        }
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            segments.pop();
+            continue;
+        }
+        // Windows 会忽略路径分量末尾的点与空格。
+        let trimmed = part.trim_end_matches([' ', '.']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+        {
+            short_name = true;
+        }
+        segments.push(trimmed.to_ascii_lowercase());
     }
-    s.to_lowercase()
+    (segments, short_name)
 }
 
 /// 判断是不是盘符根（`C:\` 或 `C:`）。
@@ -518,6 +560,25 @@ mod tests {
             openable_path(r"D:\Program Files 备份").is_ok(),
             "盘符不同就不该命中"
         );
+    }
+
+    #[test]
+    fn 系统目录检查拒绝尾点空格短名和非系统盘() {
+        if !cfg!(windows) {
+            return;
+        }
+        for p in [
+            r"C:\Windows.\System32\drivers\etc\hosts",
+            r"C:\Windows \System32\drivers\etc\hosts",
+            r"D:\Windows\System32\drivers\etc\hosts",
+            r"C:\PROGRA~1\SomeApp\a.txt",
+            r"C:\Windows\..\Windows\System32\drivers\etc\hosts",
+        ] {
+            assert!(
+                matches!(openable_path(p), Err(PathError::SystemDir { .. })),
+                "Windows 路径别名/短名必须被拒绝：{p}"
+            );
+        }
     }
 
     #[test]

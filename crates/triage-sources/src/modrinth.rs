@@ -661,15 +661,11 @@ fn from_project(project: &Project, matched_query: &str) -> Evidence {
 }
 
 fn exact_search_hit<'a>(hits: &'a [SearchHit], query: &str) -> Option<&'a SearchHit> {
-    let mut matching = hits
-        .iter()
-        .filter(|hit| is_same_identity(query, [&hit.slug, &hit.title]));
-    let first = matching.next()?;
-    if first.slug.is_empty() || matching.any(|hit| hit.slug != first.slug) {
-        None
-    } else {
-        Some(first)
-    }
+    crate::unique_hit(
+        hits,
+        |hit| hit.slug.as_str(),
+        |hit| is_same_identity(query, [&hit.slug, &hit.title]),
+    )
 }
 
 /// 仅精确名称可确认项目身份；相近名称不能提供侧别投票。
@@ -680,17 +676,15 @@ fn is_same_identity<'a>(query: &str, names: impl IntoIterator<Item = &'a String>
 }
 
 fn fuzzy_search_hit<'a>(hits: &'a [SearchHit], query: &str) -> Option<&'a SearchHit> {
-    let mut matching = hits.iter().filter(|hit| {
-        [&hit.slug, &hit.title]
-            .iter()
-            .any(|name| text::name_relation(query, name) == text::NameMatch::Fuzzy)
-    });
-    let first = matching.next()?;
-    if first.slug.is_empty() || matching.any(|hit| hit.slug != first.slug) {
-        None
-    } else {
-        Some(first)
-    }
+    crate::unique_hit(
+        hits,
+        |hit| hit.slug.as_str(),
+        |hit| {
+            [&hit.slug, &hit.title]
+                .iter()
+                .any(|name| text::name_relation(query, name) == text::NameMatch::Fuzzy)
+        },
+    )
 }
 
 fn identity_matches(project: &Project, query: &str) -> bool {

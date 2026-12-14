@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { render, screen, cleanup } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { LauncherEmptyState, LauncherScene } from "./LauncherScene";
-import { IconButton, SettingRow, SwitchField } from "./ui";
+import { IconButton, SwitchField } from "./ui";
+import { SettingRow } from "../pages/settings/SettingGroup";
 
 const 样式 = readFileSync("src/components/launcher-theme.css", "utf8");
 afterEach(cleanup);
@@ -22,7 +23,7 @@ describe("启动器共享视觉", () => {
     expect(样式).toContain("var(--color-brand)");
   });
   it("图标切换有选中语义，普通图标动作和静态设置不伪装选择", () => {
-    render(<><IconButton label="已选视图" active icon={<span />} /><IconButton label="普通动作" icon={<span />} /><SwitchField label="开关说明" checked onChange={() => {}} /><SettingRow label="只读说明"><span>状态文本</span></SettingRow></>);
+    render(<><IconButton label="已选视图" active icon={<span />} /><IconButton label="普通动作" icon={<span />} /><SwitchField label="开关说明" checked onChange={() => {}} /><SettingRow title="只读说明" /></>);
     expect(screen.getByRole("button", { name: "已选视图" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: "普通动作" }).hasAttribute("aria-pressed")).toBe(false);
     expect(screen.getByRole("button", { name: "开关说明" }).getAttribute("aria-pressed")).toBe("true");

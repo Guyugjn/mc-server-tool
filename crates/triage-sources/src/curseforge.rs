@@ -91,6 +91,8 @@ impl CurseForgeSource {
         if context.is_cancelled() {
             return vec![];
         }
+        let mut api_evidence = Vec::new();
+        let mut api_unavailable = false;
         let note = if context.curseforge_key().is_none() {
             "本轮未授权或未配置官方指纹查询；不影响无需密钥的网页核查。"
         } else {
@@ -101,10 +103,16 @@ impl CurseForgeSource {
                         .await
                         .pop()
             {
-                return evidence;
+                if is_verified_file_evidence(&evidence) {
+                    return evidence;
+                }
+                api_unavailable = true;
+                api_evidence = evidence;
             }
             if context.curseforge_api_denied() {
                 API_DENIED
+            } else if api_unavailable {
+                "官方接口暂不可用，已回退网页核查；网页结果只能作为项目线索。"
             } else {
                 "官方指纹未找到精确文件；网页结果只能作为项目线索。"
             }
@@ -118,6 +126,7 @@ impl CurseForgeSource {
         if context.is_cancelled() {
             return vec![];
         }
+        result.extend(api_evidence);
         result.push(inconclusive(SITE, "CurseForge", note));
         result
     }
@@ -341,6 +350,12 @@ pub fn extract_side_evidence(_html: &str, url: &str, query: &str) -> Evidence {
 
 use crate::url_encoding::form_query;
 
+/// 官方指纹只有“确实核实到文件”的 Data 证据才能直接返回。
+/// RateLimited / NetworkError / LocalError 只是查询失败，不能替代网页线索。
+fn is_verified_file_evidence(evidence: &[Evidence]) -> bool {
+    !evidence.is_empty() && evidence.iter().all(|item| item.kind == EvidenceKind::Data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +468,142 @@ mod tests {
             );
             assert!(!fresh.curseforge_web_denied());
         }
+    }
+
+    #[test]
+    fn 指纹错误证据不当作命中且无证据也不命中() {
+        let data = inconclusive(SITE, "CurseForge", "文件身份一致");
+        assert!(is_verified_file_evidence(&[data]));
+        for kind in [
+            EvidenceKind::RateLimited,
+            EvidenceKind::NetworkError,
+            EvidenceKind::LocalError,
+        ] {
+            let evidence = inconclusive_kind(SITE, "CurseForge", kind, "接口错误");
+            assert!(
+                !is_verified_file_evidence(&[evidence]),
+                "{kind:?} 不能被当作指纹命中"
+            );
+        }
+        assert!(!is_verified_file_evidence(&[]));
+    }
+
+    #[tokio::test]
+    async fn 官方接口五百时仍回退到无需密钥的网页核查() {
+        use sha2::{Digest, Sha256};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let http = HttpClient::new_fingerprint_fixture(address.port()).unwrap();
+        let context = crate::ProbeContext::new(&http, Arc::new(|| false))
+            .with_curseforge_key("offline-fixture-only".into());
+        let directory = std::env::temp_dir().join(format!(
+            "cf-api-500-{}-{}",
+            std::process::id(),
+            address.port()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let bytes = [b'x'; 113];
+        let path = directory.join("embeddium.jar");
+        std::fs::write(&path, bytes).unwrap();
+        let profile: ModProfile = serde_json::from_value(serde_json::json!({
+            "id": "embeddium",
+            "file_name": "embeddium.jar",
+            "file_path": path.display().to_string(),
+            "file_size": bytes.len(),
+            "file_sha256": crate::file_identity::hex(Sha256::digest(bytes)),
+            "loader": "unknown",
+            "mod_id": "embeddium",
+            "display_name": "Embeddium",
+            "description": "",
+            "version": "1",
+            "entrypoints": [],
+            "dependency_sides": [],
+            "readable": true,
+            "verdict": {
+                "requirement": "unresolved",
+                "supporting": [],
+                "dissenting": [],
+                "inconclusive": []
+            }
+        }))
+        .unwrap();
+        let batch = context.for_batch();
+        let search_base = format!("http://{address}/minecraft/search?search=");
+        let serve = async {
+            let mut stream = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 1024];
+                let received = stream.read(&mut buffer).await.unwrap();
+                assert!(received > 0 && request.len() < 8192);
+                request.extend_from_slice(&buffer[..received]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                    && serde_json::from_slice::<serde_json::Value>(&request[end + 4..]).is_ok()
+                {
+                    break;
+                }
+            }
+            assert!(request.starts_with(b"POST /v1/fingerprints/432 "));
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut stream = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let received = stream.read(&mut buffer).await.unwrap();
+                assert!(received > 0 && request.len() < 8192);
+                request.extend_from_slice(&buffer[..received]);
+            }
+            assert!(request.starts_with(b"GET /minecraft/search?search="));
+            assert!(
+                !String::from_utf8_lossy(&request)
+                    .to_ascii_lowercase()
+                    .contains("x-api-key:")
+            );
+            let body = r#"<a href="/minecraft/mc-mods/embeddium">Embeddium</a>"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let (evidence, ()) = tokio::join!(
+            CurseForgeSource.probe_with_search_base(&profile, &http, &batch, &search_base),
+            serve
+        );
+        assert!(
+            evidence.iter().any(|item| item.reference.as_deref()
+                == Some("https://www.curseforge.com/minecraft/mc-mods/embeddium")),
+            "官方接口 500 后仍应返回网页项目线索：{evidence:?}"
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|item| item.rationale.contains("官方接口暂不可用"))
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|item| item.kind == EvidenceKind::NetworkError)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

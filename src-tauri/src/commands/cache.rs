@@ -34,6 +34,7 @@ pub struct CacheInfo {
 /// **不提供「永久」**：缓存无限膨胀既占盘又让过时数据永远不被刷新，
 /// 而配置里 `cache_ttl_secs` 是 `u64`，用 0 或极大值表示「永久」会让
 /// 读取方各自解释一遍。90 天足够覆盖任何真实的模组换代周期。
+#[cfg(test)]
 pub(super) const CACHE_TTL_MIN_DAYS: u64 = 1;
 pub(super) const CACHE_TTL_MAX_DAYS: u64 = 90;
 
@@ -168,26 +169,6 @@ async fn clear_cache_layers(
     })
 }
 
-/// 改缓存保留天数，返回落盘后的实际秒数。
-///
-/// 夹到 `[1, 90]` 天：调用方传 0 或 10000 都不会让配置进入无意义状态。
-/// **返回值是落盘后重新读出来的**，而不是入参换算的结果——
-/// 前端据此显示「已保存为 X 天」，必须与磁盘一致。
-///
-/// 写盘失败必须拒绝命令，不能把仅存在内存中的数值报告为「已保存」。
-#[tauri::command]
-pub fn set_cache_ttl(state: State<'_, AppState>, days: u64) -> Result<u64, String> {
-    let secs = ttl_days_to_secs(days);
-
-    let saved = state
-        .try_mutate_config(|c| {
-            c.cache_ttl_secs = secs;
-        })?
-        .cache_ttl_secs;
-    tracing::info!(days, secs = saved, "缓存保留时长已更新");
-    Ok(saved)
-}
-
 /// 把用户给的天数夹到合法区间并换算成秒。
 ///
 /// 抽成纯函数只为一件事：**让夹取行为能被测试覆盖**。原来这段逻辑内联在
@@ -200,6 +181,7 @@ pub fn set_cache_ttl(state: State<'_, AppState>, days: u64) -> Result<u64, Strin
 ///
 /// 夹取走 `validate::clamp_u64`：数值型 IPC 参数的区间规则集中在一处，
 /// 免得「这里夹了、那里忘了」。
+#[cfg(test)]
 pub(super) fn ttl_days_to_secs(days: u64) -> u64 {
     crate::validate::clamp_u64(days, CACHE_TTL_MIN_DAYS, CACHE_TTL_MAX_DAYS) * 24 * 3600
 }

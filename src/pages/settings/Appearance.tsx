@@ -29,7 +29,7 @@ import {
   SwitchField,
 } from "../../components/ui";
 import { useApp } from "../../store/app";
-import type { BackgroundFit, PaletteMode, WallpaperPosition } from "../../lib/types";
+import type { BackgroundConfig, BackgroundFit, PaletteMode, WallpaperPosition } from "../../lib/types";
 import { skinsForScheme, type Skin } from "../../lib/skins";
 import { IN_TAURI, formatUserError } from "../../lib/bridge";
 import { t, type ZhKey } from "../../i18n";
@@ -117,6 +117,7 @@ export function AppearanceSettings() {
   const resetAppearance = useApp((s) => s.resetAppearance);
   const chooseBackground = useApp((s) => s.chooseBackground);
   const updateBackground = useApp((s) => s.updateBackground);
+  const previewBackgroundStyle = useApp((s) => s.previewBackgroundStyle);
   const updateWallpaperAppearance = useApp((s) => s.updateWallpaperAppearance);
   const backgroundUrl = useApp((s) => s.backgroundUrl);
   const palette = useApp((s) => s.palette);
@@ -171,6 +172,10 @@ export function AppearanceSettings() {
   }
 
   const bg = config.ui.background;
+  const [bgPreview, setBgPreview] = useState<Partial<BackgroundConfig>>({});
+  useEffect(() => {
+    setBgPreview({});
+  }, [bg.file]);
   const wallpaper = config.ui.wallpaper_appearance;
   const currentSkin = SKIN_COPY[config.ui.skin];
 
@@ -237,6 +242,16 @@ export function AppearanceSettings() {
 
   function applySkin(skin: Skin) {
     applyChange(setSkin(skin));
+  }
+
+  function previewBackground(patch: Partial<BackgroundConfig>) {
+    setBgPreview((current) => ({ ...current, ...patch }));
+    previewBackgroundStyle(patch);
+  }
+
+  function commitBackground(patch: Partial<BackgroundConfig>) {
+    setBgPreview({});
+    applyChange(updateBackground(patch));
   }
 
   return (
@@ -481,35 +496,38 @@ export function AppearanceSettings() {
                 <SliderField
                   label={t("ap.bg.opacity")}
                   hint={t("ap.bg.opacityHint")}
-                  value={bg.opacity}
+                  value={bgPreview.opacity ?? bg.opacity}
                   min={0}
                   max={1}
                   step={0.05}
                   marks={[0.2, 0.5]}
                   format={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(v) => applyChange(updateBackground({ opacity: v }))}
+                  onChange={(v) => previewBackground({ opacity: v })}
+                  onCommit={(v) => commitBackground({ opacity: v })}
                 />
 
                 <SliderField
                   label={t("ap.bg.backdropBlur")}
                   hint={t("ap.bg.backdropBlurHint")}
-                  value={bg.backdrop_blur}
+                  value={bgPreview.backdrop_blur ?? bg.backdrop_blur}
                   min={0}
                   max={1}
                   step={0.05}
                   format={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(v) => applyChange(updateBackground({ backdrop_blur: v }))}
+                  onChange={(v) => previewBackground({ backdrop_blur: v })}
+                  onCommit={(v) => commitBackground({ backdrop_blur: v })}
                 />
 
                 <SliderField
                   label={t("ap.bg.dim")}
                   hint={t("ap.bg.dimHint")}
-                  value={bg.dim}
+                  value={bgPreview.dim ?? bg.dim}
                   min={0}
                   max={1}
                   step={0.05}
                   format={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(v) => applyChange(updateBackground({ dim: v }))}
+                  onChange={(v) => previewBackground({ dim: v })}
+                  onCommit={(v) => commitBackground({ dim: v })}
                 />
                 <SliderField
                   label={t("ap.bg.contentOpacity")}

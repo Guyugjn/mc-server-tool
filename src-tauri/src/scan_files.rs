@@ -1,6 +1,7 @@
 //! 扫描、生成和启动验证共享的普通目录、模组文件句柄及内容身份。
 
 use crate::path_safety::is_link_or_reparse;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -364,28 +365,35 @@ pub(crate) fn digest_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Stri
 }
 
 fn digest_reader(
-    mut input: impl std::io::Read,
+    input: impl std::io::Read,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(String, u64), String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     // 256 KiB 一块：大整合包里每个 jar 都是整文件流式哈希，块太小会让
     // 「读系统调用 + SHA-256 压栈」的固定开销盖过盘速。取消标记仍逐块检查。
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut bytes = 0;
-    loop {
-        if cancel() {
+    let bytes = match triage_sources::stream_hash::read_limited(
+        input,
+        256 * 1024,
+        u64::MAX,
+        cancel,
+        |chunk| {
+            hash.update(chunk);
+            Ok(())
+        },
+    ) {
+        Ok(bytes) => bytes,
+        Err(triage_sources::stream_hash::StreamError::Cancelled) => {
             return Err("操作已取消".into());
         }
-        let n = input
-            .read(&mut buf)
-            .map_err(|e| format!("读取模组失败：{e}"))?;
-        if n == 0 {
-            break;
+        Err(triage_sources::stream_hash::StreamError::LimitExceeded) => {
+            return Err("模组文件超过读取上限".into());
         }
-        hash.update(&buf[..n]);
-        bytes += n as u64;
-    }
+        Err(triage_sources::stream_hash::StreamError::Io(error)) => {
+            return Err(format!("读取模组失败：{error}"));
+        }
+        Err(triage_sources::stream_hash::StreamError::Visit(error)) => return Err(error),
+    };
     Ok((triage_core::digest_hex(&hash.finalize()), bytes))
 }
 
@@ -410,24 +418,26 @@ fn jar_file_name(path: &Path) -> Result<&str, String> {
 pub(crate) fn target_jar_snapshot(
     dir: &Path,
     targets: &[String],
-    mut digest: impl FnMut(&Path) -> Result<String, String>,
+    digest: impl Fn(&Path) -> Result<String, String> + Sync,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut result = BTreeMap::new();
-    for name in targets {
+    let rows = targets
+        .par_iter()
+        .map(|name| {
         let path = Path::new(name);
         if !matches!(path.components().next(), Some(std::path::Component::Normal(part)) if part == path.as_os_str())
         {
             return Err("上次分类记录包含无效模组文件名，请重新完整分类。".into());
         }
-        result.insert(name.clone(), digest(&dir.join(path))?);
-    }
-    Ok(result)
+            digest(&dir.join(path)).map(|digest| (name.clone(), digest))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(rows.into_iter().collect())
 }
 
 /// 为目录中的全部 JAR 建立内容身份。
 pub(crate) fn jar_snapshot(
     dir: &Path,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<BTreeMap<String, String>, String> {
     jar_snapshot_by(dir, |root, path| {
         with_verified_jar(root, path, |file, size| {
@@ -438,13 +448,21 @@ pub(crate) fn jar_snapshot(
 
 pub(crate) fn jar_snapshot_by(
     dir: &Path,
-    mut digest: impl FnMut(&ScanDirectory, &Path) -> Result<String, String>,
+    digest: impl Fn(&ScanDirectory, &Path) -> Result<String, String> + Sync,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut result = BTreeMap::new();
     let root = open_scan_directory(dir).map_err(|e| e.to_string())?;
-    for path in scan_entries(dir, &root).map_err(|e| e.to_string())?.jars {
-        let name = jar_file_name(&path)?.to_owned();
-        if result.insert(name, digest(&root, &path)?).is_some() {
+    let rows = scan_entries(dir, &root)
+        .map_err(|e| e.to_string())?
+        .jars
+        .par_iter()
+        .map(|path| {
+            let name = jar_file_name(path)?.to_owned();
+            digest(&root, path).map(|digest| (name, digest))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut result = BTreeMap::new();
+    for (name, digest) in rows {
+        if result.insert(name, digest).is_some() {
             return Err("模组文件名重复，请重新分类。".into());
         }
     }

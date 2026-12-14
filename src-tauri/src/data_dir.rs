@@ -49,6 +49,7 @@ const OUTPUT_DIR_NAME: &str = "输出";
 
 #[derive(Clone, Copy)]
 pub(crate) enum OutputCategory {
+    #[cfg(test)]
     Classification,
     Servers,
     Reports,
@@ -58,6 +59,7 @@ pub(crate) enum OutputCategory {
 impl OutputCategory {
     pub(crate) fn path(self, data: &Path) -> PathBuf {
         data.join(OUTPUT_DIR_NAME).join(match self {
+            #[cfg(test)]
             Self::Classification => "分类模组",
             Self::Servers => "服务端",
             Self::Reports => "分类报告",

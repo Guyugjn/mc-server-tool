@@ -3,22 +3,6 @@
 use serde::Serialize;
 use triage_core::{SideRequirement, rules::RuleSet};
 
-/// 让 `RuleSet` 的默认值可以从前端查询。
-///
-/// **保留这个命令名是为了兼容前端已有的包装**（`bridge.ts` 的 `defaultRules()`
-/// 调的就是 `default_rules`）。它返回的是**渲染好的** [`RuleSetView`]，
-/// 与 [`rule_set_view`] 完全等价——两个命令共用同一个实现，
-/// 不存在「哪个是新的、哪个是旧的」的行为差异。
-///
-/// 为什么返回形状从 `RuleSet` 变成了 `RuleSetView`：`RuleSet` 里的 `when`
-/// 是带参枚举（`FlagSet { field }` / `EntrypointShape { shape }` / ...），
-/// 前端要渲染它就得把后端的判定语义复制一份，必然漂移。
-/// 所以渲染在 Rust 侧做，前端只负责排版。
-#[tauri::command]
-pub fn default_rules() -> RuleSetView {
-    rule_set_view()
-}
-
 /* ───────────────────────── 判定规则（只读展示） ───────────────────────── */
 
 /// 判定规则表的前端表示。
@@ -53,7 +37,7 @@ pub struct RuleRow {
 /// 数据来源是 `RuleSet::default()`，**不是前端硬编码的列表**：
 /// 后端新增一条规则时，这一页必须自动出现。
 ///
-/// 与 [`default_rules`] 等价，后者是兼容前端现有包装保留的别名。
+/// 前端唯一调用的规则表命令。
 #[tauri::command]
 pub fn rule_set_view() -> RuleSetView {
     let rules = RuleSet::default();

@@ -13,7 +13,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     time::SystemTime,
 };
@@ -36,6 +36,7 @@ pub(crate) struct CopySnapshot<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct OutputPlan {
     pub mods_dir: String,
+    #[cfg(test)]
     pub root_dir: PathBuf,
     pub server_dir: String,
     pub client_dir: String,
@@ -58,6 +59,7 @@ pub struct CopyItem {
 }
 
 /// 落地预览。
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputPreview {
     pub items: Vec<CopyItem>,
@@ -67,6 +69,7 @@ pub struct OutputPreview {
     pub targets: OutputTargets,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputTargets {
     pub root: String,
@@ -181,6 +184,7 @@ fn copy_snapshot_to_date(
 
 impl OutputPlan {
     /// 同一分类快照复用目标；改判或源文件变化后，不混入旧分类产物。
+    #[cfg(test)]
     pub(crate) fn managed(
         data: &Path,
         saved: CopySnapshot<'_>,
@@ -232,6 +236,7 @@ impl OutputPlan {
             client_dir: folder("客户端"),
             optional_dir: folder("服务端可选"),
             pending_dir: folder("待确认"),
+            #[cfg(test)]
             root_dir,
             overwrite,
             dry_run,
@@ -272,16 +277,21 @@ fn valid_jar_name(name: &str) -> bool {
     if !cfg!(windows) {
         return true;
     }
+    !is_reserved_device_name(name)
+}
+
+/// Windows 保留设备名判定。导入解包与输出复制共用，避免两处名单分叉。
+pub(crate) fn is_reserved_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
         .unwrap_or_default()
         .trim_end()
         .to_ascii_uppercase();
-    !matches!(
+    matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !stem
+    ) || stem
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"))
         .is_some_and(|suffix| {
@@ -344,6 +354,7 @@ fn test_snapshot(saved: &crate::store::SavedResult) -> CopySnapshot<'_> {
 }
 
 /// 预览与落地只需要身份、大小、摘要和分类结论，不接收整份 ModProfile。
+#[cfg(test)]
 pub(crate) fn prepare_requested(
     plan: &OutputPlan,
     saved: CopySnapshot<'_>,
@@ -451,6 +462,7 @@ fn prepare_batch(
 }
 
 /// 预览只检查目标冲突，不读取模组正文或创建目录。
+#[cfg(test)]
 pub(super) fn preview(plan: &OutputPlan, batch: Vec<PreparedCopy>) -> OutputPreview {
     let total_bytes = batch.iter().fold(0u64, |total, copy| {
         total.saturating_add(copy.item.file_size)
@@ -489,25 +501,29 @@ fn stream_verified(
 ) -> io::Result<u64> {
     let changed = || io::Error::other("源模组内容与分类时不一致，请重新完整分类");
     let mut sha256 = Sha256::new();
-    let mut count = 0u64;
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        check_cancel(cancel)?;
-        let size = match source.read(&mut buffer) {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            value => value?,
-        };
-        if size == 0 {
-            break;
+    let count = match triage_sources::stream_hash::read_limited(
+        source,
+        64 * 1024,
+        copy.item.file_size,
+        cancel,
+        |bytes| {
+            output.write_all(bytes).map_err(|error| error.to_string())?;
+            sha256.update(bytes);
+            Ok(())
+        },
+    ) {
+        Ok(count) => count,
+        Err(triage_sources::stream_hash::StreamError::Cancelled) => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "复制已取消"));
         }
-        count = count.checked_add(size as u64).ok_or_else(changed)?;
-        if count > copy.item.file_size {
+        Err(triage_sources::stream_hash::StreamError::LimitExceeded) => {
             return Err(changed());
         }
-        let bytes = &buffer[..size];
-        output.write_all(bytes)?;
-        sha256.update(bytes);
-    }
+        Err(triage_sources::stream_hash::StreamError::Io(error)) => return Err(error),
+        Err(triage_sources::stream_hash::StreamError::Visit(error)) => {
+            return Err(io::Error::other(error));
+        }
+    };
     if count != copy.item.file_size
         || !digest_hex(&sha256.finalize()).eq_ignore_ascii_case(&copy.sha256)
     {

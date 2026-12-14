@@ -117,12 +117,17 @@ npm test
 npm run build
 npm run check:contrast
 node --test scripts/collect-artifacts.test.mjs
+npm run icons:generate                    # 用程序化图形重新生成应用图标
+npm run make:test-jars                    # 生成端到端验证用的合成模组 jar
+npm run measure:scan-rows                 # 复现扫描行合批的 Node 算法测量
 cargo +1.99.0 fmt --all -- --check
 cargo +1.99.0 clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.99.0 test --workspace --locked -- --test-threads=1
 ```
 
 Rust 测试和前端测试分别覆盖逻辑、归档、配置、网络、IPC 与页面行为。排查并行测试失败时，保留首次失败输出，再按上面的串行命令或单个用例复核；不要用复跑通过覆盖首次失败。默认忽略的真实网络或 JDK 用例和手动基准须单独验证，受控测试通过不代表用户的实际整合包已经开服。需要排查本机日志时可设置 `MODTRIAGE_LOG=debug`；前端未处理错误只保存类别和操作区，不记录原始错误文本或路径。真实工作流和供应链命令见 [CI](.github/workflows/ci.yml) 与 [供应链检查](.github/workflows/supply-chain.yml)。
+
+图标生成的唯一入口是 `src/assets/generate-app-icon.py`，它同时生成 `src-tauri/icons` 下的打包图标和 `src/assets/app-icon-preview.png` 人工预览图；运行图标或合成测试 jar 脚本需要本机 Python 3 与 Pillow。`scripts/make_test_jars.py` 和 `scripts/measure-review-performance.mjs` 是手动开发工具，不参与正式构建。
 
 外观改动可先运行 `npm run check:contrast`，覆盖十三套皮肤的文字、控件、焦点和极端主色组合。新增皮肤时须同步 [皮肤元数据](src/lib/skin-metadata.json)、`styles.css` 的令牌块与预览块、中文词条及 Rust `Skin` 枚举，顺序和明暗归属由配置库单测核对。实际壁纸需在 WebView2 中检查，可用浅色与深色皮肤分别试亮图、暗图和透明 PNG。桌面冒烟脚本可传入本次构建的 EXE，用隔离数据验证分类、结果和设置入口。参见 [Windows 冒烟脚本](scripts/smoke-windows.ps1)。
 

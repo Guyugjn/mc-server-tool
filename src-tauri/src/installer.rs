@@ -2184,6 +2184,8 @@ fn pick_forge_version(json: &serde_json::Value, game_version: &str) -> Option<St
 ///
 /// NeoForge 从 1.20.2 起才另立版本线，编号直接跟着游戏版本走：
 /// `1.21.1` → `21.1.`，`1.20.4` → `20.4.`，`1.21` → `21.0.`。
+/// Minecraft 26.1 起改为 `year.release.patch`，NeoForge 对应使用四段版本：
+/// `26.1` → `26.1.0.`，`26.1.1` → `26.1.1.`，`26.2` → `26.2.0.`。
 /// 1.20.1 及更早的 NeoForge 还是 Forge 的分支，编号是 47.x，
 /// 换算不出来，只能让用户改用 Forge。
 fn neoforge_prefix(game_version: &str) -> Result<String, String> {
@@ -2210,19 +2212,22 @@ fn neoforge_prefix(game_version: &str) -> Result<String, String> {
     // 第三段可能带后缀（1.21.1-pre1），只取开头的数字
     let patch = parts.next().and_then(leading_number).unwrap_or(0);
 
-    if major != 1 {
-        return Err(format!(
-            "NeoForge 的版本编号规则只对 Minecraft 1.x 成立，无法为「{game_version}」推断版本。下一步：手动填写 NeoForge 版本后重试。"
-        ));
+    if major == 1 {
+        if minor < 20 || (minor == 20 && patch <= 1) {
+            return Err(format!(
+                "该版本请使用 Forge：Minecraft {game_version} 的 NeoForge 仍是 Forge 的分支（编号 47.x），没有独立的版本线。下一步：将加载器改为 Forge 后重新安装。"
+            ));
+        }
+        return Ok(format!("{minor}.{patch}."));
     }
-
-    if minor < 20 || (minor == 20 && patch <= 1) {
-        return Err(format!(
-            "该版本请使用 Forge：Minecraft {game_version} 的 NeoForge 仍是 Forge 的分支（编号 47.x），没有独立的版本线。下一步：将加载器改为 Forge 后重新安装。"
-        ));
+    // Minecraft 26.1 起改用 year.release.patch，NeoForge 也改为四段版本：
+    // 26.1 → 26.1.0.x，26.1.1 → 26.1.1.x，26.2 → 26.2.0.x。
+    if major >= 26 {
+        return Ok(format!("{major}.{minor}.{patch}."));
     }
-
-    Ok(format!("{minor}.{patch}."))
+    Err(format!(
+        "NeoForge 的版本编号规则只适用于 Minecraft 1.20.2+ 与 26.x，无法为「{game_version}」推断版本。下一步：确认游戏版本，或手动填写 NeoForge 版本后重试。"
+    ))
 }
 
 /// 取开头的连续数字，`1-pre1` → `1`。
@@ -3367,6 +3372,9 @@ fn main() {
             "21.1.",
             "带后缀的版本只取开头的数字"
         );
+        assert_eq!(neoforge_prefix("26.1").unwrap(), "26.1.0.");
+        assert_eq!(neoforge_prefix("26.1.1").unwrap(), "26.1.1.");
+        assert_eq!(neoforge_prefix("26.2").unwrap(), "26.2.0.");
     }
 
     #[test]
@@ -3383,6 +3391,11 @@ fn main() {
             validate_install_versions(Loader::NeoForge, " 1.20.2 ", Some(" 20.2.82 ")).unwrap(),
             ("1.20.2", Some("20.2.82"))
         );
+        assert_eq!(
+            validate_install_versions(Loader::NeoForge, " 26.1 ", Some(" 26.1.0.19-beta "))
+                .unwrap(),
+            ("26.1", Some("26.1.0.19-beta"))
+        );
     }
 
     #[test]
@@ -3390,7 +3403,10 @@ fn main() {
         assert!(neoforge_prefix("不知道").is_err());
         assert!(neoforge_prefix("").is_err());
         assert!(neoforge_prefix("1").is_err(), "只有一段时无法推断");
-        assert!(neoforge_prefix("2.0.0").is_err(), "只认 1.x 的编号规则");
+        assert!(
+            neoforge_prefix("2.0.0").is_err(),
+            "只认 1.x 与 26.x 的编号规则"
+        );
     }
 
     #[test]
@@ -3398,6 +3414,10 @@ fn main() {
         assert_eq!(
             neoforge_installer_url("21.1.72"),
             "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar"
+        );
+        assert_eq!(
+            neoforge_installer_url("26.1.0.19-beta"),
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.1.0.19-beta/neoforge-26.1.0.19-beta-installer.jar"
         );
     }
 
